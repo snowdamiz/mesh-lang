@@ -80,5 +80,3 @@ Use `--keep-running` if the evidence bundle doesn't explain the failure.
 ## Pass criteria
 
 The proof exits nonzero unless all [checks in the proof sequence](#proof-sequence) pass. Operation IDs must stay unique, both gateways must serve traffic, only Ready eligible workers may execute new work, draining nodes receive none, admitted safe work retains continuity, and PostgreSQL matches acknowledged mutations. The proof must enforce all resource bounds and complete cleanup.
-
-This command is mandatory for autonomous clustering releases. A mocked driver, manual replica change, hosted-only demonstration, or CI-only result cannot replace it.

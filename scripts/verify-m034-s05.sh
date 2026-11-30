@@ -261,6 +261,7 @@ required_files = [
     '.github/workflows/extension-release-proof.yml',
     '.github/workflows/publish-extension.yml',
     'README.md',
+    'CONTRIBUTING.md',
     'website/package.json',
     'website/docs/docs/getting-started/index.md',
     'website/docs/docs/tooling/index.md',

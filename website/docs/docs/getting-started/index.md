@@ -102,4 +102,4 @@ set `entrypoint = "lib/start.mpl"` under `[package]` in `mesh.toml`.
 
 - Learn [language basics](/docs/language-basics/), the [type system](/docs/type-system/), [laws and proofs](/docs/laws-and-proofs/), or [actor concurrency](/docs/concurrency/).
 - Use the [package registry](/docs/packages/) or link [native packages](/docs/native-packages/).
-- Configure [cluster routing and capacity](/docs/autonomous-clusters/) or run the [Docker/PostgreSQL release proof](/docs/distributed-proof/).
+- Configure [cluster routing and capacity](/docs/autonomous-clusters/).

@@ -456,13 +456,7 @@ with `meshc verify`.
 
 ## Coverage
 
-Request coverage with:
-
-```bash
-meshc test --coverage my-app
-```
-
-`--coverage` is not supported. It exits non-zero with an explicit error.
+Mesh does not collect test coverage. `meshc test --coverage` exits with an error.
 
 ## What's Next?
 

@@ -1,6 +1,6 @@
 ---
 title: Autonomous Clustering Release Notes
-description: Shipped behavior, compatibility window, gates, and rollout status for Mesh autonomous clusters
+description: Capabilities, compatibility, and certification status for Mesh autonomous clusters
 ---
 
 # Autonomous Clustering Release Notes
@@ -23,31 +23,12 @@ Autonomous mode requires explicit `[cluster]` policy. Upgrading a manual cluster
 
 Follow the [rollback procedure](/docs/cluster-migration/#rollback) and retain version-two continuity and consensus state.
 
-## Release gates
+## Certification status {#release-gates}
 
-Release requires current evidence of the following:
-
-- the full Rust workspace test suite;
-- deterministic model/property gates;
-- performance results compared with the checked-in budget;
-- chaos coverage for worker, controller, driver, snapshot, readiness, and orphan failures;
-- a completed bounded-retention soak record;
-- `meshc proof docker-autoscaling` and its passing evidence bundle;
-- a certification result for any driver other than Docker before naming it production-certified.
-
-The Docker proof does not certify production networks or other drivers. See [driver certification](/docs/capacity-drivers/#certification-checklist) before active provider scaling.
-
-Current repository evidence for this candidate:
-
-| Gate | Status |
-| --- | --- |
-| PostgreSQL-backed Docker proof | Passing: 36/36 assertions, including 1,000/1,000 synchronized remote requests with 5,307 ms p99 against a 6,000 ms budget |
-| Deterministic performance budget | Passing for all checked-in schema-two metrics |
-| Repeated chaos | Passing for five complete rotated rounds |
-| Continuity smoke | Passing, explicitly non-release |
-| Full 24-hour continuity soak | Required release artifact; a short smoke does not satisfy it |
-
-The candidate does not establish public-GA certification without the full soak.
+The candidate has been tested with Docker and PostgreSQL. General availability
+requires a full 24-hour continuity soak. Before scaling in production, certify
+your driver in staging and validate your network and workload.
+See [driver certification](/docs/capacity-drivers/#certification-checklist).
 
 ## Security changes
 

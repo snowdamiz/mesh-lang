@@ -649,11 +649,6 @@ cc -Igreeter host.c -Lgreeter -lgreeter -Wl,-rpath,@executable_path/greeter -o h
 Cross-target builds also need a target-specific Mesh runtime. See
 [Tooling](/docs/tooling/#build-projects) for runtime search paths.
 
-See `compiler/meshc/tests/e2e_library.rs` for repository examples that build
-static and dynamic libraries, run C hosts and a Swift host on macOS, and check
-that test fixtures are absent. The cross-platform compatibility workflow runs
-the Windows DLL and C host test.
-
 ## See also
 
 - [Native Packages](/docs/native-packages/) for calling C from Mesh.

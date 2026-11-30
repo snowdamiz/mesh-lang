@@ -7,7 +7,7 @@ description: Actors, typed messages, services, supervision, jobs, timers, channe
 
 Mesh runs lightweight, isolated actors that communicate by message passing. Jobs, timers, and bounded channels also support work that needs no long-lived actor.
 
-For cluster-wide concurrency and elasticity, see [Autonomous Clusters](/docs/autonomous-clusters/) and the release gate in [Distributed Proof](/docs/distributed-proof/).
+For cluster-wide concurrency and elasticity, see [Autonomous Clusters](/docs/autonomous-clusters/).
 
 ## The Actor Model
 

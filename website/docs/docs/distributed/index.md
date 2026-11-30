@@ -5,7 +5,7 @@ description: Environment bootstrap, node connections, remote actors, monitoring,
 
 # Distributed Actors
 
-For manifest-driven routing, admission, continuity, and scaling, see [Autonomous Clusters](/docs/autonomous-clusters/). Use [Cluster Operations](/docs/cluster-operations/) for operator controls and [Distributed Proof](/docs/distributed-proof/) for the required Docker and PostgreSQL release gate.
+For manifest-driven routing, admission, continuity, and scaling, see [Autonomous Clusters](/docs/autonomous-clusters/). Use [Cluster Operations](/docs/cluster-operations/) for operator controls.
 
 After nodes authenticate and connect, remote PIDs use the same typed `send` and `receive` as local actors.
 
@@ -272,6 +272,6 @@ On process exit or node disconnect, the runtime removes the names owned by the e
 ## Next Steps
 
 - [Autonomous Clusters](/docs/autonomous-clusters/) -- configure runtime-owned adaptive routing and capacity management
-- [Distributed Proof](/docs/distributed-proof/) -- run the autonomous Docker/PostgreSQL release gate
+- [Distributed Proof](/docs/distributed-proof/) -- test routing, failover, and drain locally with Docker and PostgreSQL
 - [Concurrency](/docs/concurrency/) -- actors, supervision, and services on a single node
 - [Developer Tools](/docs/tooling/) -- formatter, REPL, package manager, and editor support

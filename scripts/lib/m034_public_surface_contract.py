@@ -13,7 +13,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Sequence
 
-CONTRACT_VERSION = "m034-s07-public-surface-v3"
+CONTRACT_VERSION = "m034-s07-public-surface-v4"
 HELPER_RELATIVE_PATH = "scripts/lib/m034_public_surface_contract.py"
 REPO_IDENTITY_RELATIVE_PATH = "scripts/lib/repo-identity.json"
 
@@ -187,6 +187,12 @@ TOOLING_SOURCE_MARKERS = [
     "meshpkg --version",
     "packages.meshlang.dev",
     "Browse and search available packages at [packages.meshlang.dev](https://packages.meshlang.dev).",
+    f"{LANGUAGE_REPO.blob_base_url}CONTRIBUTING.md#releasing",
+]
+
+RELEASE_GUIDE_MARKERS = [
+    INSTALL_SH_URL,
+    INSTALL_PS1_URL,
     "set -a && source .env && set +a && bash scripts/verify-m034-s05.sh",
     "v<Cargo version>",
     "ext-v<extension version>",
@@ -249,25 +255,11 @@ TOOLING_COMPACT_MARKERS = [
     INSTALL_SH_URL,
     INSTALL_PS1_URL,
     "packages.meshlang.dev",
-    "deploy.yml",
-    "deploy-services.yml",
-    "authoritative-verification.yml",
-    "release.yml",
-    "extension-release-proof.yml",
-    "publish-extension.yml",
-    GETTING_STARTED_URL,
-    TOOLING_URL,
-    "https://packages.meshlang.dev/packages/snowdamiz/mesh-registry-proof",
-    "https://packages.meshlang.dev/search?q=snowdamiz%2Fmesh-registry-proof",
-    "https://api.packages.meshlang.dev/api/v1/packages?search=snowdamiz%2Fmesh-registry-proof",
-    ".tmp/m034-s05/verify/candidate-tags.json",
-    ".tmp/m034-s05/verify/remote-runs.json",
-    "v<Cargoversion>",
-    "ext-v<extensionversion>",
 ]
 TOOLING_REGEX_MARKERS = [
     r"meshpkg\s+--version",
-    r"set\s+-a\s+&&\s+source\s+\.env\s+&&\s+set\s+\+a\s+&&\s+bash\s+scripts/verify-m034-s05\.sh",
+    r"meshc\s+update",
+    r"meshpkg\s+search\s+json",
 ]
 
 WORKFLOW_CONTRACT = {
@@ -690,6 +682,7 @@ def verify_local_docs(root: Path) -> int:
     install_ps1_path = root / "website/docs/public/install.ps1"
     package_json_path = root / "tools/editors/vscode-mesh/package.json"
 
+    require_contains(errors, "CONTRIBUTING.md", (root / "CONTRIBUTING.md").read_text(), RELEASE_GUIDE_MARKERS)
     require_contains(errors, "README.md", readme_path.read_text(), README_REQUIRED_MARKERS)
     require_contains(errors, "website/docs/docs/getting-started/index.md", getting_started_path.read_text(), GETTING_STARTED_SOURCE_MARKERS)
     require_contains(errors, "website/docs/docs/tooling/index.md", tooling_path.read_text(), TOOLING_SOURCE_MARKERS)

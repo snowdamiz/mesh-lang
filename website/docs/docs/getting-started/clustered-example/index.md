@@ -18,7 +18,7 @@ The project contains `mesh.toml`, `main.mpl`, `work.mpl`, and a `README.md` with
 
 ## Clustered work {#what-the-scaffold-proves}
 
-Mesh starts `Work.add` and tracks its completion without HTTP routes, a submit handler, or a work-delay setting.
+At startup, the cluster runs `Work.add` and records its result.
 
 ## Generated files {#understand-the-generated-files}
 
@@ -139,12 +139,11 @@ Use diagnostics for the broader cluster state.
 ## Starter projects {#after-the-scaffold-pick-the-follow-on-starter}
 
 - For a single-node API, run `meshc init --template todo-api --db sqlite my_local_todo`. It includes package tests and local `/health`. See the [SQLite Todo example](https://github.com/hyperpush-org/mesh-lang/blob/main/examples/todo-sqlite/README.md).
-- For shared storage, run `meshc init --template todo-api --db postgres my_shared_todo`. Reads and idempotent `POST /todos` can run across nodes. Health checks and keyless updates and deletes stay local. The [PostgreSQL Todo example](https://github.com/hyperpush-org/mesh-lang/blob/main/examples/todo-postgres/README.md) adds the pressure route and two replicas used in the release proof.
+- For shared storage, run `meshc init --template todo-api --db postgres my_shared_todo`. Reads and idempotent `POST /todos` can run across nodes. Health checks and keyless updates and deletes stay local. See the [PostgreSQL Todo example](https://github.com/hyperpush-org/mesh-lang/blob/main/examples/todo-postgres/README.md).
 - For production routing and capacity, see [Autonomous Clusters](/docs/autonomous-clusters/).
 
-## Release proof {#need-the-release-proof}
-
-Run the [Docker/PostgreSQL autoscaling proof](/docs/distributed-proof/). The [proof command reference](/docs/tooling/#proof-commands) covers chaos, performance, and continuity-soak tests.
+<span id="need-the-release-proof"></span>
+To test failover and autoscaling locally, run the [Docker cluster proof](/docs/distributed-proof/).
 
 ## What to read next
 

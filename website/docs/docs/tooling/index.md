@@ -10,7 +10,7 @@ client. See [Tool Summary](#tool-summary) for a command index.
 
 ## Install the CLI tools
 
-The installers have staged release proof coverage on macOS and GNU libc Linux
+The installers support macOS and GNU libc Linux
 (`x86_64` and `arm64`), and Windows `x86_64`.
 
 **macOS and Linux:**
@@ -59,8 +59,6 @@ meshpkg update
 
 `meshc update --json` hides installer output. On failure, diagnostic
 `X0301` includes the last lines of that output.
-
-For the clustered release proof behind this install contract, see [Distributed Proof](/docs/distributed-proof/).
 
 For a specific version or to uninstall, download the installer:
 
@@ -219,8 +217,7 @@ declares `@cluster pub fn sync_todos()` in `work.mpl` and boots through
 `Node.start_from_env()` in `main.mpl`. It uses `HTTP.clustered(...)` for
 `GET /todos`, `GET /todos/:id`, and idempotent `POST /todos`. `GET /health`
 and unsafe-keyless `PUT` and `DELETE` stay local. Its Dockerfile packages the
-binary from `meshc build .`. The staged deployment and failover proof uses
-this starter.
+binary from `meshc build .`.
 
 Inspect a running clustered app:
 
@@ -590,7 +587,7 @@ before changing live capacity or drain state.
 
 | Command | Purpose |
 | --- | --- |
-| `docker-autoscaling` | Mandatory local Docker/PostgreSQL autonomous scaling and failover proof |
+| `docker-autoscaling` | Test autoscaling and failover locally with Docker and PostgreSQL |
 | `continuity-soak` | Bounded-retention soak; release default is 24 hours |
 | `autonomous-performance` | Deterministic performance budgets |
 | `autonomous-chaos` | Repeated deterministic fault/model suite |
@@ -681,11 +678,7 @@ For compact output (`.` for pass, `F` for fail, then failures):
 meshc test . --quiet
 ```
 
-Coverage is unsupported. This command prints an error and exits nonzero:
-
-```bash
-meshc test --coverage .
-```
+`meshc test --coverage` exits with an error.
 
 See [Testing](/docs/testing/) for assertions, grouping, mock actors, and
 receive expectations. For `*.test-support.mpl` fragments that expose private
@@ -750,10 +743,9 @@ end
 
 ### Format on Save
 
-Mesh only publishes repo-owned format-on-save guidance for the first-class editors in the [support tiers](#support-tiers) below.
-VS Code uses the extension's document formatting through `meshc lsp`.
-In Neovim, use the normal LSP formatting hook with the Mesh pack.
-Best-effort editors should invoke `meshc fmt <file>` directly and treat that integration as user-maintained.
+In VS Code, enable format on save with the Mesh extension. In Neovim, use
+the pack’s LSP formatting hook. For other editors, configure a save hook
+that runs `meshc fmt <file>`.
 
 Formatting through the language server uses the editor's tab size as the
 indent and a 100-column width, and leaves a document with parse errors
@@ -997,12 +989,10 @@ Start the language server (LSP):
 meshc lsp
 ```
 
-Built on `tower-lsp`, it uses JSON-RPC over standard input and output.
+The server uses JSON-RPC over standard input and output.
 `meshc lsp` takes no arguments; do not pass `--stdio`.
 
 ### LSP capabilities
-
-The transport tests exercise these editor-facing behaviors over real stdio JSON-RPC:
 
 | Feature | Description |
 |---------|-------------|
@@ -1015,11 +1005,10 @@ The transport tests exercise these editor-facing behaviors over real stdio JSON-
 | **Document formatting** | Format the current document through the same formatter used by `meshc fmt` |
 | **Signature help** | Parameter hints for function calls, including active-parameter tracking |
 
-The server receives full-document changes and runs `frontend::check` (as
-`meshc check` does), plus `mesh-lint` on files that parse. It checks files in
-their `mesh.toml` project context, including path and git dependencies,
-installed packages, and unsaved open documents. It checks standalone files
-individually.
+The server takes full-document updates. It checks unsaved edits in their
+`mesh.toml` project, including path dependencies, Git dependencies, and
+installed packages. It checks standalone files individually and lints files
+that parse.
 
 The server publishes diagnostics to the files they concern. Editing one
 file can refresh or clear diagnostics in others. Diagnostics
@@ -1039,8 +1028,7 @@ workspace symbols, and semantic tokens are unsupported.
 
 ### LSP client configuration
 
-The JSON-RPC transport is shared across editors, but Mesh only publishes repo-owned editor-host guidance for VS Code and Neovim.
-Best-effort editors that support LSP can point their client at:
+Configure an LSP client to start this command over standard input and output.
 
 ```json
 {
@@ -1053,55 +1041,24 @@ Best-effort editors that support LSP can point their client at:
 
 ### Support tiers
 
-| Tier | Editors | Mesh-owned contract |
-|------|---------|---------------------|
-| First-class | VS Code and Neovim | Public docs, editor-specific READMEs, and repo-owned proof cover the published install/run path. |
-| Best-effort | Emacs, Helix, Zed, Sublime Text, TextMate reuse, and similar setups | Reuse the shared `meshc lsp` transport or VS Code TextMate grammar, but Mesh does not publish repo-owned editor-host smoke for these integrations. |
+| Support | Editors | Integration |
+| --- | --- | --- |
+| First-class | VS Code and Neovim | Install the Mesh extension or Neovim pack for highlighting, formatting, and LSP support. |
+| Best-effort | Emacs, Helix, Zed, Sublime Text, TextMate, and other editors | Configure the language server or import the TextMate grammar yourself. |
 
 ### Syntax-highlighting model
 
-VS Code and this site share the TextMate grammar
-`tools/editors/vscode-mesh/syntaxes/mesh.tmLanguage.json`, with a small
-`mesh-law.tmLanguage.json` wrapper for standalone laws. VitePress loads
-both into Shiki for `mesh` and `law` fences. Neovim uses a separate Vim grammar at
-`tools/editors/neovim-mesh/syntax/mesh.vim`.
+VS Code and this site share a TextMate grammar. Neovim uses Vim syntax.
+Both highlight Mesh programs, embedded proofs, and standalone `.law` files.
 
-Both grammars cover:
-
-- every compiler keyword, visible operator, delimiter, and punctuation
-  token, with probes from `compiler/mesh-common/src/token.rs` (the significant
-  `Newline` token has no visible glyph)
-- declarations, imports and multi-segment module paths, calls, Unicode
-  identifiers, current built-in types, and constructors
-- [laws and proofs](/docs/laws-and-proofs/), including standalone `.law`
-  files, embedded `logic do` blocks, theorem declarations, quantifiers,
-  and contextual proof tactics such as `induction`, `cases`, and `refl`
-- `@cluster`, `@cluster(N)`, and `@native(...)`
-- ORM schema clauses and relationships, supervisor clauses and values, maps and
-  struct updates, result and optional types, patterns and wildcards, pipes and
-  slot pipes, atoms, single- and physical-multiline regular expressions, nested
-  block comments, and string interpolation
-
-Qualified calls such as `Query.where(...)` and `Repo.one(...)` get module
-and function scopes by structure, regardless of the module name or namespace.
-
-Both grammars are lexical: syntax colors cannot distinguish a built-in from
-a user symbol of the same name. Mesh ships neither an LSP semantic-tokens
-provider nor a Tree-sitter grammar. Unterminated multiline tokens such as
-`~r/...` remain open to the end of the document. The LSP reports the
-corresponding compiler error.
-
-Ambiguous declaration names have ordinary identifier scopes in private
-`fn name do`, `fn name when ...`, and `fn name -> ...` forms. Uppercase
-`fn Name(...)` forms that overlap constructor-pattern closures get
-constructor or type scopes. Other tokens remain highlighted and the compiler
-and LSP parse them normally. Public functions, `def` declarations, interface
-methods, lowercase `fn name(...)`, generic declarations, and
-`fn name = ...` get declaration-name scopes.
+Highlighting is lexical. A name can have the same color as a built-in even
+when it refers to a local variable. Some function declarations look like
+constructor patterns and receive the same color. An unterminated multiline
+token can affect highlighting through the end of the file. Check the LSP
+diagnostic for its location. Mesh ships no Tree-sitter grammar or semantic
+token provider.
 
 ### VS Code
-
-VS Code is a first-class editor host in the public Mesh tooling contract.
 
 #### VS Code features
 
@@ -1133,15 +1090,6 @@ npm run install-local
 Or open `tools/editors/vscode-mesh/` in VS Code and press F5 to launch an
 Extension Development Host.
 
-From the repository root, verify both editors:
-
-```bash
-bash scripts/verify-m036-s03.sh
-```
-
-The verifier checks the docs contract, VitePress build, VSIX and README,
-real VS Code host smoke, and Neovim replay.
-
 #### VS Code configuration
 
 | Setting | Default | Description |
@@ -1154,7 +1102,6 @@ Without an explicit override, the extension checks workspace-local
 
 ### Neovim
 
-Neovim is a first-class editor host in the public Mesh tooling contract for the audited classic syntax plus native `meshc lsp` path already proven in `scripts/verify-m036-s02.sh`.
 The pack at `tools/editors/neovim-mesh/` requires **Neovim 0.11+**.
 
 #### Neovim installation
@@ -1187,74 +1134,17 @@ Binary discovery follows the [VS Code search paths](#vs-code-configuration).
 Project root selection prefers `mesh.toml`, then root `main.mpl`, then `.git`.
 Otherwise the client attaches in single-file mode.
 
-#### Verification
-
-From the repository root, verify both editors:
-
-```bash
-bash scripts/verify-m036-s03.sh
-```
-
-Use the Neovim-specific verifier below when you only need to replay this pack's bounded proof surface:
-
-```bash
-NEOVIM_BIN="${NEOVIM_BIN:-nvim}" bash scripts/verify-m036-s02.sh
-```
-
-The Neovim proof covers interpolation, decorators, language syntax,
-compiler-derived token probes, and native LSP. It does not cover semantic
-tokens, Tree-sitter, or third-party plugin-manager packaging.
+<span id="verification"></span>
+In a `.mpl` buffer, run `:lua =vim.lsp.get_clients({bufnr = 0})` to list attached clients.
 
 ### Best-effort editors
 
-For best-effort editors in the [support tiers](#support-tiers), use
-`tools/editors/vscode-mesh/syntaxes/mesh.tmLanguage.json` for TextMate
-highlighting and the [LSP client configuration](#lsp-client-configuration).
-Mesh does not publish repo-owned editor-host smoke, packaging, or troubleshooting guides for those setups.
+Use the [LSP client configuration](#lsp-client-configuration) for diagnostics
+and completion. Editors with TextMate support can load
+`tools/editors/vscode-mesh/syntaxes/mesh.tmLanguage.json` for highlighting.
 
-## Routine compatibility workflow
-
-On PRs and pushes to `main`, `compatibility-matrix.yml` compiles `meshc`
-across release targets and `meshpkg` on all but the musl-only target.
-It detects build breakage before a tag. Release packaging still requires
-the tag or manual release workflow.
-
-## Release Assembly Runbook
-
-Verify a public release from the repository root with `.env` loaded:
-
-```bash
-set -a && source .env && set +a && bash scripts/verify-m034-s05.sh
-```
-
-Candidate tags:
-
-- Binary release candidate tag: `v<Cargo version>` from `compiler/meshc/Cargo.toml` and `compiler/meshpkg/Cargo.toml`
-- VS Code extension release candidate tag: `ext-v<extension version>` from `tools/editors/vscode-mesh/package.json`
-
-Hosted rollout evidence must exist for these exact workflows:
-
-- `deploy.yml`
-- `deploy-services.yml`
-- `authoritative-verification.yml`
-- `release.yml`
-- `extension-release-proof.yml`
-- `publish-extension.yml`
-
-Public endpoints checked:
-
-- `https://meshlang.dev/install.sh`
-- `https://meshlang.dev/install.ps1`
-- `https://meshlang.dev/docs/getting-started/`
-- `https://meshlang.dev/docs/tooling/`
-- `https://packages.meshlang.dev/packages/snowdamiz/mesh-registry-proof`
-- `https://packages.meshlang.dev/search?q=snowdamiz%2Fmesh-registry-proof`
-- `https://api.packages.meshlang.dev/api/v1/packages?search=snowdamiz%2Fmesh-registry-proof`
-
-Evidence files:
-
-- `.tmp/m034-s05/verify/candidate-tags.json`
-- `.tmp/m034-s05/verify/remote-runs.json`
+<span id="routine-compatibility-workflow"></span><span id="release-assembly-runbook"></span>
+For release packaging and verification, see the [contributor guide](https://github.com/hyperpush-org/mesh-lang/blob/main/CONTRIBUTING.md#releasing).
 
 ## Tool Summary
 

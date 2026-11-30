@@ -127,6 +127,47 @@ The workflow is `.github/workflows/release-branch.yml`. It pushes with the
 built-in `GITHUB_TOKEN`, which starts no workflows, so it dispatches the release
 and deploy workflows explicitly rather than relying on the tag push.
 
+On pull requests and pushes to `main`, `compatibility-matrix.yml` builds
+`meshc` for each release target and `meshpkg` for all except the musl-only
+target.
+
+### Verify a release
+
+Verify a public release from the repository root with `.env` loaded:
+
+```bash
+set -a && source .env && set +a && bash scripts/verify-m034-s05.sh
+```
+
+Candidate tags:
+
+- Binary release candidate tag: `v<Cargo version>` from `compiler/meshc/Cargo.toml` and `compiler/meshpkg/Cargo.toml`
+- VS Code extension release candidate tag: `ext-v<extension version>` from `tools/editors/vscode-mesh/package.json`
+
+Hosted rollout evidence must exist for these exact workflows:
+
+- `deploy.yml`
+- `deploy-services.yml`
+- `authoritative-verification.yml`
+- `release.yml`
+- `extension-release-proof.yml`
+- `publish-extension.yml`
+
+Public endpoints checked:
+
+- `https://meshlang.dev/install.sh`
+- `https://meshlang.dev/install.ps1`
+- `https://meshlang.dev/docs/getting-started/`
+- `https://meshlang.dev/docs/tooling/`
+- `https://packages.meshlang.dev/packages/snowdamiz/mesh-registry-proof`
+- `https://packages.meshlang.dev/search?q=snowdamiz%2Fmesh-registry-proof`
+- `https://api.packages.meshlang.dev/api/v1/packages?search=snowdamiz%2Fmesh-registry-proof`
+
+Evidence files:
+
+- `.tmp/m034-s05/verify/candidate-tags.json`
+- `.tmp/m034-s05/verify/remote-runs.json`
+
 ## Where to file what
 
 - Reproducible defects: use the **Bug report** issue form.

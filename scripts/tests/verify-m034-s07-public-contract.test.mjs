@@ -77,23 +77,9 @@ function toolingHtml() {
     https://meshlang.dev/install.sh
     https://meshlang.dev/install.ps1
     packages.meshlang.dev
-    deploy.yml
-    deploy-services.yml
-    authoritative-verification.yml
-    release.yml
-    extension-release-proof.yml
-    publish-extension.yml
-    https://meshlang.dev/docs/getting-started/
-    https://meshlang.dev/docs/tooling/
-    https://packages.meshlang.dev/packages/${packageName}
-    https://packages.meshlang.dev/search?q=${scopedQuery}
-    https://api.packages.meshlang.dev/api/v1/packages?search=${scopedQuery}
-    .tmp/m034-s05/verify/candidate-tags.json
-    .tmp/m034-s05/verify/remote-runs.json
-    v&lt;Cargo version&gt;
-    ext-v&lt;extension version&gt;
     <code>meshpkg --version</code>
-    <pre>set -a && source .env && set +a && bash scripts/verify-m034-s05.sh</pre>
+    <code>meshc update</code>
+    <code>meshpkg search json</code>
   </body></html>`;
 }
 
@@ -125,10 +111,11 @@ function startServer(t, handler) {
   });
 }
 
-test("local-docs fails closed when a required tooling runbook marker is missing", (t) => {
+test("local-docs fails closed when a required contributor runbook marker is missing", (t) => {
   const tmpRoot = mkTmpDir(t, "verify-m034-s07-local-");
   for (const relativePath of [
     "README.md",
+    "CONTRIBUTING.md",
     "website/docs/docs/getting-started/index.md",
     "website/docs/docs/tooling/index.md",
     "website/docs/public/install.sh",
@@ -138,13 +125,13 @@ test("local-docs fails closed when a required tooling runbook marker is missing"
     copyRepoFile(tmpRoot, relativePath);
   }
 
-  const toolingPath = path.join(tmpRoot, "website/docs/docs/tooling/index.md");
-  const toolingText = fs.readFileSync(toolingPath, "utf8").replace(".tmp/m034-s05/verify/remote-runs.json", "");
-  fs.writeFileSync(toolingPath, toolingText);
+  const guidePath = path.join(tmpRoot, "CONTRIBUTING.md");
+  const guideText = fs.readFileSync(guidePath, "utf8").replace(".tmp/m034-s05/verify/remote-runs.json", "");
+  fs.writeFileSync(guidePath, guideText);
 
   const result = runHelper(["local-docs", "--root", tmpRoot]);
   assert.notEqual(result.status, 0, "local-docs should fail when a required marker is missing");
-  assert.match(result.stderr, /website\/docs\/docs\/tooling\/index\.md missing '.tmp\/m034-s05\/verify\/remote-runs\.json'/);
+  assert.match(result.stderr, /CONTRIBUTING\.md missing '.tmp\/m034-s05\/verify\/remote-runs\.json'/);
 });
 
 test("built-docs fails closed when built installers drift from the source installers", (t) => {
