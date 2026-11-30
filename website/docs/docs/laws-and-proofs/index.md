@@ -43,6 +43,32 @@ behavior, and requirements outside that model.
 | A named property, such as sortedness, or a reusable theorem | [Theorems and proofs](#state-a-theorem-and-reuse-its-proof) in a `.law` file starting with `logic` | Lean |
 | A function requires checked evidence before it can be called | [Indexed types and proof-bearing functions](#use-proofs-in-a-mesh-program) in `.mpl` files | Lean during build and test |
 
+### Do I need Z3 or Lean?
+
+Write the laws and proofs in Mesh, not in Z3 or Lean. Mesh translates the
+checked code and requirements into a model and invokes an external checker
+to establish the result:
+
+- **Z3 4.15.7** automatically checks supported scalar result laws. It looks
+  for an input where the implementation and law disagree; if none exists
+  in the model, the law verifies. Otherwise it can report a counterexample.
+- **Lean 4.36.0** checks the proof of a theorem or a result law when you
+  supply a Mesh proof. It is also required during build and test when
+  compiling embedded proofs.
+
+Install only the checker your project needs. Neither is bundled with the
+standard Mesh installer, and ordinary builds and tests without embedded
+proofs do not need either tool. Standalone `.law` files must be verified
+explicitly with `meshc verify`; `--list` can discover them without a checker.
+If a required checker is missing or has the wrong version, verification
+reports `unverified`, not `verified`. A failed embedded proof check stops
+the build or test. Compiled executables do not need the checkers at runtime.
+
+Put the appropriate executable on `PATH`, or use `MESH_VERIFY_Z3` or
+`MESH_VERIFY_LEAN` to select it. For the optional independent
+[`--verdict` recheck](#recheck-and-export-proofs), you also need `leanexport`
+and `con-leche` for Mesh-authored proofs.
+
 Start with the retry example below for automatic result-law verification.
 For proofs written in Mesh, continue with the recursive examples and
 named theorems. Libraries can verify laws without an executable entrypoint.
