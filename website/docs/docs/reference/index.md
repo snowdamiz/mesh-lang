@@ -591,7 +591,7 @@ provenance, and explicit non-goals.
 | `meshc guide [topic]` | Read the offline guide embedded in the compiler |
 | `meshc skills setup` | Choose coding tools and install the Mesh skill |
 | `meshc skills refresh` | Update eligible account copies of the Mesh skill |
-| `meshc verify [dir]` | List, prove, or check preservation of pure policy laws |
+| `meshc verify [dir]` | List, prove, or check preservation of [laws and proofs](/docs/laws-and-proofs/) |
 | `meshc repl` | Start the LLVM-backed REPL |
 | `meshc lsp` | Run the language server over stdio |
 | `meshc migrate` | Generate, inspect, apply, or roll back migrations |

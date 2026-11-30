@@ -133,4 +133,5 @@ After that starter/examples-first ladder, continue with the language guides:
 
 - [Language Basics](/docs/language-basics/) -- variables, types, functions, pattern matching, control flow, and more
 - [Type System](/docs/type-system/) -- structs, sum types, generics, and type inference
+- [Laws and Proofs](/docs/laws-and-proofs/) -- specify and verify properties of pure code
 - [Concurrency](/docs/concurrency/) -- actors, message passing, supervision, and services

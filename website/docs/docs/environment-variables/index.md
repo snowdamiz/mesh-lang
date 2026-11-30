@@ -21,6 +21,8 @@ offers them.
 
 ## Compiler and tools
 
+See [Laws and Proofs](/docs/laws-and-proofs/) for verification checker setup.
+
 | Variable | Read by | Accepted values | Default | Effect |
 | --- | --- | --- | --- | --- |
 | `NO_COLOR` | `meshc build`, `meshc migrate`, `meshc test`, test binaries | Any value, even empty | Unset | Turns off colored diagnostics and test output. Color is also off when the output is not a terminal, or with `--no-color` or `--json`. See [Test Runner](/docs/tooling/#test-runner). |

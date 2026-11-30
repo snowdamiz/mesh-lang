@@ -34,6 +34,7 @@ multi-node backends:
 | --- | --- |
 | Language | Immutable bindings, inference, generics, transparent generic aliases, structs, algebraic data types, exhaustive matching, guards, closures, comprehensions, pipes, slot pipes, direct self-tail-call elimination, and `Option`/`Result` with `?` |
 | Type system | Interfaces, default methods, associated types, `where` bounds, operator traits, `From`/`Into`, `TryFrom`/`TryInto`, and selective deriving for `Eq`, `Ord`, `Display`, `Debug`, `Hash`, `Json`, `Row`, and `Schema` |
+| Verification | [Laws and proofs](https://meshlang.dev/docs/laws-and-proofs/) for pure code, Z3 result laws, Lean-checked theorems, indexed types, and proof evidence |
 | Concurrency | Typed `Pid<M>`, actors and mailboxes, links, monitors, services, supervision trees, jobs, timers, bounded channels, process registries, and graceful shutdown signals |
 | Web and data | HTTP and WebSocket servers, scheduler-aware HTTP and WebSocket clients, structured JSON, SQLite, PostgreSQL, pooling, query builders, repositories, changesets, and migrations |
 | Distribution | Remote actors, global registration, `@cluster` work declarations, clustered HTTP handlers, request continuity, adaptive routing, capacity drivers, and bounded runtime telemetry |
@@ -174,9 +175,9 @@ See [Developer Tools](https://meshlang.dev/docs/tooling/) for build targets,
 LLVM output, JSON diagnostics, migrations, the LSP, the registry CLI, and the
 full command reference.
 
-Use `meshc verify` to check pure `Int` and `Bool` policies against `.law` files.
-The [retry law walkthrough](https://meshlang.dev/docs/tooling/#run-the-retry-law)
-covers solver setup and how to replay a counterexample.
+Use `meshc verify` to check laws and mathematical proofs for pure code.
+The [Laws and Proofs guide](https://meshlang.dev/docs/laws-and-proofs/)
+covers automatic result laws, theorem proofs, embedded proof evidence, and CI.
 
 ## Pick a starter
 
@@ -207,6 +208,8 @@ the next guide.
   bindings, functions, patterns, control flow, modules, JSON, and errors
 - [Type System](https://meshlang.dev/docs/type-system/) — generics, aliases,
   structs, sum types, interfaces, associated types, traits, and deriving
+- [Laws and Proofs](https://meshlang.dev/docs/laws-and-proofs/) — result laws,
+  mathematical proofs, indexed types, and requirement preservation
 - [Iterators](https://meshlang.dev/docs/iterators/) — lazy list-backed
   pipelines, custom `Iterable` types, terminal operations, and collection
 - [Concurrency](https://meshlang.dev/docs/concurrency/) — actors, receive
