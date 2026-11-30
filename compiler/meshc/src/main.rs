@@ -58,7 +58,6 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use mesh_parser::ast::expr::{FieldAccess, NameRef};
 use mesh_parser::ast::AstNode;
 use mesh_pkg::frontend::{self, Analysis, CheckOptions, Target};
 use mesh_pkg::manifest::ClusteredExecutionMetadata;
@@ -1107,8 +1106,12 @@ fn lower_checked_modules(
             })
         })
         .collect();
-    let mut inferred_fn_usage_types =
-        collect_inferred_fn_usage_types(&project.module_parses, all_typeck, &inferred_export_names);
+    let mut inferred_fn_usage_types = collect_inferred_fn_usage_types(
+        &project.module_parses,
+        all_typeck,
+        all_exports,
+        &inferred_export_names,
+    );
     if let Some(verification) = &verification {
         for (name, types) in &verification.requested {
             for ty in types {
@@ -1321,6 +1324,7 @@ fn push_usage_type(map: &mut HashMap<String, Vec<Ty>>, name: &str, ty: &Ty) {
 fn collect_inferred_fn_usage_types(
     parses: &[mesh_parser::Parse],
     typecks: &[mesh_typeck::TypeckResult],
+    exports: &[Option<mesh_typeck::ExportedSymbols>],
     candidate_names: &HashSet<String>,
 ) -> HashMap<String, Vec<Ty>> {
     let mut usage = HashMap::new();
@@ -1328,47 +1332,25 @@ fn collect_inferred_fn_usage_types(
         return usage;
     }
 
-    for (parse, typeck) in parses.iter().zip(typecks) {
-        // A callee of a call to an overloaded fn names the arity the call
-        // runs (`name__N`).
-        let overload_target = |callee: &mesh_parser::SyntaxNode| {
-            let call = callee
-                .parent()
-                .and_then(mesh_parser::ast::expr::CallExpr::cast)?;
-            (call.callee()?.syntax() == callee)
-                .then(|| {
-                    typeck
-                        .overloaded_call_targets
-                        .get(&call.syntax().text_range())
-                })?
-                .cloned()
-        };
-        for name_ref in parse.syntax().descendants().filter_map(NameRef::cast) {
-            let name = overload_target(name_ref.syntax()).or_else(|| name_ref.text());
-            let Some(name) = name.filter(|name| candidate_names.contains(name)) else {
+    for ((parse, typeck), module_exports) in parses.iter().zip(typecks).zip(exports) {
+        for node in parse.syntax().descendants() {
+            let range = node.text_range();
+            let Some(reference) = typeck.function_references.get(&range) else {
                 continue;
             };
-            if let Some(ty) = typeck.types.get(&name_ref.syntax().text_range()) {
-                push_usage_type(&mut usage, &name, ty);
-            }
-        }
-        for field_access in parse.syntax().descendants().filter_map(FieldAccess::cast) {
-            // `Module.name`: the base names an imported module.
-            let base = match field_access.base() {
-                Some(mesh_parser::ast::expr::Expr::NameRef(base)) => base.text(),
-                _ => None,
-            };
-            if !base.is_some_and(|name| typeck.qualified_modules.contains_key(&name)) {
+            let name = reference.name();
+            if !candidate_names.contains(name) {
                 continue;
             }
-            let Some(field_name) = overload_target(field_access.syntax())
-                .or_else(|| field_access.field().map(|t| t.text().to_string()))
-                .filter(|name| candidate_names.contains(name))
-            else {
+            if matches!(reference, mesh_typeck::FunctionReference::Defined(_))
+                && !module_exports
+                    .as_ref()
+                    .is_some_and(|exports| exports.functions.contains_key(name))
+            {
                 continue;
-            };
-            if let Some(ty) = typeck.types.get(&field_access.syntax().text_range()) {
-                push_usage_type(&mut usage, &field_name, ty);
+            }
+            if let Some(ty) = typeck.types.get(&range) {
+                push_usage_type(&mut usage, name, ty);
             }
         }
     }

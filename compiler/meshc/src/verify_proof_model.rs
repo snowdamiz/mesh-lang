@@ -43,7 +43,16 @@ pub(super) fn translate(
     signature: &Ty,
 ) -> Result<KernelModel, EncodingError> {
     let registry = TypeRegistry::default();
-    ModelSession::new(&[], &[]).translate(target, &registry, expected, &registry, signature)
+    ModelSession::new(&[], &[]).translate(
+        target,
+        &registry,
+        CheckedCallee {
+            function: expected,
+            registry: &registry,
+            signature,
+            lowering: None,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -381,6 +390,7 @@ impl<'a> ModelSession<'a> {
             registry,
             symbol,
             DefinitionScope::Project,
+            None,
         )
         .map(|(definition, _)| definition)
         .map_err(|mut error| {
@@ -396,6 +406,7 @@ impl<'a> ModelSession<'a> {
         registry: &TypeRegistry,
         symbol: &str,
         definition_scope: DefinitionScope,
+        law_lowering: Option<&LoweredSignature>,
     ) -> Result<(String, Vec<ModelType>), EncodingError> {
         let lowering = if definition_scope == DefinitionScope::Project {
             self.callees
@@ -412,7 +423,7 @@ impl<'a> ModelSession<'a> {
                 .transpose()?
                 .flatten()
         } else {
-            None
+            law_lowering
         };
         let (params, result) = TypeScope::new(self, registry).signature(signature)?;
         let definition = self.encode_function(
@@ -509,30 +520,38 @@ impl<'a> ModelSession<'a> {
         &mut self,
         actual: &MirFunction,
         actual_registry: &TypeRegistry,
-        expected: &MirFunction,
-        expected_registry: &TypeRegistry,
-        signature: &Ty,
+        expected: CheckedCallee<'_>,
     ) -> Result<KernelModel, EncodingError> {
+        let signature = expected.signature;
         let mut definitions = String::new();
         let mut parameter_types = Vec::new();
-        for (function, registry, symbol, label, definition_scope) in [
+        for (function, registry, symbol, label, definition_scope, lowering) in [
             (
                 actual,
                 actual_registry,
                 "mesh_actual",
                 "implementation",
                 DefinitionScope::Project,
+                None,
             ),
             (
-                expected,
-                expected_registry,
+                expected.function,
+                expected.registry,
                 "mesh_expected",
                 "expected expression",
                 DefinitionScope::StandaloneLaw,
+                expected.checked_lowering()?,
             ),
         ] {
             let (definition, params) = self
-                .checked_definition(function, signature, registry, symbol, definition_scope)
+                .checked_definition(
+                    function,
+                    signature,
+                    registry,
+                    symbol,
+                    definition_scope,
+                    lowering,
+                )
                 .map_err(|mut error| {
                     error.reason = format!("{label}: {}", error.reason);
                     error.location = error.location.or(function.body.source_span());
@@ -3181,13 +3200,7 @@ end
         let run = callees["run"];
         let mut session = ModelSession::new(&modules, &declarations).with_callees(callees);
         let error = session
-            .translate(
-                run.function,
-                run.registry,
-                run.function,
-                run.registry,
-                run.signature,
-            )
+            .translate(run.function, run.registry, run)
             .err()
             .unwrap();
         assert!(error
@@ -3202,9 +3215,12 @@ end
             .translate(
                 run.function,
                 run.registry,
-                &expected,
-                &TypeRegistry::default(),
-                run.signature,
+                CheckedCallee {
+                    function: &expected,
+                    registry: &TypeRegistry::default(),
+                    signature: run.signature,
+                    lowering: None,
+                },
             )
             .unwrap();
         // A private and a public `payload`, `pack`, structural `copy`, and two
@@ -4182,7 +4198,16 @@ end
             let mut session = ModelSession::new(std::slice::from_ref(&module), &owners);
             let identity = function(&module, "identity");
             session
-                .translate(identity, &registry, identity, &registry.clone(), signature)
+                .translate(
+                    identity,
+                    &registry,
+                    CheckedCallee {
+                        function: identity,
+                        registry: &registry.clone(),
+                        signature,
+                        lowering: None,
+                    },
+                )
                 .unwrap();
             let error = session
                 .definition(identity, signature, &other, "wrongScope")

@@ -111,6 +111,8 @@ pub struct DeriveNeed {
 /// errors.
 #[derive(Default)]
 pub struct InferCtx {
+    pub function_references: FxHashMap<TextRange, crate::FunctionReference>,
+    pub let_references: FxHashMap<TextRange, TextRange>,
     /// The union-find unification table (ena).
     table: InPlaceUnificationTable<TyVar>,
     /// Current let-nesting level for generalization.
@@ -499,8 +501,9 @@ impl InferCtx {
             Ty::App(con, args) => {
                 let con = Box::new(self.resolve(*con));
                 let args = args.into_iter().map(|a| self.resolve(a)).collect();
-                // A tuple row whose tail has become known is that tuple.
-                Ty::App(con, args).normalize_tuple_row()
+                Ty::App(con, args)
+                    .normalize_proof_nat()
+                    .normalize_tuple_row()
             }
             Ty::Tuple(elems) => {
                 let elems = elems.into_iter().map(|e| self.resolve(e)).collect();

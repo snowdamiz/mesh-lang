@@ -144,7 +144,9 @@ compiler without reinstalling it.
 `meshc verify` checks laws and proofs for pure code. Write a result law to
 compare a function with an independent expected result. Z3 checks supported
 `Int` and `Bool` result laws automatically. Write a Mesh proof to check
-recursive code or to prove a named theorem. Libraries can verify laws without
+recursive code or to prove a named theorem. If overloaded functions need explicit
+result proofs, put each overload and its proof in a separate `.law` file.
+Libraries can verify laws without
 an executable entrypoint.
 
 ### Run the retry law
@@ -296,7 +298,8 @@ end
 Add paired `theorem` and `proof` declarations with the same name. Refer to a
 proved theorem by applying it to its arguments in an `exact` or `rewrite`
 step. The checker infers declaration order from dependencies across the
-package's discovered `logic` files.
+package's discovered `logic` files. Give each theorem a unique name within its
+package. Dependency packages have their own theorem names and logic imports.
 
 Use `inductive` to define a proof-side datatype with type parameters or
 value indices. The constructors of an indexed family specify their result
@@ -448,7 +451,11 @@ fn main() do
 end
 ```
 
+You can declare a `logic do` block at file scope or inside an inline module.
 `meshc build .` checks embedded proofs before producing the executable.
+`meshc test .` also checks proofs from the application entry before running
+the generated test program. Put the lemmas that these proofs need in
+`.mpl` files so they are available during builds and tests.
 The executable prints `42`. Replacing `double` with `single` fails type
 checking because `allowed_two` proves `FitsTwo(2)`. Nat indices and proof
 values carry no native payload. `meshc verify . --verdict` independently
@@ -555,6 +562,8 @@ The verifier reports `verified` when the modeled function agrees with the
 result law for every input, or when the checker accepts a named theorem's
 proof. The automatic result model handles signed 64-bit arithmetic,
 Boolean expressions, conditionals, and direct calls to supported helpers.
+Boolean ordering uses `false < true`. A Boolean case is exhaustive when
+unguarded arms cover both values.
 A `falsified` result includes inputs and both values. An `unverified`
 result gives the reason, such as an exhausted solver budget, division,
 recursion, or a clock read. For unsupported source expressions, the text

@@ -5126,7 +5126,10 @@ pub fn infer_with_imports(parse: &Parse, import_ctx: &ImportContext) -> TypeckRe
                 _ => None,
             };
             let pre_var = declared.unwrap_or_else(|| ctx.fresh_var());
-            env.insert(fn_env_key(&ctx, &env, &name, arity), Scheme::mono(pre_var));
+            env.insert_function_definition(
+                fn_env_key(&ctx, &env, &name, arity),
+                Scheme::mono(pre_var),
+            );
         }
     }
 
@@ -5457,6 +5460,8 @@ pub fn infer_with_imports(parse: &Parse, import_ctx: &ImportContext) -> TypeckRe
         stdlib_imports: ctx.stdlib_imports,
         imported_service_methods: ctx.imported_service_methods,
         local_service_exports: ctx.local_service_exports,
+        function_references: ctx.function_references,
+        let_references: ctx.let_references,
         overloaded_call_targets: ctx.overloaded_call_targets,
         overloaded_fn_names: ctx.overloaded_fn_names,
         clustered_route_wrappers: ctx.clustered_route_wrappers,
@@ -6237,7 +6242,7 @@ fn infer_multi_clause_fn(
 
     // Pre-register the function name with a fresh type variable for recursion.
     let self_var = ctx.fresh_var();
-    env.insert(env_key.clone(), Scheme::mono(self_var.clone()));
+    env.insert_function_definition(env_key.clone(), Scheme::mono(self_var.clone()));
 
     // Extract generic type parameters from the FIRST clause only.
     if clauses.len() != 1
@@ -6465,7 +6470,7 @@ fn infer_multi_clause_fn(
         let instance = ctx.instantiate(&scheme);
         let _ = ctx.unify(pre_var, instance, ConstraintOrigin::Builtin);
     }
-    env.insert(env_key, scheme);
+    env.insert_function_definition(env_key, scheme);
 
     let resolved = ctx.resolve(fn_ty);
     types.insert(first.syntax().text_range(), resolved.clone());
@@ -6720,7 +6725,12 @@ fn import_name(
     };
     if !functions.is_empty() {
         for key in functions {
-            env.insert(key.clone(), mod_exports.functions[key].clone());
+            env.insert_binding(
+                key.clone(),
+                mod_exports.functions[key].clone(),
+                Some(crate::FunctionReference::Imported(key.clone())),
+                None,
+            );
             if let Some(constraints) = mod_exports.function_constraints.get(key) {
                 fn_constraints.insert(key.clone(), constraints.clone());
             }
@@ -8872,7 +8882,11 @@ fn infer_let_binding(
                 .name()
                 .and_then(|name| name.text())
                 .expect("a let with an initializer and no pattern has a name");
-            env.insert(name, scheme);
+            let function = ctx
+                .function_references
+                .get(&init_expr.syntax().text_range())
+                .cloned();
+            env.insert_binding(name, scheme, function, Some(let_.syntax().text_range()));
         }
     }
 
@@ -8970,7 +8984,7 @@ fn infer_fn_def(
     ctx.enter_level();
 
     let self_var = ctx.fresh_var();
-    env.insert(env_key.clone(), Scheme::mono(self_var.clone()));
+    env.insert_function_definition(env_key.clone(), Scheme::mono(self_var.clone()));
 
     // Extract generic type parameters if present.
     let type_params = function_type_params(ctx, fn_.syntax());
@@ -9169,7 +9183,7 @@ fn infer_fn_def(
         let _ = ctx.unify(pre_var, instance, ConstraintOrigin::Builtin);
     }
 
-    env.insert(env_key, scheme);
+    env.insert_function_definition(env_key, scheme);
 
     let resolved = ctx.resolve(fn_ty);
     types.insert(fn_.syntax().text_range(), resolved.clone());
@@ -10055,13 +10069,22 @@ fn infer_name_ref(ctx: &mut InferCtx, env: &TypeEnv, name_ref: &NameRef) -> Resu
         return monitor_type(ctx, env, &module, name_ref.syntax().text_range());
     }
 
-    match env.lookup(&name) {
-        Some(scheme) => {
+    match env.binding(&name) {
+        Some(binding) => {
+            let scheme = &binding.scheme;
             if scheme.ty.is_callable_theorem() {
                 return Err(theorem_requires_application(
                     ctx,
                     name_ref.syntax().text_range(),
                 ));
+            }
+            if let Some(reference) = &binding.function {
+                ctx.function_references
+                    .insert(name_ref.syntax().text_range(), reference.clone());
+            }
+            if let Some(definition) = binding.let_definition {
+                ctx.let_references
+                    .insert(name_ref.syntax().text_range(), definition);
             }
             let jobs_runner = matches!(
                 name.as_str(),
@@ -11722,15 +11745,15 @@ fn infer_overloaded_callee(
     call_range: TextRange,
     types: &mut FxHashMap<TextRange, Ty>,
 ) -> Option<Ty> {
-    let (scheme, mangled) = match callee_expr {
+    let (scheme, mangled, reference) = match callee_expr {
         Expr::NameRef(name_ref) => {
             let name = name_ref.text()?;
-            // A local variable of that name is what the call means.
             if env.is_local(&name) {
                 return None;
             }
             let mangled = format!("{name}__{arg_count}");
-            (env.lookup(&mangled)?.clone(), mangled)
+            let binding = env.binding(&mangled)?;
+            (binding.scheme.clone(), mangled, binding.function.clone())
         }
         Expr::FieldAccess(fa) => {
             let Some(Expr::NameRef(module)) = fa.base() else {
@@ -11738,13 +11761,18 @@ fn infer_overloaded_callee(
             };
             let mangled = format!("{}__{arg_count}", fa.field()?.text());
             let module = ctx.qualified_modules.get(&module.text()?)?;
-            (module.get(&mangled)?.clone(), mangled)
+            let reference = crate::FunctionReference::Imported(mangled.clone());
+            (module.get(&mangled)?.clone(), mangled, Some(reference))
         }
         _ => return None,
     };
     let ty = ctx.instantiate(&scheme);
     types.insert(callee_expr.syntax().text_range(), ty.clone());
     ctx.overloaded_call_targets.insert(call_range, mangled);
+    if let Some(reference) = reference {
+        ctx.function_references
+            .insert(callee_expr.syntax().text_range(), reference);
+    }
     Some(ty)
 }
 
@@ -13625,6 +13653,10 @@ fn infer_field_access(
             if scheme.ty.is_callable_theorem() {
                 return Err(theorem_requires_application(ctx, fa.syntax().text_range()));
             }
+            ctx.function_references.insert(
+                fa.syntax().text_range(),
+                crate::FunctionReference::Imported(field_name),
+            );
             return Ok(ctx.instantiate(&scheme));
         }
         if let Some(scheme) = module_variant(ctx, &base_name, &field_name)

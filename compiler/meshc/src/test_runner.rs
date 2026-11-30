@@ -28,6 +28,7 @@ use crate::{ReportResult, ReportText};
 use mesh_diagnostics::{Code, Diagnostic, Failed, Lookup, Reporter, Severity, SourceFile};
 
 use mesh_parser::test_harness::{preprocess_test_source, TestProgram};
+use mesh_parser::SyntaxKind;
 use mesh_pkg::frontend::{self, CheckOptions, Target};
 use mesh_pkg::manifest::{
     resolve_entrypoint, rewrite_test_manifest_source, Manifest, DEFAULT_ENTRYPOINT,
@@ -69,6 +70,7 @@ struct ResolvedTestProject {
     project_dir: PathBuf,
     manifest_source: String,
     entry_relative_path: PathBuf,
+    package_name: String,
 }
 
 /// The nearest directory holding a `mesh.toml`, from the target up.
@@ -112,7 +114,75 @@ fn resolve_test_project(target: &Path) -> Result<ResolvedTestProject, Diagnostic
         project_dir,
         manifest_source,
         entry_relative_path,
+        package_name: manifest.package.name,
     })
+}
+
+fn contains_embedded_logic(source: &str) -> bool {
+    if !source.contains("logic") {
+        return false;
+    }
+    let parsed = mesh_parser::parse(source);
+    parsed.syntax().descendants().any(|node| match node.kind() {
+        SyntaxKind::LOGIC_BLOCK => true,
+        SyntaxKind::ERROR_NODE => {
+            let mut tokens = node
+                .children_with_tokens()
+                .filter_map(mesh_parser::SyntaxElement::into_token)
+                .filter(|token| !token.kind().is_trivia());
+            tokens
+                .next()
+                .is_some_and(|token| token.kind() == SyntaxKind::IDENT && token.text() == "logic")
+                && tokens
+                    .next()
+                    .is_some_and(|token| token.kind() == SyntaxKind::DO_KW)
+        }
+        _ => false,
+    })
+}
+
+/// Check logic in files the synthetic entry displaces against the original
+/// project, where their imports and runtime definitions still exist.
+fn check_discarded_entry_proofs(
+    test_project: &ResolvedTestProject,
+    reporter: &mut Reporter,
+) -> Result<(), Failed> {
+    let entry = test_project.entry_relative_path.as_path();
+    let default = Path::new(DEFAULT_ENTRYPOINT);
+    for relative_path in std::iter::once(entry).chain((entry != default).then_some(default)) {
+        let path = test_project.project_dir.join(relative_path);
+        match path.symlink_metadata() {
+            Ok(metadata) if !metadata.is_file() => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            _ => {}
+        }
+        let source = mesh_pkg::project::read_file(&path).reported(reporter)?;
+        if !contains_embedded_logic(&source) {
+            continue;
+        }
+
+        let frontend::Analysis {
+            project,
+            mut checked,
+            files,
+            ..
+        } = frontend::check(
+            Target::Project {
+                root: &test_project.project_dir,
+            },
+            &CheckOptions::cli(),
+        )
+        .report(reporter)?;
+        return crate::verify::lower_for_build(
+            &project,
+            &mut checked,
+            &files,
+            &test_project.package_name,
+            reporter,
+        )
+        .map(|_| ());
+    }
+    Ok(())
 }
 
 pub(crate) fn is_test_file(path: &Path) -> bool {
@@ -269,6 +339,8 @@ pub fn run_tests(
             format!("no *.test.mpl files found under '{}'", target.display()),
         )));
     }
+
+    check_discarded_entry_proofs(&test_project, reporter)?;
 
     let start = Instant::now();
     let mut passed = 0usize;
@@ -445,7 +517,7 @@ fn runtime_diagnostic(line: &str, root: &Path) -> Option<Diagnostic> {
 /// Files excluded from copying:
 /// - `*.test.mpl` files (they are test DSL, not regular Mesh modules)
 /// - `*.test-support.mpl` files as standalone modules (they are merged into their sibling module)
-/// - The resolved executable entry file for the original project (replaced by synthetic `main.mpl`)
+/// - The original entry file and root `main.mpl` (displaced by synthetic `main.mpl`)
 /// - Hidden directories (names starting with `.`)
 /// - The `target` directory (build artifacts)
 fn copy_project_sources_to_tmp(

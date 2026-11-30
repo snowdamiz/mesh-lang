@@ -168,7 +168,11 @@ still formats it.
 
 Support fragments cannot target the executable entry or root `main.mpl`, which
 the runner reserves for its synthetic test harness. Move private logic that
-needs direct testing into an ordinary module. Test project source paths must be
+needs direct testing into an ordinary module. Keep lemmas shared by application
+and test builds in an ordinary module too. The runner checks embedded entry
+proofs against the original project before replacing the entry.
+
+Test project source paths must be
 regular files and directories; `meshc test` rejects visible symbolic links in
 the project tree.
 

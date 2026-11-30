@@ -22,6 +22,24 @@ const NAT_TERM_PREFIX: &str = "\0proof Nat term ";
 const CALLABLE_THEOREM_HEAD: &str = "\0callable theorem";
 
 impl Ty {
+    pub(crate) fn normalize_proof_nat(self) -> Self {
+        if let Self::App(head, args) = self {
+            if let Self::Con(con) = head.as_ref() {
+                if let Some(op) = con
+                    .name
+                    .strip_prefix(NAT_TERM_PREFIX)
+                    .and_then(NatOperation::from_name)
+                {
+                    return op
+                        .apply(args)
+                        .expect("internal Nat operation has its declared arity");
+                }
+            }
+            return Self::App(head, args);
+        }
+        self
+    }
+
     /// Whether this is the canonical type of a proof value.
     pub fn is_proof(&self) -> bool {
         matches!(self, Self::App(head, args) if args.len() == 1

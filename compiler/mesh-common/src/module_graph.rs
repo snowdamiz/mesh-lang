@@ -22,6 +22,8 @@ pub struct ModuleInfo {
     pub name: String,
     /// Path relative to the project root, e.g. `"math/vector.mpl"`.
     pub path: PathBuf,
+    /// The source package root for dependency modules, including inline modules.
+    pub dependency_root: Option<PathBuf>,
     /// Modules that this module depends on (via `import` statements).
     pub dependencies: Vec<ModuleId>,
     /// Whether this module is the project entry point (`main.mpl`).
@@ -63,12 +65,23 @@ impl ModuleGraph {
     ///
     /// The ID is assigned sequentially starting from 0.
     pub fn add_module(&mut self, name: String, path: PathBuf, is_entry: bool) -> ModuleId {
+        self.add_package_module(name, path, is_entry, None)
+    }
+
+    pub fn add_package_module(
+        &mut self,
+        name: String,
+        path: PathBuf,
+        is_entry: bool,
+        dependency_root: Option<PathBuf>,
+    ) -> ModuleId {
         let id = ModuleId(self.modules.len() as u32);
         self.name_to_id.insert(name.clone(), id);
         self.modules.push(ModuleInfo {
             id,
             name,
             path,
+            dependency_root,
             dependencies: Vec::new(),
             is_entry,
         });

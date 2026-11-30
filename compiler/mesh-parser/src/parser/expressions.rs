@@ -818,6 +818,10 @@ fn parse_string_expr(p: &mut Parser) -> MarkClosed {
 /// Each statement is either a let binding, return expression, or an
 /// expression-statement.
 pub(crate) fn parse_block_body(p: &mut Parser) {
+    parse_block_items(p, super::parse_item_or_stmt);
+}
+
+pub(super) fn parse_block_items(p: &mut Parser, parse_item: fn(&mut Parser)) {
     let m = p.open();
     let mut statements = 0;
 
@@ -835,7 +839,7 @@ pub(crate) fn parse_block_body(p: &mut Parser) {
         }
 
         // Parse a statement or item.
-        super::parse_item_or_stmt(p);
+        parse_item(p);
         statements += 1;
         if !p.has_error() {
             super::expect_statement_end(p);

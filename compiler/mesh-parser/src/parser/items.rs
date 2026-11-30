@@ -456,7 +456,7 @@ pub(crate) fn parse_module_def(p: &mut Parser) {
 
     // Parse module items.
     if !p.has_error() {
-        super::expressions::parse_block_body(p);
+        super::expressions::parse_block_items(p, super::parse_module_item);
     }
 
     // Expect `end`.

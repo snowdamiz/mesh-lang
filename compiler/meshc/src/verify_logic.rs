@@ -89,9 +89,67 @@ impl Program {
         parsed: logic::LogicFile,
     ) -> Result<(), Diagnostic> {
         let lines = LineIndex::new(source.text().expect("logic source text"));
-        self.add_parsed(project, checked, parsed, source, |span| {
+        self.add_parsed(project, checked, None, parsed, source, |span| {
             Location::new(path, &lines, span)
         })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct PackagePrograms {
+    pub(super) root: Program,
+    dependencies: BTreeMap<PathBuf, Program>,
+}
+
+pub(super) struct PackageTheorems<'a> {
+    pub(super) program: &'a Program,
+    pub(super) theorems: Vec<Theorem>,
+}
+
+impl PackagePrograms {
+    pub(super) fn inventory(&self, package: &str) -> Result<Vec<PackageTheorems<'_>>, String> {
+        let mut groups = Vec::new();
+        for (owner, program) in std::iter::once((None, &self.root)).chain(
+            self.dependencies
+                .iter()
+                .map(|(root, program)| (Some(root), program)),
+        ) {
+            let theorems = match owner {
+                None => program.inventory(package, None)?,
+                Some(root) => {
+                    let manifest = mesh_pkg::Manifest::from_file(&root.join("mesh.toml"))
+                        .map_err(|error| error.message().to_string())?;
+                    program.inventory(&manifest.package.name, Some(root))?
+                }
+            };
+            if !theorems.is_empty() {
+                groups.push(PackageTheorems { program, theorems });
+            }
+        }
+        let mut targets = BTreeSet::new();
+        for theorem in groups.iter().flat_map(|group| &group.theorems) {
+            if !targets.insert(&theorem.entry.target) {
+                return Err(format!(
+                    "Ambiguous theorem target `{}`",
+                    theorem.entry.target
+                ));
+            }
+        }
+        Ok(groups)
+    }
+
+    fn programs(&self) -> impl Iterator<Item = &Program> {
+        self.dependencies
+            .values()
+            .chain(std::iter::once(&self.root))
+    }
+
+    pub(super) fn verification_lowering(&self) -> crate::VerificationLowering {
+        let mut lowering = crate::VerificationLowering::default();
+        for program in self.programs() {
+            program.request_specializations(&mut lowering);
+        }
+        lowering
     }
 
     pub(super) fn add_project_blocks(
@@ -107,9 +165,15 @@ impl Program {
             if blocks.peek().is_none() {
                 continue;
             }
-            let path = project.graph.get(id).path.to_string_lossy();
+            let path = portable_path(&project.graph.get(id).path)
+                .map_err(|error| Diagnostic::new(Code::PathNotFound, error))?;
             let source = &project.module_sources[index];
             let lines = LineIndex::new(source);
+            let owner = project.graph.get(id).dependency_root.as_deref();
+            let program = match owner {
+                Some(root) => self.dependencies.entry(root.to_owned()).or_default(),
+                None => &mut self.root,
+            };
             for block in blocks {
                 let range = block.body_range().ok_or_else(|| {
                     Diagnostic::internal(format!("Invalid logic block in {path}"))
@@ -128,22 +192,25 @@ impl Program {
                 let parsed = logic::parse_body(body).map_err(|error| {
                     Diagnostic::internal(format!("{}: {}", at(error.span), error.message))
                 })?;
-                self.add_parsed(project, checked, parsed, &files[index], at)?;
+                program.add_parsed(project, checked, owner, parsed, &files[index], at)?;
             }
         }
         Ok(())
     }
+}
 
+impl Program {
     fn add_parsed(
         &mut self,
         project: &ProjectData,
         checked: &CheckedProject,
+        owner: Option<&Path>,
         parsed: logic::LogicFile,
         source: &SourceFile,
         at: impl Fn(Span) -> Location,
     ) -> Result<(), Diagnostic> {
         for import in parsed.imports {
-            let candidate = bind_import(project, checked, &import, at(import.span), source)?;
+            let candidate = bind_import(project, checked, owner, &import, at(import.span), source)?;
             let name = import.alias.unwrap_or(import.name);
             if let Some(previous) = self.imports.get(&name) {
                 if previous.module_id != candidate.module_id
@@ -186,7 +253,7 @@ impl Program {
         Ok(())
     }
 
-    pub(super) fn inventory(&self, package: &str) -> Result<Vec<Theorem>, String> {
+    fn inventory(&self, package: &str, dependency: Option<&Path>) -> Result<Vec<Theorem>, String> {
         let scope = self.dependency_scope();
         if self.specifications.values().any(|(declaration, _)| {
             matches!(declaration, Declaration::Theorem { public: true, .. })
@@ -214,11 +281,24 @@ impl Program {
             let Declaration::Theorem { params, .. } = declaration else {
                 continue;
             };
+            let module = match dependency {
+                None => "<logic>".to_owned(),
+                Some(root) => {
+                    let path = Path::new(&location.path).strip_prefix(root).map_err(|_| {
+                        format!(
+                            "Theorem in `{}` is outside dependency `{}`",
+                            location.path,
+                            root.display()
+                        )
+                    })?;
+                    format!("<dependency-logic:{}>", portable_path(path)?)
+                }
+            };
             theorems.push(Theorem {
                 entry: InventoryEntry {
                     target: Target {
                         package: package.to_owned(),
-                        module: "<logic>".to_owned(),
+                        module,
                         function: name.clone(),
                         arity: params.len(),
                         signature: "Prop".to_owned(),
@@ -425,8 +505,7 @@ impl Program {
             .map_err(Into::into)
     }
 
-    pub(super) fn verification_lowering(&self) -> crate::VerificationLowering {
-        let mut lowering = crate::VerificationLowering::default();
+    fn request_specializations(&self, lowering: &mut crate::VerificationLowering) {
         for import in self.imports.values() {
             if let ImportBinding::Function {
                 signature,
@@ -436,7 +515,6 @@ impl Program {
                 crate::push_usage_type(&mut lowering.requested, &import.source_name, signature);
             }
         }
-        lowering
     }
 
     fn dependency_scope(&self) -> DependencyScope<'_> {
@@ -560,6 +638,7 @@ impl Program {
 fn bind_import(
     project: &ProjectData,
     checked: &CheckedProject,
+    owner: Option<&Path>,
     import: &logic::LogicImport,
     location: Location,
     source: &SourceFile,
@@ -579,7 +658,7 @@ fn bind_import(
         .ok_or_else(|| invalid("has no module"))?;
     let idx = module_id.0 as usize;
     let module = project.graph.get(module_id);
-    if module.path.is_absolute() {
+    if module.dependency_root.as_deref() != owner {
         return Err(invalid("must belong to this package"));
     }
     let exports = checked.exports[idx]
@@ -1209,7 +1288,12 @@ impl<'a> References<'a, '_> {
                 self.name(name);
                 self.proof(body);
             }
-            Proof::Cases(_, arms) | Proof::Induction(_, arms) => self.branches(arms, Self::proof),
+            Proof::Cases(subject, arms) | Proof::Induction(subject, arms) => {
+                let enclosing = self.bindings.clone();
+                self.bindings.retain(|name| *name != subject);
+                self.branches(arms, Self::proof);
+                self.bindings = enclosing;
+            }
             Proof::Left(body) | Proof::Right(body) => self.proof(body),
         }
     }

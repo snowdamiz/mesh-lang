@@ -14,6 +14,7 @@ pub struct ResolvedNativeArchive {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedNativeBinding {
+    pub package_root: PathBuf,
     pub package: String,
     pub path: PathBuf,
     pub relative_path: PathBuf,
@@ -95,6 +96,7 @@ impl ResolveContext<'_> {
         if let Some(native) = &manifest.native {
             for binding in &native.bindings {
                 self.bindings.push(ResolvedNativeBinding {
+                    package_root: package_root.clone(),
                     package: manifest.package.name.clone(),
                     path: check_file(
                         &package_root,
