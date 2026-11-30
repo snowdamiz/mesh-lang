@@ -1,0 +1,2591 @@
+{
+  "schema_version": 1,
+  "semantics_version": "mesh-reference-v1",
+  "baseline_revision": "79e4c6e8985deb680aff63eb2e2b3d1288d77df9",
+  "kind": "expected_acceptance_not_measurement",
+  "reference_tools": {
+    "z3": "4.15.7",
+    "lean": "4.36.0",
+    "lean_commit": "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
+    "lean_export_format": "3.1.0",
+    "independent_checker": "con-leche from pinned Lean prefix, --verified --jobs=1"
+  },
+  "timing_contract": {
+    "state": "unmeasured",
+    "runner": "scripts/native-verification-baseline.py",
+    "runner_join_key": "benchmark_cases[].fixture_id -> receipt.fixtures[].fixture_id",
+    "test_join_keys": [
+      "cases[].id",
+      "cases[].variants[].id"
+    ],
+    "sample_fields": {
+      "wall_ms": null,
+      "peak_rss_kib": null,
+      "artifacts": null,
+      "phase": null,
+      "exit_code": null,
+      "harness_timeout": null
+    },
+    "summary_fields": {
+      "first_wall_ms": null,
+      "repeat_median_ms": null,
+      "repeat_p95_ms": null,
+      "repeat_min_ms": null,
+      "repeat_max_ms": null,
+      "peak_rss_kib": null,
+      "max_artifact_bytes": null
+    },
+    "notes": [
+      "Measurements and budgets go only in a separate receipt. Null means unmeasured, not zero or pass.",
+      "Runner Linux wait4 RSS is max single-process RSS, not peak simultaneous process-tree sum.",
+      "First invocation is fresh project/process with caches not flushed; not an OS-cold start.",
+      "No aggregate test or CLI fixture time is a measured time for its other variants."
+    ]
+  },
+  "outcomes": {
+    "listed": "exit 0, inventory without verdict status",
+    "verified": "exit 0 with verified reports unless separately specified",
+    "falsified": "exit nonzero, falsified report and typed disagreement",
+    "unverified": "exit nonzero, unverified report; never a valid proof",
+    "rejected": "exit nonzero, diagnostic; report may not exist",
+    "preservation_failed": "exit nonzero, preservation false",
+    "native_pass": "successful compile/test/run and assertions",
+    "rejected_then_checked": "negative and repaired frontend examples",
+    "test_pass": "Rust assertion suite succeeds; skip is not measured acceptance"
+  },
+  "fixture_files": [
+    {
+      "path": "compiler/meshc/tests/fixtures/laws/budget.test.mpl",
+      "sha256": "f47c1bdf10ca9f52f3003549a840a0d23d96a620fc750dafc82fa216aadeb238",
+      "declared_requirements": []
+    },
+    {
+      "path": "compiler/meshc/tests/fixtures/laws/policy.mpl",
+      "sha256": "f3d260d0369f5d1e9ba45c7bdf25ed08781ab05f0a553eff5f0c75e7a6dfa585",
+      "declared_requirements": []
+    },
+    {
+      "path": "compiler/meshc/tests/fixtures/laws/retry.law",
+      "sha256": "812a8ea61d498b1c0590d733b3caab84dd6666dc0c9a5a60618af09591b8a0b6",
+      "declared_requirements": [
+        "retry"
+      ]
+    },
+    {
+      "path": "compiler/meshc/tests/fixtures/proofs/evidence_native/main.mpl",
+      "sha256": "e7d7151e243b4d1113f9265a1d0f3bd9ccbeb40432554d2c294b93c5e40c37b1",
+      "declared_requirements": []
+    },
+    {
+      "path": "compiler/meshc/tests/fixtures/proofs/evidence_native/vector.mpl",
+      "sha256": "21112ac56362b0f890d3d0d2522cee42938e53df41ca2067027c31c2dd185058",
+      "declared_requirements": [
+        "fits_when_equal",
+        "allowed_two"
+      ]
+    },
+    {
+      "path": "compiler/meshc/tests/fixtures/proofs/flags.law",
+      "sha256": "6653c2a37e646f341957c1f6d9e1373451df82fc9c4c550fa485e9aeaa653820",
+      "declared_requirements": [
+        "drop_false_prefix"
+      ]
+    },
+    {
+      "path": "compiler/meshc/tests/fixtures/proofs/flags.mpl",
+      "sha256": "74e311af892f82fb9aa6a3b33e0ee1bdabd5af5ed5a50a5567a973e2d129e631",
+      "declared_requirements": []
+    },
+    {
+      "path": "compiler/meshc/tests/fixtures/proofs/indexed_native/copy.law",
+      "sha256": "113592884fd0daa2afc5cccfbd4bfd0a6e936df96bbbb73dca0bed839d2df735",
+      "declared_requirements": [
+        "copy_preserves_contents"
+      ]
+    },
+    {
+      "path": "compiler/meshc/tests/fixtures/proofs/indexed_native/first.law",
+      "sha256": "938ca958bacb03445d7d883bd7fdaae6390e50e9eae5c7cf261c598983989075",
+      "declared_requirements": [
+        "only_returns_head"
+      ]
+    },
+    {
+      "path": "compiler/meshc/tests/fixtures/proofs/indexed_native/main.mpl",
+      "sha256": "f9cfab16f11e828d0e6e789e223c7cebee3d19ae2b3b50f892b1436394758ed1",
+      "declared_requirements": []
+    },
+    {
+      "path": "compiler/meshc/tests/fixtures/proofs/indexed_native/parametric.law",
+      "sha256": "27f9b781c632509da8be37f9be7d5ee65773178037f02cb9def5c72af267a1ca",
+      "declared_requirements": [
+        "first_returns_head"
+      ]
+    },
+    {
+      "path": "compiler/meshc/tests/fixtures/proofs/indexed_native/vector.mpl",
+      "sha256": "5a847f9ef0ea38346dfa7cc672e2790d24b2535563d3e0633702acf3c381b676",
+      "declared_requirements": []
+    },
+    {
+      "path": "compiler/meshc/tests/fixtures/proofs/native_generics/concrete.law",
+      "sha256": "870823ea91d85ced91f9f3dba5de3e19a915917538287b45c3905e19984c4310",
+      "declared_requirements": [
+        "mirror_int_twice",
+        "mirror_bool_twice",
+        "wraps_payload"
+      ]
+    },
+    {
+      "path": "compiler/meshc/tests/fixtures/proofs/native_generics/main.mpl",
+      "sha256": "6cd42938ea945353b9711a34cbc5a97934932822ea1b8b3aea9b4ac5a5536474",
+      "declared_requirements": []
+    },
+    {
+      "path": "compiler/meshc/tests/fixtures/proofs/native_generics/parametric.law",
+      "sha256": "68d048ea43dbe4d55f7d8cbe4835f85118ed4fb8132e3468392d644917bf6b4e",
+      "declared_requirements": [
+        "mirror_twice"
+      ]
+    },
+    {
+      "path": "compiler/meshc/tests/fixtures/proofs/native_generics/trees.mpl",
+      "sha256": "1f64f1bd63910a72f564f66cdc80f99fa49e96abcf2c90f27fbfac5bbfd77e9c",
+      "declared_requirements": []
+    },
+    {
+      "path": "compiler/meshc/tests/fixtures/proofs/packets.mpl",
+      "sha256": "7317c98ffb06ffc3e8cf631373867e887746c5c61883b7d12910e4348c2f1ccd",
+      "declared_requirements": []
+    },
+    {
+      "path": "compiler/meshc/tests/fixtures/proofs/propositions.law",
+      "sha256": "43b8ec07871b63bfbf3c288b3aab937f8c0fe7cd9659da3b7594f46b72f637f6",
+      "declared_requirements": [
+        "copy_is_identity",
+        "invariant_has_witness",
+        "preserves_equality"
+      ]
+    },
+    {
+      "path": "compiler/meshc/tests/fixtures/proofs/sort/main.mpl",
+      "sha256": "7dd8d14f00a03086dfee0e5e55ce4818096941fedf0e468bc8c701cbdda5fddf",
+      "declared_requirements": []
+    },
+    {
+      "path": "compiler/meshc/tests/fixtures/proofs/sort/native.expected",
+      "sha256": "2e56f2818631015baaadac52e8d62609355c40a6db774b10df43204a3aafbbb7",
+      "declared_requirements": []
+    },
+    {
+      "path": "compiler/meshc/tests/fixtures/proofs/sort/proofs.law",
+      "sha256": "9755430c5d3be58442d33e59ae09811abd7e00fec3f5c283aeab5fc3fde2da1a",
+      "declared_requirements": []
+    },
+    {
+      "path": "compiler/meshc/tests/fixtures/proofs/sort/requirements.law",
+      "sha256": "58456d54ab105b57e0bfad1384ca0c6d239b05035b065f9d041f16d85ecec2f9",
+      "declared_requirements": [
+        "signed_le_trans",
+        "signed_le_of_not_le",
+        "insert_perm",
+        "bound_from_cons",
+        "bound_cons",
+        "lift_bound",
+        "bound_insert",
+        "empty_bound",
+        "insert_ordered",
+        "sort_ordered_permutation"
+      ]
+    },
+    {
+      "path": "compiler/meshc/tests/fixtures/proofs/sort/sort.mpl",
+      "sha256": "64cd78bdba18bd28557198abc30ed7c5cdb55d9cd65c05c9e7f9335f472b84af",
+      "declared_requirements": []
+    }
+  ],
+  "cases": [
+    {
+      "id": "list_binds_the_same_requirement_under_default_custom_and_overlapping_roots",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "list_binds_the_same_requirement_under_default_custom_and_overlapping_roots",
+      "required_checkers": [],
+      "variants": [
+        {
+          "id": "default",
+          "expected_outcome": "listed",
+          "assertions": "one public Policy.retry/2 (Int, Int) -> Bool; status absent; ignores hidden, target, nested and .law.mpl"
+        },
+        {
+          "id": "overlapping",
+          "expected_outcome": "listed",
+          "assertions": "laws/http and laws deduplicate; moved path and same target/digest"
+        },
+        {
+          "id": "custom",
+          "expected_outcome": "listed",
+          "assertions": "specs/contracts; same target/digest"
+        },
+        {
+          "id": "package_and_tests",
+          "expected_outcome": "listed",
+          "assertions": "root + tests deduplicate; same target/digest"
+        }
+      ]
+    },
+    {
+      "id": "library_laws_need_no_executable_entrypoint",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "library_laws_need_no_executable_entrypoint",
+      "required_checkers": [
+        "z3"
+      ],
+      "variants": [
+        {
+          "id": "library_list",
+          "expected_outcome": "listed",
+          "assertions": "Policy target"
+        },
+        {
+          "id": "library_verify",
+          "expected_outcome": "verified",
+          "assertions": "retry"
+        },
+        {
+          "id": "library_build",
+          "expected_outcome": "rejected",
+          "assertions": "Entrypoint 'main.mpl' was not found"
+        }
+      ]
+    },
+    {
+      "id": "rejects_invalid_inventory_and_signatures",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "rejects_invalid_inventory_and_signatures",
+      "required_checkers": [],
+      "variants": [
+        {
+          "id": "empty_discovery",
+          "expected_outcome": "rejected",
+          "assertions": "No laws found"
+        },
+        {
+          "id": "empty_file",
+          "expected_outcome": "rejected",
+          "assertions": "expected at least one law declaration"
+        },
+        {
+          "id": "imports_only",
+          "expected_outcome": "rejected",
+          "assertions": "expected at least one law declaration"
+        },
+        {
+          "id": "no_import",
+          "expected_outcome": "rejected",
+          "assertions": "Missing target import"
+        },
+        {
+          "id": "missing_module",
+          "expected_outcome": "rejected",
+          "assertions": "candidates: Policy"
+        },
+        {
+          "id": "absent_function",
+          "expected_outcome": "rejected",
+          "assertions": "No checked function"
+        },
+        {
+          "id": "arity",
+          "expected_outcome": "rejected",
+          "assertions": "Policy.retry/2"
+        },
+        {
+          "id": "signature",
+          "expected_outcome": "rejected",
+          "assertions": "does not match the concrete target"
+        },
+        {
+          "id": "invalid_body",
+          "expected_outcome": "rejected",
+          "assertions": "Invalid law body"
+        },
+        {
+          "id": "untyped_parameter",
+          "expected_outcome": "rejected",
+          "assertions": "needs a type annotation"
+        },
+        {
+          "id": "duplicate_parameter",
+          "expected_outcome": "rejected",
+          "assertions": "Duplicate law parameter"
+        },
+        {
+          "id": "trailing_junk",
+          "expected_outcome": "rejected",
+          "assertions": "expected a newline"
+        },
+        {
+          "id": "stray_fn",
+          "expected_outcome": "rejected",
+          "assertions": "expected a target import or a law"
+        },
+        {
+          "id": "duplicate_law",
+          "expected_outcome": "rejected",
+          "assertions": "V0101; both copy.law:3 and invalid.law:3"
+        }
+      ]
+    },
+    {
+      "id": "rejects_malformed_roots_and_does_not_follow_symlinks",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "rejects_malformed_roots_and_does_not_follow_symlinks",
+      "required_checkers": [],
+      "variants": [
+        {
+          "id": "empty_array",
+          "expected_outcome": "rejected",
+          "assertions": "at least one directory"
+        },
+        {
+          "id": "empty_path",
+          "expected_outcome": "rejected",
+          "assertions": "package-relative path"
+        },
+        {
+          "id": "parent",
+          "expected_outcome": "rejected",
+          "assertions": "inside the package"
+        },
+        {
+          "id": "absolute",
+          "expected_outcome": "rejected",
+          "assertions": "inside the package"
+        },
+        {
+          "id": "windows_path",
+          "expected_outcome": "rejected",
+          "assertions": "package-relative path"
+        },
+        {
+          "id": "hidden",
+          "expected_outcome": "rejected",
+          "assertions": "hidden paths"
+        },
+        {
+          "id": "build",
+          "expected_outcome": "rejected",
+          "assertions": "build output"
+        },
+        {
+          "id": "nested",
+          "expected_outcome": "rejected",
+          "assertions": "nested packages"
+        },
+        {
+          "id": "missing",
+          "expected_outcome": "rejected",
+          "assertions": "could not be opened"
+        },
+        {
+          "id": "file",
+          "expected_outcome": "rejected",
+          "assertions": "expected a directory"
+        },
+        {
+          "id": "symlink_unix",
+          "expected_outcome": "rejected",
+          "assertions": "symbolic link (Unix only)"
+        }
+      ]
+    },
+    {
+      "id": "dotted_imports_build_in_either_order_and_list_both_checked_targets",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "dotted_imports_build_in_either_order_and_list_both_checked_targets",
+      "required_checkers": [],
+      "variants": [
+        {
+          "id": "list",
+          "expected_outcome": "listed",
+          "assertions": "2 targets A.Policy and B.Policy"
+        },
+        {
+          "id": "import_order_ab",
+          "expected_outcome": "native_pass",
+          "assertions": "111:222\\n"
+        },
+        {
+          "id": "import_order_ba",
+          "expected_outcome": "native_pass",
+          "assertions": "111:222\\n"
+        },
+        {
+          "id": "qualified",
+          "expected_outcome": "native_pass",
+          "assertions": "111:222\\n"
+        },
+        {
+          "id": "missing_import",
+          "expected_outcome": "rejected",
+          "assertions": "E0031"
+        },
+        {
+          "id": "duplicate_public_name",
+          "expected_outcome": "rejected",
+          "assertions": "public function second defined in more than one module"
+        }
+      ]
+    },
+    {
+      "id": "a_lowering_failure_is_reported_once_as_itself",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "a_lowering_failure_is_reported_once_as_itself",
+      "required_checkers": [],
+      "variants": [
+        {
+          "id": "lowering",
+          "expected_outcome": "unverified",
+          "assertions": "all reports unverified; exactly E0106 main.mpl line 13"
+        }
+      ]
+    },
+    {
+      "id": "rejects_ambiguous_module_names",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "rejects_ambiguous_module_names",
+      "required_checkers": [],
+      "variants": [
+        {
+          "id": "ambiguous",
+          "expected_outcome": "rejected",
+          "assertions": "Ambiguous module OtherRule; both candidate paths"
+        }
+      ]
+    },
+    {
+      "id": "private_laws_bind_the_checked_module_with_a_custom_entrypoint",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "private_laws_bind_the_checked_module_with_a_custom_entrypoint",
+      "required_checkers": [
+        "z3"
+      ],
+      "variants": [
+        {
+          "id": "private_list",
+          "expected_outcome": "listed",
+          "assertions": "Lib.Start and Main retry; access private; correct declaration paths"
+        },
+        {
+          "id": "private_verify",
+          "expected_outcome": "verified",
+          "assertions": "both"
+        },
+        {
+          "id": "no_private_modifier",
+          "expected_outcome": "rejected",
+          "assertions": "is private"
+        },
+        {
+          "id": "ordinary_import",
+          "expected_outcome": "rejected",
+          "assertions": "E0035"
+        },
+        {
+          "id": "ordinary_private_import",
+          "expected_outcome": "rejected",
+          "assertions": "P0001"
+        },
+        {
+          "id": "dependency_private",
+          "expected_outcome": "rejected",
+          "assertions": "must belong to selected package"
+        }
+      ]
+    },
+    {
+      "id": "proves_retry_and_replays_the_capped_counterexample_on_the_native_program",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "proves_retry_and_replays_the_capped_counterexample_on_the_native_program",
+      "required_checkers": [
+        "z3"
+      ],
+      "variants": [
+        {
+          "id": "baseline",
+          "expected_outcome": "verified",
+          "assertions": "retry; budget tests pass"
+        },
+        {
+          "id": "cap_8",
+          "expected_outcome": "falsified",
+          "assertions": "V0001; budget tests still pass; status in {429,503}, left > 8; expected true, actual false; native true false\\n"
+        },
+        {
+          "id": "restored",
+          "expected_outcome": "verified",
+          "assertions": "budget tests pass"
+        }
+      ]
+    },
+    {
+      "id": "proves_an_integer_result_and_replays_its_signed_counterexample",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "proves_an_integer_result_and_replays_its_signed_counterexample",
+      "required_checkers": [
+        "z3"
+      ],
+      "variants": [
+        {
+          "id": "charge",
+          "expected_outcome": "verified",
+          "assertions": "credit - 1 equivalent to credit + -1"
+        },
+        {
+          "id": "credit_10",
+          "expected_outcome": "falsified",
+          "assertions": "credit=10 expected=9 actual=-11; native -11\\n"
+        }
+      ]
+    },
+    {
+      "id": "checks_a_mesh_induction_proof_against_the_compiled_recursive_list_function",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "checks_a_mesh_induction_proof_against_the_compiled_recursive_list_function",
+      "required_checkers": [
+        "lean"
+      ],
+      "variants": [
+        {
+          "id": "list",
+          "expected_outcome": "listed",
+          "assertions": "proof_location laws/flags.law"
+        },
+        {
+          "id": "missing_lean",
+          "expected_outcome": "unverified",
+          "assertions": "V0202; could not start Lean"
+        },
+        {
+          "id": "induction",
+          "expected_outcome": "verified",
+          "assertions": "drop_false_prefix"
+        },
+        {
+          "id": "emit_twice",
+          "expected_outcome": "verified",
+          "assertions": "one .lean artifact; lean --trust=0 replay reports no axioms"
+        },
+        {
+          "id": "changed_artifact",
+          "expected_outcome": "unverified",
+          "assertions": "existing different file unchanged"
+        },
+        {
+          "id": "native",
+          "expected_outcome": "native_pass",
+          "assertions": "0\\n0\\n2\\n"
+        },
+        {
+          "id": "drop_true",
+          "expected_outcome": "unverified",
+          "assertions": "replace xs by []"
+        },
+        {
+          "id": "nondecreasing",
+          "expected_outcome": "unverified",
+          "assertions": "recurse on xs"
+        },
+        {
+          "id": "effect",
+          "expected_outcome": "unverified",
+          "assertions": "DateTime.utc_now"
+        },
+        {
+          "id": "runtime_shadow",
+          "expected_outcome": "unverified",
+          "assertions": "shadowed runtime symbol mesh_list_length"
+        },
+        {
+          "id": "wrong_hypothesis",
+          "expected_outcome": "unverified",
+          "assertions": "exact tail; unsupported_at laws/flags.law"
+        },
+        {
+          "id": "preserve",
+          "expected_outcome": "verified",
+          "assertions": "preservation true"
+        },
+        {
+          "id": "private_symbol_collision",
+          "expected_outcome": "unverified",
+          "assertions": "ambiguous kernel model implementation symbol"
+        }
+      ]
+    },
+    {
+      "id": "proves_recursive_integer_list_append_using_congruence",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "proves_recursive_integer_list_append_using_congruence",
+      "required_checkers": [
+        "lean"
+      ],
+      "variants": [
+        {
+          "id": "append",
+          "expected_outcome": "verified",
+          "assertions": "native -42\\n0\\n1\\n"
+        },
+        {
+          "id": "drop_head",
+          "expected_outcome": "unverified",
+          "assertions": "unsupported_at laws/append.law"
+        }
+      ]
+    },
+    {
+      "id": "checks_generic_induction_quantified_propositions_and_reuses_a_lemma_across_files",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "checks_generic_induction_quantified_propositions_and_reuses_a_lemma_across_files",
+      "required_checkers": [
+        "lean",
+        "leanexport",
+        "con-leche"
+      ],
+      "variants": [
+        {
+          "id": "inventory",
+          "expected_outcome": "listed",
+          "assertions": "4 named theorems"
+        },
+        {
+          "id": "cross_file",
+          "expected_outcome": "verified",
+          "assertions": "preserved true; emit .lean and .ndjson; independent verdict"
+        },
+        {
+          "id": "move",
+          "expected_outcome": "verified",
+          "assertions": "preserved true"
+        },
+        {
+          "id": "copy_returns_end",
+          "expected_outcome": "unverified",
+          "assertions": "preserved false; at least one unverified"
+        }
+      ]
+    },
+    {
+      "id": "preserves_the_owner_of_an_unqualified_logic_constructor",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "preserves_the_owner_of_an_unqualified_logic_constructor",
+      "required_checkers": [
+        "lean"
+      ],
+      "variants": [
+        {
+          "id": "leaf",
+          "expected_outcome": "verified",
+          "assertions": "unqualified Leaf belongs to ZTree"
+        },
+        {
+          "id": "add_bud",
+          "expected_outcome": "listed",
+          "assertions": "requirement_digest changes"
+        }
+      ]
+    },
+    {
+      "id": "checks_named_propositions_about_the_native_implementation_and_integer_overflow",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "checks_named_propositions_about_the_native_implementation_and_integer_overflow",
+      "required_checkers": [
+        "lean"
+      ],
+      "variants": [
+        {
+          "id": "overflow",
+          "expected_outcome": "verified",
+          "assertions": "wraps, signed_order, natural_order; native -9223372036854775808\\n"
+        },
+        {
+          "id": "plus_two",
+          "expected_outcome": "unverified",
+          "assertions": "proof did not check"
+        }
+      ]
+    },
+    {
+      "id": "checks_tuple_propositions_against_the_native_layout",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "checks_tuple_propositions_against_the_native_layout",
+      "required_checkers": [
+        "lean"
+      ],
+      "variants": [
+        {
+          "id": "tuple",
+          "expected_outcome": "verified",
+          "assertions": "native true 2 3\\n"
+        },
+        {
+          "id": "wrong_size",
+          "expected_outcome": "unverified",
+          "assertions": "proof did not check"
+        }
+      ]
+    },
+    {
+      "id": "proves_properties_of_compiled_recursive_sums_and_records",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "proves_properties_of_compiled_recursive_sums_and_records",
+      "required_checkers": [
+        "lean",
+        "leanexport",
+        "con-leche"
+      ],
+      "variants": [
+        {
+          "id": "packets",
+          "expected_outcome": "verified",
+          "assertions": "both theorems; verdict; native -19 5\\n"
+        },
+        {
+          "id": "drop_link",
+          "expected_outcome": "unverified",
+          "assertions": "proof did not check"
+        },
+        {
+          "id": "add_sentinel",
+          "expected_outcome": "listed",
+          "assertions": "Chain digest changes; Meter digest unchanged"
+        }
+      ]
+    },
+    {
+      "id": "verifies_the_requested_generic_specialization_with_a_shared_pointer_abi",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "verifies_the_requested_generic_specialization_with_a_shared_pointer_abi",
+      "required_checkers": [
+        "lean"
+      ],
+      "variants": [
+        {
+          "id": "list_int_specialization",
+          "expected_outcome": "listed",
+          "assertions": "one theorem"
+        },
+        {
+          "id": "int_specialization",
+          "expected_outcome": "verified",
+          "assertions": "native both Int and Bool lists lengths 2 2\\n; verify again"
+        },
+        {
+          "id": "wrong_result_type",
+          "expected_outcome": "rejected",
+          "assertions": "V0102 not an instance of checked declaration"
+        }
+      ]
+    },
+    {
+      "id": "replays_indexed_data_dependent_pairs_and_impossible_propositions",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "replays_indexed_data_dependent_pairs_and_impossible_propositions",
+      "required_checkers": [
+        "lean",
+        "leanexport",
+        "con-leche"
+      ],
+      "variants": [
+        {
+          "id": "sigma_even",
+          "expected_outcome": "verified",
+          "assertions": "packs_one and one_is_odd; verdict"
+        },
+        {
+          "id": "wrong_witness",
+          "expected_outcome": "unverified",
+          "assertions": "(2, vector); proof did not check"
+        }
+      ]
+    },
+    {
+      "id": "reports_an_open_proof_goal_without_accepting_it",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "reports_an_open_proof_goal_without_accepting_it",
+      "required_checkers": [
+        "lean"
+      ],
+      "variants": [
+        {
+          "id": "goal",
+          "expected_outcome": "unverified",
+          "assertions": "open Mesh proof goal; ⊢"
+        }
+      ]
+    },
+    {
+      "id": "ordinary_builds_check_proofs_declared_in_mesh_source",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "ordinary_builds_check_proofs_declared_in_mesh_source",
+      "required_checkers": [
+        "lean"
+      ],
+      "variants": [
+        {
+          "id": "embedded_list",
+          "expected_outcome": "listed",
+          "assertions": "policy_value at policy.mpl line 6"
+        },
+        {
+          "id": "missing_lean_build",
+          "expected_outcome": "rejected",
+          "assertions": "set MESH_VERIFY_LEAN"
+        },
+        {
+          "id": "embedded_build",
+          "expected_outcome": "native_pass",
+          "assertions": "42\\n"
+        },
+        {
+          "id": "false_implementation",
+          "expected_outcome": "rejected",
+          "assertions": "proof did not check"
+        }
+      ]
+    },
+    {
+      "id": "project_rejects_identically_spelled_indexed_families_from_distinct_modules",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "project_rejects_identically_spelled_indexed_families_from_distinct_modules",
+      "required_checkers": [],
+      "variants": [
+        {
+          "id": "duplicate_ticket",
+          "expected_outcome": "rejected",
+          "assertions": "Ticket is defined in more than one module"
+        }
+      ]
+    },
+    {
+      "id": "compiled_indexed_vectors_check_lengths_before_native_execution",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "compiled_indexed_vectors_check_lengths_before_native_execution",
+      "required_checkers": [],
+      "variants": [
+        {
+          "id": "vectors",
+          "expected_outcome": "native_pass",
+          "assertions": "7 42 true 0\\n"
+        },
+        {
+          "id": "wrong_length",
+          "expected_outcome": "rejected",
+          "assertions": "Vec<Int, 3>"
+        },
+        {
+          "id": "drop_push",
+          "expected_outcome": "rejected",
+          "assertions": "type mismatch"
+        }
+      ]
+    },
+    {
+      "id": "proves_a_compiled_function_at_a_checked_vector_index",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "proves_a_compiled_function_at_a_checked_vector_index",
+      "required_checkers": [
+        "lean",
+        "leanexport",
+        "con-leche"
+      ],
+      "variants": [
+        {
+          "id": "ground_first",
+          "expected_outcome": "verified",
+          "assertions": "verdict"
+        },
+        {
+          "id": "wrong_constant",
+          "expected_outcome": "unverified",
+          "assertions": "proof did not check"
+        },
+        {
+          "id": "wrong_constructor_index",
+          "expected_outcome": "unverified",
+          "assertions": "proof did not check"
+        }
+      ]
+    },
+    {
+      "id": "proves_compiled_vector_head_and_copy_for_all_element_types_and_lengths",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "proves_compiled_vector_head_and_copy_for_all_element_types_and_lengths",
+      "required_checkers": [
+        "lean",
+        "leanexport",
+        "con-leche"
+      ],
+      "variants": [
+        {
+          "id": "parametric",
+          "expected_outcome": "verified",
+          "assertions": "2 laws; verdict"
+        }
+      ]
+    },
+    {
+      "id": "imported_theorem_evidence_is_checked_before_native_execution",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "imported_theorem_evidence_is_checked_before_native_execution",
+      "required_checkers": [
+        "lean",
+        "leanexport",
+        "con-leche"
+      ],
+      "variants": [
+        {
+          "id": "wrong_index",
+          "expected_outcome": "rejected",
+          "assertions": "before checker; expected 1, found 2"
+        },
+        {
+          "id": "evidence_build",
+          "expected_outcome": "native_pass",
+          "assertions": "42\\n"
+        },
+        {
+          "id": "evidence_replay",
+          "expected_outcome": "verified",
+          "assertions": "all theorem reports; verdict"
+        },
+        {
+          "id": "effectful_argument",
+          "expected_outcome": "native_pass",
+          "assertions": "evaluated\\n42\\n"
+        },
+        {
+          "id": "false_evidence",
+          "expected_outcome": "rejected",
+          "assertions": "proof did not check"
+        }
+      ]
+    },
+    {
+      "id": "applies_a_checked_theorem_to_static_indices_and_native_proof_arguments",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "applies_a_checked_theorem_to_static_indices_and_native_proof_arguments",
+      "required_checkers": [
+        "lean"
+      ],
+      "variants": [
+        {
+          "id": "wrong_index",
+          "expected_outcome": "rejected",
+          "assertions": "expected 1, found 2"
+        },
+        {
+          "id": "dynamic_index",
+          "expected_outcome": "rejected",
+          "assertions": "a theorem's Nat argument requires a static Nat expression"
+        },
+        {
+          "id": "bare_parameterized_theorem",
+          "expected_outcome": "rejected",
+          "assertions": "apply this theorem directly"
+        },
+        {
+          "id": "native",
+          "expected_outcome": "native_pass",
+          "assertions": "evaluated\\nadmitted\\nadmitted\\nadmitted\\n"
+        },
+        {
+          "id": "test",
+          "expected_outcome": "native_pass",
+          "assertions": "accepts checked evidence"
+        },
+        {
+          "id": "invalid_theorem_build",
+          "expected_outcome": "rejected",
+          "assertions": "proof did not check"
+        },
+        {
+          "id": "invalid_theorem_test",
+          "expected_outcome": "rejected",
+          "assertions": "proof did not check"
+        }
+      ]
+    },
+    {
+      "id": "applies_a_direct_equality_theorem_from_ordinary_mesh",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "applies_a_direct_equality_theorem_from_ordinary_mesh",
+      "required_checkers": [
+        "lean",
+        "leanexport",
+        "con-leche"
+      ],
+      "variants": [
+        {
+          "id": "wrong_eq_index",
+          "expected_outcome": "rejected",
+          "assertions": "expected 2, found 3"
+        },
+        {
+          "id": "native",
+          "expected_outcome": "native_pass",
+          "assertions": "2\\n"
+        },
+        {
+          "id": "verdict",
+          "expected_outcome": "verified",
+          "assertions": "2 theorems"
+        },
+        {
+          "id": "wrong_induction",
+          "expected_outcome": "rejected",
+          "assertions": "proof did not check"
+        }
+      ]
+    },
+    {
+      "id": "verifies_native_generic_trees_at_distinct_types_and_parametrically",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "verifies_native_generic_trees_at_distinct_types_and_parametrically",
+      "required_checkers": [
+        "lean",
+        "leanexport",
+        "con-leche"
+      ],
+      "variants": [
+        {
+          "id": "concrete",
+          "expected_outcome": "verified",
+          "assertions": "3 theorems"
+        },
+        {
+          "id": "parametric",
+          "expected_outcome": "verified",
+          "assertions": "4 theorems; verdict; native 2 3 4\\n"
+        },
+        {
+          "id": "duplicate_branch",
+          "expected_outcome": "unverified",
+          "assertions": "all 4 unverified; proof did not check"
+        }
+      ]
+    },
+    {
+      "id": "proves_that_compiled_sort_returns_an_ordered_permutation",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "proves_that_compiled_sort_returns_an_ordered_permutation",
+      "required_checkers": [
+        "lean",
+        "leanexport",
+        "con-leche"
+      ],
+      "variants": [
+        {
+          "id": "sort",
+          "expected_outcome": "verified",
+          "assertions": "10 theorems; preserve true; verdict; empty stderr; native equals sort/native.expected"
+        },
+        {
+          "id": "reverse_comparison",
+          "expected_outcome": "unverified",
+          "assertions": "preserve true; every diagnostic V0301; proof did not check"
+        }
+      ]
+    },
+    {
+      "id": "unverified_cases_report_unsupported_operations_and_solver_failures",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "unverified_cases_report_unsupported_operations_and_solver_failures",
+      "required_checkers": [
+        "z3"
+      ],
+      "variants": [
+        {
+          "id": "effect",
+          "expected_outcome": "unverified",
+          "assertions": "mesh_datetime_utc_now; exact expression span"
+        },
+        {
+          "id": "recursion",
+          "expected_outcome": "unverified",
+          "assertions": "recurs; exact expression span"
+        },
+        {
+          "id": "division",
+          "expected_outcome": "unverified",
+          "assertions": "division; exact expression span"
+        },
+        {
+          "id": "missing_solver",
+          "expected_outcome": "unverified",
+          "assertions": "V0201 Z3"
+        },
+        {
+          "id": "zero_timeout",
+          "expected_outcome": "unverified",
+          "assertions": "V0203 budget"
+        },
+        {
+          "id": "expectation_calls_target",
+          "expected_outcome": "unverified",
+          "assertions": "expected cannot call implementation"
+        }
+      ]
+    },
+    {
+      "id": "unverified_ranges_use_the_helper_and_law_source_files",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "unverified_ranges_use_the_helper_and_law_source_files",
+      "required_checkers": [],
+      "variants": [
+        {
+          "id": "helper_scalar",
+          "expected_outcome": "unverified",
+          "assertions": "timing/clock.mpl byte span DateTime.utc_now(); line 3 col 11"
+        },
+        {
+          "id": "helper_proof",
+          "expected_outcome": "unverified",
+          "assertions": "same helper byte span"
+        },
+        {
+          "id": "law_remainder",
+          "expected_outcome": "unverified",
+          "assertions": "V0003 laws/retry.law byte span left % 2; line 5 col 3; human stdout location; exit 1"
+        }
+      ]
+    },
+    {
+      "id": "preserve_accepts_moves_and_detects_mutation_deletion_redirection_and_hidden_laws",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "preserve_accepts_moves_and_detects_mutation_deletion_redirection_and_hidden_laws",
+      "required_checkers": [
+        "z3"
+      ],
+      "variants": [
+        {
+          "id": "moved",
+          "expected_outcome": "verified",
+          "assertions": "preserved true; both laws verified with pinned solver"
+        },
+        {
+          "id": "mutated",
+          "expected_outcome": "preservation_failed",
+          "assertions": "changed, old and new location paths"
+        },
+        {
+          "id": "redirected",
+          "expected_outcome": "preservation_failed",
+          "assertions": "missing Rule target"
+        },
+        {
+          "id": "hidden_by_roots",
+          "expected_outcome": "preservation_failed",
+          "assertions": "missing"
+        },
+        {
+          "id": "deleted",
+          "expected_outcome": "preservation_failed",
+          "assertions": "missing"
+        },
+        {
+          "id": "all_deleted",
+          "expected_outcome": "preservation_failed",
+          "assertions": "2 missing; not empty success"
+        }
+      ]
+    },
+    {
+      "id": "authorized_429_requirement_change_fails_old_policy_then_verifies_the_update",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "authorized_429_requirement_change_fails_old_policy_then_verifies_the_update",
+      "required_checkers": [
+        "z3"
+      ],
+      "variants": [
+        {
+          "id": "old",
+          "expected_outcome": "verified",
+          "assertions": "503-only old requirement"
+        },
+        {
+          "id": "updated_law_only",
+          "expected_outcome": "falsified",
+          "assertions": "input status=429"
+        },
+        {
+          "id": "updated_both",
+          "expected_outcome": "verified",
+          "assertions": "budget tests pass"
+        }
+      ]
+    },
+    {
+      "id": "law_and_logic_files_report_syntax_errors_with_their_codes_and_places",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "law_and_logic_files_report_syntax_errors_with_their_codes_and_places",
+      "required_checkers": [],
+      "variants": [
+        {
+          "id": "law_missing_end",
+          "expected_outcome": "rejected",
+          "assertions": "P0201 laws/retry.law spans (3,7) expected end and (2,47) block opened"
+        },
+        {
+          "id": "logic_single_equals",
+          "expected_outcome": "rejected",
+          "assertions": "P0301 spans (2,20) expected end and (2,15) block opened"
+        }
+      ]
+    },
+    {
+      "id": "proof_and_logic_block_errors_have_their_own_codes_in_meshc_check",
+      "source": "compiler/meshc/tests/e2e_laws.rs",
+      "test": "proof_and_logic_block_errors_have_their_own_codes_in_meshc_check",
+      "required_checkers": [],
+      "variants": [
+        {
+          "id": "P0301",
+          "expected_outcome": "rejected_then_checked",
+          "assertions": "--json explain bad/fixed examples: single code on bad, exit 1; fixed success empty stderr"
+        },
+        {
+          "id": "E0095",
+          "expected_outcome": "rejected_then_checked",
+          "assertions": "--json explain bad/fixed examples: single code on bad, exit 1; fixed success empty stderr"
+        },
+        {
+          "id": "E0096",
+          "expected_outcome": "rejected_then_checked",
+          "assertions": "--json explain bad/fixed examples: single code on bad, exit 1; fixed success empty stderr"
+        },
+        {
+          "id": "E0097",
+          "expected_outcome": "rejected_then_checked",
+          "assertions": "--json explain bad/fixed examples: single code on bad, exit 1; fixed success empty stderr"
+        },
+        {
+          "id": "E0098",
+          "expected_outcome": "rejected_then_checked",
+          "assertions": "--json explain bad/fixed examples: single code on bad, exit 1; fixed success empty stderr"
+        },
+        {
+          "id": "E0099",
+          "expected_outcome": "rejected_then_checked",
+          "assertions": "--json explain bad/fixed examples: single code on bad, exit 1; fixed success empty stderr"
+        },
+        {
+          "id": "E0100",
+          "expected_outcome": "rejected_then_checked",
+          "assertions": "--json explain bad/fixed examples: single code on bad, exit 1; fixed success empty stderr"
+        },
+        {
+          "id": "test_setup_order",
+          "expected_outcome": "rejected",
+          "assertions": "P0401 spans (5,3) setup after test; (2,3) first test"
+        }
+      ]
+    }
+  ],
+  "focused_unit_tests": [
+    {
+      "source": "compiler/meshc/src/verify_solver.rs",
+      "test": "rejects_discarded_effect_on_a_short_circuited_path",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/meshc/src/verify_solver.rs",
+      "test": "rejects_recursion_and_division_before_starting_z3",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/meshc/src/verify_solver.rs",
+      "test": "expected_expression_cannot_use_an_implementation_body",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/meshc/src/verify_solver.rs",
+      "test": "decodes_full_signed_witness_and_checks_all_values",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/meshc/src/verify_solver.rs",
+      "test": "missing_solver_and_exhausted_budget_prove_nothing",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/meshc/src/verify_solver.rs",
+      "test": "kills_and_reaps_a_solver_that_exceeds_its_deadline",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/meshc/src/verify_solver.rs",
+      "test": "pinned_z3_verifies_and_finds_a_witness_beyond_the_finite_sweep",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": true,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/meshc/src/verify_solver.rs",
+      "test": "pinned_z3_uses_wrapping_int_and_boolean_semantics",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": true,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/meshc/src/verify_solver.rs",
+      "test": "pinned_z3_checks_the_typed_imported_helper_body",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": true,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/meshc/src/verify_proof.rs",
+      "test": "checks_exported_theorems_by_name",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/meshc/src/verify_proof.rs",
+      "test": "permits_only_propositional_extensionality",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/meshc/src/verify_proof_model.rs",
+      "test": "checked_helper_closure_across_modules_computes_in_lean",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": true
+    },
+    {
+      "source": "compiler/meshc/src/verify_proof_model.rs",
+      "test": "helper_admission_checks_discarded_branches_and_native_arguments",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/meshc/src/verify_proof_model.rs",
+      "test": "cyclic_helper_admission_reports_the_back_edge",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/meshc/src/verify_proof_model.rs",
+      "test": "native_nominal_payloads_and_recursive_fields_compute_in_lean",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": true
+    },
+    {
+      "source": "compiler/meshc/src/verify_proof_model.rs",
+      "test": "generic_nominals_preserve_checked_types_with_shared_native_layouts",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": true
+    },
+    {
+      "source": "compiler/meshc/src/verify_proof_model.rs",
+      "test": "native_indexed_families_keep_ground_fields_and_shared_layouts",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": true
+    },
+    {
+      "source": "compiler/meshc/src/verify_proof_model.rs",
+      "test": "rigid_indexed_functions_preserve_constructor_field_types",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": true
+    },
+    {
+      "source": "compiler/meshc/src/verify_proof_model.rs",
+      "test": "generic_mirror_proves_involution_in_lean_at_every_element_type",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": true
+    },
+    {
+      "source": "compiler/meshc/src/verify_proof_model.rs",
+      "test": "nominal_models_reject_missing_ownership_conflicting_layouts_and_wrong_scope",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/meshc/src/verify_proof_model.rs",
+      "test": "same_type_is_insufficient_for_a_recursive_argument",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/meshc/src/verify_proof_model.rs",
+      "test": "a_monomorphic_type_cannot_claim_a_generic_instance_abi",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/meshc/src/verify_proof_model.rs",
+      "test": "inline_sum_tags_are_safe_but_byte_overlay_payloads_may_be_unaligned",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": true
+    },
+    {
+      "source": "compiler/meshc/src/verify_proof_model.rs",
+      "test": "nested_lists_and_tuples_use_checked_types_and_native_mir",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": true
+    },
+    {
+      "source": "compiler/meshc/src/verify_proof_model.rs",
+      "test": "pointer_abi_does_not_unify_distinct_source_types",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/meshc/src/verify_parametric.rs",
+      "test": "native_known_successor_variants_match_ground_indices",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/meshc/src/verify_parametric.rs",
+      "test": "native_index_changing_recursion_compares_every_emitted_body",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/meshc/src/verify_parametric.rs",
+      "test": "native_generic_mirror_matches_three_specializations",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/meshc/src/verify_parametric.rs",
+      "test": "native_mirror_rejects_a_changed_discarded_branch_or_recursive_argument",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/meshc/src/verify_parametric.rs",
+      "test": "native_tail_recursion_requires_a_smaller_argument",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/meshc/src/verify_parametric.rs",
+      "test": "native_specialization_rejects_an_unchanged_effect_inside_a_discarded_step",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/meshc/src/verify_logic_render.rs",
+      "test": "renders_and_checks_recursive_and_dependent_logic",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": true
+    },
+    {
+      "source": "compiler/meshc/src/verify_logic_render.rs",
+      "test": "checks_indexed_constructors_induction_and_empty_elimination",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": true
+    },
+    {
+      "source": "compiler/meshc/src/verify_logic_render.rs",
+      "test": "rejects_invalid_names_and_proof_associations_with_source_ranges",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-parser/src/law.rs",
+      "test": "parses_law_without_proofs",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-parser/src/law.rs",
+      "test": "parses_nested_proofs_with_comments_and_whitespace",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-parser/src/law.rs",
+      "test": "rejects_malformed_proofs_at_the_unexpected_token",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-parser/src/law.rs",
+      "test": "an_unclosed_block_names_the_do_it_closes",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-parser/src/law.rs",
+      "test": "law_errors_keep_the_repair_of_the_token_error",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-parser/src/law.rs",
+      "test": "nesting_past_a_limit_is_too_large",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-parser/src/logic.rs",
+      "test": "recognizes_only_the_first_significant_line_as_the_marker",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-parser/src/logic.rs",
+      "test": "parses_declarations_and_original_byte_ranges",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-parser/src/logic.rs",
+      "test": "parses_import_signatures_with_list_and_function_types",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-parser/src/logic.rs",
+      "test": "parses_specialized_and_aliased_imports_with_original_spans",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-parser/src/logic.rs",
+      "test": "rejects_invalid_import_suffixes_at_the_offending_token",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-parser/src/logic.rs",
+      "test": "parses_ascriptions_with_type_syntax_and_preserves_grouping",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-parser/src/logic.rs",
+      "test": "parses_pairs_as_single_arguments_with_explicit_nesting",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-parser/src/logic.rs",
+      "test": "parses_dependent_pair_types_as_calls_with_lambda_arguments",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-parser/src/logic.rs",
+      "test": "parses_let_scope_up_to_the_next_match_arm",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-parser/src/logic.rs",
+      "test": "parses_indexed_family_with_explicit_constructor_results",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-parser/src/logic.rs",
+      "test": "parses_empty_families_and_nested_empty_cases",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-parser/src/logic.rs",
+      "test": "parses_precedence_and_right_associative_operators",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-parser/src/logic.rs",
+      "test": "parses_quantifiers_lambdas_nested_types_and_calls",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-parser/src/logic.rs",
+      "test": "parses_mesh_conditionals_and_match_patterns",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-parser/src/logic.rs",
+      "test": "parses_nested_proofs_with_lemma_calls_and_induction_hypotheses",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-parser/src/logic.rs",
+      "test": "parses_branch_change_and_unfold_proofs",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-parser/src/logic.rs",
+      "test": "rejects_bad_syntax_at_the_offending_token",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-parser/src/logic.rs",
+      "test": "a_missing_end_names_the_block_it_closes",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-parser/src/logic.rs",
+      "test": "bounds_syntax_recursion_and_left_associated_tree_height",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-typeck/tests/proof_values.rs",
+      "test": "imports_closed_theorem_as_a_value_and_matches_the_lexical_index",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-typeck/tests/proof_values.rs",
+      "test": "rejects_evidence_for_a_different_index_and_rejects_unit",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-typeck/tests/proof_values.rs",
+      "test": "rejects_non_logic_values_and_foreign_proof_results",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-typeck/tests/proof_values.rs",
+      "test": "public_theorem_must_have_a_matching_embedded_proof",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-typeck/tests/proof_values.rs",
+      "test": "each_proof_and_index_error_has_its_own_code",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-typeck/tests/proof_values.rs",
+      "test": "a_logic_syntax_error_is_a_parse_error_not_an_invalid_index",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/meshpkg/src/publish.rs",
+      "test": "publish_archive_round_trip_preserves_the_selected_law_inventory",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false,
+      "conditional_compiler_comparison": "MESH_LAW_TEST_MESHC"
+    },
+    {
+      "source": "compiler/mesh-typeck/src/proof_values.rs",
+      "test": "exports_direct_nat_equality_for_ordinary_mesh_calls",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-typeck/src/proof_values.rs",
+      "test": "preserves_symbolic_equality_terms_and_folds_them_after_substitution",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-typeck/src/proof_values.rs",
+      "test": "a_same_named_predicate_keeps_its_qualified_identity",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-typeck/src/proof_values.rs",
+      "test": "rejects_untyped_or_shadowed_equality_operands_and_missing_proofs",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-typeck/src/proof_values.rs",
+      "test": "equality_evidence_cannot_satisfy_a_different_nat_premise",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-typeck/src/proof_values.rs",
+      "test": "exports_a_theorem_with_mixed_slots_and_preserves_predicate_origin",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-typeck/src/proof_values.rs",
+      "test": "leaves_other_parameterized_statements_in_logic",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-typeck/src/proof_values.rs",
+      "test": "refuses_a_shadowed_nat_sort_and_requires_a_proof_for_a_schema",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-typeck/src/proof_values.rs",
+      "test": "a_logic_syntax_error_is_at_its_place_in_the_file",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-typeck/src/proof_values.rs",
+      "test": "a_second_export_of_a_name_points_at_the_first",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-typeck/src/proof_values.rs",
+      "test": "an_exported_statement_without_a_proof_type_is_an_invalid_proposition",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-parser/src/parser/items.rs",
+      "test": "indexed_sum_type_preserves_constructor_shapes_and_spans",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    },
+    {
+      "source": "compiler/mesh-parser/src/parser/items.rs",
+      "test": "kinded_parameters_share_function_and_struct_generic_syntax",
+      "expected_outcome": "test_pass",
+      "ignored_by_default": false,
+      "conditional_lean_replay": false
+    }
+  ],
+  "fixture_groups": [
+    {
+      "id": "retry",
+      "files": [
+        "laws/policy.mpl",
+        "laws/retry.law",
+        "laws/budget.test.mpl"
+      ],
+      "expected_requirements": [
+        "retry"
+      ],
+      "expected_count": 1,
+      "reference": "z3",
+      "source_case": "proves_retry_and_replays_the_capped_counterexample_on_the_native_program"
+    },
+    {
+      "id": "flags",
+      "files": [
+        "proofs/flags.mpl",
+        "proofs/flags.law"
+      ],
+      "expected_requirements": [
+        "drop_false_prefix"
+      ],
+      "expected_count": 1,
+      "reference": "lean",
+      "source_case": "checks_a_mesh_induction_proof_against_the_compiled_recursive_list_function"
+    },
+    {
+      "id": "propositions",
+      "files": [
+        "proofs/propositions.law"
+      ],
+      "expected_requirements": [
+        "copy_is_identity",
+        "invariant_has_witness",
+        "preserves_equality"
+      ],
+      "expected_count": 3,
+      "reference": "lean",
+      "source_case": "checks_generic_induction_quantified_propositions_and_reuses_a_lemma_across_files"
+    },
+    {
+      "id": "indexed_native_parametric",
+      "files": [
+        "proofs/indexed_native/main.mpl",
+        "proofs/indexed_native/vector.mpl",
+        "proofs/indexed_native/parametric.law",
+        "proofs/indexed_native/copy.law"
+      ],
+      "expected_requirements": [
+        "first_returns_head",
+        "copy_preserves_contents"
+      ],
+      "expected_count": 2,
+      "reference": "lean",
+      "source_case": "proves_compiled_vector_head_and_copy_for_all_element_types_and_lengths"
+    },
+    {
+      "id": "native_generics",
+      "files": [
+        "proofs/native_generics/main.mpl",
+        "proofs/native_generics/trees.mpl",
+        "proofs/native_generics/concrete.law",
+        "proofs/native_generics/parametric.law"
+      ],
+      "expected_requirements": [
+        "mirror_int_twice",
+        "mirror_bool_twice",
+        "wraps_payload",
+        "mirror_twice"
+      ],
+      "expected_count": 4,
+      "reference": "lean",
+      "source_case": "verifies_native_generic_trees_at_distinct_types_and_parametrically"
+    },
+    {
+      "id": "evidence_native",
+      "files": [
+        "proofs/evidence_native/main.mpl",
+        "proofs/evidence_native/vector.mpl"
+      ],
+      "expected_requirements": [
+        "fits_when_equal",
+        "allowed_two"
+      ],
+      "expected_count": 2,
+      "reference": "lean",
+      "source_case": "imported_theorem_evidence_is_checked_before_native_execution"
+    },
+    {
+      "id": "sort",
+      "files": [
+        "proofs/sort/main.mpl",
+        "proofs/sort/sort.mpl",
+        "proofs/sort/requirements.law",
+        "proofs/sort/proofs.law",
+        "proofs/sort/native.expected"
+      ],
+      "expected_requirements": [
+        "signed_le_trans",
+        "signed_le_of_not_le",
+        "insert_perm",
+        "bound_from_cons",
+        "bound_cons",
+        "lift_bound",
+        "bound_insert",
+        "empty_bound",
+        "insert_ordered",
+        "sort_ordered_permutation"
+      ],
+      "expected_count": 10,
+      "reference": "lean",
+      "source_case": "proves_that_compiled_sort_returns_an_ordered_permutation"
+    },
+    {
+      "id": "packets",
+      "files": [
+        "proofs/packets.mpl"
+      ],
+      "expected_requirements": [
+        "copies_links",
+        "reads_meter"
+      ],
+      "expected_count": 2,
+      "reference": "lean",
+      "source_case": "proves_properties_of_compiled_recursive_sums_and_records",
+      "note": "requires generated law and main from cited test; not standalone"
+    },
+    {
+      "id": "indexed_native_ground",
+      "files": [
+        "proofs/indexed_native/vector.mpl",
+        "proofs/indexed_native/first.law"
+      ],
+      "expected_requirements": [
+        "only_returns_head"
+      ],
+      "expected_count": 1,
+      "reference": "lean",
+      "source_case": "proves_a_compiled_function_at_a_checked_vector_index"
+    }
+  ],
+  "benchmark_cases": [
+    {
+      "fixture_id": "scalar.retry",
+      "source_test": "proves_retry_and_replays_the_capped_counterexample_on_the_native_program",
+      "related_variant": "baseline",
+      "expected_status": "verified",
+      "expected_law_count": 1,
+      "expected_artifact_extensions": [],
+      "note": "Related integration variant; runner times verify CLI only, not the full test or native execution.",
+      "flags": [],
+      "expected_diagnostic_codes": [],
+      "expected_reason_contains": null,
+      "expected_witness": {},
+      "environment_overrides": {}
+    },
+    {
+      "fixture_id": "scalar.retry-list",
+      "source_test": "proves_retry_and_replays_the_capped_counterexample_on_the_native_program",
+      "related_variant": "baseline",
+      "expected_status": "inventory",
+      "expected_law_count": 1,
+      "expected_artifact_extensions": [],
+      "note": "Related integration variant; runner times verify CLI only, not the full test or native execution.",
+      "flags": [
+        "--list"
+      ],
+      "expected_diagnostic_codes": [],
+      "expected_reason_contains": null,
+      "expected_witness": {},
+      "environment_overrides": {}
+    },
+    {
+      "fixture_id": "scalar.retry-falsified",
+      "source_test": "proves_retry_and_replays_the_capped_counterexample_on_the_native_program",
+      "related_variant": "cap_8",
+      "expected_status": "falsified",
+      "expected_law_count": 1,
+      "expected_artifact_extensions": [],
+      "note": "Related integration variant; runner times verify CLI only, not the full test or native execution.",
+      "flags": [],
+      "expected_diagnostic_codes": [
+        "V0001"
+      ],
+      "expected_reason_contains": null,
+      "expected_witness": {
+        "expected": true,
+        "actual": false
+      },
+      "environment_overrides": {}
+    },
+    {
+      "fixture_id": "scalar.integer",
+      "source_test": "proves_an_integer_result_and_replays_its_signed_counterexample",
+      "related_variant": "charge",
+      "expected_status": "verified",
+      "expected_law_count": 1,
+      "expected_artifact_extensions": [],
+      "note": "Related integration variant; runner times verify CLI only, not the full test or native execution.",
+      "flags": [],
+      "expected_diagnostic_codes": [],
+      "expected_reason_contains": null,
+      "expected_witness": {},
+      "environment_overrides": {}
+    },
+    {
+      "fixture_id": "scalar.integer-falsified",
+      "source_test": "proves_an_integer_result_and_replays_its_signed_counterexample",
+      "related_variant": "credit_10",
+      "expected_status": "falsified",
+      "expected_law_count": 1,
+      "expected_artifact_extensions": [],
+      "note": "Related integration variant; runner times verify CLI only, not the full test or native execution.",
+      "flags": [],
+      "expected_diagnostic_codes": [
+        "V0001"
+      ],
+      "expected_reason_contains": null,
+      "expected_witness": {
+        "inputs": {
+          "credit": 10
+        },
+        "expected": 9,
+        "actual": -11
+      },
+      "environment_overrides": {}
+    },
+    {
+      "fixture_id": "scalar.division-unsupported",
+      "source_test": "unverified_cases_report_unsupported_operations_and_solver_failures",
+      "related_variant": "division",
+      "expected_status": "unverified",
+      "expected_law_count": 1,
+      "expected_artifact_extensions": [],
+      "note": "Related integration variant; runner times verify CLI only, not the full test or native execution.",
+      "flags": [],
+      "expected_diagnostic_codes": [
+        "V0003"
+      ],
+      "expected_reason_contains": "division",
+      "expected_witness": {},
+      "environment_overrides": {}
+    },
+    {
+      "fixture_id": "scalar.recursion-unsupported",
+      "source_test": "unverified_cases_report_unsupported_operations_and_solver_failures",
+      "related_variant": "recursion",
+      "expected_status": "unverified",
+      "expected_law_count": 1,
+      "expected_artifact_extensions": [],
+      "note": "Related integration variant; runner times verify CLI only, not the full test or native execution.",
+      "flags": [],
+      "expected_diagnostic_codes": [
+        "V0003"
+      ],
+      "expected_reason_contains": "recurs",
+      "expected_witness": {},
+      "environment_overrides": {}
+    },
+    {
+      "fixture_id": "scalar.effect-unsupported",
+      "source_test": "unverified_cases_report_unsupported_operations_and_solver_failures",
+      "related_variant": "effect",
+      "expected_status": "unverified",
+      "expected_law_count": 1,
+      "expected_artifact_extensions": [],
+      "note": "Related integration variant; runner times verify CLI only, not the full test or native execution.",
+      "flags": [],
+      "expected_diagnostic_codes": [
+        "V0003"
+      ],
+      "expected_reason_contains": "mesh_datetime_utc_now",
+      "expected_witness": {},
+      "environment_overrides": {}
+    },
+    {
+      "fixture_id": "scalar.timeout",
+      "source_test": "unverified_cases_report_unsupported_operations_and_solver_failures",
+      "related_variant": "zero_timeout",
+      "expected_status": "unverified",
+      "expected_law_count": 1,
+      "expected_artifact_extensions": [],
+      "note": "Related integration variant; runner times verify CLI only, not the full test or native execution.",
+      "flags": [],
+      "expected_diagnostic_codes": [
+        "V0203"
+      ],
+      "expected_reason_contains": "budget",
+      "expected_witness": {},
+      "environment_overrides": {
+        "MESH_VERIFY_TIMEOUT_MS": "0"
+      }
+    },
+    {
+      "fixture_id": "scalar.missing-z3",
+      "source_test": "unverified_cases_report_unsupported_operations_and_solver_failures",
+      "related_variant": "missing_solver",
+      "expected_status": "unverified",
+      "expected_law_count": 1,
+      "expected_artifact_extensions": [],
+      "note": "Related integration variant; runner times verify CLI only, not the full test or native execution.",
+      "flags": [],
+      "expected_diagnostic_codes": [
+        "V0201"
+      ],
+      "expected_reason_contains": "Z3",
+      "expected_witness": {},
+      "environment_overrides": {
+        "MESH_VERIFY_Z3": "./unavailable-solver"
+      }
+    },
+    {
+      "fixture_id": "proof.flags-rejected",
+      "source_test": "checks_a_mesh_induction_proof_against_the_compiled_recursive_list_function",
+      "related_variant": "wrong_hypothesis",
+      "expected_status": "unverified",
+      "expected_law_count": 1,
+      "expected_artifact_extensions": [],
+      "note": "Related integration variant; runner times verify CLI only, not the full test or native execution.",
+      "flags": [],
+      "expected_diagnostic_codes": [
+        "V0301"
+      ],
+      "expected_reason_contains": null,
+      "expected_witness": {},
+      "environment_overrides": {}
+    },
+    {
+      "fixture_id": "proof.flags-missing-lean",
+      "source_test": "checks_a_mesh_induction_proof_against_the_compiled_recursive_list_function",
+      "related_variant": "missing_lean",
+      "expected_status": "unverified",
+      "expected_law_count": 1,
+      "expected_artifact_extensions": [],
+      "note": "Related integration variant; runner times verify CLI only, not the full test or native execution.",
+      "flags": [],
+      "expected_diagnostic_codes": [
+        "V0202"
+      ],
+      "expected_reason_contains": "could not start Lean",
+      "expected_witness": {},
+      "environment_overrides": {
+        "MESH_VERIFY_LEAN": "./unavailable-kernel"
+      }
+    },
+    {
+      "fixture_id": "proof.propositions-rejected",
+      "source_test": "checks_generic_induction_quantified_propositions_and_reuses_a_lemma_across_files",
+      "related_variant": "copy_returns_end",
+      "expected_status": "unverified",
+      "expected_law_count": 4,
+      "expected_artifact_extensions": [],
+      "note": "Related integration variant; runner times verify CLI only, not the full test or native execution.",
+      "flags": [
+        "--verdict"
+      ],
+      "expected_diagnostic_codes": [
+        "V0301"
+      ],
+      "expected_reason_contains": null,
+      "expected_witness": {},
+      "environment_overrides": {}
+    },
+    {
+      "fixture_id": "proof.indexed-rejected",
+      "source_test": "proves_a_compiled_function_at_a_checked_vector_index",
+      "related_variant": "wrong_constant",
+      "expected_status": "unverified",
+      "expected_law_count": 1,
+      "expected_artifact_extensions": [],
+      "note": "Related integration variant; runner times verify CLI only, not the full test or native execution.",
+      "flags": [
+        "--verdict"
+      ],
+      "expected_diagnostic_codes": [
+        "V0301"
+      ],
+      "expected_reason_contains": "proof did not check",
+      "expected_witness": {},
+      "environment_overrides": {}
+    },
+    {
+      "fixture_id": "proof.trees-rejected",
+      "source_test": "verifies_native_generic_trees_at_distinct_types_and_parametrically",
+      "related_variant": "duplicate_branch",
+      "expected_status": "unverified",
+      "expected_law_count": 4,
+      "expected_artifact_extensions": [],
+      "note": "Related integration variant; runner times verify CLI only, not the full test or native execution.",
+      "flags": [
+        "--verdict"
+      ],
+      "expected_diagnostic_codes": [
+        "V0301"
+      ],
+      "expected_reason_contains": "proof did not check",
+      "expected_witness": {},
+      "environment_overrides": {}
+    },
+    {
+      "fixture_id": "proof.sort-rejected",
+      "source_test": "proves_that_compiled_sort_returns_an_ordered_permutation",
+      "related_variant": "reverse_comparison",
+      "expected_status": "unverified",
+      "expected_law_count": 10,
+      "expected_artifact_extensions": [],
+      "note": "Related integration variant; runner times verify CLI only, not the full test or native execution.",
+      "flags": [
+        "--verdict"
+      ],
+      "expected_diagnostic_codes": [
+        "V0301"
+      ],
+      "expected_reason_contains": "proof did not check",
+      "expected_witness": {},
+      "environment_overrides": {}
+    },
+    {
+      "fixture_id": "proof.flags",
+      "source_test": "checks_a_mesh_induction_proof_against_the_compiled_recursive_list_function",
+      "related_variant": "induction",
+      "expected_status": "verified",
+      "expected_law_count": 1,
+      "expected_artifact_extensions": [
+        ".lean"
+      ],
+      "note": "Related integration variant; runner times verify CLI only, not the full test or native execution.",
+      "flags": [
+        "--emit-proof",
+        ".proof-artifacts"
+      ],
+      "expected_diagnostic_codes": [],
+      "expected_reason_contains": null,
+      "expected_witness": {},
+      "environment_overrides": {}
+    },
+    {
+      "fixture_id": "verdict.flags",
+      "source_test": "checks_a_mesh_induction_proof_against_the_compiled_recursive_list_function",
+      "related_variant": "induction",
+      "expected_status": "verified",
+      "expected_law_count": 1,
+      "expected_artifact_extensions": [
+        ".lean",
+        ".ndjson"
+      ],
+      "note": "Related integration variant; runner times verify CLI only, not the full test or native execution.",
+      "flags": [
+        "--verdict",
+        "--emit-proof",
+        ".proof-artifacts"
+      ],
+      "expected_diagnostic_codes": [],
+      "expected_reason_contains": null,
+      "expected_witness": {},
+      "environment_overrides": {}
+    },
+    {
+      "fixture_id": "proof.propositions",
+      "source_test": "checks_generic_induction_quantified_propositions_and_reuses_a_lemma_across_files",
+      "related_variant": "cross_file",
+      "expected_status": "verified",
+      "expected_law_count": 4,
+      "expected_artifact_extensions": [
+        ".lean"
+      ],
+      "note": "Related integration variant; runner times verify CLI only, not the full test or native execution.",
+      "flags": [
+        "--emit-proof",
+        ".proof-artifacts"
+      ],
+      "expected_diagnostic_codes": [],
+      "expected_reason_contains": null,
+      "expected_witness": {},
+      "environment_overrides": {}
+    },
+    {
+      "fixture_id": "verdict.propositions",
+      "source_test": "checks_generic_induction_quantified_propositions_and_reuses_a_lemma_across_files",
+      "related_variant": "cross_file",
+      "expected_status": "verified",
+      "expected_law_count": 4,
+      "expected_artifact_extensions": [
+        ".lean",
+        ".ndjson"
+      ],
+      "note": "Related integration variant; runner times verify CLI only, not the full test or native execution.",
+      "flags": [
+        "--verdict",
+        "--emit-proof",
+        ".proof-artifacts"
+      ],
+      "expected_diagnostic_codes": [],
+      "expected_reason_contains": null,
+      "expected_witness": {},
+      "environment_overrides": {}
+    },
+    {
+      "fixture_id": "proof.packets",
+      "source_test": "proves_properties_of_compiled_recursive_sums_and_records",
+      "related_variant": "packets",
+      "expected_status": "verified",
+      "expected_law_count": 2,
+      "expected_artifact_extensions": [
+        ".lean"
+      ],
+      "note": "Related integration variant; runner times verify CLI only, not the full test or native execution.",
+      "flags": [
+        "--emit-proof",
+        ".proof-artifacts"
+      ],
+      "expected_diagnostic_codes": [],
+      "expected_reason_contains": null,
+      "expected_witness": {},
+      "environment_overrides": {}
+    },
+    {
+      "fixture_id": "verdict.packets",
+      "source_test": "proves_properties_of_compiled_recursive_sums_and_records",
+      "related_variant": "packets",
+      "expected_status": "verified",
+      "expected_law_count": 2,
+      "expected_artifact_extensions": [
+        ".lean",
+        ".ndjson"
+      ],
+      "note": "Related integration variant; runner times verify CLI only, not the full test or native execution.",
+      "flags": [
+        "--verdict",
+        "--emit-proof",
+        ".proof-artifacts"
+      ],
+      "expected_diagnostic_codes": [],
+      "expected_reason_contains": null,
+      "expected_witness": {},
+      "environment_overrides": {}
+    },
+    {
+      "fixture_id": "proof.indexed",
+      "source_test": "proves_a_compiled_function_at_a_checked_vector_index",
+      "related_variant": "ground_first",
+      "expected_status": "verified",
+      "expected_law_count": 1,
+      "expected_artifact_extensions": [
+        ".lean"
+      ],
+      "note": "Related integration variant; runner times verify CLI only, not the full test or native execution.",
+      "flags": [
+        "--emit-proof",
+        ".proof-artifacts"
+      ],
+      "expected_diagnostic_codes": [],
+      "expected_reason_contains": null,
+      "expected_witness": {},
+      "environment_overrides": {}
+    },
+    {
+      "fixture_id": "verdict.indexed",
+      "source_test": "proves_a_compiled_function_at_a_checked_vector_index",
+      "related_variant": "ground_first",
+      "expected_status": "verified",
+      "expected_law_count": 1,
+      "expected_artifact_extensions": [
+        ".lean",
+        ".ndjson"
+      ],
+      "note": "Related integration variant; runner times verify CLI only, not the full test or native execution.",
+      "flags": [
+        "--verdict",
+        "--emit-proof",
+        ".proof-artifacts"
+      ],
+      "expected_diagnostic_codes": [],
+      "expected_reason_contains": null,
+      "expected_witness": {},
+      "environment_overrides": {}
+    },
+    {
+      "fixture_id": "proof.vector",
+      "source_test": "proves_compiled_vector_head_and_copy_for_all_element_types_and_lengths",
+      "related_variant": "parametric",
+      "expected_status": "verified",
+      "expected_law_count": 2,
+      "expected_artifact_extensions": [
+        ".lean"
+      ],
+      "note": "Related integration variant; runner times verify CLI only, not the full test or native execution.",
+      "flags": [
+        "--emit-proof",
+        ".proof-artifacts"
+      ],
+      "expected_diagnostic_codes": [],
+      "expected_reason_contains": null,
+      "expected_witness": {},
+      "environment_overrides": {}
+    },
+    {
+      "fixture_id": "verdict.vector",
+      "source_test": "proves_compiled_vector_head_and_copy_for_all_element_types_and_lengths",
+      "related_variant": "parametric",
+      "expected_status": "verified",
+      "expected_law_count": 2,
+      "expected_artifact_extensions": [
+        ".lean",
+        ".ndjson"
+      ],
+      "note": "Related integration variant; runner times verify CLI only, not the full test or native execution.",
+      "flags": [
+        "--verdict",
+        "--emit-proof",
+        ".proof-artifacts"
+      ],
+      "expected_diagnostic_codes": [],
+      "expected_reason_contains": null,
+      "expected_witness": {},
+      "environment_overrides": {}
+    },
+    {
+      "fixture_id": "proof.evidence",
+      "source_test": "imported_theorem_evidence_is_checked_before_native_execution",
+      "related_variant": "evidence_replay",
+      "expected_status": "verified",
+      "expected_law_count": 2,
+      "expected_artifact_extensions": [
+        ".lean"
+      ],
+      "note": "Related integration variant; runner times verify CLI only, not the full test or native execution.",
+      "flags": [
+        "--emit-proof",
+        ".proof-artifacts"
+      ],
+      "expected_diagnostic_codes": [],
+      "expected_reason_contains": null,
+      "expected_witness": {},
+      "environment_overrides": {}
+    },
+    {
+      "fixture_id": "verdict.evidence",
+      "source_test": "imported_theorem_evidence_is_checked_before_native_execution",
+      "related_variant": "evidence_replay",
+      "expected_status": "verified",
+      "expected_law_count": 2,
+      "expected_artifact_extensions": [
+        ".lean",
+        ".ndjson"
+      ],
+      "note": "Related integration variant; runner times verify CLI only, not the full test or native execution.",
+      "flags": [
+        "--verdict",
+        "--emit-proof",
+        ".proof-artifacts"
+      ],
+      "expected_diagnostic_codes": [],
+      "expected_reason_contains": null,
+      "expected_witness": {},
+      "environment_overrides": {}
+    },
+    {
+      "fixture_id": "proof.trees",
+      "source_test": "verifies_native_generic_trees_at_distinct_types_and_parametrically",
+      "related_variant": "parametric",
+      "expected_status": "verified",
+      "expected_law_count": 4,
+      "expected_artifact_extensions": [
+        ".lean"
+      ],
+      "note": "Related integration variant; runner times verify CLI only, not the full test or native execution.",
+      "flags": [
+        "--emit-proof",
+        ".proof-artifacts"
+      ],
+      "expected_diagnostic_codes": [],
+      "expected_reason_contains": null,
+      "expected_witness": {},
+      "environment_overrides": {}
+    },
+    {
+      "fixture_id": "verdict.trees",
+      "source_test": "verifies_native_generic_trees_at_distinct_types_and_parametrically",
+      "related_variant": "parametric",
+      "expected_status": "verified",
+      "expected_law_count": 4,
+      "expected_artifact_extensions": [
+        ".lean",
+        ".ndjson"
+      ],
+      "note": "Related integration variant; runner times verify CLI only, not the full test or native execution.",
+      "flags": [
+        "--verdict",
+        "--emit-proof",
+        ".proof-artifacts"
+      ],
+      "expected_diagnostic_codes": [],
+      "expected_reason_contains": null,
+      "expected_witness": {},
+      "environment_overrides": {}
+    },
+    {
+      "fixture_id": "proof.sort",
+      "source_test": "proves_that_compiled_sort_returns_an_ordered_permutation",
+      "related_variant": "sort",
+      "expected_status": "verified",
+      "expected_law_count": 10,
+      "expected_artifact_extensions": [
+        ".lean"
+      ],
+      "note": "Related integration variant; runner times verify CLI only, not the full test or native execution.",
+      "flags": [
+        "--emit-proof",
+        ".proof-artifacts"
+      ],
+      "expected_diagnostic_codes": [],
+      "expected_reason_contains": null,
+      "expected_witness": {},
+      "environment_overrides": {}
+    },
+    {
+      "fixture_id": "verdict.sort",
+      "source_test": "proves_that_compiled_sort_returns_an_ordered_permutation",
+      "related_variant": "sort",
+      "expected_status": "verified",
+      "expected_law_count": 10,
+      "expected_artifact_extensions": [
+        ".lean",
+        ".ndjson"
+      ],
+      "note": "Related integration variant; runner times verify CLI only, not the full test or native execution.",
+      "flags": [
+        "--verdict",
+        "--emit-proof",
+        ".proof-artifacts"
+      ],
+      "expected_diagnostic_codes": [],
+      "expected_reason_contains": null,
+      "expected_witness": {},
+      "environment_overrides": {}
+    }
+  ]
+}
