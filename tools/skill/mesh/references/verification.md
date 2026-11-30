@@ -103,8 +103,8 @@ indices explicitly, as in `copy(T, n, values)`. Use `Type.Variant(...)` for
 sum constructors and `Type.mk(...)` for struct construction in logic.
 
 For checked examples of typed data, induction, dependent pairs, and user
-inductives, follow the [proof tutorial](https://github.com/snowdamiz/mesh-lang/blob/main/website/docs/docs/tooling/index.md#state-a-theorem-and-reuse-its-proof).
-The [recursive result-law example](https://github.com/snowdamiz/mesh-lang/blob/main/website/docs/docs/tooling/index.md#prove-a-recursive-list-function)
+inductives, follow the [proof tutorial](https://github.com/snowdamiz/mesh-lang/blob/main/website/docs/docs/laws-and-proofs/index.md#state-a-theorem-and-reuse-its-proof).
+The [recursive result-law example](https://github.com/snowdamiz/mesh-lang/blob/main/website/docs/docs/laws-and-proofs/index.md#prove-a-recursive-list-function)
 shows legacy `law` and `proof` syntax for structural list recursion. The
 [compiled sort example](https://github.com/snowdamiz/mesh-lang/blob/main/compiler/meshc/tests/fixtures/proofs/sort/requirements.law)
 proves signed order and preservation of element multiplicity.
@@ -142,7 +142,7 @@ with static Nat arguments and any required proof premises. Use
 declare a parameter such as `n :: Nat` and constructor results such as
 `Vec<T, Succ<n>>`. Mesh checks these indices at compile time. The Nat index
 and proof evidence carry no native payload. Expressions that compute an
-evidence argument still run. See the [indexed vector and evidence tutorial](https://github.com/snowdamiz/mesh-lang/blob/main/website/docs/docs/tooling/index.md#use-proofs-in-a-mesh-program).
+evidence argument still run. See the [indexed vector and evidence tutorial](https://github.com/snowdamiz/mesh-lang/blob/main/website/docs/docs/laws-and-proofs/index.md#use-proofs-in-a-mesh-program).
 
 ## Discover, preserve, and replay requirements
 
@@ -179,5 +179,5 @@ constructor arms. Mesh `Int` models signed 64-bit arithmetic and proof-side
 `Nat` represents natural numbers. The proof check permits Lean's `propext`
 axiom. A report naming other axiom dependencies is `unverified`. A
 verified proof applies to the translated checked code, with native behavior
-depending on the runtime and lowering. Keep the [verification limits and CI workflow](https://github.com/snowdamiz/mesh-lang/blob/main/website/docs/docs/tooling/index.md#recheck-and-export-proofs)
+depending on the runtime and lowering. Keep the [verification limits and CI workflow](https://github.com/snowdamiz/mesh-lang/blob/main/website/docs/docs/laws-and-proofs/index.md#recheck-and-export-proofs)
 at hand when deciding what a result proves.

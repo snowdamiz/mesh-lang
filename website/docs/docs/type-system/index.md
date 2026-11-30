@@ -1120,6 +1120,7 @@ The check holds for the source that was compiled: knowing that an installed bina
 
 ## Next Steps
 
+- [Laws and Proofs](/docs/laws-and-proofs/) -- indexed types, compile-time proof evidence, and verification
 - [Iterators](/docs/iterators/) -- lazy iterator pipelines, combinators, and collection materialization
 - [Concurrency](/docs/concurrency/) -- actors, message passing, and supervision
 - [Syntax Cheatsheet](/docs/cheatsheet/) -- quick reference for all Mesh syntax

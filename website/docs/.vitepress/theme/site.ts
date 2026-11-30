@@ -34,6 +34,7 @@ export const FOOTER_COLUMNS: { title: string; links: Link[] }[] = [
     links: [
       { text: 'Getting Started', href: '/docs/getting-started/' },
       { text: 'Language Basics', href: '/docs/language-basics/' },
+      { text: 'Laws and Proofs', href: '/docs/laws-and-proofs/' },
       { text: 'Concurrency', href: '/docs/concurrency/' },
       { text: 'Autonomous Clusters', href: '/docs/autonomous-clusters/' },
       { text: 'Syntax Cheatsheet', href: '/docs/cheatsheet/' },

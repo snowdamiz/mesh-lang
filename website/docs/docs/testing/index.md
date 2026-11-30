@@ -7,6 +7,9 @@ description: Write and run tests in Mesh with meshc test — assertions, groupin
 
 Mesh includes a first-class testing framework accessible via `meshc test`. Test files use the `.test.mpl` extension and can contain individual tests, grouped tests with shared setup/teardown, mock actors, and receive assertions.
 
+Tests exercise specific inputs and runtime behavior. To establish properties
+of pure code across its supported input domain, see [Laws and Proofs](/docs/laws-and-proofs/).
+
 > **Autonomous clusters:** This page covers testing primitives. Continue with [Distributed Proof](/docs/distributed-proof/) for the repository-owned integration, chaos, soak, and performance gates.
 
 ## Running Tests
@@ -437,11 +440,11 @@ statuses. Expect a failing assertion and exit 1. Restore the policy and
 rerun the test. Report the change, the named test result, and any assumptions
 about the request. The sweep covers the listed budgets and HTTP statuses. Read
 the recipe offline with `meshc guide testing`. To check the pure policy across
-all supported inputs as well, see [Run the retry law](/docs/tooling/#run-the-retry-law).
+all supported inputs as well, see [Run the retry law](/docs/laws-and-proofs/#run-the-retry-law).
 
 For recursive code and laws about inductive data, use Mesh-authored proofs.
 Keep native regression tests for the executable behavior alongside the
-universal properties checked by `meshc verify`. Follow the [proof guide](/docs/tooling/#state-a-theorem-and-reuse-its-proof).
+universal properties checked by `meshc verify`. Follow the [proof guide](/docs/laws-and-proofs/#state-a-theorem-and-reuse-its-proof).
 
 ## Coverage
 

@@ -26,6 +26,7 @@ test('public docs cover the current Mesh surface', () => {
   const docs = [
     'website/docs/docs/language-basics/index.md',
     'website/docs/docs/type-system/index.md',
+    'website/docs/docs/laws-and-proofs/index.md',
     'website/docs/docs/concurrency/index.md',
     'website/docs/docs/stdlib/index.md',
     'website/docs/docs/web/index.md',
@@ -161,5 +162,37 @@ test('every docs link in the sidebar and site chrome resolves to a page', () => 
   for (const link of links) {
     const page = path.join('website/docs', link, 'index.md')
     assert.ok(fs.existsSync(path.join(root, page)), `${link} has no page at ${page}`)
+  }
+})
+
+test('laws and proofs have a language guide and retain the old tooling deep links', () => {
+  const route = '/docs/laws-and-proofs/'
+  const guide = read(`website/docs${route}index.md`)
+  const tooling = read('website/docs/docs/tooling/index.md')
+  const config = read('website/docs/.vitepress/config.mts')
+  const languageGuide = config.split("text: 'Language Guide',")[1].split("text: 'Web & Networking',")[0]
+
+  assert.ok(languageGuide.includes(`{ text: 'Laws and Proofs', link: '${route}' }`))
+  assert.ok(guide.includes('# Laws and Proofs\n'))
+  assert.ok(guide.includes('## How laws differ from tests\n'))
+  assert.ok(tooling.includes('{#verify-a-pure-policy}'))
+  assert.ok(tooling.includes(`](${route})`))
+
+  for (const heading of [
+    'Run the retry law',
+    'Prove a recursive list function',
+    'State a theorem and reuse its proof',
+    'Bind compiled types and generic functions',
+    'Use proofs in a Mesh program',
+    'Recheck and export proofs',
+    'Prove a compiled sort',
+    'Choose which laws to check',
+    'Read the verdict',
+    'Preserve requirements in CI',
+  ]) {
+    const anchor = heading.toLowerCase().replaceAll(' ', '-')
+    assert.ok(guide.includes(`\n## ${heading}\n`), `missing guide section: ${heading}`)
+    assert.ok(tooling.includes(`<span id="${anchor}"></span>[${heading}](${route}#${anchor})`),
+      `missing compatibility link for #${anchor}`)
   }
 })
