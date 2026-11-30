@@ -1,8 +1,12 @@
-use std::collections::{BTreeMap, BTreeSet};
+//! Lean reference adapter for the name-bound Mesh logic plan.
+
+use mesh_parser::logic::{Binary, Declaration};
+use std::collections::BTreeMap;
 use std::fmt::{Display, Write};
 
-use mesh_common::span::Span;
-use mesh_parser::logic::{Arm, Binary, Binder, Constructor, Declaration, Pattern, Proof, Term};
+#[path = "verify_logic_model.rs"]
+pub(super) mod model;
+use model::*;
 
 const SIGNED_INT_ORDER: &str = "
 local instance (priority := high) : LT (BitVec 64) where
@@ -32,144 +36,96 @@ pub(super) struct NativeConstructor {
     pub(super) term_alias: Option<String>,
 }
 
+impl NativeImports {
+    fn binding_imports(&self) -> Result<ImportBindings, String> {
+        let mut bindings = ImportBindings::default();
+        let mut alias_ids = BTreeMap::new();
+        let mut families = BTreeMap::new();
+        for (name, symbol) in &self.names {
+            let symbol = unroot(symbol);
+            if !symbol.split('.').all(is_lean_identifier) {
+                return Err(format!("invalid checked symbol for import `{name}`"));
+            }
+            alias_ids.insert(name.as_str(), ImportId(bindings.names.len()));
+            // The current importer supplies a checked emitted symbol. Retain
+            // that exact key (rather than just the user-facing name) until the
+            // importer supplies a backend-independent declaration identity.
+            bindings.names.push(BoundImport {
+                alias: name.clone(),
+                checked_key: symbol.to_owned(),
+            });
+        }
+        for ((owner, variant), imported) in &self.constructors {
+            let symbol = unroot(&imported.symbol);
+            if !self.names.contains_key(owner) || !symbol.split('.').all(is_lean_identifier) {
+                return Err(format!("invalid checked constructor `{owner}.{variant}`"));
+            }
+            let (family, _) = symbol.rsplit_once('.').ok_or_else(|| {
+                format!("missing checked family for constructor `{owner}.{variant}`")
+            })?;
+            if let Some(term) = &imported.term_alias {
+                if !is_lean_identifier(term) {
+                    return Err(format!(
+                        "invalid checked constructor term `{owner}.{variant}`"
+                    ));
+                }
+            }
+            let family = match family {
+                "List" => Family::Builtin("List"),
+                "Nat" => Family::Builtin("Nat"),
+                "Bool" => Family::Builtin("Bool"),
+                "And" => Family::Builtin("And"),
+                "Or" => Family::Builtin("Or"),
+                "Exists" => Family::Builtin("Exists"),
+                "Eq" => Family::Builtin("Eq"),
+                "True" => Family::Builtin("True"),
+                "Unit" => Family::Builtin("Unit"),
+                "Prod" => Family::Builtin("Prod"),
+                "Sigma" => Family::Builtin("Sigma"),
+                "Subtype" => Family::Builtin("Subtype"),
+                "List.Pairwise" => Family::Builtin("List.Pairwise"),
+                "List.Perm" => Family::Builtin("List.Perm"),
+                family => {
+                    let next = families.len();
+                    Family::Import(*families.entry(family).or_insert(next))
+                }
+            };
+            bindings.constructors.insert(
+                (alias_ids[owner.as_str()], variant.clone()),
+                ImportedConstructor {
+                    family,
+                    checked_key: symbol.to_owned(),
+                    term_key: imported.term_alias.clone(),
+                },
+            );
+        }
+        Ok(bindings)
+    }
+}
+
 pub(super) fn render(
     declarations: &[Declaration],
     compiled: &NativeImports,
 ) -> Result<Rendered, String> {
-    let mut names = BTreeSet::new();
-    let mut proofs = BTreeMap::new();
-    let mut theorems = BTreeSet::new();
-    for declaration in declarations {
-        let (name, span) = match declaration {
-            Declaration::Inductive { name, span, .. }
-            | Declaration::Definition { name, span, .. } => (name, *span),
-            Declaration::Theorem { name, span, .. } => {
-                theorems.insert(name);
-                (name, *span)
-            }
-            Declaration::Proof { name, term, span } => {
-                if proofs.insert(name, (term, *span)).is_some() {
-                    return Err(at(*span, format_args!("duplicate proof for `{name}`")));
-                }
-                continue;
-            }
-        };
-        if !names.insert(name) {
-            return Err(at(span, format_args!("duplicate declaration `{name}`")));
-        }
-        if compiled.names.contains_key(name) {
-            return Err(at(
-                span,
-                format_args!("declaration `{name}` conflicts with an import"),
-            ));
-        }
-    }
-    for declaration in declarations {
-        if let Declaration::Proof { name, span, .. } = declaration {
-            if !theorems.contains(name) {
-                return Err(at(
-                    *span,
-                    format_args!("proof has no theorem named `{name}`"),
-                ));
-            }
-        }
-    }
-
-    let mut renderer = Renderer::default();
-    for (name, symbol) in &compiled.names {
-        let symbol = symbol.strip_prefix("_root_.").unwrap_or(symbol);
-        if !symbol.split('.').all(is_lean_identifier) {
-            return Err(format!("invalid checked symbol for import `{name}`"));
-        }
-        renderer.globals.insert(name, format!("_root_.{symbol}"));
-    }
-    for ((owner, variant), imported) in &compiled.constructors {
-        let symbol = &imported.symbol;
-        let symbol = symbol.strip_prefix("_root_.").unwrap_or(symbol);
-        if !compiled.names.contains_key(owner) || !symbol.split('.').all(is_lean_identifier) {
-            return Err(format!("invalid checked constructor `{owner}.{variant}`"));
-        }
-        let (family, tag) = symbol
-            .rsplit_once('.')
-            .ok_or_else(|| format!("missing checked family for constructor `{owner}.{variant}`"))?;
-        let mut constructor = ConstructorSymbol::new(format!("_root_.{family}"), tag);
-        if let Some(term) = &imported.term_alias {
-            if !is_lean_identifier(term) {
-                return Err(format!(
-                    "invalid checked constructor term `{owner}.{variant}`"
-                ));
-            }
-            constructor.term_alias = Some(format!("_root_.{term}"));
-        }
-        renderer.register_constructor(owner, variant, constructor);
-    }
-
-    let mut theorem_symbols = Vec::new();
-    for (index, declaration) in declarations.iter().enumerate() {
-        let symbol = format!("mesh_logic_decl_{index}");
-        match declaration {
-            Declaration::Inductive {
-                name,
-                params,
-                kind,
-                constructors,
-                span,
-            } => {
-                renderer
-                    .inductive(index, name, &symbol, params, kind.as_ref(), constructors)
-                    .map_err(|error| at(*span, error))?;
-            }
-            Declaration::Definition {
-                name,
-                params,
-                result,
-                body,
-                span,
-            } => {
-                renderer
-                    .definition(name, &symbol, params, result, body)
-                    .map_err(|error| at(*span, error))?;
-            }
-            Declaration::Theorem {
-                name,
-                params,
-                proposition,
-                span,
-                ..
-            } => {
-                let (proof, proof_span) = proofs
-                    .get(name)
-                    .ok_or_else(|| at(*span, format_args!("missing proof for theorem `{name}`")))?;
-                let mut scope = Scope::new();
-                let binders = renderer
-                    .binders(params, &mut scope)
-                    .map_err(|error| at(*span, error))?;
-                let goal = renderer
-                    .term(proposition, &scope)
-                    .map_err(|error| at(*span, error))?;
-                renderer.line(0, format_args!("theorem {symbol}{binders} : {goal} := by"));
-                renderer
-                    .proof(proof, &scope, 2)
-                    .map_err(|error| at(*proof_span, error))?;
-                renderer.globals.insert(name, symbol.clone());
-                theorem_symbols.push(symbol);
-            }
-            Declaration::Proof { .. } => {}
-        }
-    }
-
-    if renderer.uses_ordering {
-        // The checked model represents Mesh Int as a two's-complement bitvector.
-        renderer.source.insert_str(0, SIGNED_INT_ORDER);
-    }
-    Ok(Rendered {
-        source: renderer.source,
-        theorem_symbols,
-    })
+    let plan = binding_plan(declarations, compiled)?;
+    Ok(Renderer::render(&plan))
 }
 
-fn at(span: Span, message: impl Display) -> String {
-    format!("source bytes {}..{}: {message}", span.start, span.end)
+/// Bind the ordered parser declarations against the checked import table.
+/// This does not establish that the declarations or proofs are well typed.
+pub(super) fn binding_plan(
+    declarations: &[Declaration],
+    compiled: &NativeImports,
+) -> Result<BindingPlan, String> {
+    model::bind(
+        declarations,
+        &compiled.names.keys().map(String::as_str).collect(),
+        || compiled.binding_imports(),
+    )
+}
+
+fn unroot(symbol: &str) -> &str {
+    symbol.strip_prefix("_root_.").unwrap_or(symbol)
 }
 
 fn is_lean_identifier(part: &str) -> bool {
@@ -179,221 +135,147 @@ fn is_lean_identifier(part: &str) -> bool {
         && part != "_"
 }
 
-type Scope<'a> = BTreeMap<&'a str, String>;
-
-#[derive(Clone)]
-struct ConstructorSymbol {
-    family: String,
-    tag: String,
-    term_alias: Option<String>,
+fn declaration_symbol(id: DeclId) -> String {
+    format!("mesh_logic_decl_{}", id.0)
 }
 
-impl ConstructorSymbol {
-    fn new(family: impl Into<String>, tag: impl Into<String>) -> Self {
-        Self {
-            family: family.into(),
-            tag: tag.into(),
-            term_alias: None,
-        }
-    }
-
-    fn term(&self) -> String {
-        self.term_alias.clone().unwrap_or_else(|| self.pattern())
-    }
-
-    fn pattern(&self) -> String {
-        format!("{}.{}", self.family, self.tag)
-    }
+fn local_symbol(id: LocalId) -> String {
+    format!("_mesh_logic_local_{}", id.ordinal)
 }
 
-#[derive(Default)]
 struct Renderer<'a> {
     source: String,
-    globals: Scope<'a>,
-    constructors: BTreeMap<(&'a str, &'a str), ConstructorSymbol>,
-    unqualified: BTreeMap<&'a str, Option<&'a str>>,
-    next_local: usize,
+    imports: &'a ImportBindings,
     uses_ordering: bool,
 }
 
 impl<'a> Renderer<'a> {
+    fn render(plan: &'a BindingPlan) -> Rendered {
+        let mut renderer = Self {
+            source: String::new(),
+            imports: &plan.imports,
+            uses_ordering: false,
+        };
+        let mut theorem_symbols = Vec::new();
+        for declaration in &plan.declarations {
+            let symbol = declaration_symbol(declaration.id);
+            let binders = renderer.binders(&declaration.params);
+            match &declaration.kind {
+                BoundDeclarationKind::Inductive { kind, constructors } => {
+                    let mut target = symbol.clone();
+                    for binder in &declaration.params {
+                        write!(target, " {}", local_symbol(binder.id)).unwrap();
+                    }
+                    let kind = kind
+                        .as_ref()
+                        .map(|kind| renderer.term(kind))
+                        .unwrap_or_else(|| "Type".into());
+                    renderer.line(
+                        0,
+                        format_args!("inductive {symbol}{binders} : {kind} where"),
+                    );
+                    for (ordinal, constructor) in constructors.iter().enumerate() {
+                        let fields = renderer.binders(&constructor.fields);
+                        let result = constructor
+                            .result
+                            .as_ref()
+                            .map(|term| renderer.term(term))
+                            .unwrap_or_else(|| target.clone());
+                        let tag = format!("mesh_logic_ctor_{}_{ordinal}", declaration.id.0);
+                        renderer.line(2, format_args!("| {tag}{fields} : {result}"));
+                    }
+                }
+                BoundDeclarationKind::Definition { result, body } => {
+                    let result = renderer.term(result);
+                    let body = renderer.term(body);
+                    renderer.line(0, format_args!("def {symbol}{binders} : {result} :="));
+                    renderer.line(2, body);
+                }
+                BoundDeclarationKind::Theorem {
+                    proposition, proof, ..
+                } => {
+                    let goal = renderer.term(proposition);
+                    renderer.line(0, format_args!("theorem {symbol}{binders} : {goal} := by"));
+                    renderer.proof(proof, 2);
+                    theorem_symbols.push(symbol);
+                }
+            }
+        }
+        if renderer.uses_ordering {
+            renderer.source.insert_str(0, SIGNED_INT_ORDER);
+        }
+        Rendered {
+            source: renderer.source,
+            theorem_symbols,
+        }
+    }
+
     fn line(&mut self, indent: usize, value: impl Display) {
         writeln!(self.source, "{:indent$}{value}", "").unwrap();
     }
 
-    fn fresh_local(&mut self) -> String {
-        let local = format!("_mesh_logic_local_{}", self.next_local);
-        self.next_local += 1;
-        local
-    }
-
-    fn binders(&mut self, binders: &'a [Binder], scope: &mut Scope<'a>) -> Result<String, String> {
+    fn binders(&mut self, binders: &[Binder]) -> String {
         let mut result = String::new();
-        let mut names = BTreeSet::new();
         for binder in binders {
-            if !names.insert(binder.name.as_str()) {
-                return Err(format!("duplicate binding `{}`", binder.name));
+            let ty = self.term(&binder.ty);
+            write!(result, " ({} : {ty})", local_symbol(binder.id)).unwrap();
+        }
+        result
+    }
+
+    fn constructor(&self, reference: &ConstructorRef) -> String {
+        match reference {
+            ConstructorRef::Decl(id, ordinal) => format!(
+                "{}.mesh_logic_ctor_{}_{ordinal}",
+                declaration_symbol(*id),
+                id.0
+            ),
+            ConstructorRef::Import(id, variant) => format!(
+                "_root_.{}",
+                self.imports.constructors[&(*id, variant.clone())].checked_key
+            ),
+            ConstructorRef::Builtin(family, tag) => format!("_root_.{family}.{tag}"),
+        }
+    }
+
+    fn reference(&self, reference: &Reference) -> String {
+        match reference {
+            Reference::Local(id) => local_symbol(*id),
+            Reference::Decl(id) => declaration_symbol(*id),
+            Reference::Import(id) => format!("_root_.{}", self.imports.names[id.0].checked_key),
+            Reference::Constructor(reference) => {
+                if let ConstructorRef::Import(id, variant) = reference {
+                    if let Some(alias) =
+                        &self.imports.constructors[&(*id, variant.clone())].term_key
+                    {
+                        return format!("_root_.{alias}");
+                    }
+                }
+                self.constructor(reference)
             }
-            let ty = self.term(&binder.ty, scope)?;
-            let local = self.fresh_local();
-            write!(result, " ({local} : {ty})").unwrap();
-            scope.insert(&binder.name, local);
+            Reference::Builtin(value) => builtin_value(*value).into(),
         }
-        Ok(result)
     }
 
-    fn inductive(
-        &mut self,
-        index: usize,
-        name: &'a str,
-        symbol: &str,
-        params: &'a [Binder],
-        kind: Option<&'a Term>,
-        constructors: &'a [Constructor],
-    ) -> Result<(), String> {
-        let mut scope = Scope::new();
-        let binders = self.binders(params, &mut scope)?;
-        let mut target = symbol.to_owned();
-        for binder in params {
-            write!(target, " {}", scope[binder.name.as_str()]).unwrap();
-        }
-        let kind = match kind {
-            Some(kind) => self.term(kind, &scope)?,
-            None => "Type".to_owned(),
-        };
-        self.line(
-            0,
-            format_args!("inductive {symbol}{binders} : {kind} where"),
-        );
-        self.globals.insert(name, symbol.to_owned());
-        for (ordinal, constructor) in constructors.iter().enumerate() {
-            let key = (name, constructor.name.as_str());
-            if self.constructors.contains_key(&key) {
-                return Err(format!(
-                    "duplicate constructor `{name}.{}`",
-                    constructor.name
-                ));
-            }
-            let mut scope = scope.clone();
-            let fields = self.binders(&constructor.fields, &mut scope)?;
-            let result = if let Some(result) = &constructor.result {
-                let mut head = result;
-                while let Term::Call(function, _) = head {
-                    head = function;
-                }
-                if !matches!(head, Term::Name(parts) if parts.as_slice() == [name])
-                    || scope.contains_key(name)
-                {
-                    return Err(format!(
-                        "constructor `{name}.{}` must return `{name}`",
-                        constructor.name
-                    ));
-                }
-                self.term(result, &scope)?
-            } else {
-                target.clone()
-            };
-            let tag = format!("mesh_logic_ctor_{index}_{ordinal}");
-            self.line(2, format_args!("| {tag}{fields} : {result}"));
-            self.register_constructor(name, &constructor.name, ConstructorSymbol::new(symbol, tag));
-        }
-        Ok(())
-    }
-
-    fn register_constructor(&mut self, owner: &'a str, name: &'a str, symbol: ConstructorSymbol) {
-        self.constructors.insert((owner, name), symbol);
-        self.unqualified
-            .entry(name)
-            .and_modify(|owner| *owner = None)
-            .or_insert(Some(owner));
-    }
-
-    fn definition(
-        &mut self,
-        name: &'a str,
-        symbol: &str,
-        params: &'a [Binder],
-        result: &'a Term,
-        body: &'a Term,
-    ) -> Result<(), String> {
-        let mut scope = Scope::new();
-        let binders = self.binders(params, &mut scope)?;
-        let result = self.term(result, &scope)?;
-        self.globals.insert(name, symbol.to_owned());
-        let body = self.term(body, &scope)?;
-        self.line(0, format_args!("def {symbol}{binders} : {result} :="));
-        self.line(2, body);
-        Ok(())
-    }
-
-    fn constructor(&self, parts: &[String]) -> Result<Option<ConstructorSymbol>, String> {
-        match parts {
-            [name] => match self.unqualified.get(name.as_str()) {
-                Some(Some(owner)) => {
-                    let constructor = &self.constructors[&(*owner, name.as_str())];
-                    return Ok(Some(constructor.clone()));
-                }
-                Some(None) => {
-                    return Err(format!(
-                        "ambiguous constructor `{name}`; use a qualified name"
-                    ));
-                }
-                None => {}
-            },
-            [owner, name] => {
-                if let Some(constructor) = self.constructors.get(&(owner.as_str(), name.as_str())) {
-                    return Ok(Some(constructor.clone()));
-                }
-                if self.globals.contains_key(owner.as_str()) {
-                    return Ok(None);
-                }
-            }
-            _ => {}
-        }
-        Ok(builtin_constructor(&parts.join(".")))
-    }
-
-    fn resolve(&self, parts: &[String], scope: &Scope<'_>) -> Result<String, String> {
-        if let [name] = parts {
-            if let Some(local) = scope
-                .get(name.as_str())
-                .or_else(|| self.globals.get(name.as_str()))
-            {
-                return Ok(local.clone());
-            }
-        }
-        let name = parts.join(".");
-        if let Some(constructor) = self.constructor(parts)? {
-            return Ok(constructor.term());
-        }
-        if let [owner, _, ..] = parts {
-            if self.globals.contains_key(owner.as_str()) {
-                return Err(format!("unknown logic name `{name}`"));
-            }
-        }
-        builtin_value(&name)
-            .map(str::to_owned)
-            .ok_or_else(|| format!("unknown logic name `{name}`"))
-    }
-
-    fn term(&mut self, term: &'a Term, scope: &Scope<'a>) -> Result<String, String> {
+    fn term(&mut self, term: &BoundTerm) -> String {
+        use BoundTerm as B;
         match term {
-            Term::Name(parts) => self.resolve(parts, scope),
-            Term::Nat(value) => Ok(value.to_string()),
-            Term::Bool(value) => Ok(format!("_root_.Bool.{value}")),
-            Term::Call(function, arguments) => {
-                let mut function = self.term(function, scope)?;
+            B::Name(reference) => self.reference(reference),
+            B::Nat(value) => value.to_string(),
+            B::Bool(value) => format!("_root_.Bool.{value}"),
+            B::Call(function, arguments) => {
+                let mut function = self.term(function);
                 if arguments.is_empty() {
-                    return Ok(function);
+                    return function;
                 }
                 for argument in arguments {
-                    write!(function, " {}", self.term(argument, scope)?).unwrap();
+                    write!(function, " {}", self.term(argument)).unwrap();
                 }
-                Ok(format!("({function})"))
+                format!("({function})")
             }
-            Term::Binary(operator, left, right) => {
-                let left = self.term(left, scope)?;
-                let right = self.term(right, scope)?;
+            B::Binary(operator, left, right) => {
+                let left = self.term(left);
+                let right = self.term(right);
                 self.uses_ordering |=
                     matches!(operator, Binary::Lt | Binary::Le | Binary::Gt | Binary::Ge);
                 let op = match operator {
@@ -410,333 +292,244 @@ impl<'a> Renderer<'a> {
                     Binary::Gt => ">",
                     Binary::Ge => "≥",
                 };
-                Ok(format!("({left} {op} {right})"))
+                format!("({left} {op} {right})")
             }
-            Term::Forall(binder, body)
-            | Term::Exists(binder, body)
-            | Term::Lambda(binder, body) => {
-                let ty = self.term(&binder.ty, scope)?;
-                let local = self.fresh_local();
-                let mut inner = scope.clone();
-                inner.insert(&binder.name, local.clone());
-                let body = self.term(body, &inner)?;
-                Ok(match term {
-                    Term::Forall(..) => format!("(∀ ({local} : {ty}), {body})"),
-                    Term::Exists(..) => format!("(∃ ({local} : {ty}), {body})"),
-                    Term::Lambda(..) => format!("(fun ({local} : {ty}) => {body})"),
+            B::Forall(binder, body) | B::Exists(binder, body) | B::Lambda(binder, body) => {
+                let ty = self.term(&binder.ty);
+                let local = local_symbol(binder.id);
+                let body = self.term(body);
+                match term {
+                    B::Forall(..) => format!("(∀ ({local} : {ty}), {body})"),
+                    B::Exists(..) => format!("(∃ ({local} : {ty}), {body})"),
+                    B::Lambda(..) => format!("(fun ({local} : {ty}) => {body})"),
                     _ => unreachable!(),
-                })
-            }
-            Term::Annotate(value, ty) => Ok(format!(
-                "({} : {})",
-                self.term(value, scope)?,
-                self.term(ty, scope)?
-            )),
-            Term::Let(binder, value, body) => {
-                let value = self.term(value, scope)?;
-                let ty = self.term(&binder.ty, scope)?;
-                let local = self.fresh_local();
-                let mut inner = scope.clone();
-                inner.insert(&binder.name, local.clone());
-                let body = self.term(body, &inner)?;
-                Ok(format!("(let {local} : {ty} := {value}; {body})"))
-            }
-            Term::Pair(left, right) => Ok(format!(
-                "⟨{}, {}⟩",
-                self.term(left, scope)?,
-                self.term(right, scope)?
-            )),
-            Term::If(condition, yes, no) => Ok(format!(
-                "(if {} then {} else {})",
-                self.term(condition, scope)?,
-                self.term(yes, scope)?,
-                self.term(no, scope)?
-            )),
-            Term::Match(subject, arms) => {
-                if arms.is_empty() {
-                    return Err("match requires at least one arm".into());
                 }
-                let mut result = format!("(match {} with", self.term(subject, scope)?);
+            }
+            B::Annotate(value, ty) => format!("({} : {})", self.term(value), self.term(ty)),
+            B::Let(binder, value, body) => {
+                let value = self.term(value);
+                let ty = self.term(&binder.ty);
+                let local = local_symbol(binder.id);
+                let body = self.term(body);
+                format!("(let {local} : {ty} := {value}; {body})")
+            }
+            B::Pair(left, right) => format!("⟨{}, {}⟩", self.term(left), self.term(right)),
+            B::If(condition, yes, no) => format!(
+                "(if {} then {} else {})",
+                self.term(condition),
+                self.term(yes),
+                self.term(no)
+            ),
+            B::Match(subject, arms) => {
+                let mut result = format!("(match {} with", self.term(subject));
                 for arm in arms {
-                    let mut branch = scope.clone();
-                    let pattern = self.pattern(&arm.pattern, &mut branch)?;
-                    write!(result, " | {pattern} => {}", self.term(&arm.body, &branch)?).unwrap();
+                    let pattern = self.pattern(&arm.pattern);
+                    write!(result, " | {pattern} => {}", self.term(&arm.body)).unwrap();
                 }
                 result.push(')');
-                Ok(result)
+                result
             }
         }
     }
 
-    fn pattern(&mut self, pattern: &'a Pattern, scope: &mut Scope<'a>) -> Result<String, String> {
+    fn pattern(&self, pattern: &BoundPattern) -> String {
         match pattern {
-            Pattern::Constructor(parts, bindings) => {
-                let mut constructor = self.require_constructor(parts)?.pattern();
-                constructor.push_str(&self.pattern_bindings(bindings, scope)?);
-                Ok(constructor)
-            }
-            Pattern::Wildcard => Ok("_".into()),
-            Pattern::Bool(value) => Ok(format!("_root_.Bool.{value}")),
-            Pattern::Nat(value) => Ok(value.to_string()),
+            BoundPattern::Constructor(reference, bindings) => format!(
+                "{}{}",
+                self.constructor(reference),
+                pattern_bindings(bindings)
+            ),
+            BoundPattern::Wildcard => "_".into(),
+            BoundPattern::Bool(value) => format!("_root_.Bool.{value}"),
+            BoundPattern::Nat(value) => value.to_string(),
         }
     }
 
-    fn require_constructor(&self, parts: &[String]) -> Result<ConstructorSymbol, String> {
-        self.constructor(parts)?
-            .ok_or_else(|| format!("unknown logic constructor `{}`", parts.join(".")))
-    }
-
-    fn pattern_bindings(
-        &mut self,
-        bindings: &'a [String],
-        scope: &mut Scope<'a>,
-    ) -> Result<String, String> {
-        let mut result = String::new();
-        let mut names = BTreeSet::new();
-        for name in bindings {
-            if name == "_" {
-                result.push_str(" _");
-                continue;
-            }
-            if !names.insert(name) {
-                return Err(format!("duplicate pattern binding `{name}`"));
-            }
-            let local = self.fresh_local();
-            write!(result, " {local}").unwrap();
-            scope.insert(name, local);
-        }
-        Ok(result)
-    }
-
-    fn proof(&mut self, proof: &'a Proof, scope: &Scope<'a>, indent: usize) -> Result<(), String> {
+    fn proof(&mut self, proof: &BoundProof, indent: usize) {
+        use BoundProof as B;
         match proof {
-            Proof::Refl => self.line(indent, "rfl"),
-            Proof::Goal => {
+            B::Refl => self.line(indent, "rfl"),
+            B::Goal => {
                 self.line(indent, "trace_state");
                 self.line(indent, "fail \"open Mesh proof goal\"");
             }
-            Proof::Exact(term) => {
-                let term = self.term(term, scope)?;
+            B::Exact(term) => {
+                let term = self.term(term);
                 self.line(indent, format_args!("exact {term}"));
             }
-            Proof::Intro(name, rest) => {
-                let local = self.fresh_local();
-                self.line(indent, format_args!("intro {local}"));
-                let mut inner = scope.clone();
-                inner.insert(name, local);
-                self.proof(rest, &inner, indent)?;
+            B::Intro(local, rest) => {
+                self.line(indent, format_args!("intro {}", local_symbol(*local)));
+                self.proof(rest, indent);
             }
-            Proof::Split(left, right) => {
+            B::Split(left, right) => {
                 self.line(indent, "refine _root_.And.intro ?_ ?_");
                 self.line(indent, "·");
-                self.proof(left, scope, indent + 2)?;
+                self.proof(left, indent + 2);
                 self.line(indent, "·");
-                self.proof(right, scope, indent + 2)?;
+                self.proof(right, indent + 2);
             }
-            Proof::Witness(term, rest) => {
-                let term = self.term(term, scope)?;
+            B::Witness(term, rest) => {
+                let term = self.term(term);
                 self.line(indent, format_args!("refine _root_.Exists.intro {term} ?_"));
-                self.proof(rest, scope, indent)?;
+                self.proof(rest, indent);
             }
-            Proof::Cases(variable, arms) => {
-                let (subject, remaining) = proof_subject(variable, scope)?;
+            B::Cases(subject, arms) => {
+                let subject = local_symbol(*subject);
                 if arms.is_empty() {
                     self.line(indent, format_args!("exact nomatch {subject}"));
-                    return Ok(());
+                    return;
                 }
                 self.line(indent, format_args!("match {subject} with"));
                 for arm in arms {
-                    let mut branch = remaining.clone();
-                    let pattern = self.pattern(&arm.pattern, &mut branch)?;
+                    let pattern = self.pattern(&arm.pattern);
                     self.line(indent, format_args!("| {pattern} =>"));
-                    self.proof(&arm.body, &branch, indent + 2)?;
+                    self.proof(&arm.body, indent + 2);
                 }
             }
-            Proof::Induction(variable, arms) => self.induction(variable, arms, scope, indent)?,
-            Proof::Rewrite(term, rest) => {
-                let term = self.term(term, scope)?;
+            B::Induction(subject, arms) => {
+                let subject = local_symbol(*subject);
+                let family = arms.iter().find_map(|arm| match &arm.pattern {
+                    BoundPattern::Constructor(reference, _) => {
+                        let constructor = self.constructor(reference);
+                        Some(
+                            constructor
+                                .rsplit_once('.')
+                                .expect("checked constructor family")
+                                .0
+                                .to_owned(),
+                        )
+                    }
+                    _ => None,
+                });
+                if let Some(family) = family {
+                    self.line(
+                        indent,
+                        format_args!("induction {subject} using {family}.rec with"),
+                    );
+                } else {
+                    self.line(indent, format_args!("induction {subject} with"));
+                }
+                for arm in arms {
+                    let pattern = match &arm.pattern {
+                        BoundPattern::Constructor(reference, bindings) => {
+                            let constructor = self.constructor(reference);
+                            let tag = constructor
+                                .rsplit_once('.')
+                                .expect("checked constructor tag")
+                                .1;
+                            format!("{tag}{}", pattern_bindings(bindings))
+                        }
+                        BoundPattern::Wildcard => "_".into(),
+                        _ => unreachable!("induction uses constructor patterns"),
+                    };
+                    self.line(indent, format_args!("| {pattern} =>"));
+                    self.proof(&arm.body, indent + 2);
+                }
+            }
+            B::Rewrite(term, rest) => {
+                let term = self.term(term);
                 self.line(indent, format_args!("rewrite [{term}]"));
-                self.proof(rest, scope, indent)?;
+                self.proof(rest, indent);
             }
-            Proof::Branch(condition, yes_name, yes, no_name, no) => {
-                let hypothesis = self.fresh_local();
-                let condition = self.term(condition, scope)?;
-                self.line(indent, format_args!("by_cases {hypothesis} : {condition}"));
-                for (name, proof) in [(yes_name, yes), (no_name, no)] {
-                    let mut branch = scope.clone();
-                    branch.insert(name, hypothesis.clone());
+            B::Branch {
+                condition,
+                positive,
+                negative,
+            } => {
+                let condition = self.term(condition);
+                self.line(
+                    indent,
+                    format_args!("by_cases {} : {condition}", local_symbol(positive.0)),
+                );
+                for proof in [&positive.1, &negative.1] {
                     self.line(indent, "·");
-                    self.proof(proof, &branch, indent + 2)?;
+                    self.proof(proof, indent + 2);
                 }
             }
-            Proof::Change(goal, rest) => {
-                let goal = self.term(goal, scope)?;
+            B::Change(goal, rest) => {
+                let goal = self.term(goal);
                 self.line(indent, format_args!("change {goal}"));
-                self.proof(rest, scope, indent)?;
+                self.proof(rest, indent);
             }
-            Proof::Unfold(name, rest) => {
-                let definition = self.resolve(name, scope)?;
+            B::Unfold(reference, rest) => {
+                let definition = self.reference(reference);
                 self.line(indent, format_args!("unfold {definition}"));
-                self.proof(rest, scope, indent)?;
+                self.proof(rest, indent);
             }
-            Proof::Left(rest) | Proof::Right(rest) => {
-                let side = if matches!(proof, Proof::Left(_)) {
+            B::Left(rest) | B::Right(rest) => {
+                let side = if matches!(proof, B::Left(_)) {
                     "inl"
                 } else {
                     "inr"
                 };
                 self.line(indent, format_args!("refine _root_.Or.{side} ?_"));
-                self.proof(rest, scope, indent)?;
+                self.proof(rest, indent);
             }
         }
-        Ok(())
-    }
-
-    fn induction(
-        &mut self,
-        variable: &str,
-        arms: &'a [Arm<Proof>],
-        scope: &Scope<'a>,
-        indent: usize,
-    ) -> Result<(), String> {
-        if arms.is_empty() {
-            return Err("induction requires at least one arm".into());
-        }
-        let (subject, remaining) = proof_subject(variable, scope)?;
-        let mut family = None;
-        let mut branches = Vec::new();
-        for arm in arms {
-            let (constructor, bindings) = match &arm.pattern {
-                Pattern::Constructor(parts, bindings) => (Some(self.require_constructor(parts)?), bindings.as_slice()),
-                Pattern::Bool(value) => (Some(ConstructorSymbol::new("_root_.Bool", value.to_string())), &[][..]),
-                Pattern::Nat(0) => (Some(ConstructorSymbol::new("_root_.Nat", "zero")), &[][..]),
-                Pattern::Nat(_) => return Err("induction requires a constructor pattern; use `Nat.succ` for positive naturals".into()),
-                Pattern::Wildcard => (None, &[][..]),
-            };
-            let tag = if let Some(constructor) = constructor {
-                if family
-                    .as_ref()
-                    .is_some_and(|name| name != &constructor.family)
-                {
-                    return Err("induction arms must use constructors from the same type".into());
-                }
-                family.get_or_insert(constructor.family);
-                constructor.tag
-            } else {
-                "_".into()
-            };
-            branches.push((tag, bindings));
-        }
-        match family {
-            Some(family) => self.line(
-                indent,
-                format_args!("induction {subject} using {family}.rec with"),
-            ),
-            None => self.line(indent, format_args!("induction {subject} with")),
-        }
-        for (arm, (tag, bindings)) in arms.iter().zip(branches) {
-            let mut branch = remaining.clone();
-            let bindings = self.pattern_bindings(bindings, &mut branch)?;
-            self.line(indent, format_args!("| {tag}{bindings} =>"));
-            self.proof(&arm.body, &branch, indent + 2)?;
-        }
-        Ok(())
     }
 }
 
-fn proof_subject<'a, 'b>(
-    variable: &str,
-    scope: &'b Scope<'a>,
-) -> Result<(&'b str, Scope<'a>), String> {
-    let subject = scope
-        .get(variable)
-        .ok_or_else(|| format!("unknown proof binding `{variable}`"))?;
-    let mut remaining = scope.clone();
-    remaining.remove(variable);
-    Ok((subject, remaining))
+fn pattern_bindings(bindings: &[Option<LocalId>]) -> String {
+    let mut result = String::new();
+    for binding in bindings {
+        let local = binding.map(local_symbol).unwrap_or_else(|| "_".into());
+        write!(result, " {local}").unwrap();
+    }
+    result
 }
 
-fn builtin_constructor(name: &str) -> Option<ConstructorSymbol> {
-    let (family, tag) = match name {
-        "List.nil" | "List.Nil" | "nil" | "Nil" => ("_root_.List", "nil"),
-        "List.cons" | "List.Cons" | "cons" | "Cons" => ("_root_.List", "cons"),
-        "Nat.zero" | "Nat.Zero" | "Zero" => ("_root_.Nat", "zero"),
-        "Nat.succ" | "Nat.Succ" | "Succ" => ("_root_.Nat", "succ"),
-        "Bool.false" => ("_root_.Bool", "false"),
-        "Bool.true" => ("_root_.Bool", "true"),
-        "And.intro" => ("_root_.And", "intro"),
-        "Or.inl" => ("_root_.Or", "inl"),
-        "Or.inr" => ("_root_.Or", "inr"),
-        "Exists.intro" => ("_root_.Exists", "intro"),
-        "Eq.refl" => ("_root_.Eq", "refl"),
-        "True.intro" => ("_root_.True", "intro"),
-        "Unit.unit" => ("_root_.Unit", "unit"),
-        "Prod.mk" => ("_root_.Prod", "mk"),
-        "Sigma.mk" => ("_root_.Sigma", "mk"),
-        "Subtype.mk" => ("_root_.Subtype", "mk"),
-        "List.Pairwise.nil" => ("_root_.List.Pairwise", "nil"),
-        "List.Pairwise.cons" => ("_root_.List.Pairwise", "cons"),
-        "List.Perm.cons" => ("_root_.List.Perm", "cons"),
-        "List.Perm.swap" => ("_root_.List.Perm", "swap"),
-        "List.Perm.trans" => ("_root_.List.Perm", "trans"),
-        _ => return None,
-    };
-    Some(ConstructorSymbol::new(family, tag))
-}
-
-fn builtin_value(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "Type" => "Type",
-        "Prop" => "Prop",
-        "Nat" => "_root_.Nat",
-        "Int" => "(_root_.BitVec 64)",
-        "Bool" => "_root_.Bool",
-        "List" => "_root_.List",
-        "Unit" => "_root_.Unit",
-        "Empty" => "_root_.Empty",
-        "Prod" => "_root_.Prod",
-        "Sigma" => "_root_.Sigma",
-        "Sigma.fst" => "_root_.Sigma.fst",
-        "Sigma.snd" => "_root_.Sigma.snd",
-        "Subtype" => "_root_.Subtype",
-        "Subtype.val" => "_root_.Subtype.val",
-        "Subtype.property" => "_root_.Subtype.property",
-        "True" => "_root_.True",
-        "False" => "_root_.False",
-        "And" => "_root_.And",
-        "Or" => "_root_.Or",
-        "Eq" => "_root_.Eq",
-        "Not" => "_root_.Not",
-        "congr" => "_root_.congrArg",
-        "Eq.symm" => "_root_.Eq.symm",
-        "Eq.trans" => "_root_.Eq.trans",
-        "And.left" => "_root_.And.left",
-        "And.right" => "_root_.And.right",
-        "False.elim" => "_root_.False.elim",
-        "Empty.elim" => "_root_.Empty.elim",
-        "List.append" => "_root_.List.append",
-        "List.length" => "_root_.List.length",
-        "List.Pairwise" => "_root_.List.Pairwise",
-        "List.Pairwise.of_cons" => "_root_.List.Pairwise.of_cons",
-        "List.rel_of_pairwise_cons" => "_root_.List.rel_of_pairwise_cons",
-        "List.Perm" => "_root_.List.Perm",
-        "List.Perm.refl" => "_root_.List.Perm.refl",
-        "List.Perm.mem_iff" => "_root_.List.Perm.mem_iff",
-        "List.Mem" => "_root_.List.Mem",
-        "List.eq_or_mem_of_mem_cons" => "_root_.List.eq_or_mem_of_mem_cons",
-        "Iff.mp" => "_root_.Iff.mp",
-        "Iff.mpr" => "_root_.Iff.mpr",
-        "mt" => "_root_.mt",
-        "ite_eq_left" => "_root_.ite_eq_left",
-        "ite_eq_right" => "_root_.ite_eq_right",
-        "BitVec.sle" => "_root_.BitVec.sle",
-        "BitVec.sle_iff_toInt_le" => "_root_.BitVec.sle_iff_toInt_le",
-        "Int.le_trans" => "_root_.Int.le_trans",
-        "Int.le_of_not_le" => "_root_.Int.le_of_not_le",
-        "Prod.fst" => "_root_.Prod.fst",
-        "Prod.snd" => "_root_.Prod.snd",
-        _ => return None,
-    })
+fn builtin_value(value: BuiltinValue) -> &'static str {
+    match value {
+        BuiltinValue::Type => "Type",
+        BuiltinValue::Prop => "Prop",
+        BuiltinValue::Nat => "_root_.Nat",
+        BuiltinValue::Int => "(_root_.BitVec 64)",
+        BuiltinValue::Bool => "_root_.Bool",
+        BuiltinValue::List => "_root_.List",
+        BuiltinValue::Unit => "_root_.Unit",
+        BuiltinValue::Empty => "_root_.Empty",
+        BuiltinValue::Prod => "_root_.Prod",
+        BuiltinValue::Sigma => "_root_.Sigma",
+        BuiltinValue::SigmaFst => "_root_.Sigma.fst",
+        BuiltinValue::SigmaSnd => "_root_.Sigma.snd",
+        BuiltinValue::Subtype => "_root_.Subtype",
+        BuiltinValue::SubtypeVal => "_root_.Subtype.val",
+        BuiltinValue::SubtypeProperty => "_root_.Subtype.property",
+        BuiltinValue::True => "_root_.True",
+        BuiltinValue::False => "_root_.False",
+        BuiltinValue::And => "_root_.And",
+        BuiltinValue::Or => "_root_.Or",
+        BuiltinValue::Eq => "_root_.Eq",
+        BuiltinValue::Not => "_root_.Not",
+        BuiltinValue::Congr => "_root_.congrArg",
+        BuiltinValue::EqSymm => "_root_.Eq.symm",
+        BuiltinValue::EqTrans => "_root_.Eq.trans",
+        BuiltinValue::AndLeft => "_root_.And.left",
+        BuiltinValue::AndRight => "_root_.And.right",
+        BuiltinValue::FalseElim => "_root_.False.elim",
+        BuiltinValue::EmptyElim => "_root_.Empty.elim",
+        BuiltinValue::ListAppend => "_root_.List.append",
+        BuiltinValue::ListLength => "_root_.List.length",
+        BuiltinValue::ListPairwise => "_root_.List.Pairwise",
+        BuiltinValue::ListPairwiseOfCons => "_root_.List.Pairwise.of_cons",
+        BuiltinValue::ListRelOfPairwiseCons => "_root_.List.rel_of_pairwise_cons",
+        BuiltinValue::ListPerm => "_root_.List.Perm",
+        BuiltinValue::ListPermRefl => "_root_.List.Perm.refl",
+        BuiltinValue::ListPermMemIff => "_root_.List.Perm.mem_iff",
+        BuiltinValue::ListMem => "_root_.List.Mem",
+        BuiltinValue::ListEqOrMemOfMemCons => "_root_.List.eq_or_mem_of_mem_cons",
+        BuiltinValue::IffMp => "_root_.Iff.mp",
+        BuiltinValue::IffMpr => "_root_.Iff.mpr",
+        BuiltinValue::Mt => "_root_.mt",
+        BuiltinValue::IteEqLeft => "_root_.ite_eq_left",
+        BuiltinValue::IteEqRight => "_root_.ite_eq_right",
+        BuiltinValue::BitVecSle => "_root_.BitVec.sle",
+        BuiltinValue::BitVecSleIffToIntLe => "_root_.BitVec.sle_iff_toInt_le",
+        BuiltinValue::IntLeTrans => "_root_.Int.le_trans",
+        BuiltinValue::IntLeOfNotLe => "_root_.Int.le_of_not_le",
+        BuiltinValue::ProdFst => "_root_.Prod.fst",
+        BuiltinValue::ProdSnd => "_root_.Prod.snd",
+    }
 }
 
 #[cfg(test)]
@@ -948,5 +741,298 @@ proof empty_elim do exact Empty.elim(h) end
             ..Default::default()
         };
         assert!(render(&[], &compiled).is_err());
+    }
+}
+
+#[cfg(test)]
+mod binding_tests {
+    use super::*;
+    use mesh_parser::logic::parse;
+
+    #[test]
+    fn plan_preserves_declaration_proof_and_import_identity() {
+        let file = parse(
+            r#"logic
+inductive Local do
+  Make
+end
+fn choose(x :: Nat) -> Nat do
+  let x :: Nat = external(x);
+  x
+end
+theorem imported() do external(0) == choose(0) end
+proof imported do exact refl_name end
+theorem later() do external(0) == choose(0) end
+proof later do exact imported() end
+"#,
+        )
+        .unwrap();
+        let imports = NativeImports {
+            names: BTreeMap::from([
+                ("external".into(), "checked_external".into()),
+                ("refl_name".into(), "_root_.checked_refl".into()),
+            ]),
+            ..Default::default()
+        };
+        let plan = binding_plan(&file.declarations, &imports).unwrap();
+        let again = binding_plan(&file.declarations, &imports).unwrap();
+        assert_eq!(plan, again);
+        assert_eq!(
+            plan.declarations.iter().map(|d| d.id).collect::<Vec<_>>(),
+            [DeclId(0), DeclId(1), DeclId(2), DeclId(4)]
+        );
+        assert_eq!(plan.imports.names[0].alias, "external");
+        assert_eq!(plan.imports.names[0].checked_key, "checked_external");
+
+        let choose = &plan.declarations[1];
+        let BoundDeclarationKind::Definition { body, .. } = &choose.kind else {
+            panic!()
+        };
+        let BoundTerm::Let(binder, value, body) = body else {
+            panic!()
+        };
+        let BoundTerm::Call(function, arguments) = value.as_ref() else {
+            panic!()
+        };
+        assert_eq!(
+            function.as_ref(),
+            &BoundTerm::Name(Reference::Import(ImportId(0)))
+        );
+        assert_eq!(
+            arguments,
+            &[BoundTerm::Name(Reference::Local(choose.params[0].id))]
+        );
+        assert_ne!(binder.id, choose.params[0].id);
+        assert_eq!(body.as_ref(), &BoundTerm::Name(Reference::Local(binder.id)));
+
+        let BoundDeclarationKind::Theorem {
+            proof_index,
+            proof_span,
+            proof,
+            ..
+        } = &plan.declarations[2].kind
+        else {
+            panic!()
+        };
+        let Declaration::Proof { span, .. } = file.declarations[3] else {
+            panic!()
+        };
+        assert_eq!((*proof_index, *proof_span), (3, span));
+        assert_eq!(
+            proof,
+            &BoundProof::Exact(BoundTerm::Name(Reference::Import(ImportId(1))))
+        );
+        let BoundDeclarationKind::Theorem { proof, .. } = &plan.declarations[3].kind else {
+            panic!()
+        };
+        assert_eq!(
+            proof,
+            &BoundProof::Exact(BoundTerm::Call(
+                Box::new(BoundTerm::Name(Reference::Decl(DeclId(2)))),
+                vec![]
+            ))
+        );
+
+        // Different checked import targets must not compare equal merely
+        // because the source aliases and syntax are the same.
+        let mut imports = imports;
+        imports
+            .names
+            .insert("external".into(), "other_checked_external".into());
+        assert_ne!(plan, binding_plan(&file.declarations, &imports).unwrap());
+    }
+
+    #[test]
+    fn branch_hypotheses_have_distinct_ids_but_preserve_reference_symbols() {
+        let file = parse(
+            r#"logic
+theorem branch_example(p :: Prop) do p || Not(p) end
+proof branch_example do branch p do
+  yes(h) -> left do exact h end
+  no(h) -> right do exact h end
+end end
+"#,
+        )
+        .unwrap();
+        let imports = NativeImports::default();
+        let plan = binding_plan(&file.declarations, &imports).unwrap();
+        let BoundDeclarationKind::Theorem { proof, .. } = &plan.declarations[0].kind else {
+            panic!()
+        };
+        let BoundProof::Branch {
+            positive, negative, ..
+        } = proof
+        else {
+            panic!()
+        };
+        assert_ne!(positive.0, negative.0);
+        assert_eq!(positive.0.ordinal, negative.0.ordinal);
+        assert_eq!(
+            positive.1.as_ref(),
+            &BoundProof::Left(Box::new(BoundProof::Exact(BoundTerm::Name(
+                Reference::Local(positive.0)
+            ))))
+        );
+        assert_eq!(
+            negative.1.as_ref(),
+            &BoundProof::Right(Box::new(BoundProof::Exact(BoundTerm::Name(
+                Reference::Local(negative.0)
+            ))))
+        );
+        assert_eq!(render(&file.declarations, &imports).unwrap().source, concat!(
+            "theorem mesh_logic_decl_0 (_mesh_logic_local_0 : Prop) : (_mesh_logic_local_0 ∨ (_root_.Not _mesh_logic_local_0)) := by\n",
+            "  by_cases _mesh_logic_local_1 : _mesh_logic_local_0\n",
+            "  ·\n",
+            "    refine _root_.Or.inl ?_\n",
+            "    exact _mesh_logic_local_1\n",
+            "  ·\n",
+            "    refine _root_.Or.inr ?_\n",
+            "    exact _mesh_logic_local_1\n",
+        ));
+    }
+
+    #[test]
+    fn bound_constructor_terms_and_patterns_preserve_specialized_import_identity() {
+        let file = parse(
+            r#"logic
+fn copy(x :: Alias) -> Alias do
+  match x do
+    Alias.Make -> Alias.Make()
+  end
+end
+"#,
+        )
+        .unwrap();
+        let imports = NativeImports {
+            names: BTreeMap::from([("Alias".into(), "checked_alias".into())]),
+            constructors: BTreeMap::from([(
+                ("Alias".into(), "Make".into()),
+                NativeConstructor {
+                    symbol: "_root_.Checked.Make".into(),
+                    term_alias: Some("checked_specialization".into()),
+                },
+            )]),
+        };
+        let plan = binding_plan(&file.declarations, &imports).unwrap();
+        let key = (ImportId(0), "Make".into());
+        let constructor = &plan.imports.constructors[&key];
+        assert_eq!(constructor.checked_key, "Checked.Make");
+        assert_eq!(
+            constructor.term_key.as_deref(),
+            Some("checked_specialization")
+        );
+        let reference = ConstructorRef::Import(key.0, key.1);
+        let BoundDeclarationKind::Definition { body, .. } = &plan.declarations[0].kind else {
+            panic!()
+        };
+        let BoundTerm::Match(_, arms) = body else {
+            panic!()
+        };
+        assert_eq!(
+            arms[0].pattern,
+            BoundPattern::Constructor(reference.clone(), vec![])
+        );
+        assert_eq!(
+            arms[0].body,
+            BoundTerm::Call(
+                Box::new(BoundTerm::Name(Reference::Constructor(reference))),
+                vec![]
+            )
+        );
+        assert_eq!(render(&file.declarations, &imports).unwrap().source, concat!(
+            "def mesh_logic_decl_0 (_mesh_logic_local_0 : _root_.checked_alias) : _root_.checked_alias :=\n",
+            "  (match _mesh_logic_local_0 with | _root_.Checked.Make => _root_.checked_specialization)\n",
+        ));
+    }
+
+    #[test]
+    fn induction_can_use_distinct_import_aliases_of_one_checked_family() {
+        let file = parse(
+            r#"logic
+theorem t(x :: AliasA) do True end
+proof t do induction x do
+  AliasA.First -> exact True.intro
+  AliasB.Second -> exact True.intro
+end end
+"#,
+        )
+        .unwrap();
+        let mut imports = NativeImports {
+            names: BTreeMap::from([
+                ("AliasA".into(), "checked_alias_a".into()),
+                ("AliasB".into(), "checked_alias_b".into()),
+            ]),
+            constructors: BTreeMap::from([
+                (
+                    ("AliasA".into(), "First".into()),
+                    NativeConstructor {
+                        symbol: "Checked.First".into(),
+                        term_alias: None,
+                    },
+                ),
+                (
+                    ("AliasB".into(), "Second".into()),
+                    NativeConstructor {
+                        symbol: "Checked.Second".into(),
+                        term_alias: None,
+                    },
+                ),
+            ]),
+        };
+        let rendered = render(&file.declarations, &imports).unwrap();
+        assert!(rendered
+            .source
+            .contains("induction _mesh_logic_local_0 using _root_.Checked.rec with"));
+        assert!(rendered.source.contains("| First =>"));
+        assert!(rendered.source.contains("| Second =>"));
+        imports
+            .constructors
+            .get_mut(&("AliasB".into(), "Second".into()))
+            .unwrap()
+            .symbol = "Other.Second".into();
+        let error = binding_plan(&file.declarations, &imports).unwrap_err();
+        assert!(
+            error.ends_with("induction arms must use constructors from the same type"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn malformed_import_tables_do_not_create_a_binding_plan() {
+        let wrong = model::bind(&[], &["alias"].into_iter().collect(), || {
+            Ok(ImportBindings::default())
+        });
+        assert!(wrong.unwrap_err().contains("import aliases do not match"));
+        let wrong = model::bind(&[], &Default::default(), || {
+            Ok(ImportBindings {
+                names: vec![],
+                constructors: BTreeMap::from([(
+                    (ImportId(0), "Make".into()),
+                    ImportedConstructor {
+                        family: Family::Import(0),
+                        checked_key: "checked".into(),
+                        term_key: None,
+                    },
+                )]),
+            })
+        });
+        assert!(wrong
+            .unwrap_err()
+            .contains("missing checked import for constructor"));
+    }
+
+    #[test]
+    fn binding_rejects_cycles_and_ambiguity_before_rendering() {
+        for (source, expected) in [
+            ("theorem t() do True end\nproof t do exact t() end", "unknown logic name `t`"),
+            ("fn first() -> Nat do second() end\nfn second() -> Nat do first() end", "unknown logic name `second`"),
+            ("inductive A do Make end\ninductive B do Make end\nfn ambiguous() -> A do Make() end", "ambiguous constructor `Make`; use a qualified name"),
+            ("theorem t(x :: Nat) do True end\nproof t do cases x do 0 -> exact x end end", "unknown logic name `x`"),
+        ] {
+            let file = parse(&format!("logic\n{source}")).unwrap();
+            let error = binding_plan(&file.declarations, &NativeImports::default()).unwrap_err();
+            assert!(error.starts_with("source bytes "), "{error}");
+            assert!(error.ends_with(expected), "{error}");
+        }
     }
 }

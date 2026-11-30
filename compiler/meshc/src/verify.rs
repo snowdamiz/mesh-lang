@@ -16,8 +16,17 @@ use mesh_typeck::ty::Ty;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::verify_native::{self, NativeArtifact};
 use crate::verify_proof;
 use crate::verify_solver::{self, Verdict};
+use mesh_verify_core::dependent_replay::{DependentArtifact, DependentRequirement};
+use mesh_verify_core::list_replay::ListArtifact;
+use mesh_verify_core::proof::{
+    Declaration as NativeDeclaration, DeclarationId as NativeDeclarationId,
+    Evidence as NativeEvidence, Proposition as NativeProposition,
+};
+use mesh_verify_core::proof_replay::{ProofArtifact, ProofRequirement};
+use mesh_verify_core::replay::Requirement;
 
 #[path = "verify_logic.rs"]
 mod logic;
@@ -74,8 +83,19 @@ pub(crate) fn lower_for_build(
     if inventory.is_empty() {
         return Ok(modules);
     }
-    proofs
-        .verify(
+    let backend = match std::env::var("MESH_VERIFY_BUILD_BACKEND") {
+        Ok(value) if value == "native" => Backend::Native,
+        Ok(value) if value == "reference" => Backend::Reference,
+        Err(std::env::VarError::NotPresent) => Backend::Reference,
+        _ => {
+            return Err(reporter.fail(Diagnostic::new(
+                Code::InvalidArguments,
+                "MESH_VERIFY_BUILD_BACKEND must be `reference` or `native`",
+            )))
+        }
+    };
+    let result = match backend {
+        Backend::Reference => proofs.verify(
             project,
             checked,
             &modules,
@@ -84,7 +104,22 @@ pub(crate) fn lower_for_build(
                 emit: None,
                 verdict: false,
             },
-        )
+        ),
+        Backend::Native => (|| {
+            let deadline = verify_native::deadline_for(30_000)?;
+            verify_native::remaining(deadline)?;
+            proofs.native_selected_evidence(
+                project,
+                checked,
+                &modules,
+                &lowering.signatures,
+                package,
+            )?;
+            verify_native::remaining(deadline)?;
+            Ok(())
+        })(),
+    };
+    result
         .map_err(|failure| {
             let sources = project_sources(project, files);
             law_diagnostic(
@@ -99,6 +134,20 @@ pub(crate) fn lower_for_build(
 }
 
 const INVENTORY_VERSION: u32 = 1;
+
+/// Reference remains the production backend until native parity, independent
+/// assurance and clean-install qualification have passed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum Backend {
+    Reference,
+    Native,
+}
+
+#[derive(Clone, Copy)]
+enum Mode<'a> {
+    Verify(Backend),
+    Replay(&'a NativeArtifact),
+}
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 struct Target {
@@ -160,6 +209,28 @@ struct InventoryEntry {
     declaration: Location,
 }
 
+impl InventoryEntry {
+    fn native_requirement(&self) -> Requirement {
+        Requirement {
+            package: self.target.package.clone(),
+            module: self.target.module.clone(),
+            function: self.target.function.clone(),
+            arity: self.target.arity,
+            signature: self.target.signature.clone(),
+            access: self.access.as_str().to_owned(),
+            requirement_digest: self.requirement_digest.clone(),
+        }
+    }
+
+    fn is_replay_target(&self, requirement: &Requirement) -> bool {
+        self.target.package == requirement.package
+            && self.target.module == requirement.module
+            && self.target.function == requirement.function
+            && self.target.arity == requirement.arity
+            && self.target.signature == requirement.signature
+    }
+}
+
 #[derive(Copy, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Access {
@@ -203,6 +274,10 @@ struct LawReport<'a> {
     verdict: Option<Verdict>,
     #[serde(skip_serializing_if = "Option::is_none")]
     unsupported_at: Option<Location>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backend: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    assurance: Option<&'static str>,
     #[serde(skip)]
     failure_code: Option<Code>,
 }
@@ -227,6 +302,109 @@ pub(crate) fn run(
     json: bool,
     preserve: Option<&Path>,
     proof_settings: verify_proof::Settings<'_>,
+    backend: Backend,
+    reporter: &mut Reporter,
+) -> Result<(), Failed> {
+    run_mode(
+        project_dir,
+        list,
+        json,
+        preserve,
+        proof_settings,
+        Mode::Verify(backend),
+        reporter,
+    )
+}
+
+pub(crate) fn replay(
+    path: &Path,
+    project: Option<&Path>,
+    preserve: Option<&Path>,
+    json: bool,
+    independent: bool,
+    reporter: &mut Reporter,
+) -> Result<(), Failed> {
+    let artifact = verify_native::load_artifact(path)
+        .map_err(|error| reporter.fail(Diagnostic::new(error.code, error.reason)))?;
+    if independent {
+        verify_native::check_independent(&artifact)
+            .map_err(|error| reporter.fail(Diagnostic::new(error.code, error.reason)))?;
+    }
+    if let Some(project) = project {
+        run_mode(
+            project,
+            false,
+            json,
+            preserve,
+            verify_proof::Settings {
+                emit: None,
+                verdict: independent,
+            },
+            Mode::Replay(&artifact),
+            reporter,
+        )
+    } else {
+        if json {
+            println!(
+                "{}",
+                replay_report(&artifact, "not_checked", "verified", None, independent)
+            );
+        } else {
+            println!(
+                "Native evidence replayed ({}); current project not checked; {}.",
+                artifact.obligation_digest(),
+                if independent {
+                    "second native checker accepted"
+                } else {
+                    "not an independent verdict"
+                }
+            );
+        }
+        Ok(())
+    }
+}
+
+fn replay_report(
+    artifact: &NativeArtifact,
+    project_match: &str,
+    status: &str,
+    preservation: Option<serde_json::Value>,
+    independent: bool,
+) -> serde_json::Value {
+    let mut report = serde_json::json!({
+        "format": "mesh-native-replay-report",
+        "schema_version": 1,
+        "status": status,
+        "project_match": project_match,
+        "assurance": if independent && status == "verified" { "native_second_checker" } else { "native_replay" },
+        "independent_verdict": independent && status == "verified",
+        "obligation_digest": artifact.obligation_digest(),
+        "preservation": preservation,
+    });
+    match artifact {
+        NativeArtifact::Scalar(artifact) => {
+            report["requirement"] = serde_json::json!(artifact.requirement)
+        }
+        NativeArtifact::Proof(artifact) => {
+            report["requirements"] = serde_json::json!(artifact.requirements)
+        }
+        NativeArtifact::List(artifact) => {
+            report["requirement"] = serde_json::json!(artifact.requirement)
+        }
+        NativeArtifact::Dependent(artifact) => {
+            report["requirements"] = serde_json::json!(artifact.requirements)
+        }
+    }
+    report
+}
+
+fn run_mode(
+    project_dir: &Path,
+    list: bool,
+    json: bool,
+    preserve: Option<&Path>,
+    proof_settings: verify_proof::Settings<'_>,
+    mode: Mode<'_>,
     reporter: &mut Reporter,
 ) -> Result<(), Failed> {
     let project_dir = project_dir
@@ -255,6 +433,7 @@ pub(crate) fn run(
         json,
         preserve,
         proof_settings,
+        mode,
         reporter,
     )
 }
@@ -301,6 +480,115 @@ fn parse_law_files(
         .collect()
 }
 
+fn named_proof_requirements(
+    theorems: &[logic::Theorem],
+    ids: &BTreeMap<String, NativeDeclarationId>,
+    declarations: &[NativeDeclaration],
+) -> Result<Vec<ProofRequirement>, verify_solver::EncodingError> {
+    let declared: BTreeSet<_> = declarations
+        .iter()
+        .filter_map(|item| match item {
+            NativeDeclaration::Theorem { id, .. } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let mapped: BTreeSet<_> = ids.values().copied().collect();
+    if theorems.len() != ids.len() || mapped.len() != ids.len() || mapped != declared {
+        return Err(verify_native::replay_error(
+            "native theorem identities do not cover the complete named inventory",
+        ));
+    }
+    theorems
+        .iter()
+        .map(|theorem| {
+            let id = ids
+                .get(&theorem.entry.target.function)
+                .copied()
+                .ok_or_else(|| {
+                    verify_native::replay_error(
+                        "native theorem identity is missing from the checked evidence",
+                    )
+                })?;
+            Ok(ProofRequirement {
+                requirement: theorem.entry.native_requirement(),
+                theorem: id,
+            })
+        })
+        .collect()
+}
+
+fn result_proof_payload(
+    entry: &InventoryEntry,
+    proposition: NativeProposition,
+    evidence: NativeEvidence,
+) -> (Vec<ProofRequirement>, Vec<NativeDeclaration>) {
+    // A result law has a single closed proposition in its own environment.
+    // The requirement key, not this local ID, binds it to the project target.
+    let id = NativeDeclarationId {
+        module: [0; 32],
+        ordinal: 0,
+    };
+    (
+        vec![ProofRequirement {
+            requirement: entry.native_requirement(),
+            theorem: id,
+        }],
+        vec![NativeDeclaration::Theorem {
+            id,
+            proposition,
+            evidence,
+        }],
+    )
+}
+
+fn named_dependent_requirements(
+    theorems: &[logic::Theorem],
+    ids: &BTreeMap<String, mesh_verify_core::dependent::GlobalId>,
+    declarations: &[mesh_verify_core::dependent::Declaration],
+) -> Result<Vec<DependentRequirement>, verify_solver::EncodingError> {
+    // Imported/library theorems may be present, but every user theorem must
+    // map exactly once to a checked theorem in the user declaration owner.
+    let mapped: BTreeSet<_> = ids.values().copied().collect();
+    let owners: BTreeSet<_> = mapped.iter().map(|id| id.owner).collect();
+    let declared: BTreeSet<_> = declarations
+        .iter()
+        .filter_map(|item| match item {
+            mesh_verify_core::dependent::Declaration::Theorem { id, .. }
+                if owners.contains(&id.owner) =>
+            {
+                Some(*id)
+            }
+            _ => None,
+        })
+        .collect();
+    if theorems.len() != ids.len()
+        || mapped.len() != ids.len()
+        || owners.len() != 1
+        || mapped != declared
+    {
+        return Err(verify_native::replay_error(
+            "dependent theorem identities do not cover the complete named inventory",
+        ));
+    }
+    theorems
+        .iter()
+        .map(|theorem| {
+            let id = ids
+                .get(&theorem.entry.target.function)
+                .copied()
+                .ok_or_else(|| {
+                    verify_native::replay_error(
+                        "dependent theorem identity is missing from the checked evidence",
+                    )
+                })?;
+            Ok(DependentRequirement {
+                requirement: theorem.entry.native_requirement(),
+                theorem: id,
+            })
+        })
+        .collect()
+}
+
 fn verify_laws(
     project_dir: &Path,
     analysis: mesh_pkg::frontend::Analysis,
@@ -310,6 +598,7 @@ fn verify_laws(
     json: bool,
     preserve: Option<&Path>,
     proof_settings: verify_proof::Settings<'_>,
+    mode: Mode<'_>,
     reporter: &mut Reporter,
 ) -> Result<(), Failed> {
     let mesh_pkg::frontend::Analysis {
@@ -377,7 +666,11 @@ fn verify_laws(
     let theorems = logic
         .inventory(package)
         .reported_as(Code::LawBindingUnresolved, reporter)?;
-    if bound.is_empty() && theorems.is_empty() && preserve.is_none() {
+    if bound.is_empty()
+        && theorems.is_empty()
+        && preserve.is_none()
+        && !matches!(mode, Mode::Replay(_))
+    {
         return Err(reporter.fail(Diagnostic::new(Code::LawUnverified, "No laws found under the effective law roots")
             .with_repair("Declare a law under the effective law roots, or configure `[verify].law_roots` in the manifest.")));
     }
@@ -391,6 +684,54 @@ fn verify_laws(
                 .chain(theorems.iter().map(|theorem| &theorem.entry)),
         )
     });
+    let replay_artifact = match mode {
+        Mode::Replay(artifact) => Some(artifact),
+        Mode::Verify(_) => None,
+    };
+    let replay_bound = replay_artifact.and_then(NativeArtifact::bound_requirement);
+    let replay_named = replay_artifact.is_some_and(NativeArtifact::named_batch);
+    if let Some(artifact) = replay_artifact {
+        let found = if replay_named {
+            !theorems.is_empty()
+        } else {
+            replay_bound.is_some_and(|requirement| {
+                bound
+                    .values()
+                    .any(|law| law.entry.is_replay_target(requirement))
+            })
+        };
+        if !found {
+            if json {
+                println!(
+                    "{}",
+                    replay_report(
+                        artifact,
+                        "not_matched",
+                        "unverified",
+                        None,
+                        proof_settings.verdict
+                    )
+                );
+            }
+            return Err(reporter.fail(Diagnostic::new(
+                Code::ProofReplayMismatch,
+                "native replay target does not match a current result law or named theorem batch",
+            )));
+        }
+    }
+    let native_backend =
+        (!list && matches!(mode, Mode::Verify(Backend::Native))).then_some("native");
+    let assurance = |verdict: &Option<Verdict>| {
+        if native_backend.is_some() && matches!(verdict, Some(Verdict::Verified)) {
+            Some(if proof_settings.verdict {
+                "native_second_checker"
+            } else {
+                "native_checked"
+            })
+        } else {
+            None
+        }
+    };
     let mut lowering = logic.verification_lowering();
     let program = if list || (bound.is_empty() && theorems.is_empty()) {
         None
@@ -407,6 +748,10 @@ fn verify_laws(
     };
     let mut reports = bound
         .values()
+        .filter(|law| {
+            replay_artifact.is_none()
+                || replay_bound.is_some_and(|requirement| law.entry.is_replay_target(requirement))
+        })
         .map(|law| {
             let mut unsupported_at = None;
             let mut failure_code = None;
@@ -419,6 +764,7 @@ fn verify_laws(
                         modules,
                         &lowering.signatures,
                         proof_settings,
+                        mode,
                     ),
                     Err(error) => Err(verify_solver::EncodingError::new(
                         Code::LawUnverified,
@@ -439,17 +785,77 @@ fn verify_laws(
             LawReport {
                 entry: &law.entry,
                 proof_location: law.proof.as_ref().map(|proof| &proof.location),
+                assurance: assurance(&verdict),
                 verdict,
                 unsupported_at,
+                backend: native_backend,
                 failure_code,
             }
         })
         .collect::<Vec<_>>();
 
-    let logic_result = if theorems.is_empty() {
+    let logic_result = if theorems.is_empty() || (replay_artifact.is_some() && !replay_named) {
         None
     } else {
         program.as_ref().map(|program| match program {
+            Ok(modules) if replay_named => (|| {
+                match (replay_artifact, logic.native_selected_evidence(&project, &checked, modules, &lowering.signatures, package)?) {
+                    (Some(NativeArtifact::Proof(artifact)), logic::SelectedNativeEvidence::FirstOrder((declarations, ids))) => {
+                        let requirements = named_proof_requirements(&theorems, &ids, &declarations)?;
+                        artifact.check_project(&requirements, &declarations).map_err(verify_native::replay_error)?;
+                    }
+                    (Some(NativeArtifact::Dependent(artifact)), logic::SelectedNativeEvidence::Dependent((declarations, ids), source_digest)) => {
+                        let requirements = named_dependent_requirements(&theorems, &ids, &declarations)?;
+                        match source_digest {
+                            Some(digest) => artifact.check_project_bound(&requirements, &declarations, digest),
+                            None if artifact.source_model_digest.is_none() => artifact.check_project(&requirements, &declarations),
+                            None => return Err(verify_native::replay_error("unexpected executable model binding for a closed named proof batch").into()),
+                        }.map_err(verify_native::replay_error)?;
+                    }
+                    _ => return Err(verify_native::replay_error("native replay calculus does not match the current named proof batch").into()),
+                }
+                Ok(())
+            })(),
+            Ok(modules) if native_backend.is_some() => (|| {
+                let deadline = verify_native::deadline_for(30_000)?;
+                verify_native::remaining(deadline)?;
+                let evidence = logic.native_selected_evidence(&project, &checked, modules, &lowering.signatures, package)?;
+                verify_native::remaining(deadline)?;
+                if proof_settings.verdict {
+                    match &evidence {
+                        logic::SelectedNativeEvidence::FirstOrder((declarations, ids)) => {
+                            named_proof_requirements(&theorems, ids, declarations)?;
+                            verify_native::check_independent_proof(declarations)?;
+                        }
+                        logic::SelectedNativeEvidence::Dependent((declarations, ids), _) => {
+                            named_dependent_requirements(&theorems, ids, declarations)?;
+                            verify_native::check_independent_dependent(declarations)?;
+                        }
+                    }
+                    verify_native::remaining(deadline)?;
+                }
+                if let Some(directory) = proof_settings.emit {
+                    match evidence {
+                        logic::SelectedNativeEvidence::FirstOrder((declarations, ids)) => {
+                            let requirements = named_proof_requirements(&theorems, &ids, &declarations)?;
+                            let artifact = ProofArtifact::new(requirements, declarations).map_err(verify_native::replay_error)?;
+                            verify_native::remaining(deadline)?;
+                            verify_native::emit_proof_artifact(directory, &artifact)?;
+                        }
+                        logic::SelectedNativeEvidence::Dependent((declarations, ids), source_digest) => {
+                            let requirements = named_dependent_requirements(&theorems, &ids, &declarations)?;
+                            let artifact = match source_digest {
+                                Some(digest) => DependentArtifact::new_bound(requirements, declarations, digest),
+                                None => DependentArtifact::new(requirements, declarations),
+                            }.map_err(verify_native::replay_error)?;
+                            verify_native::remaining(deadline)?;
+                            verify_native::emit_dependent_artifact(directory, &artifact)?;
+                        }
+                    }
+                    verify_native::remaining(deadline)?;
+                }
+                Ok(())
+            })(),
             Ok(modules) => logic.verify(
                 &project,
                 &checked,
@@ -464,7 +870,10 @@ fn verify_laws(
             .into()),
         })
     };
-    for theorem in &theorems {
+    for theorem in theorems
+        .iter()
+        .filter(|_| replay_artifact.is_none() || replay_named)
+    {
         let verdict = logic_result.as_ref().map(|result| match result {
             Ok(()) => Verdict::Verified,
             Err(failure) => Verdict::Unverified {
@@ -482,8 +891,10 @@ fn verify_laws(
         reports.push(LawReport {
             entry: &theorem.entry,
             proof_location: theorem.proof_location.as_ref(),
+            assurance: assurance(&verdict),
             verdict,
             unsupported_at,
+            backend: native_backend,
             failure_code: logic_result
                 .as_ref()
                 .and_then(|result| result.as_ref().err())
@@ -496,7 +907,50 @@ fn verify_laws(
         .map(|path| portable_path(path))
         .collect::<Result<Vec<_>, _>>()
         .reported_as(Code::PathNotFound, reporter)?;
-    if json {
+    if let Some(artifact) = replay_artifact {
+        let matched = !reports.is_empty()
+            && (replay_named || reports.len() == 1)
+            && reports
+                .iter()
+                .all(|report| matches!(report.verdict, Some(Verdict::Verified)));
+        let preserved = changes.as_ref().map(
+            |changes| serde_json::json!({"preserved": changes.is_empty(), "changes": changes}),
+        );
+        let success = matched && changes.as_ref().is_none_or(Vec::is_empty);
+        if json {
+            println!(
+                "{}",
+                replay_report(
+                    artifact,
+                    if matched { "matched" } else { "not_matched" },
+                    if success { "verified" } else { "unverified" },
+                    preserved,
+                    proof_settings.verdict,
+                )
+            );
+        } else {
+            println!(
+                "Native evidence replay: {}; current project {}; {}.",
+                if success { "verified" } else { "unverified" },
+                if matched { "matched" } else { "did not match" },
+                if success && proof_settings.verdict {
+                    "second native checker accepted"
+                } else {
+                    "not an independent verdict"
+                }
+            );
+            if let Some(changes) = &changes {
+                println!(
+                    "Law preservation: {}",
+                    if changes.is_empty() {
+                        "preserved"
+                    } else {
+                        "failed"
+                    }
+                );
+            }
+        }
+    } else if json {
         let report = serde_json::json!({
             "schema_version": INVENTORY_VERSION,
             "law_roots": roots,
@@ -636,6 +1090,14 @@ fn print_law(law: &LawReport<'_>) {
         entry.declaration,
         entry.requirement_digest,
     );
+    if let Some(backend) = law.backend {
+        println!(
+            "  backend: {backend} (experimental){}",
+            law.assurance.map_or(String::new(), |assurance| format!(
+                "; assurance: {assurance}"
+            ))
+        );
+    }
     match &law.verdict {
         Some(Verdict::Verified) => println!("  verified"),
         Some(Verdict::Falsified {
@@ -1013,6 +1475,7 @@ fn prove(
     modules: &[MirModule],
     signatures: &[Vec<mesh_codegen::mir::lower::LoweredSignature>],
     proof_settings: verify_proof::Settings<'_>,
+    mode: Mode<'_>,
 ) -> Result<Verdict, verify_solver::EncodingError> {
     let idx = project
         .compilation_order
@@ -1032,6 +1495,18 @@ fn prove(
     let expected_symbol =
         mesh_codegen::verification_function_symbol("", &law.entry.target.function, false);
     let expected = lowered_function(&expected, &expected_symbol)?;
+    if let Mode::Replay(NativeArtifact::Scalar(artifact)) = mode {
+        if law.proof.is_some() {
+            return Err(verify_native::replay_error(
+                "native scalar evidence cannot replace an authored proof",
+            ));
+        }
+        let (model, _, bindings) = verify_solver::extract_bound(modules, actual, expected)?;
+        artifact
+            .check_project_bound(&law.entry.native_requirement(), &model, &bindings)
+            .map_err(verify_native::replay_error)?;
+        return Ok(Verdict::Verified);
+    }
     match &law.proof {
         Some(proof) => {
             verify_proof::require_unambiguous_definition(modules, actual)?;
@@ -1039,6 +1514,122 @@ fn prove(
             let callees = verify_proof::checked_callees(project, checked, modules, signatures);
             let mut session =
                 verify_proof::ModelSession::new(modules, &declared).with_callees(callees);
+            if matches!(
+                mode,
+                Mode::Verify(Backend::Native)
+                    | Mode::Replay(NativeArtifact::Proof(_) | NativeArtifact::List(_))
+            ) {
+                let deadline = verify_native::deadline_for(30_000)?;
+                verify_native::remaining(deadline)?;
+                let checked_actual = (
+                    actual,
+                    &checked.typeck[law.module_id.0 as usize].type_registry,
+                );
+                let checked_expected = (expected, &law.expected_types.type_registry);
+                let mut session = session.with_project_owners(project, &law.entry.target.package);
+                let evidence = verify_proof::check_native_evidence(
+                    &mut session,
+                    checked_actual,
+                    checked_expected,
+                    &proof.signature,
+                    &proof.term,
+                )?;
+                verify_native::remaining(deadline)?;
+                if let Mode::Replay(artifact) = mode {
+                    match (artifact, evidence) {
+                        (
+                            NativeArtifact::Proof(artifact),
+                            verify_proof::NativeProofEvidence::FirstOrder(
+                                proposition,
+                                evidence,
+                                source_digest,
+                            ),
+                        ) => {
+                            let (requirements, declarations) =
+                                result_proof_payload(&law.entry, proposition, evidence);
+                            artifact
+                                .check_project_bound(&requirements, &declarations, source_digest)
+                                .map_err(verify_native::replay_error)?;
+                        }
+                        (
+                            NativeArtifact::List(artifact),
+                            verify_proof::NativeProofEvidence::List(
+                                definitions,
+                                goal,
+                                _,
+                                source_digest,
+                            ),
+                        ) => {
+                            artifact
+                                .check_project_bound(
+                                    &law.entry.native_requirement(),
+                                    &definitions,
+                                    &goal,
+                                    source_digest,
+                                )
+                                .map_err(verify_native::replay_error)?;
+                        }
+                        _ => {
+                            return Err(verify_native::replay_error(
+                                "native replay calculus does not match the current authored proof",
+                            ))
+                        }
+                    }
+                    return Ok(Verdict::Verified);
+                }
+                if proof_settings.verdict {
+                    match &evidence {
+                        verify_proof::NativeProofEvidence::FirstOrder(proposition, evidence, _) => {
+                            let (_, declarations) = result_proof_payload(
+                                &law.entry,
+                                proposition.clone(),
+                                evidence.clone(),
+                            );
+                            verify_native::check_independent_proof(&declarations)?;
+                        }
+                        verify_proof::NativeProofEvidence::List(definitions, goal, evidence, _) => {
+                            verify_native::check_independent_list(definitions, goal, evidence)?;
+                        }
+                    }
+                    verify_native::remaining(deadline)?;
+                }
+                if let Some(directory) = proof_settings.emit {
+                    match evidence {
+                        verify_proof::NativeProofEvidence::FirstOrder(
+                            proposition,
+                            evidence,
+                            source_digest,
+                        ) => {
+                            let (requirements, declarations) =
+                                result_proof_payload(&law.entry, proposition, evidence);
+                            let artifact =
+                                ProofArtifact::new_bound(requirements, declarations, source_digest)
+                                    .map_err(verify_native::replay_error)?;
+                            verify_native::remaining(deadline)?;
+                            verify_native::emit_proof_artifact(directory, &artifact)?;
+                        }
+                        verify_proof::NativeProofEvidence::List(
+                            definitions,
+                            goal,
+                            evidence,
+                            source_digest,
+                        ) => {
+                            let artifact = ListArtifact::new_bound(
+                                law.entry.native_requirement(),
+                                definitions,
+                                goal,
+                                evidence,
+                                source_digest,
+                            )
+                            .map_err(verify_native::replay_error)?;
+                            verify_native::remaining(deadline)?;
+                            verify_native::emit_list_artifact(directory, &artifact)?;
+                        }
+                    }
+                    verify_native::remaining(deadline)?;
+                }
+                return Ok(Verdict::Verified);
+            }
             verify_proof::check(
                 &mut session,
                 (
@@ -1050,6 +1641,36 @@ fn prove(
                 &proof.term,
                 proof_settings,
             )
+        }
+        None if matches!(
+            mode,
+            Mode::Replay(NativeArtifact::Proof(_) | NativeArtifact::List(_))
+        ) =>
+        {
+            Err(verify_native::replay_error(
+                "authored proof artifact cannot replace an automatic scalar law",
+            ))
+        }
+        None if matches!(mode, Mode::Verify(Backend::Native)) => {
+            let (model, names, bindings) = verify_solver::extract_bound(modules, actual, expected)?;
+            let deadline = verify_native::deadline()?;
+            let result = verify_native::check_scalar(
+                &model,
+                &names,
+                &bindings,
+                law.entry.native_requirement(),
+                deadline,
+                proof_settings.emit.is_some(),
+                proof_settings.verdict,
+            )?;
+            verify_native::remaining(deadline)?;
+            if let (Some(directory), Some(artifact)) =
+                (proof_settings.emit, result.artifact.as_ref())
+            {
+                verify_native::emit_artifact(directory, artifact)?;
+                verify_native::remaining(deadline)?;
+            }
+            Ok(result.verdict)
         }
         None => verify_solver::check(modules, actual, expected),
     }
@@ -1162,4 +1783,90 @@ fn compare<'a>(
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod native_named_identity_tests {
+    use super::*;
+
+    fn theorem(name: &str) -> logic::Theorem {
+        let location = Location {
+            path: "laws/sample.law".into(),
+            line: 1,
+            column: 1,
+            start: 0,
+            end: 1,
+        };
+        logic::Theorem {
+            entry: InventoryEntry {
+                target: Target {
+                    package: "fixture".into(),
+                    module: "<logic>".into(),
+                    function: name.into(),
+                    arity: 0,
+                    signature: "Prop".into(),
+                },
+                access: Access::Theorem,
+                requirement_digest: "a".repeat(64),
+                declaration: location.clone(),
+                location,
+            },
+            proof_location: None,
+        }
+    }
+
+    #[test]
+    fn first_order_named_verdict_requires_distinct_complete_theorem_ids() {
+        let id = |ordinal| NativeDeclarationId {
+            module: [1; 32],
+            ordinal,
+        };
+        let decl = |ordinal| NativeDeclaration::Theorem {
+            id: id(ordinal),
+            proposition: NativeProposition::True,
+            evidence: NativeEvidence::Truth,
+        };
+        let theorems = [theorem("alpha"), theorem("beta")];
+        let declarations = [decl(0), decl(1)];
+        let valid = BTreeMap::from([("alpha".into(), id(0)), ("beta".into(), id(1))]);
+        assert!(named_proof_requirements(&theorems, &valid, &declarations).is_ok());
+        for invalid in [
+            BTreeMap::from([("alpha".into(), id(0)), ("beta".into(), id(0))]),
+            BTreeMap::from([("alpha".into(), id(0)), ("beta".into(), id(2))]),
+            BTreeMap::from([("alpha".into(), id(0)), ("other".into(), id(1))]),
+            BTreeMap::from([("alpha".into(), id(0))]),
+        ] {
+            assert!(named_proof_requirements(&theorems, &invalid, &declarations).is_err());
+        }
+    }
+
+    #[test]
+    fn dependent_named_verdict_distinguishes_library_and_user_coverage() {
+        use mesh_verify_core::dependent::{Declaration, Expr, GlobalId, Node};
+        let id = |owner, ordinal| GlobalId {
+            owner: [owner; 32],
+            ordinal,
+        };
+        let decl = |owner, ordinal| {
+            let nat = Expr::new(Node::Nat).unwrap();
+            let zero = Expr::new(Node::NatLit(0)).unwrap();
+            Declaration::Theorem {
+                id: id(owner, ordinal),
+                proposition: Expr::new(Node::Eq(nat.clone(), zero.clone(), zero.clone())).unwrap(),
+                evidence: Expr::new(Node::Refl(nat, zero)).unwrap(),
+            }
+        };
+        let theorems = [theorem("alpha"), theorem("beta")];
+        let declarations = [decl(2, 0), decl(1, 0), decl(1, 1)];
+        let valid = BTreeMap::from([("alpha".into(), id(1, 0)), ("beta".into(), id(1, 1))]);
+        assert!(named_dependent_requirements(&theorems, &valid, &declarations).is_ok());
+        for invalid in [
+            BTreeMap::from([("alpha".into(), id(1, 0)), ("beta".into(), id(1, 0))]),
+            BTreeMap::from([("alpha".into(), id(1, 0)), ("beta".into(), id(2, 0))]),
+            BTreeMap::from([("alpha".into(), id(1, 0)), ("beta".into(), id(1, 2))]),
+            BTreeMap::from([("alpha".into(), id(1, 0))]),
+        ] {
+            assert!(named_dependent_requirements(&theorems, &invalid, &declarations).is_err());
+        }
+    }
 }

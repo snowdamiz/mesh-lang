@@ -48,6 +48,7 @@ mod proof_gates;
 mod skills;
 mod test_runner;
 mod verify;
+mod verify_native;
 mod verify_parametric;
 mod verify_process;
 mod verify_proof;
@@ -159,12 +160,31 @@ enum Commands {
         #[arg(long, conflicts_with = "list")]
         preserve: Option<PathBuf>,
 
-        /// Write checked proof artifacts to this directory for independent replay
+        /// Write checked proof artifacts to this directory for replay
         #[arg(long, conflicts_with = "list")]
         emit_proof: Option<PathBuf>,
 
-        /// Recheck Mesh proof terms with an independent kernel
+        /// Require independent evidence checking (see backend documentation)
         #[arg(long, conflicts_with = "list")]
+        verdict: bool,
+
+        /// Select the verification backend (native is an experimental preview)
+        #[arg(long, value_enum, default_value = "reference")]
+        backend: verify::Backend,
+    },
+    /// Replay a checked native artifact, optionally against a current project
+    Replay {
+        /// Native .mesh-proof.json artifact exported by `verify --backend native`
+        artifact: PathBuf,
+        /// Regenerate and compare the obligation from this checked project
+        #[arg(long)]
+        project: Option<PathBuf>,
+        /// Also require the current project's full law inventory to preserve this baseline
+        #[arg(long, requires = "project")]
+        preserve: Option<PathBuf>,
+
+        /// Also check the evidence with an independent implementation when supported
+        #[arg(long)]
         verdict: bool,
     },
     /// Compile a Mesh project to a native binary
@@ -520,6 +540,7 @@ fn dispatch(cli: Cli, reporter: &mut Reporter) -> Result<(), Failed> {
             preserve,
             emit_proof,
             verdict,
+            backend,
         } => verify::run(
             &dir,
             list,
@@ -529,6 +550,20 @@ fn dispatch(cli: Cli, reporter: &mut Reporter) -> Result<(), Failed> {
                 emit: emit_proof.as_deref(),
                 verdict,
             },
+            backend,
+            reporter,
+        ),
+        Commands::Replay {
+            artifact,
+            project,
+            preserve,
+            verdict,
+        } => verify::replay(
+            &artifact,
+            project.as_deref(),
+            preserve.as_deref(),
+            json,
+            verdict,
             reporter,
         ),
         Commands::Fmt {
