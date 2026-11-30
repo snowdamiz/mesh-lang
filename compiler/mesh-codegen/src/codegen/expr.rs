@@ -770,15 +770,6 @@ impl<'ctx> CodeGen<'ctx> {
         name: &str,
         ty: &MirType,
     ) -> Result<BasicValueEnum<'ctx>, Diagnostic> {
-        // Math.pi constant (Phase 43) -- accessed without parentheses as a variable
-        if name == "mesh_math_pi" {
-            return Ok(self
-                .context
-                .f64_type()
-                .const_float(std::f64::consts::PI)
-                .into());
-        }
-
         // Load from local variable alloca before looking for function pointers.
         // Local bindings must shadow top-level/runtime functions; otherwise a
         // local like `node_name` can be lowered as the function `@node_name`

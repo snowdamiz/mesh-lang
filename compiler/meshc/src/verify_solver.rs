@@ -780,12 +780,18 @@ fn parse_scalar(value: &str, sort: Sort) -> Option<Json> {
     match sort {
         Sort::Bool => value.parse::<bool>().ok().map(Json::from),
         Sort::Int => {
-            let (radix, digits) =
-                if let Some(hex) = value.strip_prefix("#x").filter(|hex| hex.len() == 16) {
-                    (16, hex)
-                } else {
-                    (2, value.strip_prefix("#b").filter(|bits| bits.len() == 64)?)
-                };
+            let (radix, digits) = if let Some(hex) = value.strip_prefix("#x") {
+                if hex.len() != 16 || !hex.bytes().all(|digit| digit.is_ascii_hexdigit()) {
+                    return None;
+                }
+                (16, hex)
+            } else {
+                let bits = value.strip_prefix("#b")?;
+                if bits.len() != 64 || !bits.bytes().all(|digit| matches!(digit, b'0' | b'1')) {
+                    return None;
+                }
+                (2, bits)
+            };
             let bits = u64::from_str_radix(digits, radix).ok()?;
             Some(Json::from(bits as i64))
         }
@@ -994,11 +1000,17 @@ end
             "((actual true) (expected true) (input0 #x0000000000000001) (input1 #x0000000000000000))",
             "((actual true) (expected false) (input0 #x0000000000000001) (input0 #x0000000000000000))",
             "((actual true) (expected false) (input0 #x1) (input1 #x0000000000000000))",
+            "((actual true) (expected false) (input0 #x+000000000000001) (input1 #x0000000000000000))",
+            "((actual true) (expected false) (input0 #b+000000000000000000000000000000000000000000000000000000000000001) (input1 #x0000000000000000))",
             "((actual true) (expected false) (input0 #x0000000000000001))",
             "((actual true) (expected false) (input0 #x0000000000000001) (input1 #x0000000000000000)))",
         ] {
             assert!(parse_witness(&query, invalid).is_err(), "{invalid}");
         }
+        assert_eq!(
+            parse_scalar(&format!("#b1{}", "0".repeat(63)), Sort::Int),
+            Some(Json::from(i64::MIN))
+        );
     }
 
     #[test]

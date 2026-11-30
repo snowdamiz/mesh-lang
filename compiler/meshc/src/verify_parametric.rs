@@ -917,7 +917,7 @@ impl<'a> Correspondence<'a, '_> {
             return Ok(ty);
         }
         let operand = match (op, ll.ty()) {
-            (And | Or | Eq | NotEq, MirType::Bool) => Ty::bool(),
+            (And | Or | Eq | NotEq | Lt | Gt | LtEq | GtEq, MirType::Bool) => Ty::bool(),
             (Add | Sub | Mul | Eq | NotEq | Lt | Gt | LtEq | GtEq, MirType::Int) => Ty::int(),
             _ => {
                 return Err(format!(

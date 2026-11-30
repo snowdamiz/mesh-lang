@@ -257,3 +257,172 @@ fn test_native_path_dependencies_still_link_with_entry_proofs() {
         passed(&test_command(&root).output().unwrap());
     }
 }
+
+#[test]
+fn staged_proofs_can_use_lemmas_checked_against_the_real_entry() {
+    if std::env::var_os("MESH_VERIFY_LEAN").is_none() {
+        return;
+    }
+    for (entry, module) in [("main.mpl", "Main"), ("lib/start.mpl", "Lib.Start")] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        project(root, (entry != "main.mpl").then_some(entry));
+        write(root, entry, &proof(module, 42));
+        write(root, "tests/answer.test.mpl",
+            "from Policy import entry_answer\ntest(\"isolated entry\") do\n assert(entry_answer() == -1)\nend\n");
+        let policy = format!("logic do\n from {module} import entry_answer() -> Int\n theorem uses_entry() do entry_answer() == 42 end\n proof uses_entry do exact entry_value() end\nend\n");
+        write(root, "policy.mpl", &policy);
+        let support = r#"pub fn entry_answer() -> Int = -1
+logic do
+  theorem test_lemma() do entry_answer() == 42 end
+  proof test_lemma do exact uses_entry() end
+end
+"#;
+        write(root, "policy.test-support.mpl", support);
+        passed(&test_command(root).output().unwrap());
+        write(root, entry, &format!("pub fn main() -> Int = 42\nlogic do\n from {module} import main as entry_answer\n theorem entry_value() do entry_answer() == 42 end\n proof entry_value do refl end\nend\n"));
+        write(
+            root,
+            "policy.mpl",
+            &policy.replace(
+                "import entry_answer() -> Int",
+                "import main() -> Int as entry_answer",
+            ),
+        );
+        passed(&test_command(root).output().unwrap());
+        write(
+            root,
+            "policy.test-support.mpl",
+            &support.replace("== 42", "== 43"),
+        );
+        failed(&test_command(root).output().unwrap(), "proof did not check");
+    }
+}
+
+#[test]
+fn a_proof_can_import_the_original_entry_function_from_another_module() {
+    if std::env::var_os("MESH_VERIFY_LEAN").is_none() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    project(root, None);
+    write(root, "main.mpl", "pub fn main() -> Int = 42\n");
+    let policy = "logic do\n from Main import main as original\n theorem entry_value() do original() == 42 end\n proof entry_value do refl end\nend\n";
+    write(root, "policy.mpl", policy);
+    passed(&test_command(root).output().unwrap());
+    write(root, "main.mpl", "pub fn main() -> Int = 43\n");
+    failed(&test_command(root).output().unwrap(), "proof did not check");
+}
+
+#[test]
+fn original_and_staged_native_models_share_the_same_checked_nominal_type() {
+    if std::env::var_os("MESH_VERIFY_LEAN").is_none() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    project(root, None);
+    write(
+        root,
+        "flag.mpl",
+        "pub type Flag do\n On\n Off\nend\npub fn enabled() -> Flag = On\n",
+    );
+    write(
+        root,
+        "main.mpl",
+        r#"from Flag import Flag, enabled
+pub fn entry_flag() -> Flag = enabled()
+fn main() = 0
+logic do
+  from Main import entry_flag
+  from Flag import enabled
+  theorem entry_enabled() do entry_flag() == enabled() end
+  proof entry_enabled do refl end
+end
+"#,
+    );
+    write(
+        root,
+        "rule.mpl",
+        r#"logic do
+  theorem still_enabled() do entry_flag() == enabled() end
+  proof still_enabled do exact entry_enabled() end
+end
+"#,
+    );
+    passed(&test_command(root).output().unwrap());
+}
+
+#[test]
+fn entry_and_test_support_can_model_independent_types_with_the_same_name() {
+    if std::env::var_os("MESH_VERIFY_LEAN").is_none() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    project(root, None);
+    write(
+        root,
+        "main.mpl",
+        r#"pub type Flag do
+  On
+  Off
+end
+pub fn application_flag() -> Flag = On
+fn main() = 0
+logic do
+  from Main import Flag as ApplicationFlag
+  from Main import application_flag
+  theorem is_on() do application_flag() == ApplicationFlag.On end
+  proof is_on do refl end
+end
+"#,
+    );
+    write(root, "policy.mpl", "pub fn alive() -> Int = 1\n");
+    write(
+        root,
+        "policy.test-support.mpl",
+        r#"pub type Flag do
+  Red
+  Green
+end
+pub fn test_flag() -> Flag = Red
+logic do
+  from Policy import Flag as TestFlag
+  from Policy import test_flag
+  theorem separate_flags() do test_flag() == TestFlag.Red && application_flag() == ApplicationFlag.On end
+  proof separate_flags do split do refl, exact is_on() end end
+end
+"#,
+    );
+    passed(&test_command(root).output().unwrap());
+}
+
+#[test]
+fn test_only_proof_import_uses_the_test_harness_helper() {
+    if std::env::var_os("MESH_VERIFY_LEAN").is_none() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    project(root, None);
+    write(root, "main.mpl", "fn main() do unknown_function() end\n");
+    write(
+        root,
+        "tests/answer.test.mpl",
+        r#"pub fn test_helper() -> Int = 42
+
+logic do
+  from Main import test_helper
+  theorem test_value() do test_helper() == 42 end
+  proof test_value do refl end
+end
+
+test("test helper") do
+  assert(test_helper() == 42)
+end
+"#,
+    );
+    passed(&test_command(root).output().unwrap());
+}

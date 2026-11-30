@@ -118,6 +118,7 @@ pub(crate) struct ModelSession<'a> {
     families: BTreeMap<String, CheckedNominal>,
     active_families: Vec<String>,
     prelude: String,
+    family_parts: Vec<(String, usize)>,
     callees: BTreeMap<&'a str, CheckedCallee<'a>>,
     active_functions: Vec<String>,
     helpers: BTreeMap<&'a str, Helper>,
@@ -137,6 +138,7 @@ impl<'a> ModelSession<'a> {
             families: BTreeMap::new(),
             active_families: Vec::new(),
             prelude: String::new(),
+            family_parts: Vec::new(),
             callees: BTreeMap::new(),
             active_functions: Vec::new(),
             helpers: BTreeMap::new(),
@@ -153,6 +155,26 @@ impl<'a> ModelSession<'a> {
     /// Prepend this once, after translating every import in the artifact.
     pub(crate) fn prelude(&self) -> &str {
         &self.prelude
+    }
+
+    pub(crate) fn into_families(mut self) -> Vec<FamilyDeclaration> {
+        let mut start = 0;
+        self.family_parts
+            .into_iter()
+            .map(|(name, end)| {
+                let source = self.prelude[start..end].to_owned();
+                start = end;
+                let checked = self
+                    .families
+                    .remove(&name)
+                    .expect("a rendered family is checked");
+                FamilyDeclaration {
+                    name,
+                    source,
+                    checked,
+                }
+            })
+            .collect()
     }
 
     /// Append after the type prelude and before the requested definitions.
@@ -824,6 +846,13 @@ impl<'a> IndexForm<'a> {
 }
 
 #[derive(PartialEq, Eq)]
+pub(crate) struct FamilyDeclaration {
+    pub name: String,
+    pub source: String,
+    checked: CheckedNominal,
+}
+
+#[derive(PartialEq, Eq)]
 struct CheckedNominal {
     kind: NominalKind,
     parameters: Vec<String>,
@@ -1454,6 +1483,9 @@ impl<'session, 'project, 'registry> TypeScope<'session, 'project, 'registry> {
         })();
         self.session.active_families.pop();
         self.session.prelude.push_str(&definition?);
+        self.session
+            .family_parts
+            .push((name.to_owned(), self.session.prelude.len()));
         self.session.families.insert(name.to_owned(), checked);
         Ok(family)
     }
@@ -2499,12 +2531,18 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
         let ty = left.ty;
         use BinOp::*;
         let (text, result) = match (op, ty) {
-            (Eq, ModelType::Bool | ModelType::Int) => (format!("({l} == {r})"), ModelType::Bool),
-            (NotEq, ModelType::Bool | ModelType::Int) => {
-                (format!("(!({l} == {r}))"), ModelType::Bool)
-            }
+            // The BitVec BEq instance depends on Classical.choice and Quot.sound;
+            // its constructive DecidableEq has the same native equality semantics.
+            (Eq, ModelType::Int) => (format!("(decide ({l} = {r}))"), ModelType::Bool),
+            (NotEq, ModelType::Int) => (format!("(!decide ({l} = {r}))"), ModelType::Bool),
+            (Eq, ModelType::Bool) => (format!("({l} == {r})"), ModelType::Bool),
+            (NotEq, ModelType::Bool) => (format!("(!({l} == {r}))"), ModelType::Bool),
             (And, ModelType::Bool) => (format!("({l} && {r})"), ModelType::Bool),
             (Or, ModelType::Bool) => (format!("({l} || {r})"), ModelType::Bool),
+            (Lt, ModelType::Bool) => (format!("(decide ({l} < {r}))"), ModelType::Bool),
+            (Gt, ModelType::Bool) => (format!("(decide ({r} < {l}))"), ModelType::Bool),
+            (LtEq, ModelType::Bool) => (format!("(decide ({l} ≤ {r}))"), ModelType::Bool),
+            (GtEq, ModelType::Bool) => (format!("(decide ({r} ≤ {l}))"), ModelType::Bool),
             (Add, ModelType::Int) => (format!("({l} + {r})"), ModelType::Int),
             (Sub, ModelType::Int) => (format!("({l} - {r})"), ModelType::Int),
             (Mul, ModelType::Int) => (format!("({l} * {r})"), ModelType::Int),

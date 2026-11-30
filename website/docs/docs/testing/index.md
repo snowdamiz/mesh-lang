@@ -167,10 +167,10 @@ and the normal LSP module graph exclude `*.test-support.mpl`, while `meshc fmt`
 still formats it.
 
 Support fragments cannot target the executable entry or root `main.mpl`, which
-the runner reserves for its synthetic test harness. Move private logic that
-needs direct testing into an ordinary module. Keep lemmas shared by application
-and test builds in an ordinary module too. The runner checks embedded entry
-proofs against the original project before replacing the entry.
+the runner replaces with the test program. Put functions that tests need to
+call in an ordinary module. Embedded proofs in application modules and test
+support fragments can use lemmas declared in the original entry, including
+lemmas about its native functions.
 
 Test project source paths must be
 regular files and directories; `meshc test` rejects visible symbolic links in

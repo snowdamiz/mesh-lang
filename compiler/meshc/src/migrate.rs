@@ -224,7 +224,7 @@ fn compile_and_run_migration(
                     Some(&output_path),
                     None,
                     crate::BuildArtifact::Executable,
-                    false,
+                    None,
                     reporter,
                 )
             },

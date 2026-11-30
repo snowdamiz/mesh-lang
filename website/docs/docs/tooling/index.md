@@ -454,8 +454,8 @@ end
 You can declare a `logic do` block at file scope or inside an inline module.
 `meshc build .` checks embedded proofs before producing the executable.
 `meshc test .` also checks proofs from the application entry before running
-the generated test program. Put the lemmas that these proofs need in
-`.mpl` files so they are available during builds and tests.
+the generated test program. Embedded lemmas in the entry are available to
+proofs in other modules and test support fragments.
 The executable prints `42`. Replacing `double` with `single` fails type
 checking because `allowed_two` proves `FitsTwo(2)`. Nat indices and proof
 values carry no native payload. `meshc verify . --verdict` independently

@@ -488,7 +488,7 @@ fn dispatch(cli: Cli, reporter: &mut Reporter) -> Result<(), Failed> {
             output.as_deref(),
             target.as_deref(),
             artifact,
-            false,
+            None,
             reporter,
             plaintext_report.as_deref(),
             true,
@@ -544,7 +544,7 @@ fn dispatch(cli: Cli, reporter: &mut Reporter) -> Result<(), Failed> {
         }
         Commands::Lint { path } => lint_command(&path, reporter),
         Commands::PlaintextReport { dir, output, check } => {
-            let prepared = prepare_project_build(&dir, false, reporter)?;
+            let prepared = prepare_project_build(&dir, None, reporter)?;
             plaintext_report::run(
                 &prepared.plaintext_report,
                 output.as_deref(),
@@ -807,7 +807,7 @@ pub(crate) fn build(
     output: Option<&Path>,
     target: Option<&str>,
     artifact: BuildArtifact,
-    test_builtins: bool,
+    test_entries: Option<&test_runner::TestBuild<'_>>,
     reporter: &mut Reporter,
 ) -> Result<(), Failed> {
     build_with_report(
@@ -817,7 +817,7 @@ pub(crate) fn build(
         output,
         target,
         artifact,
-        test_builtins,
+        test_entries,
         reporter,
         None,
         false,
@@ -833,12 +833,12 @@ pub(crate) fn build_with_report(
     output: Option<&Path>,
     target: Option<&str>,
     artifact: BuildArtifact,
-    test_builtins: bool,
+    test_entries: Option<&test_runner::TestBuild<'_>>,
     reporter: &mut Reporter,
     plaintext_report: Option<&Path>,
     announce: bool,
 ) -> Result<(), Failed> {
-    let mut prepared = prepare_project_build(dir, test_builtins, reporter)?;
+    let mut prepared = prepare_project_build(dir, test_entries, reporter)?;
     // Without an entry function codegen emits no C `main`, and the linker's
     // "_main not found" is all the user would see.
     if artifact == BuildArtifact::Executable && prepared.merged_mir.entry_function.is_none() {
@@ -894,7 +894,7 @@ pub(crate) fn build_with_report(
     }
 
     // Compile to native binary
-    let runtime_flavor = if test_builtins {
+    let runtime_flavor = if test_entries.is_some() {
         mesh_codegen::link::RuntimeFlavor::Test
     } else {
         mesh_codegen::link::RuntimeFlavor::Standard
@@ -903,11 +903,14 @@ pub(crate) fn build_with_report(
     let native_archives = if dir.join("mesh.toml").is_file() {
         let effective_target =
             mesh_codegen::link::effective_target_triple(target).reported(reporter)?;
-        mesh_pkg::resolve_native_archives(dir, &effective_target)
-            .reported(reporter)?
-            .into_iter()
-            .map(|archive| archive.path)
-            .collect::<Vec<_>>()
+        mesh_pkg::resolve_native_archives(
+            test_entries.map_or(dir, |test| test.package()),
+            &effective_target,
+        )
+        .reported(reporter)?
+        .into_iter()
+        .map(|archive| archive.path)
+        .collect::<Vec<_>>()
     } else {
         Vec::new()
     };
@@ -986,14 +989,18 @@ struct VerificationLowering {
 
 pub(crate) fn prepare_project_build(
     dir: &Path,
-    test_builtins: bool,
+    test_entries: Option<&test_runner::TestBuild<'_>>,
     reporter: &mut Reporter,
 ) -> Result<PreparedBuild, Failed> {
     let options = CheckOptions {
-        test_builtins,
+        test_builtins: test_entries.is_some(),
         require_entrypoint: true,
         ..CheckOptions::cli()
     };
+    let target = test_entries.map_or(Target::Project { root: dir }, |test| Target::StagedTest {
+        root: dir,
+        package: test.package(),
+    });
     let Analysis {
         manifest,
         entry,
@@ -1002,7 +1009,7 @@ pub(crate) fn prepare_project_build(
         mut clustered_execution_plan,
         files,
         ..
-    } = frontend::check(Target::Project { root: dir }, &options).report(reporter)?;
+    } = frontend::check(target, &options).report(reporter)?;
     let entry_relative_path = entry.expect("build requires an entrypoint");
 
     let package = manifest.as_ref().map_or_else(
@@ -1039,7 +1046,13 @@ pub(crate) fn prepare_project_build(
             .reported(reporter)?;
     let library_exports =
         collect_library_exports(&project.module_parses, &files).reported(reporter)?;
-    let mir_modules = verify::lower_for_build(&project, &mut checked, &files, &package, reporter)?;
+    let entry_logic = test_entries
+        .map(|test| test.proofs(&project, &checked, reporter))
+        .transpose()?
+        .flatten();
+    let mode = entry_logic.map_or(verify::BuildProofs::Native, verify::BuildProofs::Test);
+    let mir_modules =
+        verify::lower_for_build(&project, &mut checked, &files, &package, mode, reporter)?;
     let entry_mir_idx = project
         .compilation_order
         .iter()

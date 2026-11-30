@@ -9789,6 +9789,9 @@ impl<'a> Lowerer<'a> {
         fn_ty: Option<Ty>,
         fallback: MirType,
     ) -> MirExpr {
+        if (base_name, field) == ("Math", "pi") {
+            return MirExpr::FloatLit(std::f64::consts::PI, MirType::Float, None);
+        }
         if let ("Option" | "Result", Some(Ty::Fun(params, ret))) = (base_name, &fn_ty) {
             return self.option_result_function(base_name, field, params, ret);
         }
@@ -9818,8 +9821,6 @@ impl<'a> Lowerer<'a> {
                     .strip_prefix("mesh_set_")
                     .map(|op| ("set", "Set", op))
             });
-        // Each of the functions handled below is typed as the function it is
-        // (a module's constant, `Math.pi`, is none of them).
         let function_type =
             || fun_parts(fn_ty.as_ref().expect("the type checker types a function"));
         if let Some((collection, type_name, op)) = table_op {
@@ -11680,6 +11681,9 @@ impl<'a> Lowerer<'a> {
             )
         };
         let ptr3 = vec![MirType::Ptr, MirType::Ptr, MirType::Ptr];
+        if ty.is_proof() {
+            return always(lhs, rhs);
+        }
         if is_pid(ty) {
             return hardware(lhs, rhs);
         }
@@ -12064,6 +12068,9 @@ impl<'a> Lowerer<'a> {
     /// of type `ty`. The operands must be variables: they are read twice.
     fn cmp_expr(&mut self, lhs: MirExpr, rhs: MirExpr, ty: &Ty) -> MirExpr {
         let int = |n: i64| MirExpr::IntLit(n, MirType::Int);
+        if ty.is_proof() {
+            return MirExpr::Block(vec![lhs, rhs, int(0)], MirType::Int);
+        }
         let three_way = |lt: MirExpr, gt: MirExpr| MirExpr::If {
             source_span: None,
             cond: Box::new(lt),
@@ -12181,6 +12188,9 @@ impl<'a> Lowerer<'a> {
         let constant = |value: MirExpr| {
             MirExpr::Block(vec![value, MirExpr::IntLit(0, MirType::Int)], MirType::Int)
         };
+        if ty.is_proof() {
+            return constant(value);
+        }
         let (name, args) = match ty {
             Ty::Con(_) | Ty::App(..) => ty_head(ty).expect("a named type has a head"),
             Ty::Tuple(elems) if elems.is_empty() => return constant(value),
@@ -12938,6 +12948,9 @@ impl<'a> Lowerer<'a> {
                 MirType::String,
             )
         };
+        if ty.is_proof() {
+            return Some(unit(expr));
+        }
         match ty {
             Ty::Tuple(elems) if elems.is_empty() => Some(unit(expr)),
             Ty::Tuple(elems) => {
@@ -15512,7 +15525,6 @@ fn map_builtin_name(name: &str) -> String {
         "math_abs" => "mesh_math_abs".to_string(),
         "math_min" => "mesh_math_min".to_string(),
         "math_max" => "mesh_math_max".to_string(),
-        "math_pi" => "mesh_math_pi".to_string(),
         "math_pow" => "mesh_math_pow".to_string(),
         "math_sqrt" => "mesh_math_sqrt".to_string(),
         "math_floor" => "mesh_math_floor".to_string(),

@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use crate::verify_process::{self, RunError};
 use crate::verify_solver::{EncodingError, Verdict};
 
-pub(crate) use model::{CheckedCallee, ModelSession};
+pub(crate) use model::{CheckedCallee, FamilyDeclaration, ModelSession};
 
 const LEAN_VERSION: &str = "4.36.0";
 const LEAN_COMMIT: &str = "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9";

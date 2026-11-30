@@ -21,6 +21,13 @@ use crate::verify_solver::{self, Verdict};
 
 #[path = "verify_logic.rs"]
 mod logic;
+pub(crate) use logic::EntryLogic;
+
+pub(crate) enum BuildProofs<'a> {
+    Native,
+    Capture(&'a [&'a Path], &'a mut EntryLogic),
+    Test(&'a EntryLogic),
+}
 
 fn source_ids(
     project: &ProjectData,
@@ -41,9 +48,25 @@ pub(crate) fn lower_for_build(
     checked: &mut CheckedProject,
     files: &[SourceFile],
     package: &str,
+    mode: BuildProofs<'_>,
     reporter: &mut Reporter,
 ) -> Result<Vec<MirModule>, Failed> {
     let mut proofs = logic::PackagePrograms::default();
+    if let BuildProofs::Test(entry) = &mode {
+        if project
+            .graph
+            .modules
+            .iter()
+            .zip(&project.module_parses)
+            .any(|(module, parse)| {
+                module.dependency_root.is_none() && parse.tree().logic_blocks().next().is_some()
+            })
+        {
+            entry
+                .add_to(&mut proofs.root, project, checked)
+                .reported(reporter)?;
+        }
+    }
     proofs
         .add_project_blocks(project, checked, files)
         .reported(reporter)?;
@@ -88,7 +111,10 @@ pub(crate) fn lower_for_build(
                 },
             )
             .map_err(|failure| {
-                let sources = project_sources(project, files);
+                let mut sources = project_sources(project, files);
+                if let BuildProofs::Test(entry) = &mode {
+                    sources.extend(entry.diagnostic_sources().clone());
+                }
                 law_diagnostic(
                     failure.code,
                     failure.reason,
@@ -98,12 +124,32 @@ pub(crate) fn lower_for_build(
             })
             .reported(reporter)?;
     }
+    if let BuildProofs::Capture(paths, output) = mode {
+        *output = EntryLogic::capture(
+            &proofs.root,
+            project,
+            checked,
+            &modules,
+            &lowering.signatures,
+            files,
+            paths,
+        )
+        .map_err(|failure| {
+            law_diagnostic(
+                failure.code,
+                failure.reason,
+                failure.location.as_ref(),
+                &project_sources(project, files),
+            )
+        })
+        .reported(reporter)?;
+    }
     Ok(modules)
 }
 
 const INVENTORY_VERSION: u32 = 1;
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 struct Target {
     package: String,
     module: String,
@@ -157,6 +203,8 @@ impl fmt::Display for Location {
 #[derive(Serialize, Deserialize)]
 struct InventoryEntry {
     target: Target,
+    #[serde(skip)]
+    legacy_target: Option<Target>,
     access: Access,
     requirement_digest: String,
     location: Location,
@@ -493,6 +541,7 @@ fn verify_laws(
             });
         }
     }
+    reports.sort_by(|left, right| left.entry.target.cmp(&right.entry.target));
 
     let roots = law_roots
         .iter()
@@ -945,6 +994,7 @@ fn bind_law(
         signature: actual_type.to_string(),
     };
     let entry = InventoryEntry {
+        legacy_target: None,
         requirement_digest: digest(&target, access, expected_function.syntax()),
         target,
         access,
@@ -1178,12 +1228,26 @@ fn compare<'a>(
     baseline: &'a Baseline,
     candidate: impl Iterator<Item = &'a InventoryEntry>,
 ) -> Vec<PreservationChange<'a>> {
-    let candidate: BTreeMap<_, _> = candidate.map(|entry| (&entry.target, entry)).collect();
+    let mut candidates = BTreeMap::new();
+    let mut legacy = BTreeMap::new();
+    for entry in candidate {
+        candidates.insert(&entry.target, entry);
+        if let Some(target) = &entry.legacy_target {
+            legacy
+                .entry(target)
+                .and_modify(|unique| *unique = None)
+                .or_insert(Some(entry));
+        }
+    }
     baseline
         .laws
         .iter()
         .filter_map(|old| {
-            let (change, new_location) = match candidate.get(&old.target) {
+            let matched = candidates
+                .get(&old.target)
+                .copied()
+                .or_else(|| legacy.get(&old.target).copied().flatten());
+            let (change, new_location) = match matched {
                 Some(new) if new.requirement_digest == old.requirement_digest => return None,
                 Some(new) => ("changed", Some(&new.location)),
                 None => ("missing", None),
