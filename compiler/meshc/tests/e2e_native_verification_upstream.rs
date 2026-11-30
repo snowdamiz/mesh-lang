@@ -210,6 +210,78 @@ fn native_automatic_laws_reject_non_scalar_checked_signatures_even_with_scalar_a
     }
 }
 
+// Exact overflow proposition fixture from e2e_laws, without external tools.
+#[test]
+fn native_named_propositions_match_machine_overflow_and_natural_order() {
+    let dir = project();
+    let root = dir.path();
+    let policy = "pub fn after_max() -> Int do 9223372036854775807 + 1 end\n";
+    let law = r#"logic
+from Counter import after_max
+
+theorem wraps() do after_max() == (0 - 9223372036854775808) end
+proof wraps do refl end
+
+theorem signed_order() do after_max() < 0 end
+proof signed_order do refl end
+
+theorem natural_order() do (if 0 < 1 do true else false end) == true end
+proof natural_order do refl end
+"#;
+    write(root, "counter.mpl", policy);
+    write(root, "laws/overflow.law", law);
+    let result = report(verify(root).arg("--verdict").output().unwrap(), true);
+    let laws = result["laws"].as_array().unwrap();
+    assert_eq!(laws.len(), 3);
+    for law in laws {
+        checked(law, "native_second_checker");
+    }
+
+    write(root, "counter.mpl", &policy.replace("+ 1", "+ 2"));
+    let output = verify(root).output().unwrap();
+    diagnostic(&output, "V0301");
+    let result = report(output, false);
+    assert!(
+        result["laws"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|law| law["status"] == "unverified"
+                && law["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("proof did not check"))),
+        "{result}"
+    );
+
+    write(root, "counter.mpl", policy);
+    write(root, "laws/overflow.law", &law.replace("0 < 1", "1 < 0"));
+    let output = verify(root).output().unwrap();
+    diagnostic(&output, "V0301");
+    report(output, false);
+}
+
+#[test]
+fn native_unimported_natural_arithmetic_and_order_use_dependent_checker() {
+    let dir = project();
+    let root = dir.path();
+    let law = r#"logic
+theorem natural() do (if 2 * (3 - 1) >= 3 do 1 + 1 else 0 end) == 2 end
+proof natural do refl end
+"#;
+    write(root, "math.law", law);
+    checked(
+        only_law(&report(
+            verify(root).arg("--verdict").output().unwrap(),
+            true,
+        )),
+        "native_second_checker",
+    );
+    write(root, "math.law", &law.replace(">= 3", "< 3"));
+    let output = verify(root).output().unwrap();
+    diagnostic(&output, "V0301");
+    report(output, false);
+}
+
 // Mirror the checked source-model audit, including the generic specialization.
 #[test]
 fn native_boolean_order_matches_native_false_before_true_in_specialized_and_generic_models() {

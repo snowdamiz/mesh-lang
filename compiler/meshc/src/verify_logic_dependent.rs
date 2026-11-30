@@ -301,7 +301,11 @@ fn located_failure(program: &Program, error: ElaborationError) -> ProofFailure {
     let code = error.code();
     let mut failure = ProofFailure {
         code,
-        reason: error.reason,
+        reason: if code == Code::ProofRejected {
+            format!("{}: proof did not check", error.reason)
+        } else {
+            error.reason
+        },
         location: None,
     };
     // Elaboration identifies the failing bound declaration before its
@@ -1035,6 +1039,18 @@ impl Elaborator<'_> {
             .normalize_open(&ctx.domains, value, self.budget)
             .map_err(kernel_error)
     }
+    fn type_head(&mut self, ctx: &Context, ty: &Expr) -> Result<Expr> {
+        if matches!(
+            ty.node(),
+            Node::Int | Node::Nat | Node::Bool | Node::Sort(_)
+        ) {
+            Ok(ty.clone())
+        } else {
+            self.env
+                .whnf_open(&ctx.domains, ty, self.budget)
+                .map_err(kernel_error)
+        }
+    }
     fn sort(&mut self, ctx: &Context, ty: &Expr) -> Result<u8> {
         let inferred = self.infer(ctx, ty)?;
         let inferred = if matches!(inferred.node(), Node::Sort(_)) {
@@ -1268,7 +1284,11 @@ impl Elaborator<'_> {
                 self.constructor_ref(ctx, reference, &[], expected)?
             }
             Syntax::Nat(n) => {
-                if expected.is_some_and(|ty| matches!(ty.node(), Node::Int)) {
+                let as_int = match expected {
+                    Some(ty) => matches!(self.type_head(ctx, ty)?.node(), Node::Int),
+                    None => false,
+                };
+                if as_int {
                     expr(Node::IntLit(*n))?
                 } else {
                     expr(Node::NatLit(*n))?
@@ -1308,37 +1328,108 @@ impl Elaborator<'_> {
                     self.apply(ctx, fun, args)?
                 }
             },
-            Syntax::Binary(Binary::Add, left, right) => {
-                // Mathematical Nat addition recurses on its second operand,
-                // so n + zero reduces definitionally even for a symbolic n.
-                // This is a checked recursor, not an assumed arithmetic law.
-                let nat = expr(Node::Nat)?;
-                let left = self.term(ctx, left, Some(&nat))?;
-                let right = self.term(ctx, right, Some(&nat))?;
-                expr(Node::NatEliminate {
-                    kind: Elimination::Induction,
-                    motive_sort: 1,
-                    motive: expr(Node::Lam(nat.clone(), nat.clone()))?,
-                    subject: right,
-                    zero: left,
-                    succ: expr(Node::Lam(
-                        nat.clone(),
-                        expr(Node::Lam(
-                            nat,
-                            expr(Node::Prim(Primitive::NatSucc, vec![local(0)?]))?,
-                        ))?,
-                    ))?,
-                })?
+            Syntax::Binary(op @ (Binary::Add | Binary::Sub | Binary::Mul), left, right) => {
+                let (carrier, a, b) = self.contextual_pair(ctx, left, right, expected)?;
+                let carrier = self.type_head(ctx, &carrier)?;
+                match (carrier.node(), op) {
+                    // Keep the checked recursor for symbolic mathematical addition:
+                    // n + zero reduces definitionally even for a symbolic n.
+                    // Closed numeral addition uses the bounded kernel primitive.
+                    (Node::Nat, Binary::Add)
+                        if !matches!((a.node(), b.node()), (Node::NatLit(_), Node::NatLit(_))) =>
+                    {
+                        expr(Node::NatEliminate {
+                            kind: Elimination::Induction,
+                            motive_sort: 1,
+                            motive: expr(Node::Lam(carrier.clone(), carrier.clone()))?,
+                            subject: b,
+                            zero: a,
+                            succ: expr(Node::Lam(
+                                carrier.clone(),
+                                expr(Node::Lam(
+                                    carrier,
+                                    expr(Node::Prim(Primitive::NatSucc, vec![local(0)?]))?,
+                                ))?,
+                            ))?,
+                        })?
+                    }
+                    (ty, op) => {
+                        let primitive = match (ty, op) {
+                            (Node::Int, Binary::Add) => Primitive::IntAdd,
+                            (Node::Int, Binary::Sub) => Primitive::IntSub,
+                            (Node::Int, Binary::Mul) => Primitive::IntMul,
+                            (Node::Nat, Binary::Add) => Primitive::NatAdd,
+                            (Node::Nat, Binary::Sub) => Primitive::NatSub,
+                            (Node::Nat, Binary::Mul) => Primitive::NatMul,
+                            _ => {
+                                return Err(ElaborationError::failed_judgment(
+                                    "arithmetic requires Int or Nat operands",
+                                ))
+                            }
+                        };
+                        expr(Node::Prim(primitive, vec![a, b]))?
+                    }
+                }
             }
-            Syntax::Binary(Binary::Le, left, right) => {
-                let int = expr(Node::Int)?;
-                let a = self.term(ctx, left, Some(&int))?;
-                let b = self.term(ctx, right, Some(&int))?;
-                expr(Node::Eq(
-                    expr(Node::Bool)?,
-                    expr(Node::Prim(Primitive::IntLe, vec![a, b]))?,
-                    expr(Node::BoolLit(true))?,
-                ))?
+            Syntax::Binary(
+                op @ (Binary::Lt | Binary::Le | Binary::Gt | Binary::Ge),
+                left,
+                right,
+            ) => {
+                let (carrier, mut a, mut b) = self.contextual_pair(ctx, left, right, None)?;
+                let carrier = self.type_head(ctx, &carrier)?;
+                if matches!(op, Binary::Gt | Binary::Ge) {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                let strict = matches!(op, Binary::Lt | Binary::Gt);
+                let comparison = match carrier.node() {
+                    Node::Int => expr(Node::Prim(
+                        if strict {
+                            Primitive::IntLt
+                        } else {
+                            Primitive::IntLe
+                        },
+                        vec![a, b],
+                    ))?,
+                    Node::Nat => expr(Node::Prim(
+                        if strict {
+                            Primitive::NatLt
+                        } else {
+                            Primitive::NatLe
+                        },
+                        vec![a, b],
+                    ))?,
+                    Node::Bool => {
+                        // Bool is ordered false before true, as in the reference.
+                        let not_a = expr(Node::Prim(Primitive::BoolNot, vec![a]))?;
+                        expr(Node::Prim(
+                            if strict {
+                                Primitive::BoolAnd
+                            } else {
+                                Primitive::BoolOr
+                            },
+                            vec![not_a, b],
+                        ))?
+                    }
+                    _ => {
+                        return Err(ElaborationError::failed_judgment(
+                            "ordering requires Int, Nat or Bool operands",
+                        ))
+                    }
+                };
+                let as_bool = match expected {
+                    Some(ty) => matches!(self.type_head(ctx, ty)?.node(), Node::Bool),
+                    None => false,
+                };
+                if as_bool {
+                    comparison
+                } else {
+                    expr(Node::Eq(
+                        expr(Node::Bool)?,
+                        comparison,
+                        expr(Node::BoolLit(true))?,
+                    ))?
+                }
             }
             Syntax::Binary(Binary::Eq, left, right) => self.equality(ctx, left, right)?,
             Syntax::Binary(op @ (Binary::And | Binary::Or), left, right) => {
@@ -1366,15 +1457,15 @@ impl Elaborator<'_> {
                 apps(global(bi::EXISTS)?, [domain, predicate])?
             }
             Syntax::If(condition, yes, no) => {
-                let carrier = expected.ok_or("conditional needs an expected type")?;
                 let p = self.term(ctx, condition, Some(&expr(Node::Bool)?))?;
-                let motive_sort = self.sort(ctx, carrier)?;
+                let (carrier, on_true, on_false) = self.contextual_pair(ctx, yes, no, expected)?;
+                let motive_sort = self.sort(ctx, &carrier)?;
                 expr(Node::BoolEliminate {
                     motive_sort,
-                    motive: expr(Node::Lam(expr(Node::Bool)?, weaken(carrier, 1, None, 0)?))?,
+                    motive: expr(Node::Lam(expr(Node::Bool)?, weaken(&carrier, 1, None, 0)?))?,
                     subject: p,
-                    on_true: self.term(ctx, yes, Some(carrier))?,
-                    on_false: self.term(ctx, no, Some(carrier))?,
+                    on_true,
+                    on_false,
                 })?
             }
             Syntax::Pair(left, right) => {
@@ -2194,35 +2285,50 @@ impl Elaborator<'_> {
             carrier, right, left, motive, symmetric, evidence,
         ))
     }
-    fn equality(&mut self, ctx: &Context, left: &Syntax, right: &Syntax) -> Result<Expr> {
-        // A constructor with implicit family parameters needs a carrier.
-        // If it is the left operand, use the right operand to supply it.
-        let ctor = |s: &Syntax| match s {
-            Syntax::Name(Reference::Constructor(
-                ConstructorRef::Decl(..) | ConstructorRef::Builtin(..) | ConstructorRef::Import(..),
-            )) => true,
-            Syntax::Call(head, _) => matches!(
-                head.as_ref(),
-                Syntax::Name(Reference::Constructor(
-                    ConstructorRef::Decl(..)
-                        | ConstructorRef::Builtin(..)
-                        | ConstructorRef::Import(..)
-                ))
-            ),
+    // A literal or a context-polymorphic compound expression can take
+    // its carrier from a typed sibling. This is syntax-directed selection,
+    // never a retry after a failed kernel judgment.
+    fn needs_carrier(s: &Syntax) -> bool {
+        match s {
+            Syntax::Nat(_) | Syntax::Pair(..) => true,
+            Syntax::Name(Reference::Constructor(..)) => true,
+            Syntax::Call(head, _) => {
+                matches!(head.as_ref(), Syntax::Name(Reference::Constructor(..)))
+            }
+            Syntax::Binary(Binary::Add | Binary::Sub | Binary::Mul, a, b) | Syntax::If(_, a, b) => {
+                Self::needs_carrier(a) && Self::needs_carrier(b)
+            }
+            Syntax::Binary(Binary::Lt | Binary::Le | Binary::Gt | Binary::Ge, ..) => true,
             _ => false,
-        };
-        let needs_carrier = |s: &Syntax| ctor(s) || matches!(s, Syntax::Pair(..) | Syntax::Nat(_));
-        let (carrier, a, b) = if needs_carrier(left) && !needs_carrier(right) {
+        }
+    }
+
+    fn contextual_pair(
+        &mut self,
+        ctx: &Context,
+        left: &Syntax,
+        right: &Syntax,
+        expected: Option<&Expr>,
+    ) -> Result<(Expr, Expr, Expr)> {
+        if let Some(carrier) = expected {
+            let a = self.term(ctx, left, Some(carrier))?;
+            let b = self.term(ctx, right, Some(carrier))?;
+            Ok((carrier.clone(), a, b))
+        } else if Self::needs_carrier(left) && !Self::needs_carrier(right) {
             let b = self.term(ctx, right, None)?;
             let carrier = self.infer(ctx, &b)?;
             let a = self.term(ctx, left, Some(&carrier))?;
-            (carrier, a, b)
+            Ok((carrier, a, b))
         } else {
             let a = self.term(ctx, left, None)?;
             let carrier = self.infer(ctx, &a)?;
             let b = self.term(ctx, right, Some(&carrier))?;
-            (carrier, a, b)
-        };
+            Ok((carrier, a, b))
+        }
+    }
+
+    fn equality(&mut self, ctx: &Context, left: &Syntax, right: &Syntax) -> Result<Expr> {
+        let (carrier, a, b) = self.contextual_pair(ctx, left, right, None)?;
         expr(Node::Eq(carrier, a, b))
     }
     fn family_args(
@@ -3236,6 +3342,136 @@ proof nat_cases do
 end
 "#,
         );
+    }
+
+    #[test]
+    fn scalar_backend_selection_precedes_proof_checking() {
+        use super::super::{name_and_span, Location};
+        use mesh_common::span::LineIndex;
+
+        fn selected(source: &str) -> bool {
+            let parsed = logic::parse_body(source).unwrap();
+            let lines = LineIndex::new(source);
+            let mut program = Program::default();
+            for declaration in parsed.declarations {
+                let (name, span) = name_and_span(&declaration);
+                let name = name.to_owned();
+                let location = Location::new("selection.law", &lines, span);
+                let table = if matches!(declaration, SourceDecl::Proof { .. }) {
+                    &mut program.proofs
+                } else {
+                    &mut program.specifications
+                };
+                table.insert(name, (declaration, location));
+            }
+            program.requires_dependent_native()
+        }
+        assert!(!selected(
+            "fn value() -> Int do 1 + 2 end\ntheorem t() do value() < 4 end\nproof t do refl end"
+        ));
+        assert!(!selected(
+            "theorem t(n :: Int) do n + 0 == n end\nproof t do refl end"
+        ));
+        assert!(!selected(
+            "theorem t(n :: Nat) do n == n end\nproof t do refl end"
+        ));
+        assert!(selected(
+            "theorem t(n :: Nat) do n + 0 == n end\nproof t do refl end"
+        ));
+        assert!(selected("theorem t() do 1 < 0 end\nproof t do refl end"));
+        assert!(selected(
+            "theorem t() do false < true end\nproof t do refl end"
+        ));
+        assert!(selected("theorem t() do exists n :: Nat do n == 2 end end\nproof t do witness (1 + 1) do refl end end"));
+    }
+
+    #[test]
+    fn contextual_scalar_arithmetic_and_order() {
+        accepts(
+            r#"
+fn after_max() -> Int do 9223372036854775807 + 1 end
+fn wrapped() -> Int do (0 - 9223372036854775808) * 3 end
+fn signed() -> Bool do 0 > after_max() end
+theorem wrap() do (0 - 9223372036854775808) == after_max() end
+proof wrap do refl end
+theorem product() do wrapped() == after_max() end
+proof product do refl end
+theorem signed_order() do after_max() < 0 end
+proof signed_order do refl end
+theorem signed_bool() do signed() == true end
+proof signed_bool do refl end
+theorem signed_le() do after_max() <= after_max() end
+proof signed_le do refl end
+theorem signed_ge() do 0 >= after_max() end
+proof signed_ge do refl end
+theorem branch_carrier() do (if 0 < 1 do 0 else (1 : Int) end) == (0 : Int) end
+proof branch_carrier do refl end
+theorem nat_add() do 18446744073709551614 + 1 == 18446744073709551615 end
+proof nat_add do refl end
+theorem nat_sub() do 0 - 1 == 0 end
+proof nat_sub do refl end
+theorem nat_mul() do 4 * 3 == 12 end
+proof nat_mul do refl end
+theorem nat_order() do (if 0 < 1 do true else false end) == true end
+proof nat_order do refl end
+theorem nat_le() do 0 <= 1 end
+proof nat_le do refl end
+theorem nat_ge() do 1 >= 1 end
+proof nat_ge do refl end
+theorem nat_gt() do 1 > 0 end
+proof nat_gt do refl end
+theorem bool_order() do false < true end
+proof bool_order do refl end
+theorem bool_le() do true <= true end
+proof bool_le do refl end
+theorem bool_ge() do true >= false end
+proof bool_ge do refl end
+theorem bool_gt() do (true > false) == true end
+proof bool_gt do refl end
+theorem sort_prop(a :: Int, b :: Int, h :: a <= b) do a <= b end
+proof sort_prop do exact h end
+"#,
+        );
+    }
+
+    #[test]
+    fn contextual_scalar_rejection_is_typed_and_bounded() {
+        for proposition in [
+            "(0 : Int) < (0 : Nat)",
+            "(1 : Int) + (1 : Nat) == 2",
+            "(if true do (1 : Int) else (1 : Nat) end) == 1",
+        ] {
+            let source = format!("theorem t() do {proposition} end\nproof t do refl end");
+            assert_eq!(
+                run(&source).unwrap_err().code(),
+                Code::LawUnsupported,
+                "{source}"
+            );
+        }
+        for proposition in [
+            "(0 : Int) < (0 : Int)",
+            "1 - 2 == 18446744073709551615",
+            "true < false",
+            "(if 1 < 0 do true else false end) == true",
+        ] {
+            let source = format!("theorem t() do {proposition} end\nproof t do refl end");
+            assert_eq!(
+                run(&source).unwrap_err().code(),
+                Code::ProofRejected,
+                "{source}"
+            );
+        }
+        for proposition in [
+            "18446744073709551615 + 1 == 0",
+            "18446744073709551615 * 2 == 18446744073709551614",
+        ] {
+            let source = format!("theorem t() do {proposition} end\nproof t do refl end");
+            assert_eq!(
+                run(&source).unwrap_err().code(),
+                Code::LawUnsupported,
+                "{source}"
+            );
+        }
     }
 
     #[test]

@@ -469,28 +469,195 @@ impl Program {
                 Term::Nat(_) | Term::Bool(_) => false,
             }
         }
-        fn dependent_proof(proof: &Proof) -> bool {
+        fn dependent_proof(proof: &Proof, scope: &SortHints) -> bool {
+            let needs_dependent =
+                |term| dependent_term(term) || scalar_extension(term, None, scope);
             match proof {
                 Proof::Induction(..) | Proof::Branch(..) | Proof::Unfold(..) => true,
                 Proof::Cases(_, arms) => arms.iter().any(|arm| {
-                    !matches!(arm.pattern, Pattern::Bool(_)) || dependent_proof(&arm.body)
+                    !matches!(arm.pattern, Pattern::Bool(_)) || dependent_proof(&arm.body, scope)
                 }),
-                Proof::Exact(term) => dependent_term(term),
-                Proof::Intro(_, proof) | Proof::Left(proof) | Proof::Right(proof) => {
-                    dependent_proof(proof)
+                Proof::Exact(term) => needs_dependent(term),
+                Proof::Intro(name, proof) => {
+                    let mut inner = scope.clone();
+                    inner.remove(name);
+                    dependent_proof(proof, &inner)
                 }
-                Proof::Split(a, b) => dependent_proof(a) || dependent_proof(b),
+                Proof::Left(proof) | Proof::Right(proof) => dependent_proof(proof, scope),
+                Proof::Split(a, b) => dependent_proof(a, scope) || dependent_proof(b, scope),
                 Proof::Witness(term, proof)
                 | Proof::Rewrite(term, proof)
-                | Proof::Change(term, proof) => dependent_term(term) || dependent_proof(proof),
+                | Proof::Change(term, proof) => {
+                    needs_dependent(term) || dependent_proof(proof, scope)
+                }
                 Proof::Refl | Proof::Goal => false,
             }
         }
-        !self.imports.is_empty() || self.proofs.values().any(|(declaration, _)| matches!(declaration, Declaration::Proof { term, .. } if dependent_proof(term))) || self.specifications.values().any(|(declaration, _)| match declaration {
-            Declaration::Inductive { .. } => true,
-            Declaration::Definition { params, result, body, .. } => !params.is_empty() || dependent_term(result) || dependent_term(body),
-            Declaration::Theorem { params, proposition, .. } => params.iter().any(|b| dependent_term(&b.ty)) || dependent_term(proposition),
-            Declaration::Proof { .. } => false,
+        // The first-order checker has Int arithmetic/ordering, but not
+        // mathematical Nat arithmetic or Bool ordering. Select the dependent
+        // checker from contextual sort hints before checking any proof.
+        type SortHints = BTreeMap<String, &'static str>;
+        fn scalar(ty: &Term) -> Option<&'static str> {
+            match ty {
+                Term::Name(parts) if parts.len() == 1 => match parts[0].as_str() {
+                    "Int" => Some("Int"),
+                    "Nat" => Some("Nat"),
+                    "Bool" => Some("Bool"),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        fn hint(term: &Term, scope: &SortHints) -> Option<&'static str> {
+            match term {
+                Term::Name(parts) if parts.len() == 1 => scope.get(&parts[0]).copied(),
+                Term::Call(head, args) if args.is_empty() => hint(head, scope),
+                Term::Bool(_) => Some("Bool"),
+                Term::Annotate(_, ty) => scalar(ty),
+                Term::Binary(Binary::Add | Binary::Sub | Binary::Mul, a, b) | Term::If(_, a, b) => {
+                    hint(a, scope).or_else(|| hint(b, scope))
+                }
+                Term::Binary(
+                    Binary::Lt
+                    | Binary::Le
+                    | Binary::Gt
+                    | Binary::Ge
+                    | Binary::Eq
+                    | Binary::Ne
+                    | Binary::And
+                    | Binary::Or,
+                    ..,
+                ) => Some("Bool"),
+                _ => None,
+            }
+        }
+        fn bind(scope: &mut SortHints, binder: &Binder) {
+            // Even a non-scalar local shadows a previously declared value.
+            scope.remove(&binder.name);
+            if let Some(sort) = scalar(&binder.ty) {
+                scope.insert(binder.name.clone(), sort);
+            }
+        }
+        fn scalar_extension(
+            term: &Term,
+            expected: Option<&'static str>,
+            scope: &SortHints,
+        ) -> bool {
+            match term {
+                Term::Binary(op, a, b) => {
+                    let hinted = hint(a, scope).or_else(|| hint(b, scope));
+                    let operand = match op {
+                        Binary::Add | Binary::Sub | Binary::Mul => {
+                            let sort = expected.or(hinted);
+                            if sort != Some("Int") {
+                                return true;
+                            }
+                            sort
+                        }
+                        Binary::Lt | Binary::Le | Binary::Gt | Binary::Ge => {
+                            if hinted != Some("Int") {
+                                return true;
+                            }
+                            hinted
+                        }
+                        Binary::Eq | Binary::Ne => hinted,
+                        _ => None,
+                    };
+                    scalar_extension(a, operand, scope) || scalar_extension(b, operand, scope)
+                }
+                Term::If(c, a, b) => {
+                    let branch = expected
+                        .or_else(|| hint(a, scope))
+                        .or_else(|| hint(b, scope));
+                    scalar_extension(c, Some("Bool"), scope)
+                        || scalar_extension(a, branch, scope)
+                        || scalar_extension(b, branch, scope)
+                }
+                Term::Annotate(value, ty) => {
+                    scalar_extension(value, scalar(ty), scope) || scalar_extension(ty, None, scope)
+                }
+                Term::Forall(binder, body)
+                | Term::Exists(binder, body)
+                | Term::Lambda(binder, body) => {
+                    let mut inner = scope.clone();
+                    bind(&mut inner, binder);
+                    scalar_extension(&binder.ty, None, scope)
+                        || scalar_extension(body, None, &inner)
+                }
+                Term::Let(binder, value, body) => {
+                    let mut inner = scope.clone();
+                    bind(&mut inner, binder);
+                    scalar_extension(&binder.ty, None, scope)
+                        || scalar_extension(value, scalar(&binder.ty), scope)
+                        || scalar_extension(body, expected, &inner)
+                }
+                Term::Call(head, args) => {
+                    scalar_extension(head, None, scope)
+                        || args.iter().any(|a| scalar_extension(a, None, scope))
+                }
+                Term::Pair(a, b) => {
+                    scalar_extension(a, None, scope) || scalar_extension(b, None, scope)
+                }
+                _ => false,
+            }
+        }
+        if !self.imports.is_empty()
+            || self
+                .specifications
+                .values()
+                .any(|(declaration, _)| match declaration {
+                    Declaration::Inductive { .. } => true,
+                    Declaration::Definition {
+                        params,
+                        result,
+                        body,
+                        ..
+                    } => !params.is_empty() || dependent_term(result) || dependent_term(body),
+                    Declaration::Theorem {
+                        params,
+                        proposition,
+                        ..
+                    } => {
+                        params.iter().any(|b| dependent_term(&b.ty)) || dependent_term(proposition)
+                    }
+                    Declaration::Proof { .. } => false,
+                })
+        {
+            return true;
+        }
+        let globals: SortHints = self
+            .specifications
+            .values()
+            .filter_map(|(decl, _)| match decl {
+                Declaration::Definition {
+                    name,
+                    params,
+                    result,
+                    ..
+                } if params.is_empty() => scalar(result).map(|sort| (name.clone(), sort)),
+                _ => None,
+            })
+            .collect();
+        self.specifications.iter().any(|(name, (decl, _))| {
+            let (params, body, expected) = match decl {
+                Declaration::Definition { params, result, body, .. } => (params, body, scalar(result)),
+                Declaration::Theorem { params, proposition, .. } => (params, proposition, None),
+                _ => return false,
+            };
+            let mut scope = globals.clone();
+            for binder in params {
+                if scalar_extension(&binder.ty, None, &scope) {
+                    return true;
+                }
+                bind(&mut scope, binder);
+            }
+            scalar_extension(body, expected, &scope)
+                || self.proofs.get(name).is_some_and(|(declaration, _)| {
+                    matches!(declaration, Declaration::Proof { term, .. } if dependent_proof(term, &scope))
+                })
+        }) || self.proofs.iter().any(|(name, (declaration, _))| {
+            !self.specifications.contains_key(name)
+                && matches!(declaration, Declaration::Proof { term, .. } if dependent_proof(term, &globals))
         })
     }
 
