@@ -1,4 +1,4 @@
-// Renders og-image.html to docs/public/og-image-v3.png (1200x630) with a local
+// Renders the site and guide social cards (1200x630) with a local
 // Chrome or Chromium: CHROME_PATH if set, else the first one found on PATH, in
 // the usual macOS app locations, or in the Playwright browser cache.
 import { execFileSync } from 'node:child_process'
@@ -9,7 +9,18 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const site = path.resolve(here, '..')
-const out = path.join(site, 'docs/public/og-image-v3.png')
+const cards = [
+  {
+    output: 'docs/public/og-image-v4.png',
+    headline: 'Typed actors.<br>Native binaries.',
+    description: 'A statically typed, actor-based language for<br>native services and distributed systems.',
+  },
+  {
+    output: 'docs/public/og-laws-and-proofs-v1.png',
+    headline: 'Laws and proofs.<br>Beyond tests.',
+    description: 'State what pure code must do.<br>Prove that the implementation satisfies it.',
+  },
+]
 
 const PATH_NAMES = ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'chrome']
 const MAC_APPS = ['Google Chrome.app/Contents/MacOS/Google Chrome', 'Chromium.app/Contents/MacOS/Chromium']
@@ -63,18 +74,22 @@ console.log(`using ${chrome}`)
 
 const geist = fs.readFileSync(path.join(site, 'node_modules/@fontsource-variable/geist/files/geist-latin-wght-normal.woff2')).toString('base64')
 const lockup = fs.readFileSync(path.join(site, 'docs/.vitepress/theme/assets/mesh-lockup.svg'), 'utf8')
-const html = fs.readFileSync(path.join(here, 'og-image.html'), 'utf8').replace('{{GEIST}}', geist).replace('{{LOCKUP}}', lockup)
+const template = fs.readFileSync(path.join(here, 'og-image.html'), 'utf8').replace('{{GEIST}}', geist).replace('{{LOCKUP}}', lockup)
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-og-'))
 try {
   const page = path.join(dir, 'card.html')
-  fs.writeFileSync(page, html)
-  execFileSync(chrome, [
-    '--headless', '--no-sandbox', '--hide-scrollbars', '--force-device-scale-factor=1',
-    '--window-size=1200,630', '--virtual-time-budget=3000',
-    `--user-data-dir=${path.join(dir, 'profile')}`, `--screenshot=${out}`, pathToFileURL(page).href,
-  ], { stdio: 'ignore' })
+  for (const card of cards) {
+    const out = path.join(site, card.output)
+    const html = template.replace('{{HEADLINE}}', card.headline).replace('{{DESCRIPTION}}', card.description)
+    fs.writeFileSync(page, html)
+    execFileSync(chrome, [
+      '--headless', '--no-sandbox', '--hide-scrollbars', '--force-device-scale-factor=1',
+      '--window-size=1200,630', '--virtual-time-budget=3000',
+      `--user-data-dir=${path.join(dir, 'profile')}`, `--screenshot=${out}`, pathToFileURL(page).href,
+    ], { stdio: 'ignore' })
+    console.log(`wrote ${path.relative(process.cwd(), out)}`)
+  }
 } finally {
   fs.rmSync(dir, { recursive: true, force: true })
 }
-console.log(`wrote ${path.relative(process.cwd(), out)}`)

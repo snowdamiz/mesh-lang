@@ -1,6 +1,8 @@
 ---
 title: Laws and Proofs
 description: Write Mesh laws and mathematical proofs, verify pure functions with Z3 and Lean, require proof evidence in types, and preserve requirements in CI.
+socialImage: /og-laws-and-proofs-v1.png
+socialImageAlt: "Mesh social card reading ‘Laws and proofs. Beyond tests.’ State what pure code must do. Prove that the implementation satisfies it."
 ---
 
 # Laws and Proofs
