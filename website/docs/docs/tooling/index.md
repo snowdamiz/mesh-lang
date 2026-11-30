@@ -32,6 +32,10 @@ meshc --version
 meshpkg --version
 ```
 
+When built from a Git checkout, `meshc --version` includes the commit if the
+build could verify it. Local edits can differ from that commit. Source archives
+and `meshc -V` report only the package version.
+
 The installers put the binaries in `~/.mesh/bin` and the runtime archives
 (`libmesh_rt.a` and `libmesh_test_rt.a`, or `mesh_rt.lib` and
 `mesh_test_rt.lib` on Windows) in `~/.mesh/lib`. If you move the

@@ -163,12 +163,6 @@ def repo_identity_to_dict(repo: RepoIdentity) -> dict[str, str | None]:
 
 
 README_REQUIRED_MARKERS = [
-    INSTALL_SH_URL,
-    INSTALL_PS1_URL,
-    "meshc --version",
-    "meshpkg --version",
-    "Autonomous Clusters",
-    "Distributed Proof",
     GETTING_STARTED_URL,
     TOOLING_URL,
 ]
@@ -182,6 +176,8 @@ GETTING_STARTED_SOURCE_MARKERS = [
 ]
 
 TOOLING_SOURCE_MARKERS = [
+    "(/docs/autonomous-clusters/)",
+    "(/docs/distributed-proof/)",
     INSTALL_SH_URL,
     INSTALL_PS1_URL,
     "meshpkg --version",
