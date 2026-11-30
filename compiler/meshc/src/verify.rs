@@ -938,10 +938,8 @@ fn verify_laws(
                         }
                         logic::SelectedNativeEvidence::Dependent((declarations, ids), source_digest) => {
                             let requirements = named_dependent_requirements(&group.theorems, &ids, &declarations)?;
-                            let artifact = match source_digest {
-                                Some(digest) => DependentArtifact::new_bound(requirements, declarations, digest),
-                                None => DependentArtifact::new(requirements, declarations),
-                            }.map_err(verify_native::replay_error)?;
+                            let artifact = DependentArtifact::new_encoded(requirements, declarations, source_digest)
+                                .map_err(verify_native::replay_error)?;
                             verify_native::remaining(deadline)?;
                             verify_native::emit_dependent_artifact(directory, &artifact)?;
                         }

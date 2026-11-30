@@ -55,6 +55,18 @@ pub struct DependentArtifact {
     pub obligation_digest: String,
 }
 
+/// Canonical bytes of a freshly constructed, fully checked artifact.
+/// Unlike mutable artifact syntax, these bytes cannot be modified through
+/// this type or constructed from arbitrary bytes.
+#[derive(Debug)]
+pub struct CheckedDependentBytes(Vec<u8>);
+
+impl CheckedDependentBytes {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 #[derive(Debug)]
 pub enum DependentReplayError {
     LimitExceeded {
@@ -952,7 +964,7 @@ impl DependentArtifact {
         requirements: Vec<DependentRequirement>,
         declarations: Vec<Declaration>,
     ) -> Result<Self> {
-        Self::new_with_source_model(requirements, declarations, None)
+        Self::new_with_source_model(requirements, declarations, None).map(|(artifact, _)| artifact)
     }
 
     /// Construct an artifact with the frontend's opaque source-model digest.
@@ -963,13 +975,27 @@ impl DependentArtifact {
         digest: [u8; 32],
     ) -> Result<Self> {
         Self::new_with_source_model(requirements, declarations, Some(digest))
+            .map(|(artifact, _)| artifact)
+    }
+
+    /// Construct and return canonical bytes, checking the entire environment
+    /// before returning. Optional source-model identity is opaque metadata,
+    /// just as in `new_bound`. This avoids re-encoding and rechecking an
+    /// artifact when the caller only needs its freshly checked bytes.
+    pub fn new_encoded(
+        requirements: Vec<DependentRequirement>,
+        declarations: Vec<Declaration>,
+        source_model_digest: Option<[u8; 32]>,
+    ) -> Result<CheckedDependentBytes> {
+        Self::new_with_source_model(requirements, declarations, source_model_digest)
+            .map(|(_, bytes)| bytes)
     }
 
     fn new_with_source_model(
         mut requirements: Vec<DependentRequirement>,
         declarations: Vec<Declaration>,
         source_model_digest: Option<[u8; 32]>,
-    ) -> Result<Self> {
+    ) -> Result<(Self, CheckedDependentBytes)> {
         validate_requirement_fields_all(&requirements)?;
         requirements.sort_by(|a, b| target(a).cmp(&target(b)));
         validate_bindings(&requirements, &declarations)?;
@@ -983,8 +1009,12 @@ impl DependentArtifact {
             requirements,
             declarations,
         };
-        artifact.check()?;
-        Ok(artifact)
+        // The bindings were validated above and the digest was freshly
+        // computed from this very model. Serialize once and check *all*
+        // evidence before making either the artifact or its bytes available.
+        let bytes = artifact.serialize_canonical()?;
+        artifact.check_evidence()?;
+        Ok((artifact, CheckedDependentBytes(bytes)))
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
@@ -1076,6 +1106,12 @@ impl DependentArtifact {
         {
             return Err(DependentReplayError::ObligationDigestMismatch);
         }
+        self.serialize_canonical()
+    }
+
+    // Private serialization helper: callers must first validate bindings
+    // and supply a freshly computed digest or validate its representation.
+    fn serialize_canonical(&self) -> Result<Vec<u8>> {
         let (nodes, declarations) = wire_model(&self.declarations, true)?;
         let bytes = bounded_json(&WireArtifact {
             format: FORMAT.into(),
@@ -1106,6 +1142,10 @@ impl DependentArtifact {
         {
             return Err(DependentReplayError::ObligationDigestMismatch);
         }
+        self.check_evidence()
+    }
+
+    fn check_evidence(&self) -> Result<()> {
         let mut budget = Budget::new(Limits {
             steps: CHECK_STEPS,
             depth: dependent::MAX_DEPTH,
@@ -1234,9 +1274,78 @@ mod tests {
             );
             assert_eq!(artifact.obligation_digest, digest);
             assert_eq!(artifact.encode().unwrap(), expected.as_bytes());
+            let encoded = DependentArtifact::new_encoded(
+                requirements.clone(),
+                declarations.clone(),
+                artifact.source_model_digest,
+            )
+            .unwrap();
+            assert_eq!(encoded.as_bytes(), expected.as_bytes());
             let decoded = DependentArtifact::decode(expected.as_bytes()).unwrap();
             assert_eq!(decoded.source_model_digest, artifact.source_model_digest);
             assert_eq!(decoded.encode().unwrap(), expected.as_bytes());
+        }
+    }
+
+    #[test]
+    fn fresh_encoded_checks_full_evidence_and_matches_existing_encoding() {
+        let fixture = fixture();
+        let mut requirements = fixture.requirements.clone();
+        requirements.reverse(); // construction must sort bindings
+        for source in [None, Some([7; 32])] {
+            let artifact = match source {
+                Some(digest) => DependentArtifact::new_bound(
+                    requirements.clone(),
+                    fixture.declarations.clone(),
+                    digest,
+                ),
+                None => DependentArtifact::new(requirements.clone(), fixture.declarations.clone()),
+            }
+            .unwrap();
+            let encoded = DependentArtifact::new_encoded(
+                requirements.clone(),
+                fixture.declarations.clone(),
+                source,
+            )
+            .unwrap();
+            assert_eq!(encoded.as_bytes(), artifact.encode().unwrap());
+            let decoded = DependentArtifact::decode(encoded.as_bytes()).unwrap();
+            assert_eq!(decoded.obligation_digest, artifact.obligation_digest);
+            assert_eq!(decoded.source_model_digest, source);
+
+            // Neither requested nor unrequested library theorem evidence
+            // may be accepted just because the semantic digest is valid.
+            for index in [2, 4] {
+                let mut declarations = fixture.declarations.clone();
+                if let Declaration::Theorem { evidence, .. } = &mut declarations[index] {
+                    *evidence = nat(0);
+                }
+                assert!(matches!(
+                    DependentArtifact::new_encoded(requirements.clone(), declarations, source),
+                    Err(DependentReplayError::Evidence(_))
+                ));
+            }
+            assert!(matches!(
+                DependentArtifact::new_encoded(
+                    vec![req("same", 4), req("same", 5)],
+                    fixture.declarations.clone(),
+                    source,
+                ),
+                Err(DependentReplayError::DuplicateRequirement)
+            ));
+            // Evidence-only roots also incur the full wire occurrence cap.
+            let mut declarations = fixture.declarations.clone();
+            let mut shared = e(Node::Nat);
+            for _ in 0..16 {
+                shared = e(Node::App(shared.clone(), shared));
+            }
+            if let Declaration::Theorem { evidence, .. } = &mut declarations[4] {
+                *evidence = shared;
+            }
+            assert!(matches!(
+                DependentArtifact::new_encoded(requirements.clone(), declarations, source),
+                Err(DependentReplayError::LimitExceeded { .. })
+            ));
         }
     }
 

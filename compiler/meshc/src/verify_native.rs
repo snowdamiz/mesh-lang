@@ -5,7 +5,7 @@
 use crate::verify_process;
 use crate::verify_solver::{EncodingError, Verdict};
 use mesh_diagnostics::Code;
-use mesh_verify_core::dependent_replay::{self, DependentArtifact};
+use mesh_verify_core::dependent_replay::{self, CheckedDependentBytes, DependentArtifact};
 use mesh_verify_core::list_replay::{self, ListArtifact};
 use mesh_verify_core::proof::{Declaration as ProofDeclaration, Limits as ProofLimits};
 use mesh_verify_core::proof_independent;
@@ -265,10 +265,9 @@ pub(crate) fn emit_list_artifact(
 
 pub(crate) fn emit_dependent_artifact(
     directory: &Path,
-    artifact: &DependentArtifact,
+    artifact: &CheckedDependentBytes,
 ) -> Result<PathBuf, EncodingError> {
-    let bytes = artifact.encode().map_err(replay_error)?;
-    save_artifact(directory, &bytes).map_err(|error| {
+    save_artifact(directory, artifact.as_bytes()).map_err(|error| {
         EncodingError::new(
             Code::PathNotFound,
             format!(
