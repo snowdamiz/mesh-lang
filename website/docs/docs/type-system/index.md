@@ -5,7 +5,7 @@ description: "Static typing and inference in Mesh: generics, enums, traits, alia
 
 # Type System
 
-Mesh has a static Hindley-Milner-style type system with local and function inference, unification, let polymorphism, algebraic data types, and trait constraints. You rarely need to annotate local values, but annotations make public contracts and native boundaries explicit.
+Mesh uses Hindley-Milner-style static typing, with inference, unification, let polymorphism, algebraic data types, and trait constraints. Annotate public and native signatures to make their contracts explicit.
 
 ## Core Type Forms
 
@@ -27,13 +27,13 @@ Mesh has a static Hindley-Milner-style type system with local and function infer
 | `Result<T, E>` / `T!E` | Success or failure |
 | `Pid<M>` | Actor identity whose mailbox accepts `M` |
 
-`U64`, `U128`, and `I128` are not alternate literal types. They are opaque checked values constructed through their modules, and their arithmetic functions return `Result` on overflow or underflow.
+`U64`, `U128`, and `I128` are opaque checked values. Construct them through their modules, not literals. Their arithmetic returns `Result` on overflow or underflow.
 
-The `?` and `!` suffixes apply to a tuple type too: `(Int, String)?` is `Option<(Int, String)>`, and `(Int, Int)!String` is `Result<(Int, Int), String>`.
+The `?` and `!` suffixes also work on tuples. `(Int, String)?` is `Option<(Int, String)>`, and `(Int, Int)!String` is `Result<(Int, Int), String>`.
 
 ## Type Inference
 
-The Mesh compiler infers types from how values are used. You can declare variables without annotations and the compiler determines the correct type:
+The compiler infers local types from usage:
 
 ```mesh
 fn main() do
@@ -45,7 +45,7 @@ fn main() do
 end
 ```
 
-Function return types can also be inferred:
+The compiler also infers function return types:
 
 ```mesh
 fn double(x :: Int) do
@@ -53,7 +53,7 @@ fn double(x :: Int) do
 end
 ```
 
-The compiler infers that `double` returns `Int` because `x * 2` produces an `Int`. You can always add explicit annotations for clarity:
+Here, `double` returns `Int`. The explicit signature is equivalent:
 
 ```mesh
 fn double(x :: Int) -> Int do
@@ -61,7 +61,7 @@ fn double(x :: Int) -> Int do
 end
 ```
 
-The compiler also generalizes reusable bindings. The same identity function can be called at unrelated types:
+The compiler generalizes reusable bindings and functions:
 
 ```mesh
 fn identity(value) do
@@ -72,23 +72,19 @@ let number = identity(42)
 let text = identity("mesh")
 ```
 
-A `let` is generalized when its value is a literal, a name, a closure (`let id = fn x -> x end`) or a module's function (`let len = String.length`); each use of such a binding gets its own copy. A value that is computed, such as a call's result (`let f = make_identity()`), is computed once, so it has the one type its uses agree on, and using it at two types is a type error.
+A `let` generalizes literals, names, closures (`let id = fn x -> x end`), and module functions (`let len = String.length`). Each use gets its own compiled copy. A computed value such as `let f = make_identity()` has one type shared by all uses. Using it at two types is an error.
 
-Recursive functions and functions declared later in the same module are registered before their bodies are checked, so mutually recursive definitions can refer to one another.
+Mesh registers function signatures before checking bodies, so functions can refer to later declarations and recurse mutually.
 
 ### When to Annotate
 
-Type annotations are optional in many places, but recommended for:
+Annotate public interfaces and function signatures to document contracts. Add annotations to complex generic functions when inference needs help.
 
-- **Function signatures** -- makes the API clear to readers
-- **Complex generic functions** -- helps the compiler and your teammates
-- **Public interfaces** -- documents the contract
-
-An annotation must name a type that exists: a built-in type, one defined or imported in the module, or a type parameter in scope. A misspelled name such as `Strng` is an error (E0069), not a new type.
+Annotations must name a built-in, local, or imported type, or a type parameter in scope. An unknown name such as `Strng` is error E0069.
 
 ## Generics and Trait Bounds
 
-Generic functions and types let you write code that works with any type. Declare type parameters in angle brackets:
+Declare generic type parameters in angle brackets:
 
 ```mesh
 struct Box<T> do
@@ -117,7 +113,7 @@ fn main() do
 end
 ```
 
-A type parameter stands for whatever type each caller picks, so the body has to treat its values as values of an unknown type. `fn bad<T>(x :: T) -> T do 5 end` is an error (E0067): it would only work when `T` is `Int`.
+Generic bodies must work for every type allowed by their bounds. `fn bad<T>(x :: T) -> T do 5 end` is error E0067 because it works only for `T = Int`.
 
 Add a `where` clause when the function body needs a trait operation:
 
@@ -135,13 +131,13 @@ fn combine<A, B>(left :: A, right :: B) -> String where A: Display, B: Display d
 end
 ```
 
-Bounds are comma-separated and trait names may be qualified. They are checked at each call site.
+Separate bounds with commas. Trait names may be qualified. Mesh checks bounds at each call.
 
-`<>` and `++` join two `String`s or two `List`s, so applying them to values of a type parameter is always an error (E0073), whatever its bounds. Convert the values first, as `combine` does with `to_string()`.
+`<>` and `++` join strings or lists, not generic values (E0073 regardless of bounds). Convert values first, as `combine` does.
 
 ### Function Types
 
-Use `Fun(ParamTypes) -> ReturnType` when a value is itself callable:
+Type callable values as `Fun(ParamTypes) -> ReturnType`:
 
 ```mesh
 fn apply<A, B>(f :: Fun(A) -> B, value :: A) -> B do
@@ -156,11 +152,11 @@ let text = apply(fn n -> "value=#{n}" end, 42)
 let answer = run_thunk(fn -> 42 end)
 ```
 
-Closures infer captured environment types separately from their callable parameter and result types.
+Mesh infers a closure's captured types separately from its parameter and result types.
 
 ## Type Aliases
 
-Type aliases give descriptive names to existing types without creating a new type. The `type Alias = ExistingType` syntax declares an alias that is completely transparent -- the compiler treats the alias and the aliased type as identical, so no conversion is ever needed.
+`type Alias = ExistingType` is transparent. The alias and original type are identical to the compiler, with no conversion or runtime cost.
 
 ```mesh
 # Type aliases give descriptive names to existing types
@@ -179,7 +175,7 @@ end
 
 ### Pub Aliases for Cross-Module Use
 
-Mark an alias `pub type` to export it so other modules can import it by name with `from Module import AliasName`. This lets you define a canonical name in one place and share it across the codebase without repeating the definition:
+Export an alias with `pub type` and import it with `from Module import AliasName`:
 
 ```mesh
 # types/ids.mpl
@@ -201,13 +197,7 @@ end
 
 ### When to Use Type Aliases
 
-Type aliases are useful when you want to:
-
-- Add semantic meaning to primitive types (e.g., `UserId` vs `Int`, `Fingerprint` vs `String`)
-- Document the intended use of a parameter without creating a new distinct type
-- Share a type name across modules without repeating the underlying type definition
-
-Aliases can be generic:
+Use domain names such as `UserId` for `Int` to document usage without restricting it. Aliases can also be generic:
 
 ```mesh
 type Pair<A, B> = (A, B)
@@ -218,11 +208,11 @@ let pair :: Pair<Int, String> = (1, "one")
 let result :: StringResult<Int> = Ok(42)
 ```
 
-Generic arguments are substituted into the target type, and the alias remains transparent. An alias may name another alias (`type Twin<T> = Pair<T, T>`), and a struct literal may be written through an alias of a struct (`IntBox { value: 5 }` with `type IntBox = Box<Int>`). An alias cannot refer to itself; a recursive type needs a struct or sum type.
+Mesh substitutes generic arguments into the target type. Aliases can name other aliases (`type Twin<T> = Pair<T, T>`) and construct struct literals (`IntBox { value: 5 }` with `type IntBox = Box<Int>`). Use a struct or sum type for recursion, not a self-referential alias.
 
 ## Structs
 
-Structs are product types -- they group multiple fields together. Define them with the `struct` keyword:
+A struct groups named fields:
 
 ```mesh
 struct Point do
@@ -231,7 +221,7 @@ struct Point do
 end deriving(Eq, Ord, Display, Debug, Hash)
 ```
 
-Create instances with curly brace syntax and access fields with dot notation:
+Use braces to create structs and dots to read fields:
 
 ```mesh
 fn main() do
@@ -244,7 +234,7 @@ fn main() do
 end
 ```
 
-Every declared field is required, and unknown fields are rejected. Struct values are immutable; create a copy with selected fields replaced using `%{base | field: value}`:
+Every declared field is required. Mesh rejects unknown fields. Structs are immutable, so use `%{base | field: value}` to copy one with changes:
 
 ```mesh
 let moved = %{p | x: p.x + 10}
@@ -265,7 +255,7 @@ end
 
 ## Sum Types
 
-Sum types (also called algebraic data types or tagged unions) define a type that can be one of several variants. Use the `type` keyword:
+A sum type (algebraic data type or tagged union) has one of several variants:
 
 ```mesh
 type Color do
@@ -293,9 +283,9 @@ fn is_complete<T>(outcome :: Outcome<T>) -> Bool do
 end
 ```
 
-Variant constructors are available unqualified (`Complete(value)`) and qualified (`Outcome.Complete(value)`). Patterns destructure both positional and named variant fields by position. Within a module, a variant name belongs to one sum type; a module's own variant shadows an imported variant of the same name, which stays reachable qualified (`GroupTreeError.InvalidMember`).
+Use qualified or unqualified constructors (`Outcome.Complete(value)` or `Complete(value)`). Patterns destructure named and unnamed fields by position. A variant name belongs to one sum type per module. Local variants shadow imported ones, which remain reachable by qualification (`GroupTreeError.InvalidMember`).
 
-Variants are used directly by name. Pattern match on them with `case`:
+Match variants by name with `case`:
 
 ```mesh
 fn describe(c :: Color) -> Int do
@@ -316,7 +306,7 @@ end
 
 ### Variants with Data
 
-Variants can carry data. Mesh has built-in `Option` and `Result` types that follow this pattern:
+`Option` and `Result` are built-in sum types with data-carrying variants:
 
 ```mesh
 fn find_positive(a :: Int, b :: Int) -> Int? do
@@ -338,7 +328,7 @@ fn main() do
 end
 ```
 
-The `Int?` syntax is shorthand for `Option<Int>`. For error handling, use `Result` with the `!` shorthand:
+`Int?` means `Option<Int>`, and `Int!String` means `Result<Int, String>`:
 
 ```mesh
 fn safe_divide(a :: Int, b :: Int) -> Int!String do
@@ -362,11 +352,11 @@ fn main() do
 end
 ```
 
-The `?` operator propagates errors early -- if the expression evaluates to `Err` or `None`, the function returns immediately with that error.
+Postfix `?` returns early on `Err` or `None`. See [The Try Operator](/docs/language-basics/#the-try-operator).
 
 ## Traits
 
-Traits define shared behavior that types can implement. Define a trait with the `interface` keyword and implement it with `impl`:
+Define shared behavior with `interface` and implement it with `impl`:
 
 ```mesh
 interface Greeter do
@@ -389,9 +379,9 @@ fn main() do
 end
 ```
 
-An `impl` is for a type without type parameters: one for a generic type (`impl Greeter for Box` with `struct Box<T>`, or `for List<Int>`) is not supported and is reported at its header. Derived traits (`deriving(...)`) do cover generic types.
+An `impl` requires a non-generic type. Mesh rejects headers such as `impl Greeter for Box` (for `Box<T>`) and `impl Greeter for List<Int>`. Generic types can use `deriving(...)`.
 
-Interfaces can be generic and can declare required associated types. An interface method with a body is a default method; an implementation may omit it:
+Interfaces can be generic and require associated types. An `impl` may omit methods that have a default body:
 
 ```mesh
 interface Named do
@@ -403,9 +393,11 @@ interface Named do
 end
 ```
 
-An `impl` must provide every required method and associated type with a matching signature. A method is compiled once, for the type it implements, so each of its parameters needs a type: annotate it in the interface or the `impl`, unless the body fixes it (error E0082 otherwise). Overlapping implementations for the same trait and type are rejected. If multiple in-scope interfaces provide an equally valid method name, the compiler reports the candidates instead of choosing one arbitrarily; name the interface to pick one: `Named.hello(value)`. A method can also be called as a function of its receiver, `hello(value)`, which dispatches by the value's type like `value.hello()`, or through the receiver's type, `Person.hello(value)`. Each of these forms can be piped into: `value |> Named.hello()`. A type's name is not a value, so `let p = Person` is error E0083.
+An `impl` provides every required method and associated type with matching signatures. Mesh compiles each method once for its implementing type. Annotate parameters in the interface or `impl` unless the body fixes their types (E0082 otherwise). Overlapping implementations for a trait and type are errors.
 
-The standard library works the other way round too: a `String`, `List`, `Map`, `Set` or `Range` value takes its module's functions as methods, with itself as the first argument. `"mesh".length()` is `String.length("mesh")`, and `list.map(f)`, `m.get(key)` and `(1..4).to_list()` work the same way (see [Method-Call Syntax](/docs/language-basics/#method-call-syntax)).
+Call methods as `value.hello()`, `hello(value)`, `Person.hello(value)`, or `Named.hello(value)`. The last form resolves ambiguity when multiple in-scope interfaces supply the method. An ambiguous call reports the candidates. Pipes work too (`value |> Named.hello()`). A type name is not a value (`let p = Person` is E0083).
+
+Built-in module functions also support [method-call syntax](/docs/language-basics/#method-call-syntax), such as `"mesh".length()` and `(1..4).to_list()`.
 
 ### Static Methods
 
@@ -452,9 +444,9 @@ fn main() do
 end
 ```
 
-In a generic function, a type parameter bounded by the interface names the impl: `T.version()` calls the one for the type `T` stands for. A built-in type can be the receiver too, as `Int.version()` shows. A bare `version()` works when exactly one type implements the method; when several do, as here, it is error E0066, and the compiler suggests the qualified call.
+A bounded type parameter selects its concrete impl (`T.version()`). Built-in types also work (`Int.version()`). Bare `version()` resolves only when one type implements it. Otherwise, E0066 suggests qualification.
 
-Conversions are static methods as well: `Wrapper.from(value)` (see [From/Into Conversion](#from-into-conversion)). The compiler-provided `default()` function is resolved from context:
+[Conversions](#from-into-conversion) are static methods too. Mesh resolves the compiler-provided `default()` from context:
 
 ```mesh
 let value :: Int = default()
@@ -462,7 +454,7 @@ let value :: Int = default()
 
 ### `Self` in Interface Signatures
 
-In an interface, `Self` stands for the implementing type. A method can take or return it. An impl may write `Self` too, where it means the type the impl is for, or name that type, as `merge` does here:
+`Self` stands for the implementing type in method parameters and results. An impl can also name that type directly, as `merge` does:
 
 ```mesh
 interface Scalable do
@@ -495,11 +487,11 @@ fn main() do
 end
 ```
 
-A generic caller gets its own type back: `grow` returns a `T`. `Self.Item` names an associated type of the implementing type; see [Associated Types](#associated-types).
+`grow` returns the caller's `T`. `Self.Item` names an [associated type](#associated-types).
 
 ### Choosing an Impl by Result Type
 
-A type can implement one generic interface several times with different type arguments. When the impls differ only in what a method returns, the type the call is expected to have picks one:
+A type can implement a generic interface with different type arguments. If the methods differ only in their return types, the expected result type selects the impl:
 
 ```mesh
 interface Convert<T> do
@@ -533,7 +525,7 @@ fn main() do
 end
 ```
 
-An annotation or a declared return type fixes the expected type. When nothing does, as in `let x = m.convert()`, the call is error E0065, which lists the result types of the candidate impls.
+An annotation or return signature fixes the expected type. Without one (`let x = m.convert()`), E0065 lists candidate result types.
 
 ### Built-in Traits
 
@@ -557,17 +549,20 @@ Mesh provides these compiler-known traits:
 
 `Option`, `Result`, and `Ordering` are built-in sum types. `Ordering` has `Less`, `Equal`, and `Greater` constructors.
 
-Tuples, unit, `Option`, `Result`, `Ordering`, lists, maps and sets compare with `==` by their contents (a list of tuples of options works too; one holding a function or an iterator does not compare, and the build says so), and tuples, lists, `Option`, `Result` and `Ordering` also order with `<` (element by element) and print with `to_string()`, `inspect()` and interpolation: `(1, "a")` prints as `(1, a)`, `Some(2.5)` as `Some(2.5)`, and `inspect()` quotes and escapes strings at every level (a list holding the string `a"b` inspects as `["a\"b"]`). `Bool` orders `false < true`. `compare(a, b)` works on any ordered value. A `Float` always prints with a decimal point (`42.0`, never `42`; `1.0e20` and `1.5e-7` for very large and very small values), except the non-finite `inf`, `-inf` and `NaN`.
+- Tuples, unit, `Option`, `Result`, `Ordering`, lists, maps, and sets compare by contents with `==`, including nested values. Values holding a function or iterator cannot compare.
+- Tuples, lists, `Option`, `Result`, and `Ordering` also order element by element. `Bool` orders `false < true`. `compare(a, b)` works on any ordered value.
+- Tuples, lists, `Option`, `Result`, and `Ordering` support `to_string()`, `inspect()`, and interpolation. `(1, "a")` prints as `(1, a)`, and `Some(2.5)` as `Some(2.5)`. `inspect()` quotes and escapes strings at every level, so a list holding `a"b` inspects as `["a\"b"]`.
+- Floats print a decimal point (`42.0`, `1.0e20`, `1.5e-7`), except `inf`, `-inf`, and `NaN`.
 
-Derived traits treat each field by its own type: a `List<String>` field prints as a list of strings, compares element by element, and hashes consistently with `==` (so equal values always have equal `hash()`), in generic types too (`Box<List<Int>>` and `Box<List<String>>` each get their own).
+Derived traits use each field's type, including generic instantiations. A `List<String>` field prints as a list of strings, compares by element, and hashes consistently with `==`. Each instantiation such as `Box<List<Int>>` gets its own impl.
 
-A struct field of function type is called directly: for `struct Op do run :: Fun(Int) -> Int end`, `op.run(10)` calls the function stored in the field.
+Call function-valued struct fields directly. For `struct Op do run :: Fun(Int) -> Int end`, `op.run(10)` calls the stored function.
 
-`deriving(Json)` is convenient syntax that generates `ToJson` and `FromJson` implementations; the derived capability is not a single interface literally named `Json`. Likewise, `deriving(Row)` generates row decoding support and `deriving(Schema)` generates schema metadata.
+`deriving(Json)` generates `ToJson` and `FromJson`, not an interface named `Json`. `Row` generates row decoding and `Schema` generates schema metadata.
 
 ## Deriving
 
-Instead of manually implementing traits, you can derive them automatically. Add `deriving(...)` at the end of a struct or sum type definition:
+Generate trait implementations with `deriving(...)` after a struct or sum type:
 
 ```mesh
 struct Point do
@@ -583,14 +578,14 @@ fn main() do
 end
 ```
 
-An explicit deriving clause is selective: only the listed capabilities are generated. `deriving()` explicitly generates none. For backward compatibility, omitting the clause has defaults:
+An explicit clause generates only listed traits. `deriving()` generates none. Omitting the clause retains these defaults for compatibility:
 
 | Definition | No `deriving` clause |
 |------------|----------------------|
 | Struct | `Debug`, `Eq`, `Ord`, `Hash` |
 | Sum type | `Debug`, `Eq`, `Ord` |
 
-`Display`, `Json`, `Row`, and `Schema` are never enabled by omission; list them explicitly. A type with a field that holds a function gets none of `Debug`, `Eq`, `Ord` and `Hash` by default (a function cannot be compared, hashed or shown), and listing one of them is an error. A [resource type](#resource-types) derives nothing at all.
+List `Display`, `Json`, `Row`, and `Schema` explicitly. A type containing a function cannot derive `Debug`, `Eq`, `Ord`, or `Hash`, even by default. Explicitly requesting them is an error. [Resource types](#resource-types) derive nothing.
 
 ### Deriving on Sum Types
 
@@ -615,7 +610,7 @@ end
 
 ### Selective Deriving
 
-You can derive only the traits you need:
+List only the traits you need:
 
 ```mesh
 struct Tag do
@@ -631,7 +626,7 @@ end
 
 ### Deriving on Generic Types
 
-Generic types can also derive traits:
+Derives also work on generic types:
 
 ```mesh
 struct Box<T> do
@@ -670,19 +665,15 @@ struct Coordinate do
 end deriving(Eq, Ord)
 ```
 
-`deriving(Json)` validates every stored field. Directly supported values include `Int`, `Float`, `Bool`, `String`, generic parameters, tuples (as JSON arrays), `Option` (`None` is `null`), `List`, `Map<String, V>`, and values of types that derive `Json` — including the type itself and types declared later in the module. A generic type decodes at the instantiation the context asks for: `let r :: Result<Box<Int>, String> = Box.from_json(text)`. Decoding an `Int` field accepts only a whole number in `Int` range.
+`deriving(Json)` checks all fields. It supports `Int`, `Float`, `Bool`, `String`, generic parameters, tuples (JSON arrays), `Option` (`None` is `null`), `List`, `Map<String, V>`, and other types deriving `Json`, including itself and later declarations. Context selects the generic instantiation (`let r :: Result<Box<Int>, String> = Box.from_json(text)`). An `Int` field decodes only whole numbers in range.
 
-A document `from_json` cannot decode is an `Err` naming where it failed, as a
-path from the top: `$.home.zip: expected String`, where `.name` is a field or
-a map key, `[1]` a list or tuple index, and a variant's values are under
-`.fields`. A field absent from its object is `missing field: name` (with the
-path of the object holding it, when that is not the top).
+On failure, `from_json` returns an `Err` with the path, such as `$.home.zip: expected String`. Paths use `.name` for fields and map keys, `[1]` for list and tuple indices, and `.fields` for variant values. Absent fields report `missing field: name`, with the parent path if nested.
 
-`deriving(Row)` accepts `Int`, `Float`, `Bool`, `String`, and `Option` of those types. `deriving(Schema)` is for structs and emits metadata used by the database/query APIs, including table, fields, primary key, relationships, field types, and column accessors.
+`deriving(Row)` accepts `Int`, `Float`, `Bool`, `String`, and `Option` of those types. `deriving(Schema)` emits struct metadata for database queries: table, fields, primary key, relationships, field types, and column accessors.
 
 ## Associated Types
 
-Interfaces can declare associated types -- type members that implementing types must define. This enables generic protocols where the concrete types are determined by the implementation:
+Interfaces can require associated types, whose concrete types each impl defines:
 
 ```mesh
 interface Container do
@@ -707,9 +698,9 @@ fn main() do
 end
 ```
 
-Use `Self.Item` in method signatures to reference the associated type. The compiler resolves it to the concrete type from each implementation.
+In method signatures, `Self.Item` resolves to the impl's concrete type.
 
-Every implementation must bind each required associated type exactly once. Missing and undeclared bindings are compile errors.
+Bind each required associated type exactly once. Mesh rejects missing or undeclared bindings.
 
 Interfaces can have multiple associated types:
 
@@ -723,7 +714,7 @@ end
 
 ## Numeric Traits
 
-Mesh provides built-in traits for arithmetic operators. Implement them to use `+`, `-`, `*`, `/`, and `%` with your custom types:
+Implement these traits to use arithmetic operators on custom types:
 
 | Trait | Operator | Method |
 |-------|----------|--------|
@@ -734,7 +725,7 @@ Mesh provides built-in traits for arithmetic operators. Implement them to use `+
 | `Mod` | `%` | `mod(self, other)` |
 | `Neg` | `-` (unary) | `neg(self)` |
 
-Each numeric trait has an associated `type Output` that determines the result type:
+The associated `type Output` determines the result type:
 
 ```mesh
 struct Vec2 do
@@ -768,7 +759,7 @@ end
 
 ## From/Into Conversion
 
-The `From` trait defines how to convert one type into another. Implement `From<SourceType> for TargetType` with a `from` function:
+Implement `From<SourceType> for TargetType` for infallible conversions:
 
 ```mesh
 struct Wrapper do
@@ -787,11 +778,11 @@ fn main() do
 end
 ```
 
-A type can have several `From` impls, one per source type: `Wrapper.from(value)` calls the one for the value's whole type, so `From<(Int, Int)>`, `From<List<Int>>` and `From<List<String>>` are three impls, and a value no impl takes is error E0065. Like other static methods, it can be piped into: `21 |> Wrapper.from()`.
+`Wrapper.from(value)` selects the impl for the complete source type (`From<(Int, Int)>`, `From<List<Int>>`, and `From<List<String>>` are distinct). No matching impl is E0065. Pipes work too (`21 |> Wrapper.from()`).
 
 ### Automatic Into
 
-Every `impl From<Source> for Target` also makes `Into<Target>` available on the source. `into()` converts to the type the call is expected to have, so it needs an annotation or another context that fixes the target. The same applies to the built-in conversions below and to a source with several `From` impls:
+`impl From<Source> for Target` automatically provides `Into<Target>` on the source, including built-in conversions. Context selects the target type:
 
 ```mesh
 fn main() do
@@ -802,7 +793,7 @@ fn main() do
 end
 ```
 
-Without a target, as in `let x = 5.into()`, the call is error E0065. You do not write the corresponding `Into` implementation yourself.
+Without an expected target type (`let x = 5.into()`), Mesh reports E0065. Do not implement `Into` separately.
 
 ### Built-in Conversions
 
@@ -817,7 +808,7 @@ Mesh provides built-in `From` implementations for common type conversions:
 
 ### Error Type Conversion with ?
 
-When you implement `From<SourceError> for TargetError`, the `?` operator automatically converts error types. This lets you compose functions with different error types:
+`?` uses `From<SourceError> for TargetError` to convert errors during propagation:
 
 ```mesh
 struct AppError do
@@ -850,11 +841,11 @@ end
 
 ## TryFrom/TryInto Conversion
 
-`TryFrom` and `TryInto` are for fallible conversions -- conversions that can fail and return a `Result`. Where `From` always succeeds, `TryFrom` returns `Result<TargetType, ErrorType>` so callers can handle the failure case explicitly.
+`TryFrom` and `TryInto` return `Result<TargetType, ErrorType>` for fallible conversions.
 
 ### Implementing TryFrom
 
-Implement `TryFrom<SourceType>` for your type with a `try_from` function that returns `Result<Self, E>`. Call it via `TargetType.try_from(value)`:
+Implement `TryFrom<SourceType>` with `try_from` returning `Result<Self, E>`. Call `TargetType.try_from(value)`:
 
 ```mesh
 struct PositiveInt do
@@ -887,7 +878,7 @@ end
 
 ### Automatic TryInto
 
-When you implement `TryFrom<F>` for a type, `TryInto` is automatically available on the source type -- you never need to write a `TryInto` impl yourself. Call `.try_into()` on the source value with a type annotation so the compiler knows what target type to use:
+`TryFrom<F>` provides `TryInto` on the source type automatically. Annotate the result of `.try_into()` to select the target:
 
 ```mesh
 # No TryInto impl needed -- derived automatically from TryFrom<Int> for PositiveInt
@@ -907,7 +898,7 @@ end
 
 ### Using ? with TryFrom
 
-The `?` operator works naturally with `try_from` and `try_into` results, just like it does with any `Result`. If the conversion fails, `?` propagates the `Err` immediately -- no manual case matching needed at the call site:
+`?` propagates failed conversions like any other `Result`:
 
 ```mesh
 fn double_positive(n :: Int) -> Int!String do
@@ -927,11 +918,11 @@ fn main() do
 end
 ```
 
-TryFrom/TryInto is for fallible conversions. For infallible conversions, use [From/Into](#from-into-conversion).
+For infallible conversions, use [From/Into](#from-into-conversion).
 
 ## Resource Types
 
-A resource type is affine: each of its values can be moved at most once. Use one for a value that stands for something that must not be duplicated, such as an open connection or key material. The compiler reports move and borrow violations as E0053 (`resource-ownership-violation`). It reports operations that cannot keep a resource under one owner as E0101 (`resource-crosses-boundary`).
+Resource types are affine. Each value can move at most once, so open connections or keys cannot be duplicated. Mesh reports move and borrow violations as E0053 (`resource-ownership-violation`) and operations that cannot preserve single ownership as E0101 (`resource-crosses-boundary`).
 
 ```mesh
 resource struct Session do
@@ -972,13 +963,13 @@ Using `session` after `close(session)` would be an error: ``resource `session` w
 | `resource Name` | An opaque resource: it has no fields, and its name is not a constructor, so Mesh code cannot create a value of it. |
 | `pub resource Name`, `pub resource struct Name do ... end` | Exported forms |
 
-A struct or sum type with a field that holds a resource is a resource too, and so is an `Option`, `Result` or tuple that holds one.
+Structs, sum types, `Option`, `Result`, and tuples containing a resource are resources too.
 
 ### Moves and Parameter Modes
 
-Binding a resource to another name, passing it to a function, returning it, storing it in a struct, variant or tuple, and updating it with `%{value | field: new}` all move it. After a move the old name cannot be used. If either branch of an `if` or `case` moves a resource, it counts as moved afterwards, and a loop cannot move a resource from outside the loop, because the loop could run more than once. Reading a field that is not itself a resource, such as `session.id`, does not move the value; taking out a field that holds a resource moves the whole value, unless the field goes straight to a `borrow` parameter.
+Binding a resource to another name, passing it by value, returning it, storing it in a struct, variant, or tuple, and updating it with `%{value | field: new}` move it. The old name becomes unusable. A move in any `if` or `case` branch counts as a move afterwards. Loops cannot move resources from outside the loop because they may repeat. Reading non-resource fields (`session.id`) does not move the value. Extracting a resource field moves the whole value unless passed directly to a `borrow` parameter.
 
-A parameter's mode says what a call does with a resource argument:
+Parameter modes determine ownership:
 
 | Parameter | Effect on the caller's value |
 |-----------|------------------------------|
@@ -986,7 +977,7 @@ A parameter's mode says what a call does with a resource argument:
 | `x :: consume T` | Moved into the call; states the intent explicitly |
 | `x :: borrow T` | Lent for the duration of the call; the caller keeps it |
 
-A function cannot move a borrowed parameter (``borrowed resource `x` cannot be moved``), but it can read its fields and pass it on to another `borrow` parameter. A function may return without moving a resource parameter it owns. A method's `self` is always borrowed from its caller, whichever way the method is called (`session.close()`, `close(session)`, `Closer.close(session)`); its other resource parameters follow the table above.
+Functions cannot move borrowed parameters (``borrowed resource `x` cannot be moved``). They can read fields or pass the parameter to another `borrow` parameter. Owned parameters need not move before return. Methods always borrow `self` (`session.close()`, `close(session)`, `Closer.close(session)`), with other parameters following the table.
 
 ### Restrictions
 
@@ -998,19 +989,19 @@ A resource cannot:
 - pass through an indirect call, such as a function held in a variable, or through a parameter of a generic type; call a named function directly;
 - be bound by a top-level `let`.
 
-A `case` arm owns the resources its pattern binds, as a `let` does: whatever the arm leaves unmoved is destroyed where it ends. So does a function parameter written as a pattern, such as `fn consume((secret, n))`. A guard cannot move a resource, because a failing guard passes the value on to the next arm or clause. A `_` over a resource owns it as a name would, so the resource is destroyed there too. A pattern cannot bind a resource both with `as` and inside the pattern.
+Patterns in `case` arms, `let`, and function parameters (`fn consume((secret, n))`) own their bound resources. Unmoved resources are destroyed when their scope ends. Guards cannot move resources because a failing guard passes the value to the next arm or clause. `_` owns and destroys a resource too. A pattern cannot bind a resource both inside the pattern and with `as`.
 
-A resource type derives nothing: listing any trait in its `deriving(...)` is an error, and the default `Debug`, `Eq`, `Ord` and `Hash` are not generated.
+Resource types have no default derives. Listing any trait in `deriving(...)` is an error.
 
 ### Standard Library Resources
 
-`PgConn` is a resource. `Pg.connect` returns one, the query functions such as `Pg.execute` and `Pg.query` borrow it, and `Pg.close` consumes it. A `Pg.transaction` or `Repo.transaction` callback must declare its connection parameter as `conn :: borrow PgConn` (see [Databases](/docs/databases/)). `SqliteConn` is an ordinary value.
+`Pg.connect` returns a resource `PgConn`. `Pg.execute` and `Pg.query` borrow it, and `Pg.close` consumes it. `Pg.transaction` and `Repo.transaction` callbacks require `conn :: borrow PgConn`. See [Databases](/docs/databases/). `SqliteConn` is an ordinary value.
 
-`SecretBytes`, `AeadKey`, `BlindRsaSecretKey`, `BlindRsaBlindingState` and the private keys of the `Crypto` key pairs are resources, which makes `X25519KeyPair`, `SigningKeyPair`, `MlKemKeyPair` and `BlindRsaBlinded` resources too; so is `BytesBuilder`, whose writes borrow it and whose `finish` consumes it (see the [Standard Library](/docs/stdlib/)).
+Resources include `SecretBytes`, `AeadKey`, `BlindRsaSecretKey`, `BlindRsaBlindingState`, and private `Crypto` keys, making `X25519KeyPair`, `SigningKeyPair`, `MlKemKeyPair`, and `BlindRsaBlinded` resources too. `BytesBuilder` is also a resource. Writes borrow it, while `finish` consumes it. See the [Standard Library](/docs/stdlib/).
 
 ## Plaintext
 
-`Plaintext<T>` labels message content: the text of a message, a caption, a file name, a contact's name. A labeled value can leave the program only through a seal, an `@display` export, or a `declassify` that says why. Anything else that would take it out is a compile error (E0093, or a type error with a note naming the exits). At run time a `Plaintext<T>` is its `T`: the label costs nothing.
+`Plaintext<T>` labels content such as messages, captions, filenames, and contact names. Labeled values can leave only through a seal, an `@display` export, or explicit `declassify`. Other exits fail compilation with E0093 or a type error naming permitted exits. At runtime `Plaintext<T>` is its `T`, with no labeling cost.
 
 ```mesh
 fn seal(key :: borrow AeadKey, nonce :: Bytes, body :: Plaintext<String>) -> Bytes!CryptoError do
@@ -1035,7 +1026,7 @@ end
 
 ### Working on it
 
-`Plaintext.map(value, f)` applies `f` to the content and labels the result; `Plaintext.map2(a, b, f)` does it for two. Slicing, concatenation, trimming, splitting, measuring and comparing are all a map:
+`Plaintext.map(value, f)` transforms content and labels the result. `Plaintext.map2(a, b, f)` combines two labeled values. Use maps to slice, concatenate, trim, split, measure, or compare content:
 
 ```mesh
 let preview = Plaintext.map(body, fn(text) -> String.slice(text, 0, 40) end)
@@ -1043,16 +1034,16 @@ let joined = Plaintext.map2(first, second, fn(a, b) -> a <> b end)
 let same = Plaintext.map2(first, second, fn(a, b) -> a == b end)   # Plaintext<Bool>
 ```
 
-A record, variant, tuple or collection that holds a `Plaintext` holds plaintext too, whatever it is nested in. Such a type derives nothing (listing `Json`, `Display`, `Debug`, `Row`, `Eq`, `Ord` or `Hash` is an error, and the default derives are not generated); `Schema`, which only names fields, is allowed. A program may write its own `impl` for one, which cannot read the content.
+Records, variants, tuples, and collections containing plaintext inherit the label, however deeply nested. They have no default derives and cannot derive `Json`, `Display`, `Debug`, `Row`, `Eq`, `Ord`, or `Hash`. `Schema` is allowed because it only names fields. Custom impls cannot read the content.
 
-The function a map applies must have no exits, and the compiler checks that it has none. It is a closure written at the call or a named function of the program (a standard-library function is wrapped: `fn(x) -> String.trim(x) end`). Its body, and every function of the program it calls, may not:
+Mesh verifies that each map function has no exits. Pass an inline closure or a named program function. Wrap standard-library functions (`fn(x) -> String.trim(x) end`). The function and any program functions it calls cannot:
 
-- call anything outside the pure standard-library modules (`String`, `Bytes`, `List`, `Map`, `Set`, `Option`, `Result`, `Int`, `Float`, `Math`, `Json`, `Crypto`, `Base64`, `Hex` and the like; not `IO`, `File`, `Http`, `Ws`, `Env`, `Host`, `Process`, `Node`, `Timer` or the database modules), `println`, `panic` or native code;
+- call outside the pure standard-library modules (`String`, `Bytes`, `List`, `Map`, `Set`, `Option`, `Result`, `Int`, `Float`, `Math`, `Json`, `Crypto`, `Base64`, `Hex`, and others). Excluded calls include `IO`, `File`, `Http`, `Ws`, `Env`, `Host`, `Process`, `Node`, `Timer`, database modules, `println`, `panic`, and native code;
 - send, spawn, receive or link;
-- call a function value it did not write itself, such as a parameter or a record's field;
-- show, compare, hash or encode a value of a type the program defines (its trait impls could be code with exits): only the built-in types' are known.
+- call an externally supplied function value, such as a parameter or record field;
+- show, compare, hash, or encode custom types because their trait impls might have exits. Only built-in implementations are known.
 
-A panic inside a map (an index out of bounds, say) ends the program as usual, but its message is withheld, since it could carry what the content made of it.
+A runtime panic inside a map ends the program as usual, but suppresses its message because that message might reveal content.
 
 ### Exits
 
@@ -1064,13 +1055,13 @@ A panic inside a map (an index out of bounds, say) ends the program as usual, bu
 | An export marked `@display` | The host (a UI) shows the content |
 | `declassify(value, "reason")` | A deliberate disclosure: returns the `T` |
 
-`declassify` is called directly, and its reason is a non-empty string literal. Every call, with its reason, and every `@display` export go into the [plaintext report](#the-plaintext-report).
+Call `declassify` directly with a non-empty string literal as the reason. Every call and reason, and every `@display` export, appear in the [plaintext report](#the-plaintext-report).
 
 Everything else refuses plaintext: printing, logging, `panic`, string interpolation, JSON, files, HTTP bodies, headers and URLs, WebSockets, host callbacks, `Crypto.sha256` and the other functions that take `String` or `Bytes`, `==`, map keys and `List.contains`.
 
 ### Exports
 
-A library export may take or return `Plaintext<Bytes>` in place of `Bytes` only when it is marked `@display` (before or after its `@export`). `@display` on an export that carries no plaintext, or on a function that is not exported, is an error.
+An export can take or return `Plaintext<Bytes>` instead of `Bytes` only with `@display` before or after `@export`. Mesh rejects `@display` on functions without plaintext or without an export.
 
 ```mesh
 @display
@@ -1089,17 +1080,17 @@ end
 
 ### Actors
 
-Plaintext goes only to the program's own actors: those it starts on its own node with `spawn`, and its services, reached through the typed `Pid<M>` that `spawn`, `self()` or a service's `start` gives. So:
+Only local actors and services accept plaintext through typed `Pid<M>` values from `spawn`, `self()`, or service `start`:
 
-- a message holding plaintext cannot be sent to an untyped `Pid` (what `Process.whereis` and `Global.whereis` return);
-- an untyped `Pid` does not become a `Pid<M>` whose messages hold plaintext, so such a pid cannot be made from a lookup; it can be registered and monitored, since what a lookup then gives back is untyped. A service that takes plaintext gets such a pid;
+- untyped `Pid` values from `Process.whereis` or `Global.whereis` cannot receive plaintext;
+- an untyped `Pid` cannot become a plaintext-carrying `Pid<M>`. You can register and monitor a typed PID, including one from a plaintext service, but lookups return untyped PIDs;
 - `Node.spawn` and `Node.spawn_link` cannot take plaintext or start an actor whose messages hold it, and an `@cluster` function cannot take or return it.
 
-A message cannot carry a closure to another node, so a closure that captured plaintext stays on its node.
+Messages cannot carry closures across nodes, so captured plaintext stays local.
 
 ### The plaintext report
 
-`meshc build <dir> --plaintext-report <file>` writes, after a successful build, every `declassify` site (file, line, function, reason) and every `@display` export (file, line, function, symbol) as JSON, sorted, so the same source always gives the same file. `meshc plaintext-report <dir>` prints it; `--output <file>` writes it; `--check <file>` compares it with a committed report and fails, listing each site added (`+`) or removed (`-`), when they differ. Line numbers are not compared, so moving code does not fail the check.
+`meshc build <dir> --plaintext-report <file>` writes sorted JSON after a successful build, with every declassification (file, line, function, reason) and display export (file, line, function, symbol). `meshc plaintext-report <dir>` prints the report, `--output <file>` writes it, and `--check <file>` compares against a committed report. Differences fail the check and list added (`+`) or removed (`-`) sites. Moving code does not fail the check because it ignores line numbers.
 
 ```json
 {
@@ -1116,7 +1107,7 @@ A message cannot carry a closure to another node, so a closure that captured pla
 
 ### What it does not cover
 
-The check holds for the source that was compiled: knowing that an installed binary is that build takes more than the compiler. Code outside Mesh (the host, native libraries, Rust and C code) is not checked, and a compromised device is not stopped. A computation on plaintext can still differ in how long it takes or in whether it crashes.
+The compiler checks source, not whether an installed binary came from that build. It does not check host code, native libraries, Rust or C, or protect a compromised device. Plaintext computations can still vary in timing or crash behavior.
 
 ## Next Steps
 

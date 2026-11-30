@@ -2,121 +2,106 @@
 
 ## Pick the scope of a queue change
 
-1. Check `Jobs.status(runner)` in the process that owns the runner. The
-   `runner_id` is stable for that runner in that process. A restarted process
-   issues new local handles, which may reuse numbers.
-2. Use `Jobs.local_control(runner, json { action: "pause", queue: "default" })`
-   to pause just that runner's queue, or use `stop` to drain and remove that
-   queue from local dispatch. Other queues keep running.
-3. For a local stop, check the queue's `drained` flag and wait for `stopped`.
-   The flag reports whether the runner still tracks local claims or attempts
-   for the queue.
-   At the end of `grace_ms`, the runner terminates handlers still running on
-   that queue and settles their attempts as failures under the current lease.
-   Pending claims that return after the stop are released if the runner can
-   confirm that they never started. An uncertain claim is recovered by lease.
-4. To change admission across the database, call `Jobs.control` with
-   `pause` for a queue, `scale` for its concurrency, or `pause_namespace`
-   for all queues in the namespace. Existing claims can still run, renew,
-   and settle. `resume_namespace` leaves each queue's own state and limit in
-   place. Read `namespace_status` on the writable primary after an uncertain
-   response before deciding whether to retry the operation.
+1. Check `Jobs.status(runner)` in its owning process. The `runner_id` is
+   stable there. Restarts issue new local handles and may reuse numbers.
+2. To pause a local queue, use
+   `Jobs.local_control(runner, json { action: "pause", queue: "default" })`.
+   To drain and remove it from local dispatch, use `stop`. Other queues continue.
+3. Check the queue's `drained` flag for outstanding local claims or attempts.
+   Wait for `stopped`.
+   At the end of `grace_ms`, the runner terminates remaining handlers and
+   settles their attempts as failures under the current leases.
+   It releases late pending claims if it can confirm they never started.
+   Lease recovery handles uncertain claims.
+4. For database-wide changes, use `Jobs.control` with `pause`, `scale`, or
+   `pause_namespace`. Existing claims can still run, renew, and settle.
+   `resume_namespace` preserves queue states and limits. After an uncertain
+   response, check `namespace_status` on the writable primary before retrying.
 
-Admission uses both the local and database queue limits. A scale-down leaves
-existing attempts running. The local queue state comes from `Jobs.start` on
-each restart. Namespace pause, queue state, and the database queue limit
-persist across process and node loss. For a rolling upgrade, run
-`Jobs.migrate` from the new binary before using namespace controls. The
-installed claim fence survives a replay of the older owner migration.
-An older runner may report a claim error in `last_error` while eligible
-work is paused. It rolls back the claim before spending an attempt and
-retries on its next poll. The last error can still be visible after work
-resumes.
+See [queue controls](/docs/concurrency/#inspect-and-operate-queues) for action
+fields and status. Both local and database limits apply. Scale-down leaves
+existing attempts running. Database queue and namespace settings survive
+process and node loss; local settings reset from runner config.
+
+During a rolling upgrade, run the new binary's `Jobs.migrate` before using
+namespace controls. The installed claim fence survives an older owner
+migration. Older runners may log a claim error in `last_error` while paused.
+They roll back without consuming an attempt and retry at the next poll.
+The error may remain visible after resumption.
 
 ## Investigate a job that did not start
 
-1. Read `namespace_status` and `inspect_queue` on the primary. Check whether
-   the queue is active, its concurrency is positive, and it has room for
-   another executing row. On the intended runner, check local status and
-   confirm that its configuration registers the job's worker version.
-2. Use `search` for a page of job summaries. Use `get` with an operator
-   connection if you need a particular job's payload or error history.
-   Compare `scheduled_at_ms` with the primary's clock. Use `run_now` to make
-   a scheduled or retryable job eligible for its next normal claim.
-3. If the wakeup is missed, allow a fallback poll. Polling is the default.
-   Busy database connections or a locked candidate can delay pickup past the
-   configured interval. Check the runner's `last_error`, PostgreSQL locks,
-   pool capacity, and backing database connectivity before restarting workers.
+1. On the primary, check `namespace_status` and `inspect_queue` for an
+   active queue with positive concurrency and room for another attempt.
+   Check local runner status and confirm that the runner accepts the job's
+   worker version.
+2. Use `search` for summaries or `get` with the operator role for payload
+   and error history. Compare `scheduled_at_ms` with the primary's clock.
+   Use `run_now` to make a scheduled or retryable job due.
+3. If a wakeup is missed, wait for a fallback poll. Polling is the default.
+   Busy connections and locked jobs can delay claims. Check `last_error`,
+   PostgreSQL locks, pool capacity, and database connectivity before
+   restarting workers.
 
 ## Recover after a database outage or failover
 
-1. Fence the old primary and verify that the promoted primary is writable.
-   Ensure that it contains the commits required by the application's recovery
-   policy. Check its clock before using lease or schedule timestamps.
-2. Restore connections and use `get` on the promoted primary. An
-   `executing` job can still have a valid lease. If it expired, let recovery
-   settle it under the stored attempt budget. A previously committed cancel
-   request takes precedence over recovery.
-3. If an enqueue response was lost, replay the same spec and `request_key`.
-   Prune and delete leave the receipt in place, so that replay can still
-   resolve to the original ID even after the job row is gone.
-4. When an earlier handler could have committed an external effect, check the
-   downstream system by `effect_key`. Automatic retry and `run_now` keep it.
-   Operator `retry` on a terminal job starts a new run with a new key.
+1. Fence the old primary. Verify that the promoted primary is writable,
+   contains the commits your recovery policy requires, and has a correct clock
+   before you use lease or schedule timestamps.
+2. Restore connections. Use `get` to check an executing job's lease on the
+   promoted primary. If expired, let recovery settle it under the stored
+   attempt budget. A committed cancellation takes precedence.
+3. For a lost enqueue response, replay the same spec and `request_key`.
+   Prune and delete preserve receipts, so a replay can return the original ID
+   even after the job row is gone.
+4. For an uncertain external effect, check the downstream system by
+   `effect_key`. Automatic retries and `run_now` preserve it; an operator
+   retry of a terminal job starts a new run with a new key.
 
 ## Opt in to set-based enqueue on PostgreSQL 17
 
-The set-based writer is an opt-in for producers that enqueue batches. Set
-`MESH_JOBS_SET_BASED_ENQUEUE=1` in the producer's environment. The setting
-covers `Jobs.enqueue` and `Jobs.enqueue_in`. Without it, every enqueue uses
-the ordered scalar writer.
+Set `MESH_JOBS_SET_BASED_ENQUEUE=1` in the producer environment to opt
+`Jobs.enqueue` and `Jobs.enqueue_in` into set-based batch writes.
+The ordered scalar writer is the default.
 
-1. Run `Jobs.migrate` as the Jobs owner. On PostgreSQL 17 it adds
-   `mesh_jobs.enqueue_batch_v1` and `mesh_jobs.enqueue_batch_layout_v1`
-   beside the existing scalar function. Other PostgreSQL versions skip them,
-   and the producer keeps the ordered writer.
-2. If the producer uses a scoped role, reapply the
+1. Run `Jobs.migrate` as the Jobs owner. PostgreSQL 17 adds
+   `mesh_jobs.enqueue_batch_v1` and `mesh_jobs.enqueue_batch_layout_v1`.
+   Other versions retain the ordered writer.
+2. For scoped producers, reapply the
    [current Jobs role grants](https://github.com/snowdamiz/mesh-lang/blob/main/scripts/fixtures/jobs-role-grants.sql).
-   They grant `EXECUTE` on both functions to the producer only.
+   Only producers receive `EXECUTE` on both functions.
 3. Restart the producer with the setting. Older binaries can keep writing
-   to the same namespace during the rollout.
+   to the same namespace.
 
-A batch of 16 to 128 independent specs uses one set-based statement when the
-transaction is READ COMMITTED and the Jobs tables have the layout that
-`Jobs.migrate` creates. Each job keeps its own database clock, generated ID,
-position, and receipt, in input order. Everything else uses the ordered
-writer:
+A batch of 16–128 independent specs uses one set-based statement under
+READ COMMITTED with the Jobs schema layout installed by `Jobs.migrate`.
+Each job retains its database clock, generated ID, position, and receipt,
+in input order. All other enqueues use the ordered writer, including:
 
-- single specs and batches of fewer than 16
-- specs with a `unique` or `replace` policy
-- a request key that already exists or repeats inside the batch
-- REPEATABLE READ or SERIALIZABLE transactions
-- a migration that holds the Jobs schema lock
-- any added trigger, rule, or row-security policy on the Jobs tables
-- a changed column compression method, or any column storage change other
-  than `EXTERNAL` on `mesh_jobs.jobs.args`
+- Single specs and batches of fewer than 16.
+- Specs with `unique` or `replace`.
+- Existing or repeated request keys.
+- REPEATABLE READ or SERIALIZABLE transactions.
+- Migrations holding the Jobs schema lock.
+- Added triggers, rules, or row-security policies.
+- Changed column compression, or changed column storage other than
+  `EXTERNAL` on `mesh_jobs.jobs.args`.
 
-The writer decides before it sends any batch write. A transport, PostgreSQL,
-or reply error rolls back to the enqueue savepoint and returns an error. It
-never retries the batch with the ordered writer. If the COMMIT reply is lost,
-the outcome is unknown. Retry with the same request keys to read back the
-committed receipts.
+The writer chooses before sending any write. A transport, PostgreSQL, or
+reply error rolls back to the enqueue savepoint and returns an error. It
+never retries the batch with the ordered writer. A lost COMMIT reply leaves
+the result unknown. Replay the same request keys for committed receipts.
 
-Session settings do not affect the choice. For example,
-`SET LOCAL default_toast_compression = 'lz4'` keeps the set-based writer for
-large arguments. The writer also accepts
-`ALTER TABLE mesh_jobs.jobs ALTER COLUMN args SET STORAGE EXTERNAL`.
-`SET COMPRESSION` on any Jobs column and other storage changes select the
-ordered writer until the owner restores the default. See
-[Store large job arguments](/docs/concurrency/#store-large-job-arguments).
-The [proof notes](https://github.com/snowdamiz/mesh-lang/blob/main/proof/jobs-set-based-enqueue/README.md)
-describe the checks.
+Session settings such as `SET LOCAL default_toast_compression = 'lz4'`
+do not affect writer choice. See [Store large job arguments](/docs/concurrency/#store-large-job-arguments)
+for LZ4 and `EXTERNAL`. `SET COMPRESSION` on any Jobs column and other
+storage changes select the ordered writer until the owner restores the
+default. See the [proof notes](https://github.com/snowdamiz/mesh-lang/blob/main/proof/jobs-set-based-enqueue/README.md).
 
 ## Try enqueue, retry, drain, and lease recovery
 
-Use an empty, disposable PostgreSQL database on macOS or Linux. Export
-`DATABASE_URL` to its connection URL. You need `meshc`, `psql`, and `jq`.
-Run the commands in Bash.
+On macOS or Linux, export `DATABASE_URL` for an empty, disposable PostgreSQL
+database. Install `meshc`, `psql`, and `jq`. Run these commands in Bash:
 
 ```bash
 set -euo pipefail
@@ -124,9 +109,9 @@ meshc init jobs_demo
 cd jobs_demo
 ```
 
-Replace `main.mpl` with the following application. It runs one attempt per
-drain. The retry job asks to retry on its first attempt. The recovery job
-waits on its first attempt when you set `HOLD_JOB=1`.
+Replace `main.mpl` with this application. Each drain runs at most one
+attempt. The retry job requests a retry once. The recovery job waits on attempt 1
+when `HOLD_JOB=1`.
 
 ```mesh
 fn handle_job(job :: String) -> String do
@@ -176,10 +161,9 @@ fn main() do
 end
 ```
 
-Build and migrate, then enqueue a job. The same request key and spec return
-the original receipt. The first drain records one retryable outcome. Use
-`run_now` to skip the retry delay and drain again. The job completes on
-attempt 2 with the same effect key.
+Build, migrate, and enqueue. Replay the same request key and spec to check
+that the receipt matches, then drain once to record a retryable outcome. `run_now` skips the retry delay. The next drain
+completes attempt 2 with the same effect key.
 
 ```bash
 meshc build . --output jobs_demo
@@ -203,10 +187,9 @@ printf '%s\n' "$receipt" | jq -e '.inserted and .state == "available"'
   'select(.state == "completed" and .attempt == 2 and .effect_key == $key)'
 ```
 
-To simulate a crash, start a new drain with `HOLD_JOB=1`. Wait for its handler
-to start, then kill the drain process. Read the unfinished claim from a
-separate connection and wait for its lease to expire on PostgreSQL's clock.
-The replacement drain recovers the claim and completes attempt 2.
+Simulate a crash with `HOLD_JOB=1`. Wait for the handler to start, then kill the drain.
+Read the claim from a separate connection and wait for its lease to expire
+on the database clock. The replacement drain recovers and completes attempt 2.
 
 ```bash
 receipt=$(./jobs_demo enqueue recovery)
@@ -233,9 +216,8 @@ SQL
     and .errors[0].reason == "lease expired")'
 ```
 
-Use the operator `retry` on that completed job to start a new run. It keeps
-the job ID, resets the attempt count, and assigns a new effect key. Drain the
-new run to completion.
+Retry the completed job as an operator. It keeps its ID, resets attempts,
+and gets a new effect key. Drain the new run:
 
 ```bash
 restarted=$(./jobs_demo retry "$id")
@@ -249,9 +231,8 @@ new_key=$(jq -er '.effect_key' <<<"$restarted")
 
 ## Set maintenance limits
 
-Set these keys in the `Jobs.start` runner config. Each interval starts at the
-end of the previous pass. The first eligible pass starts when the runner
-starts.
+Set these keys in the `Jobs.start` config. The first eligible pass runs at
+startup. Intervals begin at the end of each pass.
 
 | Key | Default | Range or condition |
 | --- | --- | --- |
@@ -264,49 +245,42 @@ starts.
 | `prune_page_size` | 1,000 | 1–1,000 terminal rows per pass |
 | `prune_max_age_ms` | Pruning disabled | 0–365 days in milliseconds to enable pruning |
 
-Keep a cron runner available for namespaces with schedules. Cron commits each
-page's enqueues and cursor changes in the same transaction. If the scheduling
-connection dies before commit, the next owner can process the same page. If it
-dies after commit, the next owner continues from the committed cursor. After a
-60-second heartbeat gap, `@reboot` uses a new namespace activation. Calendar
-schedules apply their stored misfire policy and lookback window.
+Keep a cron runner available for scheduled namespaces. Each page commits
+enqueues with its cursor changes. After connection loss, the next owner
+retries uncommitted pages or resumes from the committed cursor. See
+[Recurring jobs](/docs/concurrency/#recurring-jobs) for activation and misfire rules.
 
-Use `delete_all` for filtered terminal-row cleanup, or `prune` for age-based
-cleanup. Both operations skip locked rows and cap the number of rows changed
-per call. Run another page if more rows remain. Request receipts have separate
-retention and are preserved by both operations.
+Use `delete_all` for filtered terminal-row cleanup or `prune` for age-based
+cleanup. Both skip locked rows, limit rows changed per call, and preserve
+request receipts, which have separate retention. Repeat if more rows remain.
 
 ## Reindex one Jobs index
 
-Use a dedicated administration connection to the writable primary. Configure
-the connection through libpq, for example via `PGSERVICE`. Connect as the
-Jobs table owner or, on PostgreSQL 17 or later, a role with `USAGE` on
-`mesh_jobs` and `MAINTAIN` on the indexed table. The worker and the ordinary
-operator roles need no reindex authority.
+Use a dedicated admin connection to the writable primary, configured through
+libpq (for example, `PGSERVICE`). Connect as the table owner or, on PostgreSQL
+17+, a role with `USAGE` on `mesh_jobs` and `MAINTAIN` on the indexed table.
+Ordinary workers and operators need no reindex authority.
 
 ```sh
 PGSERVICE=jobs_index_admin bash scripts/jobs-reindex.sh mesh_jobs_ready 30000
 ```
 
-The script accepts one allowlisted Jobs or cron index per invocation. The
-timeout is 30 seconds by default, with a maximum of 300 seconds, and the
-lock timeout is two seconds. A session advisory lock covers the concurrent
-swap. A second invocation against the same database fails while the first
-owns that lock. Watch `pg_stat_progress_create_index` and settlement progress
-from a separate connection. If a concurrent reindex fails, inspect
-`pg_index.indisvalid` and the indexes on the table before retrying. PostgreSQL
-can retain an invalid index with a `_ccnew` or `_ccold` suffix after failure.
+The script accepts one allowlisted Jobs or cron index. Its timeout defaults
+to 30 seconds (maximum 300), with a two-second lock timeout. A session
+advisory lock rejects concurrent invocations against the same database.
+Watch `pg_stat_progress_create_index` and settlement progress from another
+connection. After failure, inspect `pg_index.indisvalid` and table indexes
+before retrying. PostgreSQL can leave invalid indexes with a `_ccnew` or `_ccold` suffix.
 
 ## Assign database roles
 
-1. Set the migrator as the Jobs object owner. To remove default execution
-   access for its future functions, run
+1. Make the migrator the Jobs object owner. To revoke default execution
+   access on future functions, run
    `ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC` as
    the migrator before running `Jobs.migrate`.
-2. Apply the checked-in grants as the object owner after migrating. Grant the
-   producer its own application-table privileges separately. The worker
-   grants include `claim_drain_v1` for current single-claim runners and
-   bounded `Jobs.drain`. [Jobs grants](https://github.com/snowdamiz/mesh-lang/blob/main/scripts/fixtures/jobs-role-grants.sql)
+2. After migrating, apply grants as the object owner. Grant producer access
+   to application tables separately. Worker grants include `claim_drain_v1`
+   for single-claim runners and bounded `Jobs.drain`. [Jobs grants](https://github.com/snowdamiz/mesh-lang/blob/main/scripts/fixtures/jobs-role-grants.sql)
 
    ```sh
    psql -X -v ON_ERROR_STOP=1 -v producer=app_producer -v worker=app_worker \
@@ -325,8 +299,8 @@ can retain an invalid index with a `_ccnew` or `_ccold` suffix after failure.
    SQL privileges used by invoker functions and row locks. Use these roles in
    a trusted application database.
 
-Run the disposable fresh and upgrade role proof with a local checkout that
-contains the pinned main revision `7c162056`.
+Run the disposable fresh and upgrade role proof in a checkout containing
+pinned main revision `7c162056`:
 
 ```sh
 env -u MESH_TEST_DATABASE_URL -u MESH_JOBS_TEST_PG_URL \

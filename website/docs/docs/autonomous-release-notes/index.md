@@ -7,11 +7,11 @@ description: Shipped behavior, compatibility window, gates, and rollout status f
 
 ## Mesh 14 autonomous-cluster candidate
 
-This release adds runtime-owned local scheduler elasticity, adaptive execution routing, durable replicated continuity, an embedded controller quorum, desired-capacity reconciliation, Process and Docker capacity drivers, graceful drain, and the authenticated operator surface.
+Mesh 14 adds local scheduler elasticity, adaptive routing, durable replicated continuity, an embedded controller quorum, desired-capacity reconciliation, Process and Docker drivers, graceful drain, and authenticated operator controls.
 
-The PostgreSQL Todo deployment is the reference application: PostgreSQL is shared application state, while each Mesh node owns a separate SQLite continuity store. The one-command local release proof creates Docker workers from policy decisions, routes through two gateways, fails a worker and controller leader, drains back to minimum, checks PostgreSQL integrity, retains evidence, and cleans itself up.
+The PostgreSQL Todo deployment is the reference application for the [local Docker release proof](/docs/distributed-proof/).
 
-Autonomous mode remains explicit in `[cluster]`; upgrading a manual cluster does not silently grant provider authority or enable destructive scaling. Controllers remain a fixed, operator-administered voter set. Worker autoscaling never changes quorum membership.
+Autonomous mode requires explicit `[cluster]` policy. Upgrading a manual cluster neither grants provider authority nor enables destructive scaling. Worker autoscaling never changes the fixed controller voter set.
 
 ## Capability and compatibility timeline
 
@@ -21,11 +21,11 @@ Autonomous mode remains explicit in `[cluster]`; upgrading a manual cluster does
 | Mesh 14.x compatibility window | Mixed data peers are accepted only with autonomous features disabled; all controllers and eligible workers must advertise required capabilities before activation | Operators roll identity, transport, continuity, admission, routing, then capacity gates |
 | Future deprecation release | Protocol-one removal may be announced after fleet evidence shows the decoder is unused | No removal occurs without separate release notes and a downgrade/export procedure |
 
-Version-two continuity and consensus state must be retained during rollback. Rollback pauses automation, fixes desired capacity, disables scale-down, and returns placement to manual/static behavior; it does not downgrade or discard durable state in place.
+Follow the [rollback procedure](/docs/cluster-migration/#rollback) and retain version-two continuity and consensus state.
 
 ## Release gates
 
-The feature is release-ready only when all of these artifacts are current:
+Release requires current evidence of the following:
 
 - the full Rust workspace test suite;
 - deterministic model/property gates;
@@ -35,7 +35,7 @@ The feature is release-ready only when all of these artifacts are current:
 - `meshc proof docker-autoscaling` and its passing evidence bundle;
 - a certification result for any driver other than Docker before naming it production-certified.
 
-Docker proof success does not certify a production network. A deployment that adds its own driver must retain its own staging certification before active provider scaling.
+The Docker proof does not certify production networks or other drivers. See [driver certification](/docs/capacity-drivers/#certification-checklist) before active provider scaling.
 
 Current repository evidence for this candidate:
 
@@ -47,16 +47,16 @@ Current repository evidence for this candidate:
 | Continuity smoke | Passing, explicitly non-release |
 | Full 24-hour continuity soak | Required release artifact; a short smoke does not satisfy it |
 
-Do not infer public-GA certification from a candidate build while the full continuity soak is absent.
+The candidate does not establish public-GA certification without the full soak.
 
 ## Security changes
 
-Autonomous peers require mutually authenticated TLS and signed cluster-scoped identity claims. Operator and driver controls have separate authorization keys, replay bounds, rate limits, audit records, and redaction. Autonomous cluster-cookie generations and operator HMAC keys must each contain at least 32 characters. Runtime status schema 6 exposes every peer's negotiated protocol version, capability bits, autonomous enablement, disabled reason, bounded local runtime telemetry, continuity-store pressure, and per-peer send-buffer utilization so an operator can identify rollout and saturation blockers. TLS roots, identity verification keys, cluster cookies, operator keys, and driver request keys accept overlapping trust generations for rolling rotation; see [Cluster Operations](/docs/cluster-operations/#credential-lifecycle-and-rolling-rotation).
+Autonomous peers require mutually authenticated TLS and signed cluster-scoped identity claims. Operator and driver controls have separate keys, replay bounds, rate limits, audit records, and redaction. Autonomous cluster-cookie generations and operator HMAC keys require at least 32 characters each. [Status schema 6](/docs/cluster-operations/#start-with-read-only-state) exposes rollout and saturation blockers, including negotiated protocol, capabilities, enablement, disabled reason, and bounded runtime telemetry. [Credential rotation](/docs/cluster-operations/#credential-lifecycle-and-rolling-rotation) supports overlapping trust generations.
 
 ## Related guides
 
-- [Autonomous Clusters](/docs/autonomous-clusters/) — configuration and application contract
-- [Cluster Operations](/docs/cluster-operations/) — CLI, incidents, and credential rotation
-- [Capacity Drivers](/docs/capacity-drivers/) — provider boundary and certification
-- [Cluster Migration](/docs/cluster-migration/) — staged enablement and rollback
-- [Distributed Proof](/docs/distributed-proof/) — mandatory local Docker evidence
+- [Autonomous Clusters](/docs/autonomous-clusters/)
+- [Cluster Operations](/docs/cluster-operations/)
+- [Capacity Drivers](/docs/capacity-drivers/)
+- [Cluster Migration](/docs/cluster-migration/)
+- [Distributed Proof](/docs/distributed-proof/)

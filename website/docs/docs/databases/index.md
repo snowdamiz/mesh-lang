@@ -5,14 +5,9 @@ description: SQLite, PostgreSQL, pools, row and schema deriving, query builders,
 
 # Databases
 
-Mesh supports two deliberately different storage paths:
+Use `Sqlite` for embedded, single-node storage. Use `Pg` for direct PostgreSQL connections and `Pool` for shared services. Both drivers accept parameterized SQL and report errors through `Result`. The `Query`, `Expr`, `Repo`, `Changeset`, and `Migration` modules target PostgreSQL pools.
 
-- `Sqlite` is a direct embedded connection for local and single-node applications.
-- `Pg` and `Pool` connect to PostgreSQL. A pool is the normal choice for a shared, deployable service.
-
-Both drivers accept parameterized SQL and return errors through `Result`. The higher-level `Query`, `Expr`, `Repo`, `Changeset`, and `Migration` modules target PostgreSQL pools. PostgreSQL-specific types and operators remain explicit under `Pg`; Mesh does not pretend every backend has the same capabilities.
-
-> **Clustered applications:** Do not place one SQLite file behind several application nodes. Use PostgreSQL when nodes must share application state. Continue with [Autonomous Clusters](/docs/autonomous-clusters/) for clustered routing and continuity.
+Do not share a SQLite file across application nodes. Use PostgreSQL and see [Autonomous Clusters](/docs/autonomous-clusters/) for routing and continuity.
 
 ## SQLite
 
@@ -49,16 +44,13 @@ end
 | `Sqlite.commit(connection)` | `Result<Unit, String>` | Commit the transaction |
 | `Sqlite.rollback(connection)` | `Result<Unit, String>` | Roll back the transaction |
 
-SQLite placeholders are `?`, and a statement takes exactly as many parameters as it has placeholders. Values in direct-query row maps are strings, and a `NULL` column reads as `""` (`Sqlite.query_values` tells the two apart); decode them manually or apply a struct's generated `from_row` function with `List.map`. The size limits under [Binary and NULL Values](#binary-and-null-values) apply here too.
+Use `?` placeholders. For row decoding, SQL `NULL`, parameter counts, and size limits, see [Struct Row Decoding](#struct-row-decoding) and [Binary and NULL Values](#binary-and-null-values).
 
 ## PostgreSQL Connections and Pools
 
-The PostgreSQL compatibility matrix tests 18.7 and 19.0 over TCP with
-SCRAM-SHA-256 authentication and verified TLS. It covers direct connections,
-pools, repository operations, migrations, and durable Jobs against each
-server. The PostgreSQL 17 lane also runs the durable Jobs proof.
+The PostgreSQL compatibility matrix tests 18.7 and 19.0 over TCP with SCRAM-SHA-256 and verified TLS. It covers direct connections, pools, repository operations, migrations, and durable Jobs. PostgreSQL 17 also runs the durable Jobs proof.
 
-For a one-off connection, use `Pg.connect`. For an HTTP service or other concurrent application, open a bounded pool:
+Use `Pg.connect` for one connection or `Pool.open` for concurrent applications:
 
 ```mesh
 fn main() do
@@ -73,29 +65,21 @@ fn main() do
 end
 ```
 
-`Pool.open(url, min_size, max_size, checkout_timeout_ms)` eagerly creates the minimum connections and bounds concurrent checkouts at the maximum.
+`Pool.open(url, min_size, max_size, checkout_timeout_ms)` opens the minimum connections eagerly and bounds concurrent checkouts at the maximum.
 
-For an application that frequently reuses its PostgreSQL connections, add
-`mesh_pool_hot_checkout=1` to the pool URL. A connection returned less than
-500 ms ago can serve the next query immediately. Older idle connections
-still receive the usual `SELECT 1` health check. The option applies only to
-that pool. With the default settings, every idle checkout runs the check.
+By default, every idle checkout runs a `SELECT 1` health check. Add `mesh_pool_hot_checkout=1` to a pool URL to skip the check for connections returned less than 500 ms ago. The option applies only to that pool.
 
-If a recently returned connection has silently failed, the application
-statement can wait for a socket failure. The driver sends each write once.
-If the server committed before its reply was lost, reconcile the write using
-an application request key before retrying.
+A silently failed connection may delay a statement until the socket fails. The driver sends each write once. If the server committed before its reply was lost, reconcile the write using an application request key before retrying.
 
-A URL is `postgres://user:password@host:port/database` (an IPv6 host in
-brackets, `[::1]`), with `sslmode` and `sslrootcert` in its query. Mesh verifies every TLS server's certificate and
-name, so `require`, `verify-ca` and `verify-full` all mean what libpq calls
-`verify-full`; `prefer` (the default) and `allow` use TLS, verified the same
-way, when the server offers it, and `disable` never does. A server whose certificate comes from a
-private CA (a cloud provider's, or your own) needs that CA's PEM file:
-`?sslmode=verify-full&sslrootcert=/etc/ssl/db-ca.pem`. Any other `sslmode` is
-an error. The server may ask for SCRAM-SHA-256, md5 or a cleartext password.
-The server has 30 seconds to answer the connection's handshake; a statement
-then runs as long as it needs (a server-side `statement_timeout` bounds it).
+Use `postgres://user:password@host:port/database` with bracketed IPv6 hosts such as `[::1]`. Set `sslmode` in the URL query:
+
+- `require`, `verify-ca`, and `verify-full` require TLS.
+- `prefer` (default) and `allow` use TLS when offered.
+- `disable` never uses TLS. Other values are errors.
+
+Mesh always verifies TLS certificates and hostnames as libpq's `verify-full` does. For a private CA, specify its PEM file, for example `?sslmode=verify-full&sslrootcert=/etc/ssl/db-ca.pem`.
+
+Authentication supports SCRAM-SHA-256, md5, and cleartext passwords. The server has 30 seconds to answer the connection handshake. Use PostgreSQL's `statement_timeout` to bound subsequent statements.
 
 ### Direct PostgreSQL API
 
@@ -111,17 +95,9 @@ then runs as long as it needs (a server-side `statement_timeout` bounds it).
 | `Pg.rollback(connection)` | `Result<Unit, String>` | Roll back |
 | `Pg.transaction(connection, fn)` | `Result<Unit, String>` | Borrow it for a callback whose `PgConn` parameter is also declared `borrow` |
 
-`PgConn` is affine: assignments and ordinary function parameters move it,
-database operations borrow it, and `Pg.close` consumes it. It cannot cross an
-actor boundary. PostgreSQL placeholders are `$1`, `$2`, and so on.
+`PgConn` is affine. Assignments and ordinary parameters move it, database operations borrow it, and `Pg.close` consumes it. It cannot cross actor boundaries. Use `$1`, `$2`, and so on for PostgreSQL placeholders.
 
-`Pg.transaction` commits when the callback returns `Ok` and rolls back when it
-returns `Err` or panics. A statement that failed inside it, even one whose
-error the callback ignored, makes the commit fail too.
-
-In `Pg.query` and `Pool.query` rows, a `NULL` column reads as `""`
-(`Pg.query_values` tells the two apart). The size limits under
-[Binary and NULL Values](#binary-and-null-values) apply to every query.
+`Pg.transaction` commits on `Ok` and rolls back on `Err` or panic. A failed statement aborts the transaction even if the callback ignores the error, so commit fails.
 
 ### Pool API
 
@@ -133,16 +109,11 @@ In `Pg.query` and `Pool.query` rows, a `NULL` column reads as `""`
 | `Pool.query(pool, sql, params)` | `Result<List<Map<String, String>>, String>` | Query using a checked-out connection |
 | `Pool.query_as(pool, sql, params, decoder)` | `Result<List<Result<T, String>>, String>` | Query and decode each row |
 
-Pool leases are runtime-internal so their provenance cannot be forged. Use the
-scoped `Pool.query`, `Pool.execute`, their [typed value variants](#binary-and-null-values),
-or `Repo` APIs.
+Pool leases are internal to the runtime. Use scoped pool operations, [typed value variants](#binary-and-null-values), or `Repo`.
 
 ## Binary and NULL Values
 
-The string APIs above bind every parameter as text and return every column as
-a `String`. To store `Bytes` or distinguish SQL `NULL`, use the `_values`
-variants. They take and return `DbValue`, a built-in type with the variants
-`Text(String)`, `Binary(Bytes)`, and `Null`:
+The string APIs bind text and return string columns, with SQL `NULL` represented as `""`. To preserve bytes and distinguish NULL from empty values, use the `_values` APIs with `DbValue` (`Text(String)`, `Binary(Bytes)`, or `Null`):
 
 ```mesh
 fn save_avatar(db :: SqliteConn, user_id :: String, image :: Bytes) -> Int!String do
@@ -178,17 +149,9 @@ end
 | `Pool.execute_values(pool, sql, params)` | `Result<Int, String>` | Execute using a checked-out connection |
 | `Pool.query_values(pool, sql, params)` | `Result<List<Map<String, DbValue>>, String>` | Query using a checked-out connection |
 
-`Binary` parameters bind as SQLite BLOBs or PostgreSQL binary-format values
-(such as `bytea`), and `Null` binds SQL `NULL`; an empty `Binary` is a
-zero-length value, not `NULL`.
-In results, SQL `NULL` is `Null`, SQLite BLOB columns and PostgreSQL `bytea`
-columns are `Binary`, and every other column is `Text` in the database's text
-form, so an integer column reads as `Text("1")`. PostgreSQL text that is not
-valid UTF-8 is an error; SQLite replaces invalid UTF-8.
+`Binary` binds a SQLite BLOB or a PostgreSQL binary-format value such as `bytea`. `Null` binds SQL `NULL`, distinct from an empty `Binary`. Results use `Null` for SQL `NULL`, `Binary` for BLOB and `bytea`, and `Text` for all other columns in database text form (for example `Text("1")`). PostgreSQL rejects invalid UTF-8 in text. SQLite replaces it.
 
-Each value is limited to 16 MiB, and a result to 100,000 rows and 64 MiB. A
-statement accepts at most 32,766 SQLite or 32,767 PostgreSQL parameters, and
-SQLite requires exactly as many parameters as the statement has placeholders.
+All query APIs limit values to 16 MiB and results to 100,000 rows and 64 MiB. Statements accept up to 32,766 SQLite or 32,767 PostgreSQL parameters. SQLite requires one parameter per placeholder.
 
 ## Struct Row Decoding
 
@@ -210,9 +173,7 @@ let decoded = Pool.query_as(
 )
 ```
 
-The outer `Result` reports query failure. Each element's inner `Result` reports a row-decoding failure, so callers decide whether one malformed row should reject the whole result.
-
-`Pg.query_as` and `Pool.query_as` call the decoder automatically. SQLite has no `query_as` shortcut: after `Sqlite.query`, use `List.map(rows, User.from_row)`.
+`Pg.query_as` and `Pool.query_as` return an outer `Result` for query failure and an inner `Result` per row for decoding failure. SQLite has no `query_as`. Decode `Sqlite.query` rows manually or use `List.map(rows, User.from_row)`.
 
 ## Schema Metadata
 
@@ -244,14 +205,14 @@ end deriving(Schema, Row)
 | `User.__fields__()` | Field-name list; timestamps add `inserted_at` and `updated_at` |
 | `User.__field_types__()` | `field:SQL_TYPE` metadata |
 | `User.__relationships__()` | Compact `belongs_to`, `has_one`, and `has_many` relationship metadata |
-| `User.__relationship_meta__()` | Relationship metadata including the foreign key, the target's table, and the primary key the foreign key refers to (each as the structs' own `table` and `primary_key` configure them), and the struct declaring it |
+| `User.__relationship_meta__()` | Foreign key, target table and referenced primary key (respecting schema settings), and declaring struct |
 | `User.__name_col__()` | Per-field column-name accessor |
 
 Schema metadata drives query construction and `Repo.preload`; it does not run migrations automatically.
 
 ## Query Builder
 
-Queries are immutable and pipe-friendly values of type `Query`:
+Build an immutable `Query` with pipes:
 
 ```mesh
 let query = Query.from(User.__table__())
@@ -309,11 +270,11 @@ let query = Query.from(User.__table__())
 | `Query.order_by_raw(query, sql)` | Add a raw order expression |
 | `Query.group_by_raw(query, sql)` | Add a raw grouping expression |
 
-In a fragment, `?` stands for the next parameter (`$1`, `$2`, … name them by position); inside quoted text or a quoted identifier it is just a character. `Query.fragment` and `Query.where_raw` take exactly as many parameters as the placeholders ask for (the count of `?`, or the highest `$N`); any other number is a panic. Prefer structured builders first. Keep database-specific SQL visible when a shape genuinely needs a raw fragment.
+Use structured builders where possible. In fragments, `?` binds the next parameter and `$N` the Nth. Quoted text and identifiers treat `?` literally. `Query.fragment` and `Query.where_raw` panic unless the parameter count matches the number of `?` placeholders or the highest `$N`.
 
 ## Structured SQL Expressions
 
-Expressions are values of type `Expr`. `Expr.value` creates a bound value; it does not interpolate text into SQL. `Expr.column` creates an identifier reference.
+`Expr.value` binds a parameter rather than interpolating it into SQL. `Expr.column` references an identifier.
 
 | Functions | Purpose |
 |-----------|---------|
@@ -341,10 +302,7 @@ let query = Query.from("accounts")
 
 ## Repository Operations
 
-`Repo` executes queries against a `PoolHandle`. Every operation returns a
-`Result`: rows come back as `Map<String, String>` (a list of them for
-several), counts as `Int`, and failures as `Err(message)`, except the
-changeset operations, whose error is the changeset itself.
+`Repo` runs queries against a `PoolHandle`. Operations return `Result` with rows as `Map<String, String>` or lists of maps, counts as `Int`, and errors as strings (or a `Changeset` for changeset writes).
 
 ### Reads
 
@@ -356,7 +314,9 @@ changeset operations, whose error is the changeset itself.
 | `Repo.get_by(pool, table, field, value)` | Read by one field |
 | `Repo.count(pool, query)` | Count the rows the query returns (with `group_by`, its groups): `Result<Int, String>` |
 | `Repo.exists(pool, query)` | Test whether the query returns a row: `Result<Bool, String>` |
-| `Repo.preload(pool, rows, associations, relationship_meta)` | Load declared associations (`associations` is a `List<String>`, nested ones written `"posts.comments"`, which loads the posts too; `relationship_meta` lists the rows' own struct's metadata first, then that of the structs a nested path passes through, each level read from the struct the previous one loads): `Result<List<Map<String, String>>, String>`, each row holding each association as JSON text under its name (an array of rows for `has_many`, a row or `null` for `has_one` and `belongs_to`; nested associations inside), for `Json.parse` or a `deriving(Json)` type's `from_json` |
+| `Repo.preload(pool, rows, associations, relationship_meta)` | Load associations, returning `Result<List<Map<String, String>>, String>` |
+
+For `Repo.preload`, pass association names as `List<String>` (for example `"posts.comments"`, which also loads posts). Pass the rows' struct relationship metadata first, then each struct along the nested path in order. Each row stores the association's JSON text under its name: an array for `has_many`, or a row or `null` for `has_one` and `belongs_to`. Nested associations appear inside those values. Decode with `Json.parse` or a `deriving(Json)` type's `from_json`.
 
 ### Writes
 
@@ -376,8 +336,7 @@ changeset operations, whose error is the changeset itself.
 | `Repo.update_changeset(pool, table, id, changeset)` | Update from a valid changeset |
 | `Repo.transaction(pool, fn)` | Run `fn(connection :: borrow PgConn)` and commit `Ok` or roll back `Err` |
 
-The `_where` writes refuse a query without conditions, so a forgotten filter
-cannot rewrite or empty a whole table.
+The `_where` writes reject queries without conditions to prevent whole-table updates or deletes.
 
 Expression writes make updates such as counters and server-side timestamps atomic:
 
@@ -394,9 +353,7 @@ Repo.update_where_expr(
 )
 ```
 
-`Repo.transaction` always returns its checked-out connection to the pool. The
-callback must declare its PostgreSQL parameter as `borrow PgConn` and return a
-`Result`; a callback failure or runtime exception rolls the transaction back.
+`Repo.transaction` always returns the connection to the pool. Like `Pg.transaction`, the callback takes a `borrow PgConn` parameter and returns a `Result`. The transaction rolls back on `Err` or panic.
 
 ### Raw Repository Escape Hatches
 
@@ -407,7 +364,7 @@ callback must declare its PostgreSQL parameter as `borrow PgConn` and return a
 
 ## Changesets
 
-Changesets (values of type `Changeset`) whitelist input fields, convert values, accumulate validation errors, and feed repository writes.
+A `Changeset` accepts only allowed fields, converts values, and collects validation errors before a repository write.
 
 ```mesh
 let changeset = Changeset.cast(%{}, params, [:name, :email])
@@ -437,11 +394,11 @@ end
 | `Changeset.get_change(changeset, field)` | Read one accepted value, or `""` when absent |
 | `Changeset.get_error(changeset, field)` | Read one error, or `""` when absent |
 
-`Repo.insert_changeset` and `Repo.update_changeset` return `Result<Map<String, String>, Changeset>`. Invalid input is returned as the `Err` changeset without executing SQL, and so is a changeset with no changes, its `_base` error `"has no changes"`. PostgreSQL unique, foreign-key, and not-null violations are mapped back to field errors; other database failures become a `_base` error.
+`Repo.insert_changeset` and `Repo.update_changeset` return `Result<Map<String, String>, Changeset>`. Invalid changesets or changesets with no changes return `Err(changeset)` without executing SQL. The latter get the `_base` error `"has no changes"`. PostgreSQL unique, foreign-key, and not-null violations become field errors. Other database failures become `_base` errors.
 
 ## Migrations
 
-The `Migration` module executes common PostgreSQL DDL through a pool:
+The `Migration` module runs PostgreSQL DDL through a pool.
 
 | Function | Description |
 |----------|-------------|
@@ -454,13 +411,15 @@ The `Migration` module executes common PostgreSQL DDL through a pool:
 | `Migration.drop_index(pool, table, columns)` | Drop the index `create_index` made on the same columns (by its derived name) |
 | `Migration.execute(pool, sql)` | Execute raw DDL |
 
-A table name may be schema-qualified (`audit.events`), as `Query` and `Repo` read it; an index lives in its table's schema, and its derived name is `idx_<table>_<columns>` with the table's own name. Column definitions use `name:TYPE` or `name:TYPE:CONSTRAINTS`, for example `id:UUID:PRIMARY KEY`; one without a colon is SQL as written (a table constraint, say). Index columns may end in `:ASC` or `:DESC`. Index options accept `unique:true`, `name:index_name`, and a final `where:predicate`.
+As in `Query` and `Repo`, table names may be schema-qualified (`audit.events`). Indexes use the table's schema and the derived name `idx_<table>_<columns>` (unqualified table name).
+
+Column definitions use `name:TYPE` or `name:TYPE:CONSTRAINTS`, such as `id:UUID:PRIMARY KEY`. Definitions without colons are literal SQL (such as table constraints). Index columns may end in `:ASC` or `:DESC`. Options accept `unique:true`, `name:index_name`, and a final `where:predicate`.
 
 Use `meshc migrate generate <name>` to create a timestamped file exporting `up(pool)` and `down(pool)`. `meshc migrate up`, `meshc migrate down`, and `meshc migrate status` read `DATABASE_URL` and track applied versions in PostgreSQL. Migration names may contain lowercase ASCII letters, digits, and underscores.
 
 ## PostgreSQL-Specific Helpers
 
-Typed expression helpers keep vendor-specific choices visible:
+PostgreSQL expression helpers:
 
 | Functions | Purpose |
 |-----------|---------|
@@ -483,7 +442,7 @@ PostgreSQL schema helpers operate on a pool, in its current schema (a table name
 
 ## Low-Level SQL Builders
 
-The `Orm` functions return quoted PostgreSQL SQL strings with numbered placeholders:
+`Orm` returns quoted PostgreSQL SQL strings with numbered placeholders.
 
 | Function | Description |
 |----------|-------------|
@@ -492,7 +451,7 @@ The `Orm` functions return quoted PostgreSQL SQL strings with numbered placehold
 | `Orm.build_update(table, set_columns, where_clauses, returning)` | Build `UPDATE`; WHERE placeholders follow SET placeholders |
 | `Orm.build_delete(table, where_clauses, returning)` | Build `DELETE` |
 
-WHERE entries use forms such as `"name ="`, `"age >"`, or `"deleted_at IS NULL"`; order entries use forms such as `"name ASC"`. These fragments must come from trusted application schema, not request text. Most applications should compose `Query` and execute it through `Repo`; use `Orm` when another layer needs generated SQL text itself.
+WHERE entries use forms such as `"name ="`, `"age >"`, or `"deleted_at IS NULL"`. Order entries use forms such as `"name ASC"`. Use trusted schema fragments, not request text. Prefer `Query` and `Repo` unless you need generated SQL strings.
 
 ## What's Next?
 

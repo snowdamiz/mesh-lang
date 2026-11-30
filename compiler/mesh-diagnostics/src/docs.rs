@@ -38,8 +38,7 @@ const FAMILIES: &[(Family, &str, &str)] = &[
     (Family::Internal, "`I`", "Internal compiler diagnostics"),
 ];
 
-/// Render a single Markdown section as it appears in both generated pages.
-pub fn explain(code: Code) -> String {
+fn entry_section(code: Code) -> String {
     let info = code.info();
     let mut section = format!(
         "## {}\n\n**{}** · {} · {}",
@@ -55,24 +54,28 @@ pub fn explain(code: Code) -> String {
 
     write!(
         section,
-        "\n\n{}\n\n**Repair:** {}\n\n",
+        "\n\n{}\n\n**Repair:** {}\n",
         info.summary, info.repair
     )
     .unwrap();
 
     if let Some(example) = info.example {
         for (label, program) in [("Example", example.bad), ("Fixed", example.fixed)] {
-            writeln!(section, "**{label}**\n```mesh").unwrap();
+            writeln!(section, "\n**{label}**\n```mesh").unwrap();
             section.push_str(program);
             if !program.ends_with('\n') {
                 section.push('\n');
             }
-            section.push_str("```\n\n");
+            section.push_str("```\n");
         }
     }
 
-    writeln!(section, "Docs: {}", code.docs_url()).unwrap();
     section
+}
+
+/// Include the website permalink when the entry is read outside the website.
+pub fn explain(code: Code) -> String {
+    format!("{}\nDocs: {}\n", entry_section(code), code.docs_url())
 }
 
 /// List the IDs, names, and titles in catalog order.
@@ -85,8 +88,9 @@ pub fn index() -> String {
     index
 }
 
-pub fn skill_page() -> String {
-    let mut page = String::from(PREAMBLE);
+fn catalog_page(frontmatter: &str, render_entry: fn(Code) -> String) -> String {
+    let mut page = String::from(frontmatter);
+    page.push_str(PREAMBLE);
     page.push_str("\n## Code families\n\n");
     page.push_str("| Prefix | Category | Covers |\n| --- | --- | --- |\n");
     for &(family, prefix, description) in FAMILIES {
@@ -95,7 +99,7 @@ pub fn skill_page() -> String {
 
     for code in Code::all() {
         page.push('\n');
-        page.push_str(&explain(code));
+        page.push_str(&render_entry(code));
     }
 
     page.push_str("\n## Retired codes\n\n");
@@ -103,19 +107,16 @@ pub fn skill_page() -> String {
         .iter()
         .map(|id| format!("`{id}`"))
         .collect::<Vec<_>>();
-    writeln!(
-        page,
-        "Mesh never reuses retired IDs. Retired IDs are {}.",
-        retired.join(", ")
-    )
-    .unwrap();
+    writeln!(page, "Mesh never reuses {}.", retired.join(", ")).unwrap();
     page
 }
 
+pub fn skill_page() -> String {
+    catalog_page("", explain)
+}
+
 pub fn website_page() -> String {
-    let mut page = String::from(WEBSITE_FRONTMATTER);
-    page.push_str(&skill_page());
-    page
+    catalog_page(WEBSITE_FRONTMATTER, entry_section)
 }
 
 #[derive(Serialize)]

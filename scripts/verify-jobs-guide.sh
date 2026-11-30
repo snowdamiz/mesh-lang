@@ -96,9 +96,15 @@ setup, app, *commands = re.findall(r"```(?:bash|mesh)\n(.*?)```", section, re.S)
 )
 section = reference.read_text().split("## Durable jobs\n", 1)[1]
 section = section.split("\n### Recurring jobs", 1)[0]
-enqueue, worker, drain = re.findall(r"```mesh\n(.*?)```", section, re.S)
+snippets = re.findall(r"```mesh\n(.*?)```", section, re.S)
+program = []
+for name in ("submit_order", "start_receipts", "drain_receipts"):
+    matches = [snippet for snippet in snippets if re.search(rf"^fn {name}\(", snippet, re.M)]
+    if len(matches) != 1:
+        raise SystemExit(f"Expected one reference example defining {name}, found {len(matches)}")
+    program.append(matches[0])
 (scratch / "reference").mkdir()
-(scratch / "reference/main.mpl").write_text("\n".join((enqueue, worker, drain)))
+(scratch / "reference/main.mpl").write_text("\n".join(program))
 PY
 
 printf '\nRun the Jobs operations walkthrough from its Markdown commands.\n'

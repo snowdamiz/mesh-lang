@@ -5,16 +5,14 @@ description: Lazy list-iterator pipelines in Mesh with Iter.from, combinators, t
 
 # Iterators
 
-Mesh provides lazy iterator adapters for composing list transformations as pipelines, plus `Iterable` and `Iterator` interfaces that power `for...in`. Instead of creating an intermediate list at each lazy step, iterator adapters process elements as a terminal or collect operation requests them. Combined with `|>`, pipelines read from left to right.
+Lazy iterator pipelines transform elements on demand without creating intermediate lists. The two entry points support different sources:
 
-The two entry points have different scopes:
-
-- `Iter.from(source)` starts a lazy pipeline over a built-in collection: a `List<T>` or `Set<T>` gives an `Iter<T>`, a `Map<K, V>` an `Iter<(K, V)>` of its entries, and a `Range` an `Iter<Int>`.
+- `Iter.from(source)` starts a lazy pipeline: `List<T>` and `Set<T>` give `Iter<T>`, `Map<K, V>` gives `Iter<(K, V)>` of its entries, and `Range` gives `Iter<Int>`.
 - `for value in source` accepts the same collections and user-defined `Iterable` or `Iterator` values.
 
 ## Creating Iterators
 
-Use `Iter.from()` to create an iterator from a collection:
+Create an iterator with `Iter.from`:
 
 ```mesh
 fn main() do
@@ -27,13 +25,13 @@ fn main() do
 end
 ```
 
-The returned list iterator is consumed as a terminal operation or collect requests values. A pipeline is single-pass: after a terminal operation has exhausted an iterator, create another iterator if you need to traverse the list again.
+Pipelines are single-pass. Create another iterator to traverse the collection again.
 
-A pipeline has the type `Iter<T>`, where `T` is the element type: every adapter below takes an `Iter` and returns one, and compiler messages name it (`Iter<Int>`). A function that returns a pipeline declares it as `-> Iter<Int>`. The older names `ListIterator`, `MapIterator`, `SetIterator`, and `RangeIterator` are deprecated spellings of `Iter` whose element type is inferred, as a bare `List` is a list of inferred elements: a function declared `-> ListIterator` that returns `Iter.from([1.0])` returns an `Iter<Float>`.
+A pipeline has type `Iter<T>`, with element type `T`. Use `Iter<T>` in signatures (for example, `-> Iter<Int>`). Compiler diagnostics use it too. `ListIterator`, `MapIterator`, `SetIterator`, and `RangeIterator` are deprecated aliases with inferred element types, like bare `List`. For example, `-> ListIterator` returning `Iter.from([1.0])` means `Iter<Float>`.
 
 ### Eager List Operations vs Lazy Iterators
 
-The prelude functions `map`, `filter`, and `reduce` (and their `List` module equivalents) operate directly on a `List`. `map` and `filter` eagerly return new lists:
+Prelude `map`, `filter`, and `reduce` (and their `List` equivalents) operate directly on lists. `map` and `filter` return new lists immediately:
 
 ```mesh
 let doubled = map([1, 2, 3], fn x -> x * 2 end)
@@ -41,13 +39,13 @@ let positive = filter(doubled, fn x -> x > 0 end)
 let total = reduce(positive, 0, fn acc, x -> acc + x end)
 ```
 
-The `Iter.map` and `Iter.filter` functions below instead return lazy adapter handles. Use the eager list operations when you immediately need a list; use `Iter` when you want to compose work and materialize once.
+Use eager operations for immediate lists, or `Iter.map` and `Iter.filter` to compose lazy transformations and collect once.
 
-`head(list)` and `tail(list)`, also in the prelude, return a list's first element and the list without it. Both are runtime errors on an empty list.
+Prelude `head(list)` returns the first element, and `tail(list)` returns the remaining list. Both panic on an empty list.
 
 ### Custom Iterables
 
-You can make your own types iterable by implementing the `Iterable` interface. This lets your type work with `for...in` loops:
+Implement `Iterable` to support `for...in`. It requires associated types `Item` and `Iter`, and an `iter` method that returns an iterator handle:
 
 ```mesh
 struct EvenNumbers do
@@ -82,13 +80,11 @@ fn main() do
 end
 ```
 
-The `Iterable` interface requires two associated types (`Item` and `Iter`) and an `iter` method that returns an iterator handle.
-
 ### Implementing Iterator
 
-`Iterator` is a compiler-known interface with one associated type, `Item`, and one method, `next(self) -> Item?`. `next` returns `Some(value)` for the next element and `None` when there are no more. Implement it with `impl Iterator for YourType`; do not declare the interface yourself. A value whose type implements `Iterator` can stand on the right of `in`, and the loop calls `next` until it returns `None`.
+Use `impl Iterator for YourType` without redeclaring the compiler-known interface. It requires `Item` and `next(self) -> Item?`. A `for...in` loop calls `next` until it returns `None`, yielding each `Some(value)`.
 
-Values are immutable, so `next` receives the same value on every call and cannot advance a field of it. Keep the position somewhere that can change, such as a service:
+`next` receives the same immutable value on each call. Keep the changing position elsewhere, such as in a service:
 
 ```mesh
 service Countdown do
@@ -125,11 +121,11 @@ fn main() do
 end
 ```
 
-A user-defined iterator is driven by `for...in` or by calling `next` directly; the `Iter` functions accept only pipelines started with `Iter.from`.
+Use custom iterators with `for...in` or direct `next` calls. `Iter` functions accept only pipelines from `Iter.from`.
 
 ### `for...in` Sources
 
-`for...in` is a list-producing comprehension over these sources:
+`for...in` accepts these sources:
 
 | Source | Binding |
 |--------|---------|
@@ -141,7 +137,7 @@ A user-defined iterator is driven by `for...in` or by calling `next` directly; t
 | `Iterable` | its associated `Item` |
 | `Iterator` | its associated `Item` |
 
-An optional `when` clause filters before the body. The result is always `List<BodyType>`:
+`when` filters before the body. The result is always `List<BodyType>`. See [For Loops](/docs/language-basics/#for-loops).
 
 ```mesh
 let squares = for n in 0..10 when n % 2 == 0 do
@@ -151,11 +147,11 @@ end
 
 ## Lazy Combinators
 
-Combinators transform an iterator into a new iterator without consuming it. Because they are lazy, no work happens until a terminal operation or collect drives the pipeline. You can chain as many combinators as you need.
+Combinators return new iterator handles. They defer element processing until a terminal operation or collect requests values.
 
 ### map
 
-`Iter.map` transforms each element by applying a function:
+`Iter.map` applies a function to each element:
 
 ```mesh
 fn main() do
@@ -169,7 +165,7 @@ end
 
 ### filter
 
-`Iter.filter` keeps only elements that satisfy a predicate:
+`Iter.filter` keeps matching elements:
 
 ```mesh
 fn main() do
@@ -181,7 +177,7 @@ fn main() do
 end
 ```
 
-`map` and `filter` compose naturally. Chain them to build multi-step transformations:
+Chain `map` and `filter`:
 
 ```mesh
 fn main() do
@@ -195,7 +191,7 @@ end
 
 ### take and skip
 
-`Iter.take` limits an iterator to the first N elements. `Iter.skip` discards the first N elements and yields the rest:
+`Iter.take` yields at most N elements. `Iter.skip` discards the first N:
 
 ```mesh
 fn main() do
@@ -211,7 +207,7 @@ fn main() do
 end
 ```
 
-`take` is especially useful for short-circuiting -- once it has yielded N elements, the pipeline stops processing. Combined with `skip`, you can create sliding windows over data:
+`take` stops processing after N elements. Combine it with `skip` for windows:
 
 ```mesh
 fn main() do
@@ -225,7 +221,7 @@ end
 
 ### enumerate
 
-`Iter.enumerate` pairs each element with its zero-based index, producing `(index, value)` tuples:
+`Iter.enumerate` produces `(index, value)` pairs, starting at index zero:
 
 ```mesh
 fn main() do
@@ -237,11 +233,11 @@ fn main() do
 end
 ```
 
-Enumerated iterators are commonly used with `Map.collect` to build index-keyed maps from lists (see [Collecting Results](#collecting-results)).
+Use [Map.collect](#map-collect) to build maps keyed by these indices.
 
 ### zip
 
-`Iter.zip` combines two iterators element-by-element into pairs. The resulting iterator stops when the shorter input is exhausted:
+`Iter.zip` pairs elements until the shorter input runs out:
 
 ```mesh
 fn main() do
@@ -260,7 +256,7 @@ end
 
 ## Terminal Operations
 
-Terminal operations consume an iterator and produce a single value. Once a terminal runs, the iterator is exhausted.
+Terminal operations advance an iterator to compute a value. Some stop early instead of exhausting it.
 
 ### count
 
@@ -288,7 +284,7 @@ end
 
 ### any and all
 
-`Iter.any` returns `true` if any element satisfies the predicate. `Iter.all` returns `true` only if every element satisfies it:
+`Iter.any` returns `true` at the first matching element. `Iter.all` returns `false` at the first non-match. Both stop there:
 
 ```mesh
 fn main() do
@@ -308,11 +304,9 @@ fn main() do
 end
 ```
 
-Both `any` and `all` short-circuit -- `any` stops as soon as it finds a match, and `all` stops as soon as it finds a non-match.
-
 ### find
 
-`Iter.find` stops at the first element the predicate accepts and returns it as `Option<T>` (`None` when there is none):
+`Iter.find` returns `Some(value)` at the first match or `None` if no element matches:
 
 ```mesh
 fn main() do
@@ -328,7 +322,7 @@ end
 
 ### next
 
-`Iter.next(iter)`, or `iter.next()`, takes one element: `Some(value)`, or `None` once the iterator is done. An iterator is a handle with a position, as a user-defined `Iterator` keeps its position somewhere that changes: each call moves it on, and a terminal operation afterwards sees only what is left.
+`Iter.next(iter)` or `iter.next()` advances by one element, returning `Some(value)` or `None` when exhausted. Later operations see only the remaining elements.
 
 ```mesh
 fn main() do
@@ -343,7 +337,7 @@ end
 
 ### reduce
 
-`Iter.reduce` folds all elements into a single value using an accumulator and a combining function:
+`Iter.reduce` folds elements into an accumulator, starting with the value you supply:
 
 ```mesh
 fn main() do
@@ -359,15 +353,15 @@ fn main() do
 end
 ```
 
-The first argument to `reduce` is the initial accumulator value. For an `Iter<T>`, the initial value, the accumulator and the result all have the element type `T`: the function has the type `Fun(T, T) -> T` and receives the current accumulator and the next element. For an accumulator of another type, use the prelude `reduce` on a list, as in `reduce(list, "", fn acc, x -> acc <> "#{x}" end)`.
+For an `Iter<T>`, the initial accumulator and result both have type `T`. The combining function is `Fun(T, T) -> T`, taking the accumulator then the next element. For another accumulator type, use list `reduce`, such as `reduce(list, "", fn acc, x -> acc <> "#{x}" end)`.
 
 ## Collecting Results
 
-Lazy pipelines produce iterators, not collections. To materialize the result into a concrete data structure, use a collect function at the end of the pipeline.
+Collect a pipeline to materialize its remaining elements.
 
 ### List.collect
 
-`List.collect` gathers all elements from an iterator into a list:
+`List.collect` returns a list:
 
 ```mesh
 fn main() do
@@ -385,7 +379,7 @@ end
 
 ### Map.collect
 
-`Map.collect` builds a map from an iterator of key-value pairs. Use `Iter.enumerate` to pair elements with indices, or `Iter.zip` to combine separate key and value iterators:
+`Map.collect` builds a map from key-value pairs, such as those from `Iter.enumerate` or `Iter.zip`:
 
 ```mesh
 fn main() do
@@ -404,8 +398,7 @@ end
 
 ### Set.collect
 
-`Set.collect` gathers the remaining elements of an `Iter<T>` into a `Set<T>`
-and removes duplicates.
+`Set.collect` returns a set, removing duplicates:
 
 ```mesh
 fn main() do
@@ -421,7 +414,7 @@ end
 
 ### String.collect
 
-`String.collect` concatenates all string elements from an iterator into a single string:
+`String.collect` concatenates string elements:
 
 ```mesh
 fn main() do
@@ -459,7 +452,7 @@ end
 
 ## Building Pipelines
 
-The real power of iterators comes from composing multiple combinators into a single pipeline. Each step is lazy -- elements flow through the pipeline one at a time, and short-circuiting combinators like `take` stop processing early.
+Compose lazy combinators with pipes:
 
 ```mesh
 fn main() do
@@ -480,19 +473,9 @@ fn main() do
 end
 ```
 
-In the first pipeline, `take(3)` ensures only three elements pass through even though the source list has ten. The `map` and `filter` steps before it only run as many times as needed -- no wasted computation.
+The first pipeline stops after three accepted elements. Earlier adapters run only as many times as needed.
 
-Pipelines that end with a collect operation produce a concrete collection:
-
-```mesh
-fn main() do
-  let list = [1, 2, 3]
-
-  # Transform and materialize as a list
-  let doubled = Iter.from(list) |> Iter.map(fn x -> x * 2 end) |> List.collect()
-  println("${doubled}")
-end
-```
+To materialize a pipeline, use a [collect function](#collecting-results) instead of a terminal.
 
 ## Next Steps
 

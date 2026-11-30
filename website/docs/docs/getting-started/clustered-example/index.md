@@ -1,13 +1,11 @@
 ---
 title: Clustered Example
-description: Start the generated clustered scaffold, inspect runtime-owned startup work through the CLI, then choose the honest local SQLite starter or the serious shared/deployable PostgreSQL starter.
+description: Run two local Mesh nodes and inspect clustered work from the CLI.
 ---
 
 # Clustered Example
 
-Use `meshc init --clustered` when you want the minimal public clustered-app contract first: package-only `mesh.toml`, source-declared `@cluster` work in `work.mpl`, and runtime-owned inspection through `meshc cluster ...`.
-
-This page stays on that scaffold first. Once you have the route-free clustered contract in hand, continue with the local SQLite starter or the shared PostgreSQL starter, then use the autonomous cluster guide and repository-owned release proof.
+Run a primary and a standby on your machine, then inspect the work they track.
 
 ## Generate the scaffold
 
@@ -16,30 +14,17 @@ meshc init --clustered hello_cluster
 cd hello_cluster
 ```
 
-The generated project is intentionally small:
+The project contains `mesh.toml`, `main.mpl`, `work.mpl`, and a `README.md` with startup instructions.
 
-```text
-hello_cluster/
-  mesh.toml
-  main.mpl
-  work.mpl
-  README.md
-```
+## Clustered work {#what-the-scaffold-proves}
 
-## What the scaffold proves
+Mesh starts `Work.add` and tracks its completion without HTTP routes, a submit handler, or a work-delay setting.
 
-- `mesh.toml` is package-only and intentionally omits `[cluster]`
-- `main.mpl` has one clustered bootstrap path: `Node.start_from_env()`
-- `work.mpl` declares `@cluster pub fn add()`
-- the runtime-owned handler name is derived from the ordinary source function name as `Work.add`
-- the visible work body stays `1 + 1`
-- the project does not own HTTP routes, submit handlers, or work-delay seams
-
-## Understand the generated files
+## Generated files {#understand-the-generated-files}
 
 ### `mesh.toml`
 
-The clustered scaffold keeps the manifest package-only:
+The manifest needs only package metadata and dependencies.
 
 ```toml
 [package]
@@ -49,11 +34,11 @@ version = "0.1.0"
 [dependencies]
 ```
 
-Clustered work is declared in source, not in the manifest.
+Declare clustered work in `work.mpl`. This example needs no `[cluster]` settings.
 
 ### `main.mpl`
 
-The generated app does not hand-roll clustering logic. It only logs runtime bootstrap success or failure:
+Start the node from its environment and log the result.
 
 ```mesh
 fn main() do
@@ -64,11 +49,9 @@ fn main() do
 end
 ```
 
-That keeps startup, placement, continuity ownership, and diagnostics inside the runtime.
-
 ### `work.mpl`
 
-The clustered work contract lives in source:
+Mark the function with `@cluster`.
 
 ```mesh
 @cluster pub fn add() -> Int do
@@ -76,7 +59,7 @@ The clustered work contract lives in source:
 end
 ```
 
-The runtime automatically starts the source-declared `@cluster` handler and closes the continuity record when the declared work returns.
+The runtime names the handler `Work.add` after its module and function. When it returns `2`, the runtime closes its continuity record.
 
 ## Build the example
 
@@ -84,12 +67,11 @@ The runtime automatically starts the source-declared `@cluster` handler and clos
 meshc build .
 ```
 
-Because the project argument is `.`, that produces `./output` in the project
-root. Pass `--output hello_cluster` if you prefer a named executable.
+This creates `./output`. To name the executable, pass `--output hello_cluster`.
 
 ## Run two local nodes
 
-The generated `README.md` lists the full environment contract. For a local two-node demo, start one primary and one standby with the same cookie and discovery seed.
+In separate terminals, start both nodes with the same cookie and discovery seed.
 
 ### Terminal 1 — primary
 
@@ -115,11 +97,9 @@ MESH_CONTINUITY_PROMOTION_EPOCH=0 \
 ./output
 ```
 
-Both terminals should log a runtime bootstrap line showing the resolved node name, cluster port, and discovery seed.
+Each terminal should log its node name, cluster port, and discovery seed.
 
-## Inspect cluster truth with the runtime CLI
-
-Follow the same operator order used by the scaffold README and the PostgreSQL starter.
+## Inspect the cluster {#inspect-cluster-truth-with-the-runtime-cli}
 
 ### 1. Status
 
@@ -128,7 +108,7 @@ meshc cluster status primary@127.0.0.1:4370 --json
 meshc cluster status 'standby@[::1]:4370' --json
 ```
 
-Look for both nodes in membership plus runtime-owned authority fields such as `cluster_role`, `promotion_epoch`, and `replication_health`.
+Check that both nodes appear. Compare `cluster_role`, `promotion_epoch`, and `replication_health`.
 
 ### 2. Continuity list
 
@@ -137,18 +117,16 @@ meshc cluster continuity primary@127.0.0.1:4370 --json
 meshc cluster continuity 'standby@[::1]:4370' --json
 ```
 
-Use the list form first to discover request keys and runtime-owned startup records.
+Find the startup record and copy its request key.
 
 ### 3. Continuity record
 
-Once the list output shows a request key you care about, inspect that single record:
+Replace `<request-key>` with the key you copied.
 
 ```bash
 meshc cluster continuity primary@127.0.0.1:4370 <request-key> --json
 meshc cluster continuity 'standby@[::1]:4370' <request-key> --json
 ```
-
-This gives the per-record continuity detail for the same runtime-owned work item.
 
 ### 4. Diagnostics
 
@@ -156,26 +134,18 @@ This gives the per-record continuity detail for the same runtime-owned work item
 meshc cluster diagnostics primary@127.0.0.1:4370 --json
 ```
 
-Use diagnostics when you need the broader cluster view after checking membership and continuity.
+Use diagnostics for the broader cluster state.
 
-## After the scaffold, pick the follow-on starter
+## Starter projects {#after-the-scaffold-pick-the-follow-on-starter}
 
-Take the public follow-on ladder in order: honest local SQLite starter, shared/deployable PostgreSQL starter, then autonomous cluster operations and proof.
+- For a single-node API, run `meshc init --template todo-api --db sqlite my_local_todo`. It includes package tests and local `/health`. See the [SQLite Todo example](https://github.com/hyperpush-org/mesh-lang/blob/main/examples/todo-sqlite/README.md).
+- For shared storage, run `meshc init --template todo-api --db postgres my_shared_todo`. Reads and idempotent `POST /todos` can run across nodes. Health checks and keyless updates and deletes stay local. The [PostgreSQL Todo example](https://github.com/hyperpush-org/mesh-lang/blob/main/examples/todo-postgres/README.md) adds the pressure route and two replicas used in the release proof.
+- For production routing and capacity, see [Autonomous Clusters](/docs/autonomous-clusters/).
 
-- `meshc init --template todo-api --db sqlite my_local_todo` — the honest local-only single-node starter with generated package tests, local `/health`, and no `work.mpl`, `HTTP.clustered(...)`, or `meshc cluster` story. The [SQLite Todo example](https://github.com/hyperpush-org/mesh-lang/blob/main/examples/todo-sqlite/README.md) is the maintained reference application.
-- `meshc init --template todo-api --db postgres my_shared_todo` — the generated shared/deployable base: route-free `work.mpl`, PostgreSQL-backed state, clustered reads plus an idempotent clustered `POST /todos`, and local `/health` plus unsafe-keyless `PUT` and `DELETE`. The [PostgreSQL Todo example](https://github.com/hyperpush-org/mesh-lang/blob/main/examples/todo-postgres/README.md) adds the proof-specific pressure route and two-replica mutation setup used by the autonomous release proof.
-- [Autonomous Clusters](/docs/autonomous-clusters/) — production routing, continuity, and capacity configuration.
+## Release proof {#need-the-release-proof}
 
-## Need the release proof?
-
-Use [Distributed Proof](/docs/distributed-proof/) for the repository-owned
-Docker/PostgreSQL autoscaling gate. The [Developer Tools](/docs/tooling/#proof-commands)
-reference lists the separate chaos, performance, and continuity-soak
-commands.
+Run the [Docker/PostgreSQL autoscaling proof](/docs/distributed-proof/). The [proof command reference](/docs/tooling/#proof-commands) covers chaos, performance, and continuity-soak tests.
 
 ## What to read next
 
-- [Getting Started](/docs/getting-started/) — the single-binary introduction and hello-world path
-- [Developer Tools](/docs/tooling/) — scaffold generation, inspection CLI commands, and editor support
-- [Distributed Actors](/docs/distributed/) — the language/runtime primitives behind node communication
-- [Distributed Proof](/docs/distributed-proof/) — the named repo verifier map behind the public clustered surfaces
+[Getting Started](/docs/getting-started/) · [Developer Tools](/docs/tooling/) · [Distributed Actors](/docs/distributed/)

@@ -5,20 +5,10 @@ description: Declare, resolve, install, publish, and use Mesh packages, includin
 
 # Packages and Registry
 
-Mesh projects can consume source packages from the public registry, a git
-repository, or a local path. `mesh.toml` declares intent; `mesh.lock` records
-the exact resolved source used by a build.
-
-Two commands intentionally split the work:
-
-- `meshpkg` authenticates with the registry and publishes, searches, or
-  installs registry packages.
-- `meshc deps` resolves git and path dependency graphs, checks git
-  dependencies out, and writes their lock entries.
-
-Each command keeps the lock entries the other wrote. `meshc build` does not
-fetch missing packages. Resolve dependencies before building and commit
-`mesh.lock` with the project.
+Declare registry, git, and local dependencies in `mesh.toml`. Run `meshc deps`
+for git and path dependencies and `meshpkg install` for registry packages.
+Both preserve the other's entries in `mesh.lock`. Commit the lockfile to
+record the resolved sources. `meshc build` does not fetch missing packages.
 
 ## Declare dependencies
 
@@ -35,9 +25,9 @@ local_rules = { path = "../local-rules" }
 remote_rules = { git = "https://github.com/example/remote-rules.git", tag = "v1.4.0" }
 ```
 
-Registry names contain `/`, so quote them as TOML keys. Version ranges are not
-supported: `"1.2.0"` is valid, while `"^1.2"` and `">=1"` are not. The table
-form `{ version = "1.2.0" }` means the same as the string.
+Quote registry names because they contain `/`. Use exact versions, not ranges
+such as `"^1.2"` or `">=1"`. The table form `{ version = "1.2.0" }` is equivalent
+to `"1.2.0"`.
 
 Git dependencies accept one of:
 
@@ -47,10 +37,9 @@ by_tag = { git = "https://github.com/example/lib.git", tag = "v1.0.0" }
 by_branch = { git = "https://github.com/example/lib.git", branch = "main" }
 ```
 
-`rev` must be a hex commit id. Without `rev`, `tag`, or `branch`, the
-remote's default branch is used. Use an immutable `rev` for release builds. A
-branch can move between resolutions even though the resulting lockfile pins
-the checkout used.
+`rev` must be a hex commit ID. Omitting all three uses the remote's default
+branch. Use an immutable `rev` for releases. Branches can move between
+resolutions even though the lockfile pins the checkout.
 
 ## Install and lock
 
@@ -60,15 +49,11 @@ Install every registry dependency declared in the manifest:
 meshpkg install
 ```
 
-That command:
-
-1. reads exact registry versions from `mesh.toml`;
-2. reuses the checksum of a `mesh.lock` entry that pins the same version, and
-   asks the registry for any other;
-3. downloads and SHA-256 verifies each package;
-4. extracts it to `.mesh/packages/<name>@<version>/`, removing any other
-   installed version of that package; and
-5. updates `mesh.lock`, keeping its git and path entries.
+The installer reads exact versions from `mesh.toml`. It reuses matching
+checksums from `mesh.lock` or fetches them from the registry, verifies each
+download with SHA-256, and updates the lockfile. Packages go in
+`.mesh/packages/<name>@<version>/`, replacing other installed versions of the
+same package.
 
 To inspect the latest release of one package:
 
@@ -76,11 +61,10 @@ To inspect the latest release of one package:
 meshpkg install your-login/json-tools
 ```
 
-A named install downloads the latest registry version and records it in
-`mesh.lock`, but deliberately does **not** edit `mesh.toml`. Add the printed
-exact dependency declaration yourself to keep it: a later `meshpkg install`
-without a name rewrites the registry entries of `mesh.lock` from the manifest.
-There is no `name@version` form; declare a specific version in `mesh.toml`.
+A named install downloads and pins the latest version in `mesh.lock` without editing
+`mesh.toml`. Add the printed dependency declaration yourself. An unnamed
+install rewrites registry lock entries from the manifest. There is no
+`name@version` form. Declare an exact version in `mesh.toml` instead.
 
 `meshc build` compiles every package installed under `.mesh/packages`,
 declared or not, so remove a package's directory to stop using it.
@@ -91,9 +75,9 @@ Resolve git and path dependencies separately:
 meshc deps
 ```
 
-`meshc deps` checks each git dependency out into `.mesh/deps/<name>/`, which
-the build compiles like a path dependency. Both commands accept the current
-project by default. Run them again after changing dependency declarations.
+`meshc deps` checks git dependencies out into `.mesh/deps/<name>/` for the
+compiler to treat as path dependencies. Both commands default to the current
+project. Rerun them after changing dependencies.
 
 ## Search and browse
 
@@ -103,11 +87,9 @@ Search package names and descriptions:
 meshpkg search json
 ```
 
-The result is a `NAME`, `VERSION`, `DESCRIPTION` table of each match's latest
-version.
-
-Browse package metadata, version history, checksums, and download counts at
-[packages.meshlang.dev](https://packages.meshlang.dev).
+Search returns the latest version of each match in a `NAME`, `VERSION`,
+`DESCRIPTION` table. Browse metadata, version history, checksums, and download
+counts at [packages.meshlang.dev](https://packages.meshlang.dev).
 
 Every registry-aware command can target another compatible registry:
 
@@ -136,10 +118,9 @@ sign in with GitHub, and copy the generated publish token:
 meshpkg login --token <your-token>
 ```
 
-Without `--token`, `meshpkg login` prompts on standard input. Credentials are
-stored in `~/.mesh/credentials`, readable by their owner only. `meshpkg
-publish` sends the token to the registry it publishes to, so use `--registry`
-only with a registry you trust.
+Omit `--token` to enter it on standard input. Credentials live in
+`~/.mesh/credentials`, readable only by their owner. `meshpkg publish` sends
+the token to the selected registry. Use `--registry` only with a trusted registry.
 
 The package name must be scoped to the authenticated GitHub login:
 
@@ -157,31 +138,26 @@ Publish from the package root:
 meshpkg publish
 ```
 
-The client builds a gzip-compressed tar archive, computes its SHA-256, and
-uploads it with the manifest metadata. The registry verifies the digest and
-ownership scope before making the version visible.
+The client uploads a gzip-compressed tar archive with its SHA-256 and
+manifest metadata. The registry verifies the digest and ownership scope before listing the version.
 
 Publishing rules:
 
-- Package versions are immutable. Change the version before republishing.
+- Versions are immutable. Bump the version before republishing.
 - The upload limit is 50 MiB.
-- Hidden paths, Mesh sources under the top-level `tests/` directory,
-  `*.test.mpl` files, and `*.test-support.mpl` fragments are excluded.
-- The archive includes the `.law` files selected by
-  [law discovery](/docs/laws-and-proofs/#choose-which-laws-to-check), including laws
-  under `tests/`. Explicit law roots keep their paths even when empty.
-- Visible symbolic links are rejected instead of followed into excluded or
-  out-of-package paths.
-- Visible `.mpl` modules keep their package-relative paths.
-- `mesh.toml` is included.
-- Manifest-declared native binding files and static libraries are included and
-  rechecked before upload. These paths cannot live under the top-level
-  `tests/` tree or traverse symbolic-link components.
-- A project `README.md` is not currently included by `meshpkg publish`; do not
-  rely on registry README rendering as the package's only documentation.
-
-Keep examples and API guidance in public source documentation as well as in the
-package itself.
+- The archive includes `mesh.toml` and visible `.mpl` modules at their
+  package-relative paths.
+- Hidden paths, Mesh sources under top-level `tests/`, `*.test.mpl` files,
+  and `*.test-support.mpl` fragments are excluded. However,
+  [law discovery](/docs/laws-and-proofs/#choose-which-laws-to-check) includes
+  selected `.law` files even under `tests/`. Explicit law roots retain their
+  paths even when empty.
+- Visible symbolic links are rejected.
+- Declared native binding files and static libraries are included and
+  rechecked before upload. They cannot live under top-level `tests/` or
+  traverse symbolic-link components.
+- `meshpkg publish` excludes `README.md`. Keep API guidance and examples in
+  public source documentation too.
 
 ## Package modules
 
@@ -193,17 +169,15 @@ from Solana.Read import pubkey
 from Solana.Tx import compile_message_v0
 ```
 
-Only `pub` declarations are importable. A package can use an alternate
-application entrypoint through `[package].entrypoint`, but reusable libraries
-normally expose modules and do not define the consuming application's startup
-path.
+Only `pub` declarations are importable. Set an alternate application entrypoint
+with `[package].entrypoint`. Reusable libraries normally expose modules without
+defining the consuming application's entrypoint.
 
 ## Shipped package: `mesh-borsh`
 
-`mesh-borsh` is a bounded native Borsh reader and writer. It is source-only in
-the Mesh repository: the consumer or publisher builds a static library for the
-exact host, computes its SHA-256, and declares the resulting ABI 1 archive.
-It is not a portable prebuilt archive.
+`mesh-borsh` is a bounded native Borsh reader and writer. The repository ships
+its source, not a portable binary. Build and declare a checksummed ABI 1 static
+library for the exact host. See [Native Packages](/docs/native-packages/).
 
 Import its binding module with:
 
@@ -231,14 +205,11 @@ Writer API groups:
 - values: `write_bool`, `write_fixed`, `write_len`, `write_vec`,
   `write_string`, `write_option_tag`.
 
-Readers copy their input and enforce the caller's collection limit. They reject
-unexpected EOF, invalid booleans, invalid UTF-8, oversized collections, and
-trailing bytes. Writers enforce a caller-selected output limit. Finish a
-successful handle with `finish_reader` or `finish_writer`; use the idempotent
-close functions when abandoning a handle after an error.
-
-See [Native Packages](/docs/native-packages/) before building or distributing
-the archive.
+Readers copy input, enforce the supplied collection limit, and reject unexpected EOF,
+invalid booleans, invalid UTF-8, oversized collections, and trailing bytes.
+Writers enforce the supplied output limit. On success call `finish_reader` or
+`finish_writer`. On error, abandon the handle with its idempotent close
+function.
 
 ## Shipped package: `mesh-anchor` 0.1
 
@@ -248,21 +219,18 @@ the archive.
 from Anchor.Validator import AccountLayout, account_payload, discriminator, versioned_payload
 ```
 
-Its public surface is:
+- `discriminator(account_name)` returns the first eight bytes of
+  `sha256("account:<AccountName>")`.
+- `account_payload(data, actual_owner, expected_owner, account_name)` validates
+  both 32-byte owners and the discriminator, then returns the payload without
+  the discriminator.
+- `AccountLayout` specifies the expected account name, version offset, version byte, and
+  minimum payload length.
+- `versioned_payload(data, actual_owner, expected_owner, layout)` checks the
+  owners, discriminator, bounded layout, and version. Its payload retains the version byte.
 
-- `discriminator(account_name)` — first eight bytes of
-  `sha256("account:<AccountName>")`;
-- `account_payload(data, actual_owner, expected_owner, account_name)` —
-  validates both 32-byte owners and the discriminator, then returns the payload
-  without the discriminator;
-- `AccountLayout` — expected account name, version offset, version byte, and
-  minimum payload length;
-- `versioned_payload(data, actual_owner, expected_owner, layout)` — performs
-  owner/discriminator validation plus bounded layout and version checks.
-
-The returned versioned payload retains the version byte. Decode its fields with
-an IDL-generated mapper, handwritten Mesh, or `mesh-borsh`. Program ID, account
-name, version, and field order remain explicit at the call site.
+Decode fields with an IDL-generated mapper, handwritten Mesh, or `mesh-borsh`.
+Keep the program ID, account name, version, and field order explicit.
 
 ## Shipped package: `mesh-solana` 0.2
 
@@ -345,13 +313,10 @@ Jupiter ingestion and reporting:
 - `jupiter_instruction_set_report_json`.
 
 The package enforces Solana's 1,232-byte transaction limit and bounds
-simulation requests and responses. It constructs zero-signature envelopes for
-simulation and never enables signature verification for those unsigned
-requests.
-
-`mesh-solana` does **not** hold secrets, sign messages, or submit transactions.
-Applications must keep signer custody and submission in a separately reviewed
-boundary.
+simulation requests and responses. It constructs zero-signature envelopes
+for simulation without enabling signature verification. It does not hold secrets,
+sign messages, or submit transactions. Keep signer custody and submission
+in separately reviewed code.
 
 ## Reproducible package workflow
 
@@ -364,6 +329,5 @@ meshc build .
 ./output
 ```
 
-Review changes to both `mesh.toml` and `mesh.lock`. A checksum proves that the
-download matches the immutable registry artifact; it does not establish that a
-package is safe or appropriate for your application.
+Review changes to `mesh.toml` and `mesh.lock`. A checksum verifies the
+download against the immutable registry artifact, not the package's safety.

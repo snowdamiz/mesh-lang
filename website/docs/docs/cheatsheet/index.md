@@ -5,7 +5,7 @@ description: Quick Mesh syntax reference for variables, types, functions, actors
 
 # Syntax Cheatsheet
 
-A quick reference for Mesh syntax. For details, see the full guides linked in each section.
+For syntax rules and limits, see the [Complete Reference](/docs/reference/).
 
 ## Basics
 
@@ -54,7 +54,7 @@ A quick reference for Mesh syntax. For details, see the full guides linked in ea
 | `Result<T, E>` | `Ok(42)`, `Err("fail")` (shorthand: `Int!String`, `(Int, Int)!String`) |
 | `Fun(A) -> B` | `Fun(Int) -> String` |
 
-Integer literals also support separators and radices: `1_000_000`, `0xff`, `0b1010`, and `0o755`. Floats support exponent notation such as `1.25e3`; `1e3` is a `Float` too. A malformed or out-of-range literal (`0b102`, `0xffffffffffffffff`, `1e999`) is a compile error.
+Other numeric literals: `1_000_000`, `0xff`, `0b1010`, `0o755`, `1.25e3`, `1e3` (Float). Malformed or out-of-range literals are compile errors. See [Numeric Literals](/docs/language-basics/#numeric-literals).
 
 ## String Features
 
@@ -181,7 +181,7 @@ let router = HTTP.router()
   |> HTTP.on_get("/issues", handle_issues)
 ```
 
-Both trailing and leading forms produce identical output to their single-line equivalents -- only formatting differs. See [Language Basics](/docs/language-basics/) for details.
+Leading and trailing pipes behave like single-line pipes. See [Functions](/docs/language-basics/#functions) and [Pipes](/docs/language-basics/#pipe-operator).
 
 ## Patterns
 
@@ -216,7 +216,7 @@ case value do
 end
 ```
 
-`case`/`match` must be exhaustive; redundant arms are warned about. A `when` guard is any `Bool` expression. List-literal patterns such as `[]` and `[a, b]` match lists of exactly that length. A struct pattern (`Point { x: 0, y }`) matches the fields it names and binds a field named alone. Function and closure parameters take the same patterns (`fn len(_ :: t) = 1 + len(t)`); clauses that miss a value are a warning, and a call they miss panics.
+`case` and `match` require exhaustive arms. Redundant arms and non-exhaustive function clauses warn; unmatched function calls panic. Guards accept any `Bool` expression. List-literal patterns match exact lengths. See [Pattern matching](/docs/reference/#pattern-matching) for the full pattern rules, including function and closure parameters.
 
 ## Control Flow
 
@@ -303,7 +303,7 @@ for x in values do
 end
 ```
 
-`for` always produces a list. Integer ranges are end-exclusive: `0..5` yields `0` through `4`. `while` produces Unit.
+`for` returns a list, ranges exclude their end, and `while` returns Unit.
 
 ## Structs & Types
 
@@ -357,7 +357,7 @@ fn get_user(id :: UserId) -> String do
 end
 ```
 
-Type aliases, including generic aliases, are transparent: a `UserId` value works wherever `Int` is valid with no conversion. See [Type System](/docs/type-system/) for details.
+Aliases are transparent, including generic aliases. See [Type System](/docs/type-system/).
 
 ## Interfaces & Traits
 
@@ -408,9 +408,7 @@ end deriving(Eq, Hash)
 # Explicit Ord must include Eq.
 ```
 
-With no deriving clause, structs get `Debug`, `Eq`, `Ord`, and `Hash`; sum types get `Debug`, `Eq`, and `Ord`. An explicit clause is selective. `Json`, `Row`, and `Schema` must be requested explicitly; `Row` and `Schema` are struct-only.
-
-See [Type System -- Traits](/docs/type-system/#traits) for details.
+An explicit deriving clause is selective. See [Traits](/docs/type-system/#traits) and [Deriving](/docs/reference/#deriving) for default derives and constraints.
 
 ## Numeric Traits
 
@@ -428,7 +426,7 @@ let sum = v1 + v2     # calls Add.add
 let neg = -v1         # calls Neg.neg
 ```
 
-See [Type System -- Numeric Traits](/docs/type-system/#numeric-traits) for details.
+See [Numeric Traits](/docs/type-system/#numeric-traits).
 
 ## From/Into Conversion
 
@@ -453,7 +451,7 @@ fn process() -> Int!AppError do
 end
 ```
 
-See [Type System -- From/Into](/docs/type-system/#from-into-conversion) for details.
+See [From/Into Conversion](/docs/type-system/#from-into-conversion).
 
 ## Iterators
 
@@ -483,9 +481,7 @@ Iter.from(list) |> Set.collect()
 Iter.from(strings) |> String.collect()
 ```
 
-`Iter.from` takes a list, a map (its `(key, value)` pairs), a set, or a range. `for...in` also takes a pipeline, binding its element type, and user-defined `Iterable`/`Iterator` values. Search with `List.find(list, predicate)` or `Iter.find(iter, predicate)`, both `-> Option<T>`; take one element with `Iter.next(iter)` or `iter.next()`, also `-> Option<T>`.
-
-See [Iterators](/docs/iterators/) for details.
+`for...in` also accepts pipelines and custom iterables. `List.find(list, predicate)`, `Iter.find(iter, predicate)`, `Iter.next(iter)`, and `iter.next()` return `Option<T>`. See [Iterators](/docs/iterators/).
 
 ## Error Handling
 
@@ -539,7 +535,7 @@ fn port(text :: String) -> Int do
 end
 ```
 
-Runtime errors such as `List.get` out of range, `Map.get` of a missing key, and integer division by zero panic the same way. See [Panics](/docs/language-basics/#panics).
+See [Panics](/docs/language-basics/#panics) for runtime errors.
 
 ## Concurrency
 
@@ -589,7 +585,7 @@ Counter.get(pid)
 Counter.reset(pid)
 ```
 
-See [Concurrency](/docs/concurrency/) for details.
+See [Concurrency](/docs/concurrency/).
 
 ## Modules
 
@@ -652,7 +648,7 @@ pub fn echo(request :: Bytes) -> Bytes!String do
 end
 ```
 
-`@cluster` applies only to a unique public `fn`/`def`; the old `clustered(work)` spelling is rejected. `@native` declarations require explicit parameter and result types, cannot use generics/bounds/guards, and support `Int`, `Float`, `Bool`, `String`, `Bytes`, `U64`, `U128`, and `I128` values plus `Option`/`Result` returns over supported values. `@export` requires a public function with exactly the signature `(Bytes) -> Bytes!String`; see [Library Builds](/docs/library-builds/).
+`@cluster` requires a unique public zero-argument function; `clustered(work)` is obsolete. See [Native declarations](/docs/reference/#native-declarations) for ABI types, [Exported functions](/docs/reference/#exported-functions) for signatures, and [Library Builds](/docs/library-builds/) for host integration.
 
 ## Operators
 
@@ -667,9 +663,7 @@ end
 | Error propagation | `?` |
 | Range | `..` |
 
-Precedence from low to high is: pipes; or; and; equality; ordering; range; concatenation; addition; multiplication; prefix; postfix call/field/`?`.
-
-`Int` `/` truncates toward zero (`-7 / 2` is `-3`) and `%` takes the dividend's sign (`7 % -2` is `1`); dividing by zero panics, and `+`, `-` and `*` wrap on overflow (`Checked` reports it instead). NaN is unequal to itself, and `Float.to_int`, `Math.floor`, `Math.ceil`, and `Math.round` saturate at the `Int` bounds.
+See [Operator precedence](/docs/reference/#pipes-and-operators) and [Integer and Float Arithmetic](/docs/language-basics/#integer-and-float-arithmetic) for overflow, division, and conversion rules.
 
 ## Testing
 
@@ -717,9 +711,8 @@ test("mock actor") do
 end
 ```
 
-Test bodies run as actors, so `self()` works in them. `Test.mock_actor` calls
-its `String -> String` callback with each message until the test ends and
-ignores what it returns.
+Tests run as actors. `Test.mock_actor` calls its `String -> String` callback
+for each message until the test ends, ignoring the return value.
 
 | Assertion | Description |
 |-----------|-------------|
@@ -729,7 +722,7 @@ ignores what it returns.
 | `assert_raises(fn)` | Fail if calling `fn` does not panic or fail an assertion |
 | `assert_receive pat, ms` | Fail if the next message does not match `pat`, or none arrives within `ms` (default 100) |
 
-See [Testing](/docs/testing/) for full guide.
+See [Testing](/docs/testing/).
 
 ## Standard Library
 
@@ -792,4 +785,4 @@ case DateTime.from_iso8601("2024-01-15T10:30:00Z") do
 end
 ```
 
-See [Standard Library](/docs/stdlib/) for full reference.
+See [Standard Library](/docs/stdlib/).
