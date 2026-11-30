@@ -1,7 +1,10 @@
 # Native Mesh laws and proof verification
 
-**Status:** proposed architecture and implementation plan, not an implemented
-feature or release claim.
+**Status:** opt-in native implementation under qualification. The reference
+backend remains the production default until the applicable acceptance gates
+pass. See the [native preview](native-verification/preview.md) and the
+[recorded baseline](native-verification/baseline-measurement.md). No release or
+formal verification of the Rust implementation is claimed.
 
 ## 1. Objective
 
@@ -287,14 +290,14 @@ before evidence supports it.
 
 ### M0 — Baseline and contract
 
-- [ ] Inventory every accepted and rejected law/proof fixture, capability,
+- [x] Inventory every accepted and rejected law/proof fixture, capability,
   diagnostic, CLI flag, compiler gate, artifact and packaging dependency.
-- [ ] Produce a versioned semantics matrix for the current fragment and an
+- [x] Produce a versioned semantics matrix for the current fragment and an
   acceptance manifest containing expected outcomes and timings.
-- [ ] Run the current pinned checkers on the exact baseline revision.
-- [ ] Choose initial performance budgets from measured baseline data (median
+- [x] Run the current pinned checkers on the exact baseline revision.
+- [x] Choose initial performance budgets from measured baseline data (median
   and tail latency, peak memory, artifact size, and cold start).
-- [ ] Document the formal trust boundary and commission independent compiler
+- [x] Document the formal trust boundary and commission independent compiler
   correctness review.
 
 **Gate:** a reproducible baseline with outcomes, explicit supported scope,

@@ -1041,6 +1041,12 @@ try {
     if ((Get-Content $LastStdoutPath -Raw).TrimEnd("`r", "`n") -cne 'hello') {
         Fail-Phase 'runtime' 'installer smoke binary printed unexpected output' $LastLogPath
     }
+    $nativeSmoke = Join-Path $PSScriptRoot 'native-verification-install-smoke.py'
+    $python = Get-PythonCommand
+    Invoke-LoggedCommand -Phase 'native' -Label '09-native-preview' -Display 'installed meshc.exe native verification preview' -Command {
+        & $python $nativeSmoke --meshc $installedMeshc --home $goodHome
+    }
+    Get-Content -LiteralPath $LastStdoutPath
 
 } finally {
     Stop-LocalServer

@@ -523,6 +523,20 @@ if [[ "$(tr -d '\r\n' <"$LAST_STDOUT_PATH")" != "hello" ]]; then
   fail_phase "runtime" "installer smoke binary printed unexpected output" "$LAST_LOG_PATH"
 fi
 
+# On Linux release runners, isolate just the post-install proof phase: the
+# local installer server and any provisioning have already done their work.
+# Drop root again inside the network namespace. On other hosts the smoke
+# asserts missing reference-tool paths but does not claim network isolation.
+native_smoke=(python3 "$ROOT_DIR/scripts/native-verification-install-smoke.py"
+  --meshc "$GOOD_HOME/.mesh/bin/meshc" --home "$GOOD_HOME")
+if [[ "${M034_S03_NATIVE_NETNS:-0}" == 1 ]]; then
+  [[ "$(uname -s)" == Linux ]] || fail_phase native "network namespace requires Linux"
+  native_smoke=(sudo -n unshare --net -- setpriv --reuid "$(id -u)" --regid "$(id -g)" --init-groups
+    env "PATH=$PATH" "$(command -v python3)" "${native_smoke[@]:1}" --network-isolated)
+fi
+run_command native 16-native-preview "installed meshc native verification preview" "${native_smoke[@]}"
+cat "$LAST_STDOUT_PATH"
+
 if [[ -z "$PREBUILT_RELEASE_DIR" ]]; then
   run_installer_failure metadata 11-missing-tag "$BAD_METADATA_API_URL" "$BAD_METADATA_BASE_URL" "$HOME_ROOT/bad-metadata" "tag_name" "$BAD_METADATA_API_URL"
   run_installer_failure checksum 12-bad-sha "$BAD_SHA_API_URL" "$BAD_SHA_BASE_URL" "$HOME_ROOT/bad-sha" "SHA256SUMS" "$MESHPKG_ARCHIVE"

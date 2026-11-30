@@ -1,0 +1,213 @@
+# Candidate native/reference parity measurement (receipt schema 1)
+
+**Status:** measurement harness only. No candidate compiler measurement has
+been performed by this implementation task. The final candidate build must
+be measured before reporting a result.
+
+This accompanies M1–M6 of the [migration plan](../native-verification-plan.md).
+It measures the exact 32 direct CLI workloads from M0, not the entire
+law/proof suite. It imports the fixture generator, Linux wait4 measurement
+and summary functions from [the baseline harness](../../scripts/native-verification-baseline.py).
+The fixture sources come from Git revision
+`79e4c6e8985deb680aff63eb2e2b3d1288d77df9`, not the candidate checkout's
+possibly changed fixture files. Generated mutations are the same as M0.
+The [recorded summary](baseline-summary.json) and
+[compressed raw receipt](baseline-receipt.json.gz) are required; the
+harness checks their cross-references, receipt and baseline harness hashes,
+fixture bytes, flags, expected outcomes, recorded identities, and metrics.
+It does not regenerate expectations from the candidate.
+
+## Run
+
+On Linux, after building the final candidate, use the actual compiler and
+explicit pinned tools from the M0 [measurement instructions](baseline-measurement.md).
+No installation, build, network access or new checkout is performed by this
+script. In Acid, build and measure in the same authorized disposable
+environment (`t3 fork-exec -- <command>` for the build and dependent
+measurement). Do not overlap the measurement with other builds or tests.
+Use an output destination that will be retained from the disposable run.
+
+```sh
+python3 -B scripts/native-verification-parity.py --list-fixtures
+
+python3 -B scripts/native-verification-parity.py \
+  --repo /absolute/path/to/candidate-checkout \
+  --meshc /absolute/path/to/candidate-checkout/target/debug/meshc \
+  --z3 /absolute/path/to/z3-4.15.7/bin/z3 \
+  --lean /absolute/path/to/lean-4.36.0/bin/lean \
+  --build-command 'cargo build --locked -p meshc --bin meshc' \
+  --build-profile debug \
+  --repeats 10 \
+  --output /absolute/path/to/candidate-parity.json
+```
+
+The build command above is an example; supply the actual command including
+non-default compiler/profile settings. A dirty candidate is allowed:
+the receipt records its Git HEAD/tree, Git status and a canonical hash
+of tracked and nonignored untracked working-tree file identities (including
+file sizes/hashes, missing entries and symlink targets), plus Cargo.lock,
+the exact candidate executable hash, reported version, harness hash,
+reference tool executable hashes and versions, and available build-tool
+versions. The snapshot and tool hashes are rechecked at the end.
+Run against stable source and binary inputs. The operator must attest that
+the supplied binary was built from those inputs; a version string or
+working-tree snapshot does not prove build correspondence, particularly
+for dirty or source-archive builds.
+
+Optional arguments:
+
+- `--baseline-summary PATH`, `--baseline-receipt PATH`: explicit M0
+  inputs; defaults are the two files under the candidate repo's
+  `docs/native-verification/`. Receipt may be gzip or uncompressed JSON.
+- `--fixture ID`: repeatable selection of exact fixture IDs; default all
+  32. A subset is explicitly recorded and is never full-corpus evidence.
+- `--repeats N`: number of measured invocations after the first, at least
+  one (default ten).
+- `--timeout N`: outer process-group timeout in seconds (default 120);
+  different from compiler resource limits.
+- `--output PATH`: exclusive creation only, no overwrite; omit to write
+  JSON to stdout. Progress goes to stderr. The harness deletes private
+  temporary projects and emitted artifacts, including when exceptions
+  unwind; it keeps artifact identities, sizes and metadata in the receipt.
+
+## Comparison protocol
+
+For each fixture in baseline order, run the candidate binary with
+`verify . --json --backend reference` and then with
+`verify . --json --backend native`, retaining exactly the baseline action
+flags. Every sample gets a fresh process, project and artifact directory.
+There are no concurrent invocations.
+
+Inherited `MESH_VERIFY_*` and Lean search-path overrides are removed; the
+reference lane explicitly selects the pinned Z3 4.15.7 and Lean 4.36.0
+(with its pinned commit and sibling leanexport/con-leche). Fixture
+overrides apply to reference, including zero timeout and deliberately
+missing executables. All native runs, including authored `--verdict`,
+explicitly select two nonexistent paths inside each fresh project, not
+merely unset environment variables that could permit PATH discovery.
+The explicit `--backend native --verdict` requests an offline native verdict:
+positive results require acceptance by both the primary and secondary
+native checkers (`native_second_checker`), without either reference
+executable or cached evidence. Native verification without `--verdict`
+expects `native_checked` on positive results. No pinned M0 scalar fixture
+requests `--verdict`. The exact per-sample tool paths and timeout override
+are recorded. The per-fixture comparison records
+`native_offline_verdict_requested` for fixtures carrying the flag; this
+indicates the requested mode, not a successful verdict.
+
+Every sample is checked independently, against the original recorded law
+inventory keyed by full target and requirement digest (including access),
+roots and preservation report. Reject duplicates, changed/missing/extra
+requirements, schema changes, mismatched statuses, wrong diagnostics,
+unexpected success/failure and harness kills/timeouts. Reference
+expectations include M0 reason substrings; native proof rejection wording
+may differ but must retain the diagnostic category. Require native
+backend/assurance labels when appropriate, and no verdict fields for list.
+Do not count a rejection caused by unsupported input, deadline, missing
+checker or harness failure as a successfully checked incorrect proof.
+
+| Workload | Reference expected | Native expected |
+| --- | --- | --- |
+| Scalar verified, inventory, falsified | Original verdict or no verdict for list | Same |
+| Unsupported scalar division, recursion, effects | Unverified V0003 | Same category |
+| Zero timeout | Unverified V0203 | Same category |
+| Missing-Z3 and missing-Lean fixtures | Unverified V0201/V0202 | Verified without either executable; intentional outcome difference |
+| Rejected authored proofs | Unverified V0301 | Same category, including verdict-mode mutations |
+| Ordinary positive authored proofs | Verified, emitted Lean source | Verified/native_checked, native evidence |
+| Positive authored verdicts | Verified, Lean source and NDJSON export | Verified/native_second_checker, native evidence; both native checkers required, neither reference executable available |
+
+The raw outcome category distinguishes unsupported, resource limit
+(including explicitly reported scalar search limits), missing reference
+tool, rejected proof, falsified, verified, inventory, harness failure
+and other failure. Unexpected safe rejection is still a gap, not parity.
+For the two falsified scalar fixtures, independently evaluate the pinned
+actual and expected functions at the reported signed Int64 inputs,
+including exact value types, parameter names and expected properties:
+retry must disagree at status 429/503 and left > 8; charge must disagree
+at credit 10 (9 vs -11). Different valid retry witnesses are acceptable.
+This is concrete witness evaluation for those two fixtures, not a
+general expression oracle or a compiled-native execution test.
+
+Artifacts are not byte-compared across different formats. Reference
+requires the original Lean/NDJSON counts and NDJSON version/commit
+header; native requires one content-addressed `.mesh-proof.json` per
+positive emitting fixture, recognized current native replay format,
+version header and SHA-256 obligation digest, and requirement identities
+matching the report. The integrated formats use these exact versions:
+
+| Format | Artifact | Model | Semantics | Evidence | Verifier | Evidence kind |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `mesh-native-replay` | 2 | 1 | 1 | 2 | 2 | `scalar-bdd-equivalence` |
+| `mesh-native-proof-replay` | 2 | 1 | 1 | 1 | 1 | `first-order-proof` |
+| `mesh-native-list-replay` | 2 | 1 | 1 | 1 | 1 | `list-proof` |
+| `mesh-native-dependent-replay` | 2 | 1 | 1 | 2 | 2 | `dependent-proof` |
+
+Scalar and list artifacts carry a singular `requirement`. First-order and
+dependent artifacts carry a `requirements` array of entries containing
+`requirement` and a theorem identity (`module` or `owner`, respectively,
+plus `ordinal`). The harness checks that the full requirement multiset
+matches the report and that theorem identities have the expected shape
+and are unique. It also checks the presence of scalar project bindings,
+the shape of the nullable authored `source_model_digest`, and the presence
+of that digest for authored result laws. These are metadata checks, not
+verification of source/model correspondence. Both lanes require nonempty
+artifacts, content-addressed filenames, and stable artifacts across each
+backend's repeated samples. No artifact is expected for non-emitting
+cases, including all pinned scalar fixtures; scalar artifact support
+does not add or change a measured workload. The script does not prove
+evidence soundness or independently replay the native payloads.
+
+## Metrics and receipt
+
+Reuse M0 units and definitions:
+
+- First observed fresh-process wall time, not cache-cold hardware startup.
+- Repeat median, nearest-rank p95, min and max (excluding first).
+- Peak Linux wait4 RSS in KiB, not total simultaneous process-tree RSS.
+- Maximum sum of artifact bytes in a single invocation.
+
+Timing includes compilation of the verification model, checking,
+reference checker startup and requested evidence export; fixture writing,
+report parsing and artifact hashing are excluded. Reference-first order
+can warm caches for native; no cold-cache claim is made.
+
+Per backend and fixture, retain raw stdout/stderr, parsed report, exit
+status, outer timeout, outcome category, errors, artifact hashes/sizes/
+formats/metadata and tool environment for every sample. The receipt also
+contains measured summaries and original observations and thresholds,
+with one applicability/threshold result per metric. Compare against the
+recorded M0 budgets, not new thresholds selected from candidate timings.
+Latency/RSS budgets are applicable to successful comparable workloads:
+same recorded architecture, CPU model, affinity count, build profile and
+reference tool hashes. These are checks for comparability, not proof of
+identical machine conditions; the operator must ensure comparable load and
+build configuration. A different build profile, changed tools or
+environment mismatch makes thresholds informational only. Native
+tool-removal cases are different workloads and have no applicable M0
+budget. Native evidence bytes are measured but not constrained by the
+Lean/NDJSON byte budget; format-specific native size budgets need separate
+measurements. Reference evidence bytes retain their M0 threshold.
+
+Check the individual fixture `comparison` and `budget_comparison` records,
+not just the process result. `fixture_expectations_met` is the conjunction
+of both lanes' per-sample expectations and expected outcome differences.
+`applicable_budget_checks` counts comparisons actually applied;
+`applicable_budgets_met` is null when none apply. `passed` additionally
+requires unchanged working-tree and executable identities and no applicable
+budget exceedance. Exit 0 therefore means selected expectations and
+applicable checks passed, not that every budget was assessed. Exit 1
+means a mismatch, applicable budget violation, or changed input detected
+and a receipt is written. Exit 2 means setup/invocation failed. Retain
+failed receipts and investigate; do not silently change expectations
+to manufacture agreement.
+
+M1 reference refactoring, M2–M3 proof coverage, M4 scalar decision coverage
+and M5–M6 artifact/performance/offline comparisons receive limited
+evidence from this direct CLI corpus only, including the opt-in fresh
+offline authored verdict workloads. Broader native verdict coverage,
+compiled evidence-bearing examples, build/test gates, preservation,
+scalar expression differential tests beyond these
+fixtures, bound replay, assurance/review, installation and full workspace
+and shipping-platform release qualification remain separate gates.
+Neither an all-fixture passing receipt nor a fast failing native check
+constitutes a native default-switch or release claim.
