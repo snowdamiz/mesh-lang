@@ -1,0 +1,820 @@
+//! A small, verification-only evidence checker. See
+//! `docs/native-verification/core-judgments.md` for judgments and limits.
+//!
+//! This module does not elaborate Mesh programs or certify model extraction.
+//! Serde implementations describe raw, untrusted syntax, not checked facts.
+//! Use the bounded `crate::proof_replay::ProofArtifact::decode` entry point
+//! for external recursive syntax, not direct generic deserialization.
+
+use std::collections::BTreeMap;
+
+use crate::scalar::{BinaryOp, UnaryOp};
+use serde::{Deserialize, Serialize};
+
+/// Structural identity assigned by the admitted model, not a display name.
+/// The caller must bind this identity to the actual checked declaration.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeclarationId {
+    pub module: [u8; 32],
+    pub ordinal: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum Sort {
+    Bool,
+    /// Signed 64-bit machine integers.
+    Int,
+    /// Mathematical naturals; this fragment admits u64 literals, not a
+    /// finite-domain interpretation of the sort.
+    Nat,
+}
+
+// Serde syntax is raw, untrusted syntax, not checked evidence. Recursive
+// deserialization of externally supplied bytes must go through the bounded
+// preflight in proof_replay::ProofArtifact::decode, not directly through Serde.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum Term {
+    Bool(bool),
+    Int(i64),
+    Nat(u64),
+    /// Absolute binder level, counting from the outermost term binder (0).
+    Var(u32),
+    Definition(DeclarationId),
+    If(Box<Term>, Box<Term>, Box<Term>),
+    Unary(UnaryOp, Box<Term>),
+    Binary(BinaryOp, Box<Term>, Box<Term>),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum Proposition {
+    True,
+    False,
+    Equal(Term, Term),
+    Forall(Sort, Box<Proposition>),
+    Exists(Sort, Box<Proposition>),
+    Implies(Box<Proposition>, Box<Proposition>),
+    And(Box<Proposition>, Box<Proposition>),
+    Or(Box<Proposition>, Box<Proposition>),
+}
+
+/// Evidence is checked against a requested proposition. Annotations in
+/// elimination rules are themselves checked; they are not assertions.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum Evidence {
+    Truth,
+    Refl,
+    /// Absolute level in the separate implication/branch assumption context.
+    Assumption(u32),
+    Theorem(DeclarationId),
+    ForallIntro(Box<Evidence>),
+    ImpliesIntro(Box<Evidence>),
+    AndIntro(Box<Evidence>, Box<Evidence>),
+    OrLeft(Box<Evidence>),
+    OrRight(Box<Evidence>),
+    ExistsIntro {
+        witness: Term,
+        evidence: Box<Evidence>,
+    },
+    Apply {
+        premise: Proposition,
+        implication: Box<Evidence>,
+        argument: Box<Evidence>,
+    },
+    Instantiate {
+        sort: Sort,
+        body: Proposition,
+        universal: Box<Evidence>,
+        witness: Term,
+    },
+    AndLeft {
+        right: Proposition,
+        conjunction: Box<Evidence>,
+    },
+    AndRight {
+        left: Proposition,
+        conjunction: Box<Evidence>,
+    },
+    OrElim {
+        left: Proposition,
+        right: Proposition,
+        disjunction: Box<Evidence>,
+        left_case: Box<Evidence>,
+        right_case: Box<Evidence>,
+    },
+    FalseElim(Box<Evidence>),
+    /// Equality transport along a predicate whose last binder has `sort`.
+    Transport {
+        sort: Sort,
+        from: Term,
+        to: Term,
+        predicate: Proposition,
+        equality: Box<Evidence>,
+        evidence: Box<Evidence>,
+    },
+    /// Eliminate a Bool binder. Both branches use the original term
+    /// context with this binder removed, all later levels shifted down,
+    /// and the corresponding literal substituted in goal and assumptions.
+    BoolCases {
+        variable: u32,
+        on_false: Box<Evidence>,
+        on_true: Box<Evidence>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum Declaration {
+    Definition {
+        id: DeclarationId,
+        sort: Sort,
+        body: Term,
+    },
+    Theorem {
+        id: DeclarationId,
+        proposition: Proposition,
+        evidence: Evidence,
+    },
+}
+
+impl Declaration {
+    fn id(&self) -> DeclarationId {
+        match self {
+            Self::Definition { id, .. } | Self::Theorem { id, .. } => *id,
+        }
+    }
+}
+
+pub const MAX_DEPTH: usize = 128;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Limits {
+    pub steps: u64,
+    pub depth: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            steps: 100_000,
+            depth: MAX_DEPTH,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CheckError {
+    InvalidLimits,
+    StepLimit,
+    DepthLimit,
+    DuplicateDeclaration(DeclarationId),
+    UnknownDeclaration(DeclarationId),
+    WrongDeclarationKind(DeclarationId),
+    UnboundVariable(u32),
+    UnboundAssumption(u32),
+    SortMismatch {
+        expected: Sort,
+        actual: Sort,
+    },
+    /// Scalar equality/inequality accepts Bool or Int, not Nat.
+    UnsupportedScalarSort(Sort),
+    RuleMismatch,
+    GoalMismatch,
+    InDeclaration {
+        id: DeclarationId,
+        cause: Box<CheckError>,
+    },
+}
+
+impl std::fmt::Display for CheckError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for CheckError {}
+
+type Result<T> = std::result::Result<T, CheckError>;
+
+struct Budget {
+    remaining: u64,
+    depth: usize,
+}
+
+impl Budget {
+    fn new(limits: Limits) -> Result<Self> {
+        if limits.depth > MAX_DEPTH {
+            return Err(CheckError::InvalidLimits);
+        }
+        Ok(Self {
+            remaining: limits.steps,
+            depth: limits.depth,
+        })
+    }
+
+    fn visit(&mut self, depth: usize) -> Result<()> {
+        if depth > self.depth {
+            return Err(CheckError::DepthLimit);
+        }
+        self.remaining = self.remaining.checked_sub(1).ok_or(CheckError::StepLimit)?;
+        Ok(())
+    }
+}
+
+enum CheckedDeclaration {
+    Definition(Sort, Term),
+    Theorem(Proposition),
+}
+
+/// Only successfully checked, dependency-ordered declarations can enter this
+/// environment. There is no public constructor for unchecked theorem facts.
+#[derive(Default)]
+pub struct CheckedEnvironment {
+    declarations: BTreeMap<DeclarationId, CheckedDeclaration>,
+}
+
+impl CheckedEnvironment {
+    /// Check a whole environment, with one shared budget. A declaration can
+    /// reference only earlier declarations: forward, cyclic and self references
+    /// fail rather than becoming assumptions.
+    pub fn check_declarations(declarations: &[Declaration], limits: Limits) -> Result<Self> {
+        let mut env = Self::default();
+        let mut budget = Budget::new(limits)?;
+        for declaration in declarations {
+            let id = declaration.id();
+            let checked = (|| {
+                budget.visit(0)?;
+                if env.declarations.contains_key(&id) {
+                    return Err(CheckError::DuplicateDeclaration(id));
+                }
+                let mut checker = Checker::new(&env, &mut budget);
+                match declaration {
+                    Declaration::Definition { sort, body, .. } => Ok(
+                        CheckedDeclaration::Definition(*sort, checker.typed_term(body, *sort, 0)?),
+                    ),
+                    Declaration::Theorem {
+                        proposition,
+                        evidence,
+                        ..
+                    } => {
+                        let goal = checker.proposition(proposition, 0)?;
+                        checker.evidence(&goal, evidence, 0)?;
+                        Ok(CheckedDeclaration::Theorem(goal))
+                    }
+                }
+            })()
+            .map_err(|cause| CheckError::InDeclaration {
+                id,
+                cause: Box::new(cause),
+            })?;
+            env.declarations.insert(id, checked);
+        }
+        Ok(env)
+    }
+
+    /// Validate a closed requested proposition and check evidence against it.
+    /// Both variable and assumption contexts start empty on every call.
+    pub fn check(
+        &self,
+        proposition: &Proposition,
+        evidence: &Evidence,
+        limits: Limits,
+    ) -> Result<()> {
+        let mut budget = Budget::new(limits)?;
+        let mut checker = Checker::new(self, &mut budget);
+        let goal = checker.proposition(proposition, 0)?;
+        checker.evidence(&goal, evidence, 0)
+    }
+}
+
+struct Checker<'a> {
+    env: &'a CheckedEnvironment,
+    budget: &'a mut Budget,
+    variables: Vec<Sort>,
+    // Assumptions retain the term-context size in which they were formed.
+    assumptions: Vec<(usize, Proposition)>,
+}
+
+fn expect_sort(actual: Sort, expected: Sort) -> Result<()> {
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(CheckError::SortMismatch { expected, actual })
+    }
+}
+
+fn reduce_if(condition: Term, yes: Term, no: Term) -> Term {
+    match condition {
+        Term::Bool(true) => yes,
+        Term::Bool(false) => no,
+        _ => Term::If(Box::new(condition), Box::new(yes), Box::new(no)),
+    }
+}
+
+// These reductions apply only to well-typed normal forms. No algebraic
+// rewriting or short-circuit erasure of open operands is performed.
+fn reduce_unary(op: UnaryOp, arg: Term) -> Term {
+    match (op, arg) {
+        (UnaryOp::Neg, Term::Int(n)) => Term::Int(n.wrapping_neg()),
+        (UnaryOp::Not, Term::Bool(b)) => Term::Bool(!b),
+        (_, arg) => Term::Unary(op, Box::new(arg)),
+    }
+}
+
+fn reduce_binary(op: BinaryOp, lhs: Term, rhs: Term) -> Term {
+    use BinaryOp::*;
+    use Term::{Bool, Int};
+    match (op, lhs, rhs) {
+        (Eq, Int(a), Int(b)) => Bool(a == b),
+        (Eq, Bool(a), Bool(b)) => Bool(a == b),
+        (NotEq, Int(a), Int(b)) => Bool(a != b),
+        (NotEq, Bool(a), Bool(b)) => Bool(a != b),
+        (And, Bool(a), Bool(b)) => Bool(a && b),
+        (Or, Bool(a), Bool(b)) => Bool(a || b),
+        (Add, Int(a), Int(b)) => Int(a.wrapping_add(b)),
+        (Sub, Int(a), Int(b)) => Int(a.wrapping_sub(b)),
+        (Mul, Int(a), Int(b)) => Int(a.wrapping_mul(b)),
+        (Lt, Int(a), Int(b)) => Bool(a < b),
+        (Gt, Int(a), Int(b)) => Bool(a > b),
+        (LtEq, Int(a), Int(b)) => Bool(a <= b),
+        (GtEq, Int(a), Int(b)) => Bool(a >= b),
+        (_, lhs, rhs) => Term::Binary(op, Box::new(lhs), Box::new(rhs)),
+    }
+}
+
+// Transform only validated, definition-free normal forms. Levels in a
+// replacement term refer solely to outer binders, so insertion needs no lift.
+#[derive(Clone, Copy)]
+enum Transform<'a> {
+    Copy,
+    Weaken { at: u32, by: u32 },
+    Substitute { at: u32, with: &'a Term },
+}
+
+fn transform_term(
+    budget: &mut Budget,
+    term: &Term,
+    transform: Transform<'_>,
+    depth: usize,
+) -> Result<Term> {
+    budget.visit(depth)?;
+    Ok(match term {
+        Term::Bool(value) => Term::Bool(*value),
+        Term::Int(value) => Term::Int(*value),
+        Term::Nat(value) => Term::Nat(*value),
+        Term::Var(level) => match transform {
+            Transform::Weaken { at, by } if *level >= at => Term::Var(level + by),
+            Transform::Substitute { at, with } if *level == at => {
+                transform_term(budget, with, Transform::Copy, depth)?
+            }
+            Transform::Substitute { at, .. } if *level > at => Term::Var(level - 1),
+            _ => Term::Var(*level),
+        },
+        // Only normalized, checked terms may reach this helper.
+        Term::Definition(id) => return Err(CheckError::UnknownDeclaration(*id)),
+        Term::If(c, a, b) => reduce_if(
+            transform_term(budget, c, transform, depth + 1)?,
+            transform_term(budget, a, transform, depth + 1)?,
+            transform_term(budget, b, transform, depth + 1)?,
+        ),
+        Term::Unary(op, arg) => {
+            reduce_unary(*op, transform_term(budget, arg, transform, depth + 1)?)
+        }
+        Term::Binary(op, lhs, rhs) => reduce_binary(
+            *op,
+            transform_term(budget, lhs, transform, depth + 1)?,
+            transform_term(budget, rhs, transform, depth + 1)?,
+        ),
+    })
+}
+
+fn transform_prop(
+    budget: &mut Budget,
+    proposition: &Proposition,
+    transform: Transform<'_>,
+    depth: usize,
+) -> Result<Proposition> {
+    budget.visit(depth)?;
+    let mut sub = |p: &Proposition| transform_prop(budget, p, transform, depth + 1).map(Box::new);
+    Ok(match proposition {
+        Proposition::True => Proposition::True,
+        Proposition::False => Proposition::False,
+        Proposition::Equal(a, b) => Proposition::Equal(
+            transform_term(budget, a, transform, depth + 1)?,
+            transform_term(budget, b, transform, depth + 1)?,
+        ),
+        Proposition::Forall(sort, body) => Proposition::Forall(*sort, sub(body)?),
+        Proposition::Exists(sort, body) => Proposition::Exists(*sort, sub(body)?),
+        Proposition::Implies(a, b) => Proposition::Implies(sub(a)?, sub(b)?),
+        Proposition::And(a, b) => Proposition::And(sub(a)?, sub(b)?),
+        Proposition::Or(a, b) => Proposition::Or(sub(a)?, sub(b)?),
+    })
+}
+
+impl<'a> Checker<'a> {
+    fn new(env: &'a CheckedEnvironment, budget: &'a mut Budget) -> Self {
+        Self {
+            env,
+            budget,
+            variables: Vec::new(),
+            assumptions: Vec::new(),
+        }
+    }
+
+    fn typed_term(&mut self, term: &Term, sort: Sort, depth: usize) -> Result<Term> {
+        let (actual, term) = self.term(term, depth)?;
+        expect_sort(actual, sort)?;
+        Ok(term)
+    }
+
+    fn term(&mut self, term: &Term, depth: usize) -> Result<(Sort, Term)> {
+        self.budget.visit(depth)?;
+        Ok(match term {
+            Term::Bool(value) => (Sort::Bool, Term::Bool(*value)),
+            Term::Int(value) => (Sort::Int, Term::Int(*value)),
+            Term::Nat(value) => (Sort::Nat, Term::Nat(*value)),
+            Term::Var(level) => (
+                *self
+                    .variables
+                    .get(*level as usize)
+                    .ok_or(CheckError::UnboundVariable(*level))?,
+                Term::Var(*level),
+            ),
+            Term::Definition(id) => match self.env.declarations.get(id) {
+                Some(CheckedDeclaration::Definition(sort, value)) => (
+                    *sort,
+                    transform_term(self.budget, value, Transform::Copy, depth)?,
+                ),
+                Some(_) => return Err(CheckError::WrongDeclarationKind(*id)),
+                None => return Err(CheckError::UnknownDeclaration(*id)),
+            },
+            // Check both branches, even when the condition is constant.
+            Term::If(c, a, b) => {
+                let c = self.typed_term(c, Sort::Bool, depth + 1)?;
+                let (sort, a) = self.term(a, depth + 1)?;
+                let b = self.typed_term(b, sort, depth + 1)?;
+                (sort, reduce_if(c, a, b))
+            }
+            Term::Unary(op, arg) => {
+                let sort = match op {
+                    UnaryOp::Neg => Sort::Int,
+                    UnaryOp::Not => Sort::Bool,
+                };
+                let arg = self.typed_term(arg, sort, depth + 1)?;
+                (sort, reduce_unary(*op, arg))
+            }
+            Term::Binary(op, lhs, rhs) => {
+                use BinaryOp::*;
+                let (lhs_sort, lhs) = self.term(lhs, depth + 1)?;
+                let output = match op {
+                    Eq | NotEq => {
+                        if lhs_sort == Sort::Nat {
+                            return Err(CheckError::UnsupportedScalarSort(lhs_sort));
+                        }
+                        Sort::Bool
+                    }
+                    And | Or => {
+                        expect_sort(lhs_sort, Sort::Bool)?;
+                        Sort::Bool
+                    }
+                    Add | Sub | Mul => {
+                        expect_sort(lhs_sort, Sort::Int)?;
+                        Sort::Int
+                    }
+                    Lt | Gt | LtEq | GtEq => {
+                        expect_sort(lhs_sort, Sort::Int)?;
+                        Sort::Bool
+                    }
+                };
+                let rhs = self.typed_term(rhs, lhs_sort, depth + 1)?;
+                (output, reduce_binary(*op, lhs, rhs))
+            }
+        })
+    }
+
+    fn quantified_body(
+        &mut self,
+        sort: Sort,
+        body: &Proposition,
+        depth: usize,
+    ) -> Result<Proposition> {
+        self.variables.push(sort);
+        let result = self.proposition(body, depth);
+        self.variables.pop();
+        result
+    }
+
+    fn proposition(&mut self, prop: &Proposition, depth: usize) -> Result<Proposition> {
+        self.budget.visit(depth)?;
+        Ok(match prop {
+            Proposition::True => Proposition::True,
+            Proposition::False => Proposition::False,
+            Proposition::Equal(a, b) => {
+                let (sort, a) = self.term(a, depth + 1)?;
+                Proposition::Equal(a, self.typed_term(b, sort, depth + 1)?)
+            }
+            Proposition::Forall(sort, body) => Proposition::Forall(
+                *sort,
+                Box::new(self.quantified_body(*sort, body, depth + 1)?),
+            ),
+            Proposition::Exists(sort, body) => Proposition::Exists(
+                *sort,
+                Box::new(self.quantified_body(*sort, body, depth + 1)?),
+            ),
+            Proposition::Implies(a, b) => Proposition::Implies(
+                Box::new(self.proposition(a, depth + 1)?),
+                Box::new(self.proposition(b, depth + 1)?),
+            ),
+            Proposition::And(a, b) => Proposition::And(
+                Box::new(self.proposition(a, depth + 1)?),
+                Box::new(self.proposition(b, depth + 1)?),
+            ),
+            Proposition::Or(a, b) => Proposition::Or(
+                Box::new(self.proposition(a, depth + 1)?),
+                Box::new(self.proposition(b, depth + 1)?),
+            ),
+        })
+    }
+
+    fn copy_prop(&mut self, prop: &Proposition, depth: usize) -> Result<Proposition> {
+        transform_prop(self.budget, prop, Transform::Copy, depth)
+    }
+
+    fn instantiate(
+        &mut self,
+        body: &Proposition,
+        witness: &Term,
+        depth: usize,
+    ) -> Result<Proposition> {
+        transform_prop(
+            self.budget,
+            body,
+            Transform::Substitute {
+                at: self.variables.len() as u32,
+                with: witness,
+            },
+            depth,
+        )
+    }
+
+    // The traversal charges structural comparison against the budget before
+    // invoking derived Eq on the bounded normal forms. No unchecked tree is
+    // compared or cloned.
+    fn same_prop(&mut self, actual: &Proposition, goal: &Proposition) -> Result<()> {
+        let _ = self.copy_prop(actual, 0)?;
+        if actual == goal {
+            Ok(())
+        } else {
+            Err(CheckError::GoalMismatch)
+        }
+    }
+
+    fn under_assumption(
+        &mut self,
+        premise: Proposition,
+        goal: &Proposition,
+        evidence: &Evidence,
+        depth: usize,
+    ) -> Result<()> {
+        self.assumptions.push((self.variables.len(), premise));
+        let result = self.evidence(goal, evidence, depth);
+        self.assumptions.pop();
+        result
+    }
+
+    fn bool_case(
+        &mut self,
+        variable: u32,
+        value: bool,
+        goal: &Proposition,
+        proof: &Evidence,
+        depth: usize,
+    ) -> Result<()> {
+        let literal = Term::Bool(value);
+        let specialize = Transform::Substitute {
+            at: variable,
+            with: &literal,
+        };
+        let goal = transform_prop(self.budget, goal, specialize, 0)?;
+        let mut variables = self.variables.clone();
+        variables.remove(variable as usize);
+        let mut assumptions = Vec::with_capacity(self.assumptions.len());
+        for (at, prop) in &self.assumptions {
+            // A premise formed before this binder was introduced may
+            // contain its own quantified variable at the same level.
+            // Such a variable is not the split variable.
+            let (at, transform) = if *at > variable as usize {
+                (at - 1, specialize)
+            } else {
+                (*at, Transform::Copy)
+            };
+            assumptions.push((at, transform_prop(self.budget, prop, transform, 0)?));
+        }
+        // A fresh checker per branch prevents leaking either specialization
+        // or assumptions into the sibling or enclosing proof. Only the
+        // resource budget is shared.
+        let mut branch = Checker {
+            env: self.env,
+            budget: self.budget,
+            variables,
+            assumptions,
+        };
+        branch.evidence(&goal, proof, depth)
+    }
+
+    fn evidence(&mut self, goal: &Proposition, proof: &Evidence, depth: usize) -> Result<()> {
+        self.budget.visit(depth)?;
+        match (proof, goal) {
+            (Evidence::Truth, Proposition::True) => Ok(()),
+            (Evidence::Refl, Proposition::Equal(a, b)) => {
+                let _ = transform_term(self.budget, a, Transform::Copy, 0)?;
+                if a == b {
+                    Ok(())
+                } else {
+                    Err(CheckError::GoalMismatch)
+                }
+            }
+            (Evidence::Assumption(level), _) => {
+                let (at, prop) = self
+                    .assumptions
+                    .get(*level as usize)
+                    .ok_or(CheckError::UnboundAssumption(*level))?;
+                let prop = transform_prop(
+                    self.budget,
+                    prop,
+                    Transform::Weaken {
+                        at: *at as u32,
+                        by: (self.variables.len() - at) as u32,
+                    },
+                    0,
+                )?;
+                self.same_prop(&prop, goal)
+            }
+            (Evidence::Theorem(id), _) => {
+                let prop = match self.env.declarations.get(id) {
+                    Some(CheckedDeclaration::Theorem(prop)) => prop,
+                    Some(_) => return Err(CheckError::WrongDeclarationKind(*id)),
+                    None => return Err(CheckError::UnknownDeclaration(*id)),
+                };
+                let telescope = transform_prop(
+                    self.budget,
+                    prop,
+                    Transform::Weaken {
+                        at: 0,
+                        by: self.variables.len() as u32,
+                    },
+                    0,
+                )?;
+                self.same_prop(&telescope, goal)
+            }
+            (Evidence::ForallIntro(body), Proposition::Forall(sort, prop)) => {
+                self.variables.push(*sort);
+                let result = self.evidence(prop, body, depth + 1);
+                self.variables.pop();
+                result
+            }
+            (Evidence::ImpliesIntro(body), Proposition::Implies(premise, conclusion)) => {
+                let premise = self.copy_prop(premise, 0)?;
+                self.under_assumption(premise, conclusion, body, depth + 1)
+            }
+            (Evidence::AndIntro(a, b), Proposition::And(left, right)) => {
+                self.evidence(left, a, depth + 1)?;
+                self.evidence(right, b, depth + 1)
+            }
+            (Evidence::OrLeft(body), Proposition::Or(left, _)) => {
+                self.evidence(left, body, depth + 1)
+            }
+            (Evidence::OrRight(body), Proposition::Or(_, right)) => {
+                self.evidence(right, body, depth + 1)
+            }
+            (Evidence::ExistsIntro { witness, evidence }, Proposition::Exists(sort, body)) => {
+                let witness = self.typed_term(witness, *sort, 0)?;
+                let body = self.instantiate(body, &witness, 0)?;
+                self.evidence(&body, evidence, depth + 1)
+            }
+            (
+                Evidence::Apply {
+                    premise,
+                    implication,
+                    argument,
+                },
+                _,
+            ) => {
+                let premise = self.proposition(premise, 1)?;
+                let conclusion = self.copy_prop(goal, 1)?;
+                let implication_goal =
+                    Proposition::Implies(Box::new(premise), Box::new(conclusion));
+                self.evidence(&implication_goal, implication, depth + 1)?;
+                if let Proposition::Implies(premise, _) = implication_goal {
+                    self.evidence(&premise, argument, depth + 1)
+                } else {
+                    Err(CheckError::RuleMismatch)
+                }
+            }
+            (
+                Evidence::Instantiate {
+                    sort,
+                    body,
+                    universal,
+                    witness,
+                },
+                _,
+            ) => {
+                let body = self.quantified_body(*sort, body, 1)?;
+                let witness = self.typed_term(witness, *sort, 0)?;
+                let instance = self.instantiate(&body, &witness, 0)?;
+                self.same_prop(&instance, goal)?;
+                self.evidence(
+                    &Proposition::Forall(*sort, Box::new(body)),
+                    universal,
+                    depth + 1,
+                )
+            }
+            (Evidence::AndLeft { right, conjunction }, _) => {
+                let right = self.proposition(right, 1)?;
+                let left = self.copy_prop(goal, 1)?;
+                self.evidence(
+                    &Proposition::And(Box::new(left), Box::new(right)),
+                    conjunction,
+                    depth + 1,
+                )
+            }
+            (Evidence::AndRight { left, conjunction }, _) => {
+                let left = self.proposition(left, 1)?;
+                let right = self.copy_prop(goal, 1)?;
+                self.evidence(
+                    &Proposition::And(Box::new(left), Box::new(right)),
+                    conjunction,
+                    depth + 1,
+                )
+            }
+            (
+                Evidence::OrElim {
+                    left,
+                    right,
+                    disjunction,
+                    left_case,
+                    right_case,
+                },
+                _,
+            ) => {
+                let left = self.proposition(left, 1)?;
+                let right = self.proposition(right, 1)?;
+                let disjunction_goal = Proposition::Or(
+                    Box::new(self.copy_prop(&left, 1)?),
+                    Box::new(self.copy_prop(&right, 1)?),
+                );
+                self.evidence(&disjunction_goal, disjunction, depth + 1)?;
+                self.under_assumption(left, goal, left_case, depth + 1)?;
+                self.under_assumption(right, goal, right_case, depth + 1)
+            }
+            (Evidence::FalseElim(evidence), _) => {
+                self.evidence(&Proposition::False, evidence, depth + 1)
+            }
+            (
+                Evidence::BoolCases {
+                    variable,
+                    on_false,
+                    on_true,
+                },
+                _,
+            ) => {
+                let sort = *self
+                    .variables
+                    .get(*variable as usize)
+                    .ok_or(CheckError::UnboundVariable(*variable))?;
+                expect_sort(sort, Sort::Bool)?;
+                self.bool_case(*variable, false, goal, on_false, depth + 1)?;
+                self.bool_case(*variable, true, goal, on_true, depth + 1)
+            }
+            (
+                Evidence::Transport {
+                    sort,
+                    from,
+                    to,
+                    predicate,
+                    equality,
+                    evidence,
+                },
+                _,
+            ) => {
+                let from = self.typed_term(from, *sort, 1)?;
+                let to = self.typed_term(to, *sort, 1)?;
+                let predicate = self.quantified_body(*sort, predicate, 0)?;
+                let source = self.instantiate(&predicate, &from, 0)?;
+                let target = self.instantiate(&predicate, &to, 0)?;
+                self.same_prop(&target, goal)?;
+                self.evidence(&Proposition::Equal(from, to), equality, depth + 1)?;
+                self.evidence(&source, evidence, depth + 1)
+            }
+            _ => Err(CheckError::RuleMismatch),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

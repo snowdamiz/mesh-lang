@@ -1,0 +1,11 @@
+[package]
+name = "mesh-verify-core"
+version = "0.1.11"
+edition = "2021"
+description = "Bounded, verification-only models and evidence checking for Mesh"
+license = "MIT"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
