@@ -74,11 +74,11 @@
 .prose details.custom-block summary { cursor: pointer; font-weight: 600; color: var(--ink); }
 .prose details.custom-block[open] summary { margin-bottom: 8px; }
 
-.table-wrap { overflow-x: auto; margin: 0 0 28px; }
+.table-wrap { overflow-x: auto; margin: 0 0 28px; scrollbar-width: thin; scrollbar-color: var(--line-2) transparent; }
 .prose table { width: 100%; border-collapse: collapse; font-size: 14.5px; }
+.prose :is(th, td) { white-space: normal; overflow-wrap: anywhere; }
 .prose th { text-align: left; font-weight: 500; font-size: 13px; color: var(--mute); padding: 0 20px 10px 0; border-bottom: 1px solid var(--line-2); vertical-align: bottom; }
 .prose td { padding: 12px 20px 12px 0; border-bottom: 1px solid var(--line); vertical-align: top; line-height: 1.55; }
-.prose td:first-child { white-space: nowrap; }
 .prose :is(th, td):last-child { padding-right: 0; }
 
 /* code blocks: always a night surface */
