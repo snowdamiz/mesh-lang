@@ -355,6 +355,24 @@ pub fn load_modules(
     include_test_helpers: bool,
     read_source: &dyn Fn(&Path) -> Result<String, Diagnostic>,
 ) -> Result<ProjectData, Diagnostic> {
+    load_modules_from_package(
+        project_root,
+        project_root,
+        entry_relative_path,
+        native_bindings,
+        include_test_helpers,
+        read_source,
+    )
+}
+
+pub(crate) fn load_modules_from_package(
+    project_root: &Path,
+    package: &Path,
+    entry_relative_path: Option<&Path>,
+    native_bindings: &[ResolvedNativeBinding],
+    include_test_helpers: bool,
+    read_source: &dyn Fn(&Path) -> Result<String, Diagnostic>,
+) -> Result<ProjectData, Diagnostic> {
     if let Some(entry) = entry_relative_path {
         if entry.as_os_str().is_empty()
             || entry.components().any(|component| {
@@ -399,6 +417,7 @@ pub fn load_modules(
             name,
             relative_path.clone(),
             is_entry,
+            None,
         )?;
 
         module_sources.push(source);
@@ -407,8 +426,8 @@ pub fn load_modules(
 
     // Phase 1b: Discover declared path and git dependencies and installed
     // package modules under .mesh/packages.
-    let mut package_roots = crate::manifest::source_dependency_roots(project_root)?;
-    let packages_dir = project_root.join(".mesh").join("packages");
+    let mut package_roots = crate::manifest::source_dependency_roots(package)?;
+    let packages_dir = package.join(".mesh").join("packages");
     if packages_dir.exists() {
         package_roots.extend(discover_installed_package_roots(&packages_dir)?);
     }
@@ -424,7 +443,14 @@ pub fn load_modules(
             let full_path = package_root.join(relative_path);
             let source = read_source(&full_path)?;
             let parse = mesh_parser::parse(&source);
-            add_file_module(project_root, &mut graph, name, full_path, false)?;
+            add_file_module(
+                project_root,
+                &mut graph,
+                name,
+                full_path,
+                false,
+                Some(package_root.clone()),
+            )?;
             module_sources.push(source);
             module_parses.push(parse);
         }
@@ -478,7 +504,8 @@ pub fn load_modules(
         } else {
             extra.path.clone()
         };
-        graph.add_module(name, path, false);
+        let dependency_root = path.is_absolute().then(|| extra.package_root.clone());
+        graph.add_package_module(name, path, false, dependency_root);
         module_sources.push(source);
         module_parses.push(parse);
     }
@@ -492,6 +519,7 @@ fn add_file_module(
     name: String,
     path: PathBuf,
     is_entry: bool,
+    dependency_root: Option<PathBuf>,
 ) -> Result<(), Diagnostic> {
     if let Some(existing) = graph.resolve(&name) {
         return Err(module_unreadable(
@@ -499,7 +527,7 @@ fn add_file_module(
             format!("Ambiguous module `{name}`: '{}' and '{}'", graph.get(existing).path.display(), path.display()),
         ).with_repair(format!("Rename one of the files to give `{name}` a unique module name, then update its imports.")));
     }
-    graph.add_module(name, path, is_entry);
+    graph.add_package_module(name, path, is_entry, dependency_root);
     Ok(())
 }
 
@@ -569,7 +597,8 @@ fn link(
                 ));
             }
             let parse = mesh_parser::parse(&module.source);
-            let id = graph.add_module(module.name, path, false);
+            let dependency_root = graph.get(owner).dependency_root.clone();
+            let id = graph.add_package_module(module.name, path, false, dependency_root);
             if !module.public {
                 private_inline.insert(id, owner);
             }
@@ -1417,6 +1446,7 @@ from Baz.Qux import { name1, name2 }
         )
         .unwrap();
         let binding = |package_root: &Path, relative: &str| ResolvedNativeBinding {
+            package_root: package_root.to_path_buf(),
             package: "p".to_string(),
             path: package_root.join(relative),
             relative_path: PathBuf::from(relative),

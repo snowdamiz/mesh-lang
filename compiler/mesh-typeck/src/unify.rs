@@ -111,6 +111,8 @@ pub struct DeriveNeed {
 /// errors.
 #[derive(Default)]
 pub struct InferCtx {
+    pub function_references: FxHashMap<TextRange, crate::FunctionReference>,
+    pub let_references: FxHashMap<TextRange, TextRange>,
     /// The union-find unification table (ena).
     table: InPlaceUnificationTable<TyVar>,
     /// Current let-nesting level for generalization.
@@ -127,6 +129,10 @@ pub struct InferCtx {
     /// Equalities learned from enclosing constructor patterns. They do not
     /// assign any of the rigid indices in the unification table.
     index_equations: Vec<(TyVar, NatIndex)>,
+    // Arithmetic leaves that need other inference evidence before they can
+    // be compared. No enclosing tuple, callback, or proof type is deferred.
+    pending_nat: Vec<(Ty, Ty, ConstraintOrigin)>,
+    checking_pending_nat: bool,
     /// Type errors accumulated during inference.
     pub errors: Vec<TypeError>,
     /// Warnings accumulated during inference (e.g. redundant match arms).
@@ -499,8 +505,9 @@ impl InferCtx {
             Ty::App(con, args) => {
                 let con = Box::new(self.resolve(*con));
                 let args = args.into_iter().map(|a| self.resolve(a)).collect();
-                // A tuple row whose tail has become known is that tuple.
-                Ty::App(con, args).normalize_tuple_row()
+                Ty::App(con, args)
+                    .normalize_proof_nat()
+                    .normalize_tuple_row()
             }
             Ty::Tuple(elems) => {
                 let elems = elems.into_iter().map(|e| self.resolve(e)).collect();
@@ -726,6 +733,47 @@ impl InferCtx {
         Err(err)
     }
 
+    pub(crate) fn pending_nat_count(&self) -> usize {
+        self.pending_nat.len()
+    }
+
+    /// Recheck leaves as sibling inference supplies evidence, without
+    /// rejecting a constraint that still needs its enclosing context.
+    pub(crate) fn retry_nat_constraints_since(&mut self, start: usize) {
+        while self.pending_nat.len() > start {
+            let pending = self.pending_nat.split_off(start);
+            let count = pending.len();
+            for (left, right, origin) in pending {
+                let _ = self.unify(left, right, origin);
+            }
+            if self.pending_nat.len() - start == count {
+                break;
+            }
+        }
+    }
+
+    /// Finish the arithmetic obligations created in this inference scope.
+    /// When none can progress, use ordinary strict unification to report any
+    /// remaining mismatch. Never generalize an unchecked obligation.
+    pub(crate) fn settle_nat_constraints_since(&mut self, start: usize) {
+        while self.pending_nat.len() > start {
+            self.retry_nat_constraints_since(start);
+            if self.pending_nat.len() == start {
+                break;
+            }
+            // Identical arithmetic heads can still unify structurally.
+            // Try such a leaf before rejecting a distinct, unknown term.
+            let next = self.pending_nat[start..]
+                .iter()
+                .position(|(left, right, _)| left.con_name() == right.con_name())
+                .unwrap_or(0);
+            let (left, right, origin) = self.pending_nat.remove(start + next);
+            self.checking_pending_nat = true;
+            let _ = self.unify(left, right, origin);
+            self.checking_pending_nat = false;
+        }
+    }
+
     // ── Unification ─────────────────────────────────────────────────────
 
     /// Unify two types, making them equal.
@@ -740,6 +788,22 @@ impl InferCtx {
         };
         let a = self.resolve(a);
         let b = self.resolve(b);
+
+        // Proof arithmetic can constrain an index just as Succ does, but
+        // only decompose a literal when the operand is uniquely determined.
+        if let Some((operand, value)) = crate::proof_values::invert_nat_term(&a, &b) {
+            return self.unify(operand, value, origin);
+        }
+        if let Some((operand, value)) = crate::proof_values::invert_nat_term(&b, &a) {
+            return self.unify(value, operand, origin);
+        }
+
+        if !self.checking_pending_nat
+            && crate::proof_values::awaits_nat_index(&a, &b, &|var| !self.is_rigid_index(var))
+        {
+            self.pending_nat.push((a, b, origin));
+            return Ok(());
+        }
 
         if let Some(result) = self.unify_tuple_row(&a, &b, &origin) {
             return result;

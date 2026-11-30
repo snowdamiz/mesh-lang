@@ -21,6 +21,13 @@ use crate::verify_solver::{self, Verdict};
 
 #[path = "verify_logic.rs"]
 mod logic;
+pub(crate) use logic::EntryLogic;
+
+pub(crate) enum BuildProofs<'a> {
+    Native,
+    Capture(&'a [&'a Path], &'a mut EntryLogic),
+    Test(&'a EntryLogic),
+}
 
 fn source_ids(
     project: &ProjectData,
@@ -41,9 +48,25 @@ pub(crate) fn lower_for_build(
     checked: &mut CheckedProject,
     files: &[SourceFile],
     package: &str,
+    mode: BuildProofs<'_>,
     reporter: &mut Reporter,
 ) -> Result<Vec<MirModule>, Failed> {
-    let mut proofs = logic::Program::default();
+    let mut proofs = logic::PackagePrograms::default();
+    if let BuildProofs::Test(entry) = &mode {
+        if project
+            .graph
+            .modules
+            .iter()
+            .zip(&project.module_parses)
+            .any(|(module, parse)| {
+                module.dependency_root.is_none() && parse.tree().logic_blocks().next().is_some()
+            })
+        {
+            entry
+                .add_to(&mut proofs.root, project, checked)
+                .reported(reporter)?;
+        }
+    }
     proofs
         .add_project_blocks(project, checked, files)
         .reported(reporter)?;
@@ -74,33 +97,59 @@ pub(crate) fn lower_for_build(
     if inventory.is_empty() {
         return Ok(modules);
     }
-    proofs
-        .verify(
+    for group in inventory {
+        group
+            .program
+            .verify(
+                project,
+                checked,
+                &modules,
+                &lowering.signatures,
+                verify_proof::Settings {
+                    emit: None,
+                    verdict: false,
+                },
+            )
+            .map_err(|failure| {
+                let mut sources = project_sources(project, files);
+                if let BuildProofs::Test(entry) = &mode {
+                    sources.extend(entry.diagnostic_sources().clone());
+                }
+                law_diagnostic(
+                    failure.code,
+                    failure.reason,
+                    failure.location.as_ref(),
+                    &sources,
+                )
+            })
+            .reported(reporter)?;
+    }
+    if let BuildProofs::Capture(paths, output) = mode {
+        *output = EntryLogic::capture(
+            &proofs.root,
             project,
             checked,
             &modules,
             &lowering.signatures,
-            verify_proof::Settings {
-                emit: None,
-                verdict: false,
-            },
+            files,
+            paths,
         )
         .map_err(|failure| {
-            let sources = project_sources(project, files);
             law_diagnostic(
                 failure.code,
                 failure.reason,
                 failure.location.as_ref(),
-                &sources,
+                &project_sources(project, files),
             )
         })
         .reported(reporter)?;
+    }
     Ok(modules)
 }
 
 const INVENTORY_VERSION: u32 = 1;
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 struct Target {
     package: String,
     module: String,
@@ -154,6 +203,8 @@ impl fmt::Display for Location {
 #[derive(Serialize, Deserialize)]
 struct InventoryEntry {
     target: Target,
+    #[serde(skip)]
+    legacy_target: Option<Target>,
     access: Access,
     requirement_digest: String,
     location: Location,
@@ -182,6 +233,7 @@ struct BoundLaw {
     entry: InventoryEntry,
     module_id: ModuleId,
     symbol: String,
+    signature: Ty,
     expected: mesh_parser::Parse,
     expected_types: mesh_typeck::TypeckResult,
     proof: Option<BoundProof>,
@@ -190,7 +242,6 @@ struct BoundLaw {
 struct BoundProof {
     term: ProofTerm,
     location: Location,
-    signature: Ty,
 }
 
 #[derive(Serialize)]
@@ -329,7 +380,7 @@ fn verify_laws(
         |manifest| manifest.package.name.as_str(),
     );
     let mut bound = BTreeMap::<_, BoundLaw>::new();
-    let mut logic = logic::Program::default();
+    let mut logic = logic::PackagePrograms::default();
     logic
         .add_project_blocks(&project, &checked, &module_files)
         .reported(reporter)?;
@@ -341,6 +392,7 @@ fn verify_laws(
         let laws = match source.parsed {
             Parsed::Logic(file) => {
                 logic
+                    .root
                     .add_file(&project, &checked, &source.path, &source.file, file)
                     .reported(reporter)?;
                 continue;
@@ -374,10 +426,10 @@ fn verify_laws(
         }
     }
 
-    let theorems = logic
+    let groups = logic
         .inventory(package)
         .reported_as(Code::LawBindingUnresolved, reporter)?;
-    if bound.is_empty() && theorems.is_empty() && preserve.is_none() {
+    if bound.is_empty() && groups.is_empty() && preserve.is_none() {
         return Err(reporter.fail(Diagnostic::new(Code::LawUnverified, "No laws found under the effective law roots")
             .with_repair("Declare a law under the effective law roots, or configure `[verify].law_roots` in the manifest.")));
     }
@@ -385,14 +437,15 @@ fn verify_laws(
     let changes = baseline.as_ref().map(|base| {
         compare(
             base,
-            bound
-                .values()
-                .map(|law| &law.entry)
-                .chain(theorems.iter().map(|theorem| &theorem.entry)),
+            bound.values().map(|law| &law.entry).chain(
+                groups
+                    .iter()
+                    .flat_map(|group| group.theorems.iter().map(|theorem| &theorem.entry)),
+            ),
         )
     });
     let mut lowering = logic.verification_lowering();
-    let program = if list || (bound.is_empty() && theorems.is_empty()) {
+    let program = if list || (bound.is_empty() && groups.is_empty()) {
         None
     } else {
         let source_ids = source_ids(&project);
@@ -446,11 +499,9 @@ fn verify_laws(
         })
         .collect::<Vec<_>>();
 
-    let logic_result = if theorems.is_empty() {
-        None
-    } else {
-        program.as_ref().map(|program| match program {
-            Ok(modules) => logic.verify(
+    for group in &groups {
+        let logic_result = program.as_ref().map(|program| match program {
+            Ok(modules) => group.program.verify(
                 &project,
                 &checked,
                 modules,
@@ -462,34 +513,35 @@ fn verify_laws(
                 crate::diagnostic_reason(error),
             )
             .into()),
-        })
-    };
-    for theorem in &theorems {
-        let verdict = logic_result.as_ref().map(|result| match result {
-            Ok(()) => Verdict::Verified,
-            Err(failure) => Verdict::Unverified {
-                reason: failure.reason.clone(),
-            },
         });
-        let unsupported_at = logic_result.as_ref().and_then(|result| {
-            let failure = result.as_ref().err()?;
-            failure
-                .location
-                .clone()
-                .or_else(|| theorem.proof_location.clone())
-                .or_else(|| Some(theorem.entry.location.clone()))
-        });
-        reports.push(LawReport {
-            entry: &theorem.entry,
-            proof_location: theorem.proof_location.as_ref(),
-            verdict,
-            unsupported_at,
-            failure_code: logic_result
-                .as_ref()
-                .and_then(|result| result.as_ref().err())
-                .map(|failure| failure.code),
-        });
+        for theorem in &group.theorems {
+            let verdict = logic_result.as_ref().map(|result| match result {
+                Ok(()) => Verdict::Verified,
+                Err(failure) => Verdict::Unverified {
+                    reason: failure.reason.clone(),
+                },
+            });
+            let unsupported_at = logic_result.as_ref().and_then(|result| {
+                let failure = result.as_ref().err()?;
+                failure
+                    .location
+                    .clone()
+                    .or_else(|| theorem.proof_location.clone())
+                    .or_else(|| Some(theorem.entry.location.clone()))
+            });
+            reports.push(LawReport {
+                entry: &theorem.entry,
+                proof_location: theorem.proof_location.as_ref(),
+                verdict,
+                unsupported_at,
+                failure_code: logic_result
+                    .as_ref()
+                    .and_then(|result| result.as_ref().err())
+                    .map(|failure| failure.code),
+            });
+        }
     }
+    reports.sort_by(|left, right| left.entry.target.cmp(&right.entry.target));
 
     let roots = law_roots
         .iter()
@@ -672,10 +724,22 @@ fn bind_file(
         laws,
         proofs,
     } = file;
+    let mut names = BTreeSet::new();
+    let ambiguous_names: BTreeSet<_> = laws
+        .iter()
+        .map(|law| law.name.as_str())
+        .filter(|name| !names.insert(*name))
+        .collect();
     let mut proofs_by_name = BTreeMap::new();
     for proof in proofs {
         let span = proof.span;
         let name = proof.name.clone();
+        if ambiguous_names.contains(name.as_str()) {
+            return Err(binding(
+                span,
+                format!("Ambiguous proof for `{name}`: place each overload and its proof in a separate law file"),
+            ));
+        }
         if let Some(previous) = proofs_by_name.insert(name.clone(), proof) {
             return Err(binding(
                 span,
@@ -930,6 +994,7 @@ fn bind_law(
         signature: actual_type.to_string(),
     };
     let entry = InventoryEntry {
+        legacy_target: None,
         requirement_digest: digest(&target, access, expected_function.syntax()),
         target,
         access,
@@ -941,12 +1006,12 @@ fn bind_law(
         entry,
         module_id,
         symbol,
+        signature: actual_type.clone(),
         expected: law.expected,
         expected_types,
         proof: proof.map(|proof| BoundProof {
             term: proof.term,
             location: at(proof.span),
-            signature: actual_type.clone(),
         }),
     })
 }
@@ -966,15 +1031,10 @@ fn candidate_list(names: &[&str]) -> String {
 }
 
 fn portable_path(path: &Path) -> Result<String, String> {
-    path.components()
-        .map(|component| {
-            component
-                .as_os_str()
-                .to_str()
-                .ok_or_else(|| format!("Law path '{}' is not UTF-8", path.display()))
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map(|components| components.join("/"))
+    let path = path
+        .to_str()
+        .ok_or_else(|| format!("Law path '{}' is not UTF-8", path.display()))?;
+    Ok(path.replace(std::path::MAIN_SEPARATOR, "/"))
 }
 
 fn digest(target: &Target, access: Access, function: &SyntaxNode) -> String {
@@ -1014,24 +1074,37 @@ fn prove(
     signatures: &[Vec<mesh_codegen::mir::lower::LoweredSignature>],
     proof_settings: verify_proof::Settings<'_>,
 ) -> Result<Verdict, verify_solver::EncodingError> {
+    if law.proof.is_none()
+        && !law
+            .signature
+            .parts()
+            .all(|ty| *ty == Ty::int() || *ty == Ty::bool())
+    {
+        return Err(format!(
+            "automatic result laws require Mesh Int or Bool parameters and result; found {}",
+            law.signature
+        )
+        .into());
+    }
     let idx = project
         .compilation_order
         .iter()
         .position(|id| *id == law.module_id)
         .ok_or_else(|| format!("No lowered module for `{}`", law.entry.target.module))?;
     let actual = lowered_function(&modules[idx], &law.symbol)?;
-    let expected = mesh_codegen::mir::lower::lower_module_to_mir_with_sources(
-        &law.expected,
-        &law.expected_types,
-        "",
-        &Default::default(),
-        &Default::default(),
-        &[],
-        |_| Some(MirSourceId(project.module_parses.len())),
-    )?;
+    let (expected_module, expected_signatures) =
+        mesh_codegen::mir::lower::lower_module_to_mir_with_signatures(
+            &law.expected,
+            &law.expected_types,
+            "",
+            &Default::default(),
+            &Default::default(),
+            &[],
+            |_| Some(MirSourceId(project.module_parses.len())),
+        )?;
     let expected_symbol =
         mesh_codegen::verification_function_symbol("", &law.entry.target.function, false);
-    let expected = lowered_function(&expected, &expected_symbol)?;
+    let expected = lowered_function(&expected_module, &expected_symbol)?;
     match &law.proof {
         Some(proof) => {
             verify_proof::require_unambiguous_definition(modules, actual)?;
@@ -1045,8 +1118,19 @@ fn prove(
                     actual,
                     &checked.typeck[law.module_id.0 as usize].type_registry,
                 ),
-                (expected, &law.expected_types.type_registry),
-                &proof.signature,
+                verify_proof::CheckedCallee {
+                    function: expected,
+                    signature: &law.signature,
+                    registry: &law.expected_types.type_registry,
+                    lowering: Some(
+                        expected_signatures
+                            .iter()
+                            .find(|entry| entry.symbol == expected_symbol)
+                            .ok_or_else(|| {
+                                format!("Missing checked signature for law `{expected_symbol}`")
+                            })?,
+                    ),
+                },
                 &proof.term,
                 proof_settings,
             )
@@ -1144,12 +1228,26 @@ fn compare<'a>(
     baseline: &'a Baseline,
     candidate: impl Iterator<Item = &'a InventoryEntry>,
 ) -> Vec<PreservationChange<'a>> {
-    let candidate: BTreeMap<_, _> = candidate.map(|entry| (&entry.target, entry)).collect();
+    let mut candidates = BTreeMap::new();
+    let mut legacy = BTreeMap::new();
+    for entry in candidate {
+        candidates.insert(&entry.target, entry);
+        if let Some(target) = &entry.legacy_target {
+            legacy
+                .entry(target)
+                .and_modify(|unique| *unique = None)
+                .or_insert(Some(entry));
+        }
+    }
     baseline
         .laws
         .iter()
         .filter_map(|old| {
-            let (change, new_location) = match candidate.get(&old.target) {
+            let matched = candidates
+                .get(&old.target)
+                .copied()
+                .or_else(|| legacy.get(&old.target).copied().flatten());
+            let (change, new_location) = match matched {
                 Some(new) if new.requirement_digest == old.requirement_digest => return None,
                 Some(new) => ("changed", Some(&new.location)),
                 None => ("missing", None),

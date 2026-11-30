@@ -43,7 +43,16 @@ pub(super) fn translate(
     signature: &Ty,
 ) -> Result<KernelModel, EncodingError> {
     let registry = TypeRegistry::default();
-    ModelSession::new(&[], &[]).translate(target, &registry, expected, &registry, signature)
+    ModelSession::new(&[], &[]).translate(
+        target,
+        &registry,
+        CheckedCallee {
+            function: expected,
+            registry: &registry,
+            signature,
+            lowering: None,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -109,6 +118,7 @@ pub(crate) struct ModelSession<'a> {
     families: BTreeMap<String, CheckedNominal>,
     active_families: Vec<String>,
     prelude: String,
+    family_parts: Vec<(String, usize)>,
     callees: BTreeMap<&'a str, CheckedCallee<'a>>,
     active_functions: Vec<String>,
     helpers: BTreeMap<&'a str, Helper>,
@@ -128,6 +138,7 @@ impl<'a> ModelSession<'a> {
             families: BTreeMap::new(),
             active_families: Vec::new(),
             prelude: String::new(),
+            family_parts: Vec::new(),
             callees: BTreeMap::new(),
             active_functions: Vec::new(),
             helpers: BTreeMap::new(),
@@ -144,6 +155,26 @@ impl<'a> ModelSession<'a> {
     /// Prepend this once, after translating every import in the artifact.
     pub(crate) fn prelude(&self) -> &str {
         &self.prelude
+    }
+
+    pub(crate) fn into_families(mut self) -> Vec<FamilyDeclaration> {
+        let mut start = 0;
+        self.family_parts
+            .into_iter()
+            .map(|(name, end)| {
+                let source = self.prelude[start..end].to_owned();
+                start = end;
+                let checked = self
+                    .families
+                    .remove(&name)
+                    .expect("a rendered family is checked");
+                FamilyDeclaration {
+                    name,
+                    source,
+                    checked,
+                }
+            })
+            .collect()
     }
 
     /// Append after the type prelude and before the requested definitions.
@@ -381,6 +412,7 @@ impl<'a> ModelSession<'a> {
             registry,
             symbol,
             DefinitionScope::Project,
+            None,
         )
         .map(|(definition, _)| definition)
         .map_err(|mut error| {
@@ -396,6 +428,7 @@ impl<'a> ModelSession<'a> {
         registry: &TypeRegistry,
         symbol: &str,
         definition_scope: DefinitionScope,
+        law_lowering: Option<&LoweredSignature>,
     ) -> Result<(String, Vec<ModelType>), EncodingError> {
         let lowering = if definition_scope == DefinitionScope::Project {
             self.callees
@@ -412,7 +445,7 @@ impl<'a> ModelSession<'a> {
                 .transpose()?
                 .flatten()
         } else {
-            None
+            law_lowering
         };
         let (params, result) = TypeScope::new(self, registry).signature(signature)?;
         let definition = self.encode_function(
@@ -509,30 +542,38 @@ impl<'a> ModelSession<'a> {
         &mut self,
         actual: &MirFunction,
         actual_registry: &TypeRegistry,
-        expected: &MirFunction,
-        expected_registry: &TypeRegistry,
-        signature: &Ty,
+        expected: CheckedCallee<'_>,
     ) -> Result<KernelModel, EncodingError> {
+        let signature = expected.signature;
         let mut definitions = String::new();
         let mut parameter_types = Vec::new();
-        for (function, registry, symbol, label, definition_scope) in [
+        for (function, registry, symbol, label, definition_scope, lowering) in [
             (
                 actual,
                 actual_registry,
                 "mesh_actual",
                 "implementation",
                 DefinitionScope::Project,
+                None,
             ),
             (
-                expected,
-                expected_registry,
+                expected.function,
+                expected.registry,
                 "mesh_expected",
                 "expected expression",
                 DefinitionScope::StandaloneLaw,
+                expected.checked_lowering()?,
             ),
         ] {
             let (definition, params) = self
-                .checked_definition(function, signature, registry, symbol, definition_scope)
+                .checked_definition(
+                    function,
+                    signature,
+                    registry,
+                    symbol,
+                    definition_scope,
+                    lowering,
+                )
                 .map_err(|mut error| {
                     error.reason = format!("{label}: {}", error.reason);
                     error.location = error.location.or(function.body.source_span());
@@ -802,6 +843,13 @@ impl<'a> IndexForm<'a> {
         }
         index
     }
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct FamilyDeclaration {
+    pub name: String,
+    pub source: String,
+    checked: CheckedNominal,
 }
 
 #[derive(PartialEq, Eq)]
@@ -1435,6 +1483,9 @@ impl<'session, 'project, 'registry> TypeScope<'session, 'project, 'registry> {
         })();
         self.session.active_families.pop();
         self.session.prelude.push_str(&definition?);
+        self.session
+            .family_parts
+            .push((name.to_owned(), self.session.prelude.len()));
         self.session.families.insert(name.to_owned(), checked);
         Ok(family)
     }
@@ -2480,12 +2531,18 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
         let ty = left.ty;
         use BinOp::*;
         let (text, result) = match (op, ty) {
-            (Eq, ModelType::Bool | ModelType::Int) => (format!("({l} == {r})"), ModelType::Bool),
-            (NotEq, ModelType::Bool | ModelType::Int) => {
-                (format!("(!({l} == {r}))"), ModelType::Bool)
-            }
+            // The BitVec BEq instance depends on Classical.choice and Quot.sound;
+            // its constructive DecidableEq has the same native equality semantics.
+            (Eq, ModelType::Int) => (format!("(decide ({l} = {r}))"), ModelType::Bool),
+            (NotEq, ModelType::Int) => (format!("(!decide ({l} = {r}))"), ModelType::Bool),
+            (Eq, ModelType::Bool) => (format!("({l} == {r})"), ModelType::Bool),
+            (NotEq, ModelType::Bool) => (format!("(!({l} == {r}))"), ModelType::Bool),
             (And, ModelType::Bool) => (format!("({l} && {r})"), ModelType::Bool),
             (Or, ModelType::Bool) => (format!("({l} || {r})"), ModelType::Bool),
+            (Lt, ModelType::Bool) => (format!("(decide ({l} < {r}))"), ModelType::Bool),
+            (Gt, ModelType::Bool) => (format!("(decide ({r} < {l}))"), ModelType::Bool),
+            (LtEq, ModelType::Bool) => (format!("(decide ({l} ≤ {r}))"), ModelType::Bool),
+            (GtEq, ModelType::Bool) => (format!("(decide ({r} ≤ {l}))"), ModelType::Bool),
             (Add, ModelType::Int) => (format!("({l} + {r})"), ModelType::Int),
             (Sub, ModelType::Int) => (format!("({l} - {r})"), ModelType::Int),
             (Mul, ModelType::Int) => (format!("({l} * {r})"), ModelType::Int),
@@ -3181,13 +3238,7 @@ end
         let run = callees["run"];
         let mut session = ModelSession::new(&modules, &declarations).with_callees(callees);
         let error = session
-            .translate(
-                run.function,
-                run.registry,
-                run.function,
-                run.registry,
-                run.signature,
-            )
+            .translate(run.function, run.registry, run)
             .err()
             .unwrap();
         assert!(error
@@ -3202,9 +3253,12 @@ end
             .translate(
                 run.function,
                 run.registry,
-                &expected,
-                &TypeRegistry::default(),
-                run.signature,
+                CheckedCallee {
+                    function: &expected,
+                    registry: &TypeRegistry::default(),
+                    signature: run.signature,
+                    lowering: None,
+                },
             )
             .unwrap();
         // A private and a public `payload`, `pack`, structural `copy`, and two
@@ -4182,7 +4236,16 @@ end
             let mut session = ModelSession::new(std::slice::from_ref(&module), &owners);
             let identity = function(&module, "identity");
             session
-                .translate(identity, &registry, identity, &registry.clone(), signature)
+                .translate(
+                    identity,
+                    &registry,
+                    CheckedCallee {
+                        function: identity,
+                        registry: &registry.clone(),
+                        signature,
+                        lowering: None,
+                    },
+                )
                 .unwrap();
             let error = session
                 .definition(identity, signature, &other, "wrongScope")

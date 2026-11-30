@@ -187,6 +187,46 @@ fn rejects_invalid_inventory_and_signatures() {
 }
 
 #[test]
+fn a_named_proof_must_identify_one_overload_in_its_file() {
+    let dir = project();
+    let root = dir.path();
+    write(
+        root,
+        "policy.mpl",
+        "pub fn pick(x :: Int) -> Int = x\npub fn pick(x :: Int, y :: Int) -> Int = y\n",
+    );
+    let import = "from Policy import pick";
+    let unary = "law pick(x :: Int) -> Int do x end";
+    let binary = "law pick(x :: Int, y :: Int) -> Int do y end";
+    let proof = "proof pick do refl end";
+    for (first, second) in [(unary, binary), (binary, unary)] {
+        write(
+            root,
+            "both.law",
+            &format!("{import}\n{first}\n{second}\n{proof}\n"),
+        );
+        fails(&list(root), "Ambiguous proof for `pick`");
+    }
+    write(root, "both.law", &format!("{import}\n{unary}\n{binary}\n"));
+    assert_eq!(
+        read_json(&list(root), true)["laws"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    write(root, "both.law", &format!("{import}\n{unary}\n"));
+    write(
+        root,
+        "binary.law",
+        &format!("{import}\n{binary}\n{proof}\n"),
+    );
+    let report = read_json(&list(root), true);
+    assert_eq!(report["laws"][1]["target"]["arity"], 2);
+    assert_eq!(report["laws"][1]["proof_location"]["path"], "binary.law");
+}
+
+#[test]
 fn rejects_malformed_roots_and_does_not_follow_symlinks() {
     let dir = project();
     let root = dir.path();
@@ -2276,4 +2316,521 @@ fn proof_and_logic_block_errors_have_their_own_codes_in_meshc_check() {
         ],
         "{diagnostic}"
     );
+}
+
+fn scalar_law(
+    params: &str,
+    result: &str,
+    body: &str,
+    expected: &str,
+    solver: Option<&Path>,
+) -> Output {
+    let dir = project();
+    let root = dir.path();
+    write(
+        root,
+        "policy.mpl",
+        &format!("pub fn decision({params}) -> {result} do\n{body}\nend\n"),
+    );
+    write(
+        root,
+        "policy.law",
+        &format!(
+            "from Policy import decision\nlaw decision({params}) -> {result} do\n{expected}\nend\n"
+        ),
+    );
+    let mut command = on_cli("verify", root);
+    if let Some(solver) = solver {
+        command.env("MESH_VERIFY_Z3", solver);
+    }
+    command.arg("--json").output().unwrap()
+}
+
+#[test]
+fn automatic_laws_reject_non_scalar_checked_signatures_even_with_scalar_abi() {
+    let absent = tempfile::tempdir().unwrap();
+    let absent = absent.path().join("missing-z3");
+    for (params, result, body) in [
+        ("x :: DateTime", "Bool", "true"),
+        ("x :: DateTime", "DateTime", "x"),
+        ("", "DateTime", "DateTime.utc_now()"),
+        ("x :: String", "Int", "0"),
+    ] {
+        let output = scalar_law(params, result, body, body, Some(&absent));
+        let law = read_json(&output, false)["laws"][0].clone();
+        assert_eq!(law["status"], "unverified");
+        assert!(
+            law["reason"]
+                .as_str()
+                .unwrap()
+                .contains("Mesh Int or Bool parameters and result"),
+            "{law}"
+        );
+        let diagnostic: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(diagnostic["code"], "V0003");
+    }
+}
+
+#[test]
+fn automatic_laws_order_false_before_true_in_all_comparisons() {
+    if !pinned_solver_available() {
+        return;
+    }
+    let params = "a :: Bool, b :: Bool";
+    for (op, expected) in [
+        ("<", "!a && b"),
+        (">", "a && !b"),
+        ("<=", "!a || b"),
+        (">=", "a || !b"),
+    ] {
+        let body = format!("a {op} b");
+        let output = scalar_law(params, "Bool", &body, expected, None);
+        assert_eq!(
+            read_json(&output, true)["laws"][0]["status"],
+            "verified",
+            "{op}"
+        );
+
+        let output = scalar_law(params, "Bool", &body, &format!("!({expected})"), None);
+        let law = read_json(&output, false)["laws"][0].clone();
+        assert_eq!(law["status"], "falsified", "{op}: {law}");
+        let a = law["inputs"]["a"].as_bool().unwrap();
+        let b = law["inputs"]["b"].as_bool().unwrap();
+        let actual = match op {
+            "<" => !a && b,
+            ">" => a && !b,
+            "<=" => !a || b,
+            ">=" => a || !b,
+            _ => unreachable!(),
+        };
+        assert_eq!(law["actual"], actual);
+        assert_eq!(law["expected"], !actual);
+    }
+}
+
+#[test]
+fn automatic_laws_accept_exhaustive_boolean_cases_and_preserve_guard_priority() {
+    if !pinned_solver_available() {
+        return;
+    }
+    let params = "a :: Bool, b :: Bool";
+    let as_if = "if a do 1 else 2 end";
+    for (body, expected) in [
+        ("case a do\n true -> 1\n false -> 2\nend", as_if),
+        (as_if, "case a do\n false -> 2\n true -> 1\nend"),
+        (
+            "case a do\n true when b -> 9\n false -> 2\n true -> 1\nend",
+            "if a do\n if b do 9 else 1 end\nelse 2\nend",
+        ),
+        (
+            "case a do\n x when x && b -> 9\n false -> 2\n true -> 1\nend",
+            "if a do\n if b do 9 else 1 end\nelse 2\nend",
+        ),
+        (
+            "case a do\n true when b -> 9\n x -> if x do 1 else 2 end\nend",
+            "if a do\n if b do 9 else 1 end\nelse 2\nend",
+        ),
+    ] {
+        let output = scalar_law(params, "Int", body, expected, None);
+        assert_eq!(
+            read_json(&output, true)["laws"][0]["status"],
+            "verified",
+            "{body}"
+        );
+    }
+
+    let output = scalar_law(
+        params,
+        "Int",
+        "case a do\n true when b -> 9\n false -> 2\n true -> 1\nend",
+        as_if,
+        None,
+    );
+    let law = read_json(&output, false)["laws"][0].clone();
+    assert_eq!(law["status"], "falsified");
+    assert_eq!(law["inputs"]["a"], true);
+    assert_eq!(law["inputs"]["b"], true);
+    assert_eq!(law["actual"], 9);
+    assert_eq!(law["expected"], 1);
+}
+
+#[test]
+fn guards_cannot_make_an_incomplete_boolean_case_exhaustive() {
+    let output = scalar_law(
+        "a :: Bool, b :: Bool",
+        "Int",
+        "case a do\n true when b -> 9\n false -> 2\nend",
+        "2",
+        None,
+    );
+    assert!(!output.status.success());
+    let diagnostic: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(diagnostic["code"], "E0012");
+}
+
+#[test]
+fn inline_modules_export_checked_theorems_at_their_original_location() {
+    let dir = project();
+    let root = dir.path();
+    let source = r#"from Receipts import two
+pub module Receipts do
+  logic do
+    pub theorem two() do 2 == 2 end
+    proof two do refl end
+  end
+end
+fn take(p :: Proof<NatEq<2, 2>>) -> Int = 2
+fn main() do println("${take(two)}") end
+"#;
+    write(root, "main.mpl", source);
+    let law = &read_json(&list(root), true)["laws"][0];
+    assert_eq!(law["location"]["path"], "main.mpl");
+    assert_eq!(law["location"]["line"], 4);
+    if std::env::var_os("MESH_VERIFY_LEAN").is_some() {
+        artifacts::ensure_mesh_rt_staticlib();
+        let binary = root.join("example");
+        let build = || {
+            on_cli("build", root)
+                .arg("--output")
+                .arg(&binary)
+                .output()
+                .unwrap()
+        };
+        let built = build();
+        assert!(
+            built.status.success(),
+            "{}",
+            artifacts::command_output_text(&built)
+        );
+        assert_eq!(
+            Command::new(binary.as_path()).output().unwrap().stdout,
+            b"2\n"
+        );
+        write(
+            root,
+            "main.mpl",
+            &source.replace("do refl end", "do goal end"),
+        );
+        fails(&build(), "goal");
+    }
+}
+
+#[test]
+fn ordinary_generic_arguments_reduce_nat_arithmetic_after_index_inference() {
+    let dir = project();
+    let root = dir.path();
+    let source = r#"type Vec<n :: Nat> do
+  Empty -> Vec<0>
+  More<k :: Nat>(Vec<k>) -> Vec<Succ<k>>
+end
+logic do
+  pub theorem same(n :: Nat) do n == n end
+  proof same do refl end
+end
+fn consume<n :: Nat>(xs :: Vec<n>, p :: Proof<NatEq<NatAdd<n, 2>, NatAdd<n, 2>>>) -> Int = 42
+fn main() do println("${consume(More(Empty), same(3))}") end
+"#;
+    write(root, "main.mpl", source);
+    let checked = on_cli("check", root).output().unwrap();
+    assert!(
+        checked.status.success(),
+        "{}",
+        artifacts::command_output_text(&checked)
+    );
+    write(root, "main.mpl", &source.replace("same(3)", "same(4)"));
+    fails(&on_cli("check", root).output().unwrap(), "type mismatch");
+}
+
+#[test]
+fn eliminated_binders_reveal_the_global_lemma_in_each_branch() {
+    if std::env::var_os("MESH_VERIFY_LEAN").is_none() {
+        return;
+    }
+    let dir = project();
+    let root = dir.path();
+    let source = r#"logic
+theorem z() do 2 == 2 end
+proof z do refl end
+theorem a(z :: Bool) do 2 == 2 end
+proof a do
+  cases z do
+    false -> exact z()
+    true -> exact z()
+  end
+end
+"#;
+    for split in ["cases", "induction"] {
+        write(
+            root,
+            "shadow.law",
+            &source.replace("cases z", &format!("{split} z")),
+        );
+        assert!(verify(root, true)["laws"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|law| law["status"] == "verified"));
+    }
+}
+
+#[test]
+fn explicit_result_proofs_keep_the_checked_type_of_empty_lists() {
+    if std::env::var_os("MESH_VERIFY_LEAN").is_none() {
+        return;
+    }
+    let dir = project();
+    let root = dir.path();
+    let policy = r#"pub fn empty() -> List<Int> do
+  let items :: List<Int> = []
+  items
+end
+"#;
+    write(root, "policy.mpl", policy);
+    write(
+        root,
+        "check.law",
+        r#"from Policy import empty
+law empty() -> List<Int> do
+  let items :: List<Int> = []
+  items
+end
+proof empty do refl end
+"#,
+    );
+    assert_eq!(verify(root, true)["laws"][0]["status"], "verified");
+    write(root, "policy.mpl", &policy.replace("= []", "= [1]"));
+    assert_eq!(verify(root, false)["laws"][0]["status"], "unverified");
+}
+
+#[test]
+fn typed_proof_imports_specialize_only_the_resolved_public_function() {
+    if std::env::var_os("MESH_VERIFY_LEAN").is_none() || !pinned_solver_available() {
+        return;
+    }
+    let dir = project();
+    let root = dir.path();
+    write(
+        root,
+        "poly.mpl",
+        r#"pub fn pick<T>(x :: T) -> T = x
+pub fn alias_result() -> Int do
+  let g = pick
+  let invoke_cb = fn(g :: Fun(Bool) -> Int) do g(true) end
+  invoke_cb(fn b -> if b do g(42) else 0 end end)
+end
+"#,
+    );
+    write(
+        root,
+        "flag.mpl",
+        r#"fn pick(x :: Bool) -> Bool = not x
+"#,
+    );
+    write(
+        root,
+        "poly.law",
+        r#"logic
+from Poly import pick(Int) -> Int as choose
+from Poly import pick as copied
+theorem identity(T :: Type, x :: T) do copied(T, x) == x end
+proof identity do refl end
+theorem picks() do choose(7) == 7 end
+proof picks do refl end
+"#,
+    );
+    write(
+        root,
+        "flag.law",
+        r#"from Flag import private pick
+law pick(x :: Bool) -> Bool do not x end
+"#,
+    );
+    write(
+        root,
+        "callback.mpl",
+        "from Poly import pick\nfn apply(pick :: Fun(Bool) -> Int) -> Int = pick(true)\n",
+    );
+    write(
+        root,
+        "main.mpl",
+        "from Poly import alias_result\nfn main() do println(\"${alias_result()}\") end\n",
+    );
+    let binary = root.join("case");
+    let build = on_cli("build", root)
+        .arg("--output")
+        .arg(&binary)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        artifacts::command_output_text(&build)
+    );
+    let native = Command::new(binary).output().unwrap();
+    assert!(native.status.success());
+    assert_eq!(native.stdout, b"42\n");
+    let report = verify(root, true);
+    let laws = report["laws"].as_array().unwrap();
+    assert_eq!(laws.len(), 3);
+    assert!(laws.iter().all(|law| law["status"] == "verified"));
+}
+
+#[test]
+fn dependency_proofs_bind_within_their_own_package() {
+    let dir = project();
+    let root = dir.path();
+    write(
+        root,
+        "mesh.toml",
+        &format!("{MANIFEST}\n[dependencies]\npolicy = {{ path = \"library\" }}\n"),
+    );
+    write(
+        root,
+        "library/mesh.toml",
+        "[package]\nname = \"policy\"\nversion = \"0.1.0\"\n",
+    );
+    let library = r#"pub fn expected() -> Int = 42
+logic do
+  from Policy import expected
+  theorem policy_value() do expected() == 42 end
+  proof policy_value do refl end
+end
+"#;
+    write(
+        root,
+        "library/rule.mpl",
+        &library.replace("from Policy", "from Rule"),
+    );
+    write(
+        root,
+        "policy.mpl",
+        "logic do\n theorem policy_value() do 1 == 1 end\n proof policy_value do refl end\nend",
+    );
+    let inventory = read_json(&list(root), true);
+    let laws = inventory["laws"].as_array().unwrap();
+    assert_eq!(laws.len(), 2);
+    assert_ne!(laws[0]["target"]["package"], laws[1]["target"]["package"]);
+    if std::env::var_os("MESH_VERIFY_LEAN").is_some() {
+        assert!(verify(root, true)["laws"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|law| law["status"] == "verified"));
+        let build = on_cli("build", root).output().unwrap();
+        assert!(
+            build.status.success(),
+            "{}",
+            artifacts::command_output_text(&build)
+        );
+        write(
+            root,
+            "library/rule.mpl",
+            &library
+                .replace("from Policy", "from Rule")
+                .replace("= 42\nlogic", "= 41\nlogic"),
+        );
+        fails(
+            &on_cli("build", root).output().unwrap(),
+            "proof did not check",
+        );
+        let report = verify(root, false);
+        for law in report["laws"].as_array().unwrap() {
+            if law["target"]["package"] == "policy" {
+                assert_eq!(law["status"], "unverified");
+            } else {
+                assert_eq!(law["status"], "verified");
+            }
+        }
+    }
+    write(root, "foreign.law", "logic\nfrom Rule import expected\ntheorem foreign_value() do expected() == 42 end\nproof foreign_value do refl end\n");
+    fails(&list(root), "must belong to this package");
+}
+
+#[test]
+fn same_named_dependencies_have_distinct_preservable_theorems() {
+    let dir = project();
+    let root = dir.path();
+    write(
+        root,
+        "mesh.toml",
+        &format!("{MANIFEST}\n[dependencies]\na = {{ path = \"a\" }}\nb = {{ path = \"b\" }}\n"),
+    );
+    for name in ["a", "b"] {
+        write(
+            root,
+            &format!("{name}/mesh.toml"),
+            "[package]\nname = \"shared\"\nversion = \"1.0.0\"\n",
+        );
+        write(
+            root,
+            &format!("{name}/{name}.mpl"),
+            "logic do\n theorem identity() do 1 == 1 end\n proof identity do refl end\nend\n",
+        );
+    }
+    let listed = list(root);
+    let inventory = read_json(&listed, true);
+    let laws = inventory["laws"].as_array().unwrap();
+    assert_eq!(laws.len(), 2);
+    assert_ne!(laws[0]["target"], laws[1]["target"]);
+    if std::env::var_os("MESH_VERIFY_LEAN").is_some() {
+        let baseline = root.join("baseline.json");
+        fs::write(&baseline, &listed.stdout).unwrap();
+        let verified = on_cli("verify", root)
+            .args(["--json", "--preserve"])
+            .arg(&baseline)
+            .output()
+            .unwrap();
+        assert_eq!(
+            read_json(&verified, true)["preservation"]["preserved"],
+            true
+        );
+    }
+}
+
+#[test]
+fn imported_generic_overloads_keep_their_checked_specializations() {
+    let dir = project();
+    let root = dir.path();
+    write(
+        root,
+        "poly.mpl",
+        "pub fn pick<T>(x :: T) -> T = x\npub fn pick<T>(x :: T, y :: T) -> T = y\n",
+    );
+    write(
+        root,
+        "main.mpl",
+        r#"from Poly import pick
+fn pick() -> Int = 0
+pub fn number() -> Int = pick(42)
+fn main() do
+  println("${number()} ${pick("hello")}")
+end
+"#,
+    );
+    let binary = root.join("example");
+    let build = on_cli("build", root)
+        .arg("--output")
+        .arg(&binary)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        artifacts::command_output_text(&build)
+    );
+    let output = Command::new(binary).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        artifacts::command_output_text(&output)
+    );
+    assert_eq!(output.stdout, b"42 hello\n");
+    if pinned_solver_available() {
+        write(
+            root,
+            "number.law",
+            "from Main import number\nlaw number() -> Int do 42 end\n",
+        );
+        assert_eq!(verify(root, true)["laws"][0]["status"], "verified");
+    }
 }

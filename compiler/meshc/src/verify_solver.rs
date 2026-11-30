@@ -479,6 +479,7 @@ impl<'a> Encoder<'a> {
         if lhs.sort != rhs.sort {
             return Err(format!("different MIR operand types for {op:?}"));
         }
+        let (a, b) = (&lhs.smt, &rhs.smt);
         let (operator, result) = match (op, lhs.sort) {
             (BinOp::Eq, _) => ("=", Sort::Bool),
             (BinOp::NotEq, _) => ("distinct", Sort::Bool),
@@ -491,6 +492,18 @@ impl<'a> Encoder<'a> {
             (BinOp::Gt, Sort::Int) => ("bvsgt", Sort::Bool),
             (BinOp::LtEq, Sort::Int) => ("bvsle", Sort::Bool),
             (BinOp::GtEq, Sort::Int) => ("bvsge", Sort::Bool),
+            (BinOp::Lt, Sort::Bool) => {
+                return Ok(self.emit(Sort::Bool, format_args!("(and (not {a}) {b})")));
+            }
+            (BinOp::Gt, Sort::Bool) => {
+                return Ok(self.emit(Sort::Bool, format_args!("(and {a} (not {b}))")));
+            }
+            (BinOp::LtEq, Sort::Bool) => {
+                return Ok(self.emit(Sort::Bool, format_args!("(=> {a} {b})")));
+            }
+            (BinOp::GtEq, Sort::Bool) => {
+                return Ok(self.emit(Sort::Bool, format_args!("(=> {b} {a})")));
+            }
             _ => return Err(format!("unsupported operator {op:?} for {:?}", lhs.sort)),
         };
         Ok(self.emit(result, format_args!("({operator} {} {})", lhs.smt, rhs.smt)))
@@ -520,6 +533,8 @@ impl<'a> Encoder<'a> {
         depth: usize,
     ) -> Result<Value, EncodingError> {
         let mut encoded = Vec::new();
+        let mut fallback = None;
+        let mut bool_covered = [false; 2];
         for arm in arms {
             let locals_before = locals.len();
             let mut condition = match &arm.pattern {
@@ -545,22 +560,25 @@ impl<'a> Encoder<'a> {
                     Some(pattern) => self.binary(BinOp::And, &pattern, &guard)?,
                     None => guard,
                 });
+            } else if let MirPattern::Literal(MirLiteral::Bool(value)) = &arm.pattern {
+                bool_covered[usize::from(*value)] = true;
+                if bool_covered == [true; 2] {
+                    condition = None;
+                }
             }
             let value = self.expression(&arm.body, locals, depth)?;
             locals.truncate(locals_before);
-            encoded.push((condition, value));
+            if fallback.is_none() {
+                match condition {
+                    Some(condition) => encoded.push((condition, value)),
+                    None => fallback = Some(value),
+                }
+            }
         }
 
-        // Require syntactic coverage and visit even shadowed arms. When only
-        // total, effect-free terms are admitted, SMT ite preserves first match.
-        let Some((None, mut result)) = encoded.pop() else {
-            return Err("unsupported case without a final unguarded catchall".into());
-        };
+        let mut result = fallback.ok_or("unsupported non-exhaustive case")?;
         for (condition, value) in encoded.into_iter().rev() {
-            result = match condition {
-                Some(condition) => self.select(&condition, value, result)?,
-                None => value,
-            };
+            result = self.select(&condition, value, result)?;
         }
         Ok(result)
     }
@@ -762,12 +780,18 @@ fn parse_scalar(value: &str, sort: Sort) -> Option<Json> {
     match sort {
         Sort::Bool => value.parse::<bool>().ok().map(Json::from),
         Sort::Int => {
-            let (radix, digits) =
-                if let Some(hex) = value.strip_prefix("#x").filter(|hex| hex.len() == 16) {
-                    (16, hex)
-                } else {
-                    (2, value.strip_prefix("#b").filter(|bits| bits.len() == 64)?)
-                };
+            let (radix, digits) = if let Some(hex) = value.strip_prefix("#x") {
+                if hex.len() != 16 || !hex.bytes().all(|digit| digit.is_ascii_hexdigit()) {
+                    return None;
+                }
+                (16, hex)
+            } else {
+                let bits = value.strip_prefix("#b")?;
+                if bits.len() != 64 || !bits.bytes().all(|digit| matches!(digit, b'0' | b'1')) {
+                    return None;
+                }
+                (2, bits)
+            };
             let bits = u64::from_str_radix(digits, radix).ok()?;
             Some(Json::from(bits as i64))
         }
@@ -886,6 +910,55 @@ end
     }
 
     #[test]
+    fn incomplete_raw_scalar_cases_fail_before_starting_z3() {
+        let arm = |pattern, guard| MirMatchArm {
+            pattern,
+            guard,
+            body: MirExpr::IntLit(1, MirType::Int),
+        };
+        let truth = || arm(MirPattern::Literal(MirLiteral::Bool(true)), None);
+        let falsehood = |guard| arm(MirPattern::Literal(MirLiteral::Bool(false)), guard);
+        let guarded = || Some(MirExpr::BoolLit(false, MirType::Bool));
+        for (source_type, mir_type, arms) in [
+            ("Bool", MirType::Bool, vec![]),
+            ("Bool", MirType::Bool, vec![truth()]),
+            ("Bool", MirType::Bool, vec![truth(), falsehood(guarded())]),
+            (
+                "Int",
+                MirType::Int,
+                vec![
+                    arm(MirPattern::Literal(MirLiteral::Int(0)), None),
+                    arm(MirPattern::Wildcard, guarded()),
+                ],
+            ),
+        ] {
+            let source = format!("fn retry(x :: {source_type}) -> Int do 1 end");
+            let mut program = [lower(&source, "Policy")];
+            let law = lower(&source.replace("retry", "decision"), "");
+            let actual = program[0]
+                .functions
+                .iter_mut()
+                .find(|function| function.name == "Policy__retry")
+                .unwrap();
+            actual.body = MirExpr::Match {
+                source_span: None,
+                scrutinee: Box::new(MirExpr::Var("x".into(), mir_type)),
+                arms,
+                ty: MirType::Int,
+            };
+            let Err(error) = Query::encode(
+                &program,
+                function(&program[0], "Policy__retry"),
+                function(&law, "decision"),
+            ) else {
+                panic!("non-exhaustive {source_type} case encoded a query");
+            };
+            assert_eq!(error.code, Code::LawUnsupported);
+            assert!(error.reason.contains("non-exhaustive"), "{error}");
+        }
+    }
+
+    #[test]
     fn expected_expression_cannot_use_an_implementation_body() {
         let program = [lower(POLICY, "")];
         let law = lower(
@@ -927,11 +1000,17 @@ end
             "((actual true) (expected true) (input0 #x0000000000000001) (input1 #x0000000000000000))",
             "((actual true) (expected false) (input0 #x0000000000000001) (input0 #x0000000000000000))",
             "((actual true) (expected false) (input0 #x1) (input1 #x0000000000000000))",
+            "((actual true) (expected false) (input0 #x+000000000000001) (input1 #x0000000000000000))",
+            "((actual true) (expected false) (input0 #b+000000000000000000000000000000000000000000000000000000000000001) (input1 #x0000000000000000))",
             "((actual true) (expected false) (input0 #x0000000000000001))",
             "((actual true) (expected false) (input0 #x0000000000000001) (input1 #x0000000000000000)))",
         ] {
             assert!(parse_witness(&query, invalid).is_err(), "{invalid}");
         }
+        assert_eq!(
+            parse_scalar(&format!("#b1{}", "0".repeat(63)), Sort::Int),
+            Some(Json::from(i64::MIN))
+        );
     }
 
     #[test]

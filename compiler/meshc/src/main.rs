@@ -58,7 +58,6 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use mesh_parser::ast::expr::{FieldAccess, NameRef};
 use mesh_parser::ast::AstNode;
 use mesh_pkg::frontend::{self, Analysis, CheckOptions, Target};
 use mesh_pkg::manifest::ClusteredExecutionMetadata;
@@ -489,7 +488,7 @@ fn dispatch(cli: Cli, reporter: &mut Reporter) -> Result<(), Failed> {
             output.as_deref(),
             target.as_deref(),
             artifact,
-            false,
+            None,
             reporter,
             plaintext_report.as_deref(),
             true,
@@ -545,7 +544,7 @@ fn dispatch(cli: Cli, reporter: &mut Reporter) -> Result<(), Failed> {
         }
         Commands::Lint { path } => lint_command(&path, reporter),
         Commands::PlaintextReport { dir, output, check } => {
-            let prepared = prepare_project_build(&dir, false, reporter)?;
+            let prepared = prepare_project_build(&dir, None, reporter)?;
             plaintext_report::run(
                 &prepared.plaintext_report,
                 output.as_deref(),
@@ -808,7 +807,7 @@ pub(crate) fn build(
     output: Option<&Path>,
     target: Option<&str>,
     artifact: BuildArtifact,
-    test_builtins: bool,
+    test_entries: Option<&test_runner::TestBuild<'_>>,
     reporter: &mut Reporter,
 ) -> Result<(), Failed> {
     build_with_report(
@@ -818,7 +817,7 @@ pub(crate) fn build(
         output,
         target,
         artifact,
-        test_builtins,
+        test_entries,
         reporter,
         None,
         false,
@@ -834,12 +833,12 @@ pub(crate) fn build_with_report(
     output: Option<&Path>,
     target: Option<&str>,
     artifact: BuildArtifact,
-    test_builtins: bool,
+    test_entries: Option<&test_runner::TestBuild<'_>>,
     reporter: &mut Reporter,
     plaintext_report: Option<&Path>,
     announce: bool,
 ) -> Result<(), Failed> {
-    let mut prepared = prepare_project_build(dir, test_builtins, reporter)?;
+    let mut prepared = prepare_project_build(dir, test_entries, reporter)?;
     // Without an entry function codegen emits no C `main`, and the linker's
     // "_main not found" is all the user would see.
     if artifact == BuildArtifact::Executable && prepared.merged_mir.entry_function.is_none() {
@@ -895,7 +894,7 @@ pub(crate) fn build_with_report(
     }
 
     // Compile to native binary
-    let runtime_flavor = if test_builtins {
+    let runtime_flavor = if test_entries.is_some() {
         mesh_codegen::link::RuntimeFlavor::Test
     } else {
         mesh_codegen::link::RuntimeFlavor::Standard
@@ -904,11 +903,14 @@ pub(crate) fn build_with_report(
     let native_archives = if dir.join("mesh.toml").is_file() {
         let effective_target =
             mesh_codegen::link::effective_target_triple(target).reported(reporter)?;
-        mesh_pkg::resolve_native_archives(dir, &effective_target)
-            .reported(reporter)?
-            .into_iter()
-            .map(|archive| archive.path)
-            .collect::<Vec<_>>()
+        mesh_pkg::resolve_native_archives(
+            test_entries.map_or(dir, |test| test.package()),
+            &effective_target,
+        )
+        .reported(reporter)?
+        .into_iter()
+        .map(|archive| archive.path)
+        .collect::<Vec<_>>()
     } else {
         Vec::new()
     };
@@ -987,14 +989,18 @@ struct VerificationLowering {
 
 pub(crate) fn prepare_project_build(
     dir: &Path,
-    test_builtins: bool,
+    test_entries: Option<&test_runner::TestBuild<'_>>,
     reporter: &mut Reporter,
 ) -> Result<PreparedBuild, Failed> {
     let options = CheckOptions {
-        test_builtins,
+        test_builtins: test_entries.is_some(),
         require_entrypoint: true,
         ..CheckOptions::cli()
     };
+    let target = test_entries.map_or(Target::Project { root: dir }, |test| Target::StagedTest {
+        root: dir,
+        package: test.package(),
+    });
     let Analysis {
         manifest,
         entry,
@@ -1003,7 +1009,7 @@ pub(crate) fn prepare_project_build(
         mut clustered_execution_plan,
         files,
         ..
-    } = frontend::check(Target::Project { root: dir }, &options).report(reporter)?;
+    } = frontend::check(target, &options).report(reporter)?;
     let entry_relative_path = entry.expect("build requires an entrypoint");
 
     let package = manifest.as_ref().map_or_else(
@@ -1040,7 +1046,13 @@ pub(crate) fn prepare_project_build(
             .reported(reporter)?;
     let library_exports =
         collect_library_exports(&project.module_parses, &files).reported(reporter)?;
-    let mir_modules = verify::lower_for_build(&project, &mut checked, &files, &package, reporter)?;
+    let entry_logic = test_entries
+        .map(|test| test.proofs(&project, &checked, reporter))
+        .transpose()?
+        .flatten();
+    let mode = entry_logic.map_or(verify::BuildProofs::Native, verify::BuildProofs::Test);
+    let mir_modules =
+        verify::lower_for_build(&project, &mut checked, &files, &package, mode, reporter)?;
     let entry_mir_idx = project
         .compilation_order
         .iter()
@@ -1107,8 +1119,12 @@ fn lower_checked_modules(
             })
         })
         .collect();
-    let mut inferred_fn_usage_types =
-        collect_inferred_fn_usage_types(&project.module_parses, all_typeck, &inferred_export_names);
+    let mut inferred_fn_usage_types = collect_inferred_fn_usage_types(
+        &project.module_parses,
+        all_typeck,
+        all_exports,
+        &inferred_export_names,
+    );
     if let Some(verification) = &verification {
         for (name, types) in &verification.requested {
             for ty in types {
@@ -1321,6 +1337,7 @@ fn push_usage_type(map: &mut HashMap<String, Vec<Ty>>, name: &str, ty: &Ty) {
 fn collect_inferred_fn_usage_types(
     parses: &[mesh_parser::Parse],
     typecks: &[mesh_typeck::TypeckResult],
+    exports: &[Option<mesh_typeck::ExportedSymbols>],
     candidate_names: &HashSet<String>,
 ) -> HashMap<String, Vec<Ty>> {
     let mut usage = HashMap::new();
@@ -1328,47 +1345,25 @@ fn collect_inferred_fn_usage_types(
         return usage;
     }
 
-    for (parse, typeck) in parses.iter().zip(typecks) {
-        // A callee of a call to an overloaded fn names the arity the call
-        // runs (`name__N`).
-        let overload_target = |callee: &mesh_parser::SyntaxNode| {
-            let call = callee
-                .parent()
-                .and_then(mesh_parser::ast::expr::CallExpr::cast)?;
-            (call.callee()?.syntax() == callee)
-                .then(|| {
-                    typeck
-                        .overloaded_call_targets
-                        .get(&call.syntax().text_range())
-                })?
-                .cloned()
-        };
-        for name_ref in parse.syntax().descendants().filter_map(NameRef::cast) {
-            let name = overload_target(name_ref.syntax()).or_else(|| name_ref.text());
-            let Some(name) = name.filter(|name| candidate_names.contains(name)) else {
+    for ((parse, typeck), module_exports) in parses.iter().zip(typecks).zip(exports) {
+        for node in parse.syntax().descendants() {
+            let range = node.text_range();
+            let Some(reference) = typeck.function_references.get(&range) else {
                 continue;
             };
-            if let Some(ty) = typeck.types.get(&name_ref.syntax().text_range()) {
-                push_usage_type(&mut usage, &name, ty);
-            }
-        }
-        for field_access in parse.syntax().descendants().filter_map(FieldAccess::cast) {
-            // `Module.name`: the base names an imported module.
-            let base = match field_access.base() {
-                Some(mesh_parser::ast::expr::Expr::NameRef(base)) => base.text(),
-                _ => None,
-            };
-            if !base.is_some_and(|name| typeck.qualified_modules.contains_key(&name)) {
+            let name = reference.name();
+            if !candidate_names.contains(name) {
                 continue;
             }
-            let Some(field_name) = overload_target(field_access.syntax())
-                .or_else(|| field_access.field().map(|t| t.text().to_string()))
-                .filter(|name| candidate_names.contains(name))
-            else {
+            if matches!(reference, mesh_typeck::FunctionReference::Defined(_))
+                && !module_exports
+                    .as_ref()
+                    .is_some_and(|exports| exports.functions.contains_key(name))
+            {
                 continue;
-            };
-            if let Some(ty) = typeck.types.get(&field_access.syntax().text_range()) {
-                push_usage_type(&mut usage, &field_name, ty);
+            }
+            if let Some(ty) = typeck.types.get(&range) {
+                push_usage_type(&mut usage, name, ty);
             }
         }
     }

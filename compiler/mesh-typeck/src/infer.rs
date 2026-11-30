@@ -5126,7 +5126,10 @@ pub fn infer_with_imports(parse: &Parse, import_ctx: &ImportContext) -> TypeckRe
                 _ => None,
             };
             let pre_var = declared.unwrap_or_else(|| ctx.fresh_var());
-            env.insert(fn_env_key(&ctx, &env, &name, arity), Scheme::mono(pre_var));
+            env.insert_function_definition(
+                fn_env_key(&ctx, &env, &name, arity),
+                Scheme::mono(pre_var),
+            );
         }
     }
 
@@ -5300,6 +5303,7 @@ pub fn infer_with_imports(parse: &Parse, import_ctx: &ImportContext) -> TypeckRe
                 resolved
             }),
         };
+        ctx.settle_nat_constraints_since(0);
     }
     // The type of the last item or expression in source order.
     let result_type = child_types.into_iter().flatten().last();
@@ -5352,6 +5356,7 @@ pub fn infer_with_imports(parse: &Parse, import_ctx: &ImportContext) -> TypeckRe
     // wherever the receiver ended up concrete: as a call of a generic
     // function makes it, or as it was all along.
     settle_projections(&mut ctx, &trait_registry, 0);
+    ctx.settle_nat_constraints_since(0);
 
     // Resolve all types in the type table through the union-find.
     let resolved_types: FxHashMap<TextRange, Ty> = types
@@ -5457,6 +5462,8 @@ pub fn infer_with_imports(parse: &Parse, import_ctx: &ImportContext) -> TypeckRe
         stdlib_imports: ctx.stdlib_imports,
         imported_service_methods: ctx.imported_service_methods,
         local_service_exports: ctx.local_service_exports,
+        function_references: ctx.function_references,
+        let_references: ctx.let_references,
         overloaded_call_targets: ctx.overloaded_call_targets,
         overloaded_fn_names: ctx.overloaded_fn_names,
         clustered_route_wrappers: ctx.clustered_route_wrappers,
@@ -6237,7 +6244,7 @@ fn infer_multi_clause_fn(
 
     // Pre-register the function name with a fresh type variable for recursion.
     let self_var = ctx.fresh_var();
-    env.insert(env_key.clone(), Scheme::mono(self_var.clone()));
+    env.insert_function_definition(env_key.clone(), Scheme::mono(self_var.clone()));
 
     // Extract generic type parameters from the FIRST clause only.
     if clauses.len() != 1
@@ -6320,11 +6327,7 @@ fn infer_multi_clause_fn(
         env.push_scope();
 
         // Insert type params into scope.
-        for (name, ty) in &type_params {
-            if !matches!(ty, Ty::Nat(_)) {
-                env.insert(name.clone(), Scheme::mono(ty.clone()));
-            }
-        }
+        insert_function_type_params(env, &type_params);
 
         arm_patterns.push(bind_clause_params(
             ctx,
@@ -6427,6 +6430,7 @@ fn infer_multi_clause_fn(
         join_early_return(ctx, &mut result_ty, early)?;
     }
     let signature = Ty::Fun(param_types.clone(), Box::new(result_ty.clone()));
+    ctx.settle_nat_constraints_since(0);
     check_open_decodes(ctx, open_decodes, &signature);
 
     // ── Step 4: Exhaustiveness and redundancy checking ─────────────────
@@ -6459,13 +6463,14 @@ fn infer_multi_clause_fn(
 
     ctx.unify(self_var, fn_ty.clone(), ConstraintOrigin::Builtin)?;
 
+    ctx.settle_nat_constraints_since(0);
     ctx.leave_level();
     let scheme = ctx.generalize(fn_ty.clone());
     if let Some(pre_var) = pre_registered {
         let instance = ctx.instantiate(&scheme);
         let _ = ctx.unify(pre_var, instance, ConstraintOrigin::Builtin);
     }
-    env.insert(env_key, scheme);
+    env.insert_function_definition(env_key, scheme);
 
     let resolved = ctx.resolve(fn_ty);
     types.insert(first.syntax().text_range(), resolved.clone());
@@ -6720,7 +6725,12 @@ fn import_name(
     };
     if !functions.is_empty() {
         for key in functions {
-            env.insert(key.clone(), mod_exports.functions[key].clone());
+            env.insert_binding(
+                key.clone(),
+                mod_exports.functions[key].clone(),
+                Some(crate::FunctionReference::Imported(key.clone())),
+                None,
+            );
             if let Some(constraints) = mod_exports.function_constraints.get(key) {
                 fn_constraints.insert(key.clone(), constraints.clone());
             }
@@ -8784,6 +8794,7 @@ fn infer_let_binding(
         }
     }
 
+    let nat_before = ctx.pending_nat_count();
     ctx.enter_level();
     let pending_before = ctx.pending_fields.len();
     let traits_before = ctx.operand_traits.len();
@@ -8835,6 +8846,7 @@ fn infer_let_binding(
         None => init_ty.clone(),
     };
 
+    ctx.retry_nat_constraints_since(nat_before);
     ctx.leave_level();
     // A field read from a value of a type not known yet (`fn p -> p.x end`)
     // is settled by the binding's uses, so the binding stays monomorphic.
@@ -8848,6 +8860,8 @@ fn infer_let_binding(
     let scheme = if reads_unknown_field || !is_generalizable(&init_expr) {
         ctx.monomorphic(binding_ty)
     } else {
+        // Schemes carry types, not outstanding arithmetic obligations.
+        ctx.settle_nat_constraints_since(nat_before);
         ctx.generalize(binding_ty)
     };
     // What the value requires of a type the scheme generalizes (`let f =
@@ -8872,7 +8886,11 @@ fn infer_let_binding(
                 .name()
                 .and_then(|name| name.text())
                 .expect("a let with an initializer and no pattern has a name");
-            env.insert(name, scheme);
+            let function = ctx
+                .function_references
+                .get(&init_expr.syntax().text_range())
+                .cloned();
+            env.insert_binding(name, scheme, function, Some(let_.syntax().text_range()));
         }
     }
 
@@ -8970,7 +8988,7 @@ fn infer_fn_def(
     ctx.enter_level();
 
     let self_var = ctx.fresh_var();
-    env.insert(env_key.clone(), Scheme::mono(self_var.clone()));
+    env.insert_function_definition(env_key.clone(), Scheme::mono(self_var.clone()));
 
     // Extract generic type parameters if present.
     let type_params = function_type_params(ctx, fn_.syntax());
@@ -8993,14 +9011,7 @@ fn infer_fn_def(
     }
 
     // Insert type params into the scope.
-    for (name, ty) in &type_params {
-        let key = if matches!(ty, Ty::Nat(_)) {
-            static_index_key(name)
-        } else {
-            name.clone()
-        };
-        env.insert(key, Scheme::mono(ty.clone()));
-    }
+    insert_function_type_params(env, &type_params);
 
     let mut param_types = Vec::new();
     let mut param_type_param_names: Vec<Option<String>> = Vec::new();
@@ -9153,10 +9164,12 @@ fn infer_fn_def(
         None => join_returns(ctx, body_ty, returns)?,
     };
     let fn_ty = Ty::Fun(param_types, Box::new(ret_ty));
+    ctx.settle_nat_constraints_since(0);
     check_open_decodes(ctx, open_decodes, &fn_ty);
 
     ctx.unify(self_var, fn_ty.clone(), ConstraintOrigin::Builtin)?;
 
+    ctx.settle_nat_constraints_since(0);
     ctx.leave_level();
     let scheme = ctx.generalize(fn_ty.clone());
 
@@ -9169,7 +9182,7 @@ fn infer_fn_def(
         let _ = ctx.unify(pre_var, instance, ConstraintOrigin::Builtin);
     }
 
-    env.insert(env_key, scheme);
+    env.insert_function_definition(env_key, scheme);
 
     let resolved = ctx.resolve(fn_ty);
     types.insert(fn_.syntax().text_range(), resolved.clone());
@@ -9452,6 +9465,7 @@ fn infer_expr_with_case_result(
     // innermost expression being inferred.
     ctx.expr_spans.push(expr.syntax().text_range());
     let nesting = ctx.nesting(env);
+    let nat_before = ctx.pending_nat_count();
     let result = infer_expr_here(
         ctx,
         env,
@@ -9467,6 +9481,8 @@ fn infer_expr_with_case_result(
     // stayed visible), a `let` level.
     if result.is_err() {
         ctx.restore(env, nesting);
+    } else {
+        ctx.retry_nat_constraints_since(nat_before);
     }
     ctx.expr_spans.pop();
     result
@@ -10055,13 +10071,22 @@ fn infer_name_ref(ctx: &mut InferCtx, env: &TypeEnv, name_ref: &NameRef) -> Resu
         return monitor_type(ctx, env, &module, name_ref.syntax().text_range());
     }
 
-    match env.lookup(&name) {
-        Some(scheme) => {
+    match env.binding(&name) {
+        Some(binding) => {
+            let scheme = &binding.scheme;
             if scheme.ty.is_callable_theorem() {
                 return Err(theorem_requires_application(
                     ctx,
                     name_ref.syntax().text_range(),
                 ));
+            }
+            if let Some(reference) = &binding.function {
+                ctx.function_references
+                    .insert(name_ref.syntax().text_range(), reference.clone());
+            }
+            if let Some(definition) = binding.let_definition {
+                ctx.let_references
+                    .insert(name_ref.syntax().text_range(), definition);
             }
             let jobs_runner = matches!(
                 name.as_str(),
@@ -11056,7 +11081,20 @@ fn static_index_key(name: &str) -> String {
     format!("\0static Nat {name}")
 }
 
-fn static_index_argument(env: &TypeEnv, arg: &Expr) -> Option<NatIndex> {
+fn insert_function_type_params(env: &mut TypeEnv, params: &FxHashMap<String, Ty>) {
+    for (name, ty) in params {
+        let key = if matches!(ty, Ty::Nat(_)) {
+            static_index_key(name)
+        } else {
+            name.clone()
+        };
+        env.insert(key, Scheme::mono(ty.clone()));
+    }
+}
+
+fn static_nat_term(ctx: &mut InferCtx, env: &TypeEnv, arg: &Expr) -> Option<Ty> {
+    use crate::proof_values::NatOperation;
+
     match arg {
         Expr::Literal(literal) => {
             let token = literal.token()?;
@@ -11064,38 +11102,44 @@ fn static_index_argument(env: &TypeEnv, arg: &Expr) -> Option<NatIndex> {
                 .then(|| parse_nat_literal(token.text()))
                 .flatten()
                 .map(NatIndex::Literal)
+                .map(Ty::Nat)
         }
-        Expr::NameRef(name) => match &env.lookup(&static_index_key(&name.text()?))?.ty {
-            Ty::Nat(index) => Some(index.clone()),
-            _ => None,
-        },
+        Expr::NameRef(name) => {
+            let ty = &env.lookup(&static_index_key(&name.text()?))?.ty;
+            matches!(ty, Ty::Nat(_)).then(|| ctx.resolve(ty.clone()))
+        }
         Expr::CallExpr(call) if matches!(call.callee(), Some(Expr::NameRef(name)) if name.text().as_deref() == Some("Succ")) =>
         {
             let args = call.args();
             let [index] = args.as_slice() else {
                 return None;
             };
-            Some(static_index_argument(env, index)?.successor())
+            NatOperation::Succ.apply(vec![static_nat_term(ctx, env, index)?])
+        }
+        Expr::TupleExpr(group) => {
+            let mut elements = group.elements();
+            let element = elements.next()?;
+            elements.next().is_none().then_some(())?;
+            static_nat_term(ctx, env, &element)
         }
         Expr::BinaryExpr(expression) => {
-            let left = static_index_argument(env, &expression.lhs()?)?;
-            let right = static_index_argument(env, &expression.rhs()?)?;
-            use NatIndex::Literal;
-            match (expression.op()?.kind(), left, right) {
-                (SyntaxKind::PLUS, Literal(a), Literal(b)) => a.checked_add(b).map(Literal),
-                (SyntaxKind::MINUS, Literal(a), Literal(b)) => Some(Literal(a.saturating_sub(b))),
-                (SyntaxKind::STAR, Literal(a), Literal(b)) => a.checked_mul(b).map(Literal),
-                (SyntaxKind::PLUS, value, Literal(0))
-                | (SyntaxKind::PLUS, Literal(0), value)
-                | (SyntaxKind::MINUS, value, Literal(0))
-                | (SyntaxKind::STAR, value, Literal(1))
-                | (SyntaxKind::STAR, Literal(1), value) => Some(value),
-                (SyntaxKind::STAR, _, Literal(0)) | (SyntaxKind::STAR, Literal(0), _) => {
-                    Some(Literal(0))
-                }
-                _ => None,
-            }
+            let left = static_nat_term(ctx, env, &expression.lhs()?)?;
+            let right = static_nat_term(ctx, env, &expression.rhs()?)?;
+            let operation = match expression.op()?.kind() {
+                SyntaxKind::PLUS => NatOperation::Add,
+                SyntaxKind::MINUS => NatOperation::Sub,
+                SyntaxKind::STAR => NatOperation::Mul,
+                _ => return None,
+            };
+            operation.apply(vec![left, right])
         }
+        _ => None,
+    }
+}
+
+fn static_index_argument(ctx: &mut InferCtx, env: &TypeEnv, arg: &Expr) -> Option<NatIndex> {
+    match static_nat_term(ctx, env, arg)? {
+        Ty::Nat(index) => Some(index),
         _ => None,
     }
 }
@@ -11134,7 +11178,7 @@ fn infer_theorem_application(
         let arg_span = argument.syntax().text_range();
         match parameter {
             CallableTheoremParam::Nat(name) => {
-                let index = static_index_argument(env, argument).ok_or_else(|| {
+                let index = static_index_argument(ctx, env, argument).ok_or_else(|| {
                     invalid_index(
                         ctx,
                         arg_span,
@@ -11722,15 +11766,15 @@ fn infer_overloaded_callee(
     call_range: TextRange,
     types: &mut FxHashMap<TextRange, Ty>,
 ) -> Option<Ty> {
-    let (scheme, mangled) = match callee_expr {
+    let (scheme, mangled, reference) = match callee_expr {
         Expr::NameRef(name_ref) => {
             let name = name_ref.text()?;
-            // A local variable of that name is what the call means.
             if env.is_local(&name) {
                 return None;
             }
             let mangled = format!("{name}__{arg_count}");
-            (env.lookup(&mangled)?.clone(), mangled)
+            let binding = env.binding(&mangled)?;
+            (binding.scheme.clone(), mangled, binding.function.clone())
         }
         Expr::FieldAccess(fa) => {
             let Some(Expr::NameRef(module)) = fa.base() else {
@@ -11738,13 +11782,18 @@ fn infer_overloaded_callee(
             };
             let mangled = format!("{}__{arg_count}", fa.field()?.text());
             let module = ctx.qualified_modules.get(&module.text()?)?;
-            (module.get(&mangled)?.clone(), mangled)
+            let reference = crate::FunctionReference::Imported(mangled.clone());
+            (module.get(&mangled)?.clone(), mangled, Some(reference))
         }
         _ => return None,
     };
     let ty = ctx.instantiate(&scheme);
     types.insert(callee_expr.syntax().text_range(), ty.clone());
     ctx.overloaded_call_targets.insert(call_range, mangled);
+    if let Some(reference) = reference {
+        ctx.function_references
+            .insert(callee_expr.syntax().text_range(), reference);
+    }
     Some(ty)
 }
 
@@ -13201,6 +13250,7 @@ fn infer_case(
         // A preceding arm can have fixed an initially unknown scrutinee.
         indexed_case = indexed_case || has_indexed_scrutinee(ctx);
         let nesting = ctx.nesting(env);
+        let nat_before = ctx.pending_nat_count();
         env.push_scope();
         if indexed_case {
             ctx.enter_level();
@@ -13286,6 +13336,7 @@ fn infer_case(
                 )?;
                 expected.clone()
             } else if indexed_case {
+                ctx.settle_nat_constraints_since(nat_before);
                 // Preserve what each branch proved about its own result.
                 // Its equations cannot be used to check any other branch.
                 ctx.resolve(body_ty)
@@ -13294,6 +13345,9 @@ fn infer_case(
             };
             Ok(Some((body_ty, branch_span)))
         })();
+        if indexed_case {
+            ctx.settle_nat_constraints_since(nat_before);
+        }
         ctx.restore(env, nesting);
 
         if let Some((body_ty, branch_span)) = branch? {
@@ -13625,6 +13679,10 @@ fn infer_field_access(
             if scheme.ty.is_callable_theorem() {
                 return Err(theorem_requires_application(ctx, fa.syntax().text_range()));
             }
+            ctx.function_references.insert(
+                fa.syntax().text_range(),
+                crate::FunctionReference::Imported(field_name),
+            );
             return Ok(ctx.instantiate(&scheme));
         }
         if let Some(scheme) = module_variant(ctx, &base_name, &field_name)

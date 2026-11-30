@@ -21,12 +21,13 @@ pub(super) struct Rendered {
     pub theorem_symbols: Vec<String>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct NativeImports {
     pub(super) names: BTreeMap<String, String>,
     pub(super) constructors: BTreeMap<(String, String), NativeConstructor>,
 }
 
+#[derive(Clone)]
 pub(super) struct NativeConstructor {
     pub(super) symbol: String,
     pub(super) term_alias: Option<String>,
@@ -94,7 +95,7 @@ pub(super) fn render(
             .ok_or_else(|| format!("missing checked family for constructor `{owner}.{variant}`"))?;
         let mut constructor = ConstructorSymbol::new(format!("_root_.{family}"), tag);
         if let Some(term) = &imported.term_alias {
-            if !is_lean_identifier(term) {
+            if !term.split('.').all(is_lean_identifier) {
                 return Err(format!(
                     "invalid checked constructor term `{owner}.{variant}`"
                 ));
@@ -350,7 +351,8 @@ impl<'a> Renderer<'a> {
             }
             _ => {}
         }
-        Ok(builtin_constructor(&parts.join(".")))
+        Ok(builtin_constructor(&parts.join("."))
+            .map(|(family, tag)| ConstructorSymbol::new(family, tag)))
     }
 
     fn resolve(&self, parts: &[String], scope: &Scope<'_>) -> Result<String, String> {
@@ -656,8 +658,8 @@ fn proof_subject<'a, 'b>(
     Ok((subject, remaining))
 }
 
-fn builtin_constructor(name: &str) -> Option<ConstructorSymbol> {
-    let (family, tag) = match name {
+pub(super) fn builtin_constructor(name: &str) -> Option<(&'static str, &'static str)> {
+    Some(match name {
         "List.nil" | "List.Nil" | "nil" | "Nil" => ("_root_.List", "nil"),
         "List.cons" | "List.Cons" | "cons" | "Cons" => ("_root_.List", "cons"),
         "Nat.zero" | "Nat.Zero" | "Zero" => ("_root_.Nat", "zero"),
@@ -680,8 +682,7 @@ fn builtin_constructor(name: &str) -> Option<ConstructorSymbol> {
         "List.Perm.swap" => ("_root_.List.Perm", "swap"),
         "List.Perm.trans" => ("_root_.List.Perm", "trans"),
         _ => return None,
-    };
-    Some(ConstructorSymbol::new(family, tag))
+    })
 }
 
 fn builtin_value(name: &str) -> Option<&'static str> {

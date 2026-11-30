@@ -15,14 +15,13 @@ use mesh_codegen::mir::{lower::LoweredSignature, MirFunction, MirModule};
 use mesh_parser::ast::item::Item;
 use mesh_parser::law::ProofTerm;
 use mesh_pkg::project::{CheckedProject, ProjectData};
-use mesh_typeck::ty::Ty;
 use mesh_typeck::TypeRegistry;
 use sha2::{Digest, Sha256};
 
 use crate::verify_process::{self, RunError};
 use crate::verify_solver::{EncodingError, Verdict};
 
-pub(crate) use model::{CheckedCallee, ModelSession};
+pub(crate) use model::{CheckedCallee, FamilyDeclaration, ModelSession};
 
 const LEAN_VERSION: &str = "4.36.0";
 const LEAN_COMMIT: &str = "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9";
@@ -37,13 +36,12 @@ pub(crate) struct Settings<'a> {
 pub(crate) fn check(
     session: &mut ModelSession<'_>,
     actual: (&MirFunction, &TypeRegistry),
-    expected: (&MirFunction, &TypeRegistry),
-    signature: &Ty,
+    expected: CheckedCallee<'_>,
     proof: &ProofTerm,
     settings: Settings<'_>,
 ) -> Result<Verdict, EncodingError> {
-    let model = session.translate(actual.0, actual.1, expected.0, expected.1, signature)?;
-    let source = render(model, expected.0, proof)
+    let model = session.translate(actual.0, actual.1, expected)?;
+    let source = render(model, expected.function, proof)
         .map_err(|reason| EncodingError::new(Code::ProofRejected, reason))?;
     check_artifact(source, &["mesh_law".to_owned()], settings)?;
     Ok(Verdict::Verified)

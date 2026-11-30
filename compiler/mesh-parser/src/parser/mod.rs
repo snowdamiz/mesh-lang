@@ -941,13 +941,17 @@ pub(crate) fn parse_source_file(p: &mut Parser) {
 }
 
 fn parse_top_level_item(p: &mut Parser) {
+    parse_module_item(p);
+    if !p.has_error() {
+        expect_statement_end(p);
+    }
+}
+
+fn parse_module_item(p: &mut Parser) {
     if p.at(SyntaxKind::IDENT) && p.current_text() == "logic" && p.nth(1) == SyntaxKind::DO_KW {
         parse_logic_block(p);
     } else {
         parse_item_or_stmt(p);
-    }
-    if !p.has_error() {
-        expect_statement_end(p);
     }
 }
 

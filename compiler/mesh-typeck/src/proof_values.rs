@@ -22,6 +22,24 @@ const NAT_TERM_PREFIX: &str = "\0proof Nat term ";
 const CALLABLE_THEOREM_HEAD: &str = "\0callable theorem";
 
 impl Ty {
+    pub(crate) fn normalize_proof_nat(self) -> Self {
+        if let Self::App(head, args) = self {
+            if let Self::Con(con) = head.as_ref() {
+                if let Some(op) = con
+                    .name
+                    .strip_prefix(NAT_TERM_PREFIX)
+                    .and_then(NatOperation::from_name)
+                {
+                    return op
+                        .apply(args)
+                        .expect("internal Nat operation has its declared arity");
+                }
+            }
+            return Self::App(head, args);
+        }
+        self
+    }
+
     /// Whether this is the canonical type of a proof value.
     pub fn is_proof(&self) -> bool {
         matches!(self, Self::App(head, args) if args.len() == 1
@@ -170,7 +188,7 @@ impl ProofPredicates {
             .or_insert(Some(predicate));
     }
 
-    fn import(&mut self, ty: &Ty, qualifiers: &[&str]) {
+    fn import(&mut self, ty: &Ty, module: &str, qualifiers: &[&str]) {
         if let Some((head, args)) = proposition_parts(ty) {
             let Some(name) = head.name.strip_prefix(PREDICATE_PREFIX) else {
                 return;
@@ -180,13 +198,22 @@ impl ProofPredicates {
                 arity: args.len(),
             };
             self.add(name.to_owned(), predicate.clone());
-            for qualifier in qualifiers {
-                self.add(format!("{qualifier}.{name}"), predicate.clone());
+            if let Some(origin) = head
+                .indexed_origin
+                .as_deref()
+                .filter(|origin| !origin.is_empty())
+            {
+                self.add(format!("{origin}.{name}"), predicate.clone());
+                if origin == module {
+                    for qualifier in qualifiers {
+                        self.add(format!("{qualifier}.{name}"), predicate.clone());
+                    }
+                }
             }
             return;
         }
         for part in ty.parts() {
-            self.import(part, qualifiers);
+            self.import(part, module, qualifiers);
         }
     }
 
@@ -286,7 +313,7 @@ fn proposition_parts(ty: &Ty) -> Option<(&TyCon, &[Ty])> {
 // Symbolic arithmetic stays inside NatEq. Its leaves use the same NatIndex
 // representation as ordinary indices, and its heads cannot name source types.
 #[derive(Clone, Copy)]
-enum NatOperation {
+pub(crate) enum NatOperation {
     Succ,
     Add,
     Sub,
@@ -313,7 +340,7 @@ impl NatOperation {
         }
     }
 
-    fn apply(self, args: Vec<Ty>) -> Option<Ty> {
+    pub(crate) fn apply(self, args: Vec<Ty>) -> Option<Ty> {
         fn literal(ty: &Ty) -> Option<u64> {
             match ty {
                 Ty::Nat(NatIndex::Literal(value)) => Some(*value),
@@ -332,6 +359,7 @@ impl NatOperation {
                 (Some(a), Some(b)) => a.checked_add(b).map(NatIndex::Literal).map(Ty::Nat),
                 _ => None,
             },
+            (Self::Sub, [left, right]) if left == right => Some(Ty::Nat(NatIndex::Literal(0))),
             (Self::Sub, [left, right]) => match (literal(left), literal(right)) {
                 (Some(0), _) | (_, Some(0)) => Some(left.clone()),
                 (Some(a), Some(b)) => Some(Ty::Nat(NatIndex::Literal(a.saturating_sub(b)))),
@@ -351,6 +379,65 @@ impl NatOperation {
             Ty::App(Box::new(Ty::Con(head)), args)
         }))
     }
+}
+
+/// Recover an operand from a literal result only when the arithmetic
+/// determines it uniquely. In particular, saturated subtraction producing
+/// zero and multiplication by zero cannot determine an unknown index.
+pub(crate) fn invert_nat_term(term: &Ty, result: &Ty) -> Option<(Ty, Ty)> {
+    let Ty::Nat(NatIndex::Literal(result)) = result else {
+        return None;
+    };
+    let Ty::App(head, args) = term else {
+        return None;
+    };
+    let operation = NatOperation::from_name(head.con_name()?.strip_prefix(NAT_TERM_PREFIX)?)?;
+    let literal = |value| Ty::Nat(NatIndex::Literal(value));
+    let (operand, value) = match (operation, args.as_slice()) {
+        (NatOperation::Succ, [arg]) => (arg, result.checked_sub(1)?),
+        (NatOperation::Add, [arg, Ty::Nat(NatIndex::Literal(n))])
+        | (NatOperation::Add, [Ty::Nat(NatIndex::Literal(n)), arg]) => {
+            (arg, result.checked_sub(*n)?)
+        }
+        (NatOperation::Mul, [arg, Ty::Nat(NatIndex::Literal(n))])
+        | (NatOperation::Mul, [Ty::Nat(NatIndex::Literal(n)), arg])
+            if *n != 0 && result % n == 0 =>
+        {
+            (arg, result / n)
+        }
+        (NatOperation::Sub, [arg, Ty::Nat(NatIndex::Literal(n))]) if *result > 0 => {
+            (arg, result.checked_add(*n)?)
+        }
+        (NatOperation::Sub, [Ty::Nat(NatIndex::Literal(n)), arg]) if *result > 0 => {
+            (arg, n.checked_sub(*result)?)
+        }
+        _ => return None,
+    };
+    Some((operand.clone(), literal(value)))
+}
+
+/// Only compiler-owned Nat arithmetic can be deferred. Ordinary composite
+/// types are unified by the usual recursive unifier, including their siblings.
+pub(crate) fn is_nat_arithmetic(ty: &Ty) -> bool {
+    matches!(ty, Ty::App(head, _) if matches!(head.as_ref(), Ty::Con(con)
+        if con.name.strip_prefix(NAT_TERM_PREFIX).and_then(NatOperation::from_name).is_some()))
+}
+
+pub(crate) fn awaits_nat_index(
+    left: &Ty,
+    right: &Ty,
+    is_flexible: &impl Fn(crate::ty::TyVar) -> bool,
+) -> bool {
+    let nat_term = |ty: &Ty| matches!(ty, Ty::Nat(_)) || is_nat_arithmetic(ty);
+    fn has_flexible_index(ty: &Ty, is_flexible: &impl Fn(crate::ty::TyVar) -> bool) -> bool {
+        matches!(ty, Ty::Nat(index) if matches!(index.leaf(), NatIndex::Variable(var) if is_flexible(*var)))
+            || ty.parts().any(|part| has_flexible_index(part, is_flexible))
+    }
+    (is_nat_arithmetic(left) || is_nat_arithmetic(right))
+        && nat_term(left)
+        && nat_term(right)
+        && left != right
+        && (has_flexible_index(left, is_flexible) || has_flexible_index(right, is_flexible))
 }
 
 fn annotation_nat_term(
@@ -406,7 +493,7 @@ pub(crate) fn collect(tree: &SourceFile, import_ctx: &ImportContext) -> ProofVal
                 .map(|(qualifier, _)| qualifier.as_str()),
         );
         for scheme in module.functions.values() {
-            predicates.import(&scheme.ty, &qualifiers);
+            predicates.import(&scheme.ty, &module.module_name, &qualifiers);
         }
     }
 
@@ -463,18 +550,23 @@ pub(crate) fn collect(tree: &SourceFile, import_ctx: &ImportContext) -> ProofVal
         }
     }
 
-    // A native theorem schema resolves its propositions against declarations
-    // in this module. Proof annotations can also use imported predicates.
+    // Callable schemas retain their local declaration scope. Closed exported
+    // propositions and proof annotations can name imported predicates, with
+    // local declarations taking precedence over ambiguous imported names.
     let mut local_predicates = ProofPredicates::default();
     for (_, declaration) in &declarations {
         if let Some((name, arity)) = nat_predicate(declaration, sorts) {
             let head = TyCon::indexed(&format!("{PREDICATE_PREFIX}{name}"), origin);
             let predicate = Predicate { head, arity };
-            local_predicates.add(name.to_owned(), predicate.clone());
-            if name == NAT_EQ && !origin.is_empty() {
-                predicates.add(format!("{origin}.{name}"), predicate.clone());
-            }
-            predicates.add(name.to_owned(), predicate);
+            local_predicates.add(name.to_owned(), predicate);
+        }
+    }
+    for (name, predicate) in &local_predicates.by_name {
+        predicates.by_name.insert(name.clone(), predicate.clone());
+        if !origin.is_empty() {
+            predicates
+                .by_name
+                .insert(format!("{origin}.{name}"), predicate.clone());
         }
     }
 
@@ -965,7 +1057,7 @@ end",
         }
 
         let mut predicates = ProofPredicates::default();
-        predicates.import(schema, &["Permits"]);
+        predicates.import(schema, "Permits", &["Permits"]);
         assert_eq!(predicates.resolve("Permits.Fits").unwrap().arity, 1);
         assert_eq!(predicates.resolve("Permits.Allowed").unwrap().arity, 2);
     }

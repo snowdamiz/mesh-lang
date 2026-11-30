@@ -5,9 +5,17 @@
 //! block, let binding) pushes a new frame, and leaving pops it. Lookups
 //! search from the innermost scope outward.
 
+use rowan::TextRange;
 use rustc_hash::FxHashMap;
 
 use crate::ty::Scheme;
+use crate::FunctionReference;
+
+pub(crate) struct Binding {
+    pub scheme: Scheme,
+    pub function: Option<FunctionReference>,
+    pub let_definition: Option<TextRange>,
+}
 
 /// A type environment: a stack of scopes mapping names to type schemes.
 ///
@@ -16,7 +24,7 @@ use crate::ty::Scheme;
 /// implementing lexical scoping.
 pub struct TypeEnv {
     /// The scope stack. Index 0 is the outermost (global) scope.
-    scopes: Vec<FxHashMap<String, Scheme>>,
+    scopes: Vec<FxHashMap<String, Binding>>,
 }
 
 impl TypeEnv {
@@ -42,10 +50,32 @@ impl TypeEnv {
 
     /// Insert a name-scheme binding into the current (topmost) scope.
     pub fn insert(&mut self, name: String, scheme: Scheme) {
+        self.insert_binding(name, scheme, None, None);
+    }
+
+    pub(crate) fn insert_function_definition(&mut self, name: String, scheme: Scheme) {
+        let function = (self.depth() == 1).then(|| FunctionReference::Defined(name.clone()));
+        self.insert_binding(name, scheme, function, None);
+    }
+
+    pub(crate) fn insert_binding(
+        &mut self,
+        name: String,
+        scheme: Scheme,
+        function: Option<FunctionReference>,
+        let_definition: Option<TextRange>,
+    ) {
         self.scopes
             .last_mut()
             .expect("scope stack should never be empty")
-            .insert(name, scheme);
+            .insert(
+                name,
+                Binding {
+                    scheme,
+                    function,
+                    let_definition,
+                },
+            );
     }
 
     /// Look up a name, searching from the innermost scope outward.
@@ -53,12 +83,11 @@ impl TypeEnv {
     /// Returns the type scheme if found, or `None` if the name is not
     /// in any scope.
     pub fn lookup(&self, name: &str) -> Option<&Scheme> {
-        for scope in self.scopes.iter().rev() {
-            if let Some(scheme) = scope.get(name) {
-                return Some(scheme);
-            }
-        }
-        None
+        self.binding(name).map(|binding| &binding.scheme)
+    }
+
+    pub(crate) fn binding(&self, name: &str) -> Option<&Binding> {
+        self.scopes.iter().rev().find_map(|scope| scope.get(name))
     }
 
     pub(crate) fn lookup_mut(&mut self, name: &str) -> Option<&mut Scheme> {
@@ -66,6 +95,7 @@ impl TypeEnv {
             .iter_mut()
             .rev()
             .find_map(|scope| scope.get_mut(name))
+            .map(|binding| &mut binding.scheme)
     }
 
     /// Whether `name` is bound in a scope inside the global one (a local
@@ -98,7 +128,9 @@ impl TypeEnv {
 
     /// Every binding in every scope.
     pub fn schemes(&self) -> impl Iterator<Item = &Scheme> {
-        self.scopes.iter().flat_map(|scope| scope.values())
+        self.scopes
+            .iter()
+            .flat_map(|scope| scope.values().map(|binding| &binding.scheme))
     }
 
     /// Number of scopes on the stack.

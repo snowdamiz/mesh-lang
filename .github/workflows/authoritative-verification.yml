@@ -256,7 +256,9 @@ jobs:
         timeout-minutes: 10
         run: |
           set -euo pipefail
-          cargo test --locked -p meshc --bin meshc --test e2e_laws -- --test-threads=2
+          cargo test --locked -p meshc --bin meshc --test e2e_laws --test e2e_test_entry_proofs \
+            --test e2e_law_inventory_audit --test e2e_proof_evidence_audit --test e2e_proof_model_audit \
+            --test e2e_scalar_audit --test e2e_test_proof_packages -- --test-threads=2
           cargo test --locked -p meshc --bin meshc verify_solver::tests::pinned_z3 -- --ignored
 
       - name: Prove durable jobs on PostgreSQL

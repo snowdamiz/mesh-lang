@@ -72,6 +72,8 @@ and `con-leche` for Mesh-authored proofs.
 Start with the retry example below for automatic result-law verification.
 For proofs written in Mesh, continue with the recursive examples and
 named theorems. Libraries can verify laws without an executable entrypoint.
+When overloaded functions need explicit result proofs, put each overload's
+law and its proof together in a separate `.law` file.
 
 Run `meshc verify` explicitly for standalone `.law` files: an ordinary
 build or test checks embedded proofs, but does not by itself verify
@@ -228,7 +230,8 @@ end
 Add paired `theorem` and `proof` declarations with the same name. Refer to a
 proved theorem by applying it to its arguments in an `exact` or `rewrite`
 step. The checker infers declaration order from dependencies across the
-package's discovered `logic` files.
+package's discovered `logic` files. Give each theorem a unique name within
+its package. Each dependency package has its own theorem names and logic imports.
 
 Use `inductive` to define a proof-side datatype with type parameters or
 value indices. The constructors of an indexed family specify their result
@@ -380,7 +383,11 @@ fn main() do
 end
 ```
 
+You can declare a `logic do` block at file scope or inside an inline module.
 `meshc build .` checks embedded proofs before producing the executable.
+`meshc test .` checks proofs from the application entry before running the
+generated test program. Proofs in other modules and test support fragments
+can use lemmas declared in the original entry.
 The executable prints `42`. Replacing `double` with `single` fails type
 checking because `allowed_two` proves `FitsTwo(2)`. Nat indices and proof
 values carry no native payload. `meshc verify . --verdict` independently
@@ -488,6 +495,8 @@ The verifier reports `verified` when the modeled function agrees with the
 result law for every input, or when the checker accepts a named theorem's
 proof. The automatic result model handles signed 64-bit arithmetic,
 Boolean expressions, conditionals, and direct calls to supported helpers.
+Boolean ordering uses `false < true`. A Boolean case is exhaustive when
+unguarded arms cover both values.
 A `falsified` result includes inputs and both values. An `unverified`
 result gives the reason, such as an exhausted solver budget, rejected proof,
 unsupported operation, or missing checker. For unsupported source expressions,

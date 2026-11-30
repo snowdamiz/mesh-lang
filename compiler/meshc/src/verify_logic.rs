@@ -18,9 +18,19 @@ pub(super) struct Program {
     imports: BTreeMap<String, Import>,
     specifications: BTreeMap<String, (Declaration, Location)>,
     proofs: BTreeMap<String, (Declaration, Location)>,
+    embedded_theorem_modules: BTreeMap<String, String>,
+    entry_model: Option<std::sync::Arc<NativeModel>>,
 }
 
+#[path = "verify_entry_logic.rs"]
+mod entry_logic;
+pub(crate) use entry_logic::EntryLogic;
+use entry_logic::{NativeModel, ENTRY_NAMESPACE};
+
+#[derive(Clone)]
 struct Import {
+    original_signature: Option<(std::sync::Arc<TypeRegistry>, bool)>,
+    syntax: logic::LogicImport,
     module: String,
     module_id: ModuleId,
     source_name: String,
@@ -29,7 +39,7 @@ struct Import {
     location: Location,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum ImportBinding {
     Function {
         signature: Ty,
@@ -89,9 +99,67 @@ impl Program {
         parsed: logic::LogicFile,
     ) -> Result<(), Diagnostic> {
         let lines = LineIndex::new(source.text().expect("logic source text"));
-        self.add_parsed(project, checked, parsed, source, |span| {
+        self.add_parsed(project, checked, None, parsed, source, |span| {
             Location::new(path, &lines, span)
         })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct PackagePrograms {
+    pub(super) root: Program,
+    dependencies: BTreeMap<PathBuf, Program>,
+}
+
+pub(super) struct PackageTheorems<'a> {
+    pub(super) program: &'a Program,
+    pub(super) theorems: Vec<Theorem>,
+}
+
+impl PackagePrograms {
+    pub(super) fn inventory(&self, package: &str) -> Result<Vec<PackageTheorems<'_>>, String> {
+        let mut groups = Vec::new();
+        for (owner, program) in std::iter::once((None, &self.root)).chain(
+            self.dependencies
+                .iter()
+                .map(|(root, program)| (Some(root), program)),
+        ) {
+            let theorems = match owner {
+                None => program.inventory(package, None)?,
+                Some(root) => {
+                    let manifest = mesh_pkg::Manifest::from_file(&root.join("mesh.toml"))
+                        .map_err(|error| error.message().to_string())?;
+                    program.inventory(&manifest.package.name, Some(root))?
+                }
+            };
+            if !theorems.is_empty() {
+                groups.push(PackageTheorems { program, theorems });
+            }
+        }
+        let mut targets = BTreeSet::new();
+        for theorem in groups.iter().flat_map(|group| &group.theorems) {
+            if !targets.insert(&theorem.entry.target) {
+                return Err(format!(
+                    "Ambiguous theorem target `{}`",
+                    theorem.entry.target
+                ));
+            }
+        }
+        Ok(groups)
+    }
+
+    fn programs(&self) -> impl Iterator<Item = &Program> {
+        self.dependencies
+            .values()
+            .chain(std::iter::once(&self.root))
+    }
+
+    pub(super) fn verification_lowering(&self) -> crate::VerificationLowering {
+        let mut lowering = crate::VerificationLowering::default();
+        for program in self.programs() {
+            program.request_specializations(&mut lowering);
+        }
+        lowering
     }
 
     pub(super) fn add_project_blocks(
@@ -107,9 +175,16 @@ impl Program {
             if blocks.peek().is_none() {
                 continue;
             }
-            let path = project.graph.get(id).path.to_string_lossy();
+            let module = project.graph.get(id);
+            let path = portable_path(&module.path)
+                .map_err(|error| Diagnostic::new(Code::PathNotFound, error))?;
             let source = &project.module_sources[index];
             let lines = LineIndex::new(source);
+            let owner = module.dependency_root.as_deref();
+            let program = match owner {
+                Some(root) => self.dependencies.entry(root.to_owned()).or_default(),
+                None => &mut self.root,
+            };
             for block in blocks {
                 let range = block.body_range().ok_or_else(|| {
                     Diagnostic::internal(format!("Invalid logic block in {path}"))
@@ -128,23 +203,56 @@ impl Program {
                 let parsed = logic::parse_body(body).map_err(|error| {
                     Diagnostic::internal(format!("{}: {}", at(error.span), error.message))
                 })?;
-                self.add_parsed(project, checked, parsed, &files[index], at)?;
+                for declaration in &parsed.declarations {
+                    if let Declaration::Theorem { name, .. } = declaration {
+                        program
+                            .embedded_theorem_modules
+                            .insert(name.clone(), module.name.clone());
+                    }
+                }
+                program.add_parsed(project, checked, owner, parsed, &files[index], at)?;
             }
         }
         Ok(())
     }
+}
 
+impl Program {
     fn add_parsed(
         &mut self,
         project: &ProjectData,
         checked: &CheckedProject,
+        owner: Option<&Path>,
         parsed: logic::LogicFile,
         source: &SourceFile,
         at: impl Fn(Span) -> Location,
     ) -> Result<(), Diagnostic> {
         for import in parsed.imports {
-            let candidate = bind_import(project, checked, &import, at(import.span), source)?;
-            let name = import.alias.unwrap_or(import.name);
+            let name = import.alias.as_ref().unwrap_or(&import.name).clone();
+            if self.is_entry_import(&name) {
+                let previous = &self.imports[&name];
+                if previous.matches_entry_import(&import) {
+                    continue;
+                }
+                return Err(Diagnostic::in_file(
+                    Code::LawBindingUnresolved,
+                    source,
+                    format!(
+                        "Logic import `{name}` is ambiguous with the entry import at {}",
+                        previous.location
+                    ),
+                )
+                .at(at(import.span).span(), ""));
+            }
+            let candidate = bind_import(project, checked, owner, &import, at(import.span), source)?;
+            if let Some((_, previous)) = self.specifications.get(&name) {
+                return Err(Diagnostic::in_file(
+                    Code::LawBindingUnresolved,
+                    source,
+                    format!("Logic import `{name}` conflicts with the declaration at {previous}"),
+                )
+                .at(candidate.location.span(), ""));
+            }
             if let Some(previous) = self.imports.get(&name) {
                 if previous.module_id != candidate.module_id
                     || previous.source_name != candidate.source_name
@@ -171,6 +279,17 @@ impl Program {
             let collection = if matches!(declaration, Declaration::Proof { .. }) {
                 &mut self.proofs
             } else {
+                if let Some(previous) = self.imports.get(&name) {
+                    return Err(Diagnostic::in_file(
+                        Code::LawBindingUnresolved,
+                        source,
+                        format!(
+                            "Logic declaration `{name}` conflicts with the import at {}",
+                            previous.location
+                        ),
+                    )
+                    .at(location.span(), ""));
+                }
                 &mut self.specifications
             };
             if let Some((_, previous)) = collection.get(&name) {
@@ -186,7 +305,7 @@ impl Program {
         Ok(())
     }
 
-    pub(super) fn inventory(&self, package: &str) -> Result<Vec<Theorem>, String> {
+    fn inventory(&self, package: &str, dependency: Option<&Path>) -> Result<Vec<Theorem>, String> {
         let scope = self.dependency_scope();
         if self.specifications.values().any(|(declaration, _)| {
             matches!(declaration, Declaration::Theorem { public: true, .. })
@@ -214,15 +333,35 @@ impl Program {
             let Declaration::Theorem { params, .. } = declaration else {
                 continue;
             };
+            let (module, previous_module) = match dependency {
+                None => ("<logic>".to_owned(), None),
+                Some(root) => {
+                    let owner = &self.embedded_theorem_modules[name];
+                    let relative = Path::new(&location.path).strip_prefix(root).map_err(|_| {
+                        format!(
+                            "Theorem in `{}` is outside dependency `{}`",
+                            location.path,
+                            root.display()
+                        )
+                    })?;
+                    let carrier = format!("<dependency-logic:{}>", portable_path(relative)?);
+                    (format!("<dependency-logic:{owner}>"), Some(carrier))
+                }
+            };
+            let target = Target {
+                package: package.to_owned(),
+                module,
+                function: name.clone(),
+                arity: params.len(),
+                signature: "Prop".to_owned(),
+            };
             theorems.push(Theorem {
                 entry: InventoryEntry {
-                    target: Target {
-                        package: package.to_owned(),
-                        module: "<logic>".to_owned(),
-                        function: name.clone(),
-                        arity: params.len(),
-                        signature: "Prop".to_owned(),
-                    },
+                    legacy_target: previous_module.map(|module| Target {
+                        module,
+                        ..target.clone()
+                    }),
+                    target,
                     access: Access::Theorem,
                     requirement_digest: self.requirement_digest(name, &scope),
                     location: location.clone(),
@@ -245,6 +384,72 @@ impl Program {
         signatures: &[Vec<LoweredSignature>],
         settings: verify_proof::Settings<'_>,
     ) -> Result<(), ProofFailure> {
+        let native = Self::native_model(
+            project,
+            checked,
+            modules,
+            signatures,
+            self.imports
+                .iter()
+                .filter(|(name, _)| !self.is_entry_import(name)),
+        )?;
+        let mut compiled = native.symbols;
+        let mut source = verify_proof::PRELUDE.to_owned();
+        if let Some(entry) = &self.entry_model {
+            let mut known = BTreeMap::new();
+            for (owner, family) in &entry.families {
+                known.insert(&family.name, (owner, family));
+                source.push_str(&family.source);
+            }
+            for (owner, family) in &native.families {
+                match known.get(&family.name) {
+                    Some(previous) if *previous == (owner, family) => {}
+                    Some(_) => {
+                        return Err(format!(
+                            "Conflicting shared proof type `{}` in the application and tests",
+                            family.name
+                        )
+                        .into())
+                    }
+                    None => source.push_str(&family.source),
+                }
+            }
+            writeln!(
+                source,
+                "namespace {ENTRY_NAMESPACE}\n{}\nend {ENTRY_NAMESPACE}",
+                entry.source
+            )
+            .unwrap();
+            compiled.names.extend(entry.symbols.names.clone());
+            compiled
+                .constructors
+                .extend(entry.symbols.constructors.clone());
+        } else {
+            for (_, family) in &native.families {
+                source.push_str(&family.source);
+            }
+        }
+        let declarations = self.ordered_declarations()?;
+        let rendered = render::render(&declarations, &compiled)?;
+        source.push_str(&native.source);
+        source.push_str(&rendered.source);
+        verify_proof::check_artifact(source, &rendered.theorem_symbols, settings)
+            .map_err(Into::into)
+    }
+
+    fn is_entry_import(&self, name: &str) -> bool {
+        self.entry_model
+            .as_ref()
+            .is_some_and(|model| model.symbols.names.contains_key(name))
+    }
+
+    fn native_model<'a>(
+        project: &ProjectData,
+        checked: &CheckedProject,
+        modules: &[MirModule],
+        signatures: &[Vec<LoweredSignature>],
+        imports: impl Iterator<Item = (&'a String, &'a Import)>,
+    ) -> Result<NativeModel, ProofFailure> {
         let declarations = verify_proof::nominal_declarations(project, checked);
         let callees = verify_proof::checked_callees(project, checked, modules, signatures);
         let mut model =
@@ -252,14 +457,15 @@ impl Program {
         let mut compiled = render::NativeImports::default();
         let mut aliases = String::new();
         let mut templates = String::new();
-        for (name, import) in &self.imports {
+        for (name, import) in imports {
             let registry = &checked.typeck[import.module_id.0 as usize].type_registry;
             let at_import = |error: verify_solver::EncodingError| ProofFailure {
                 code: error.code,
                 reason: format!("{}: {}", import.location, error.reason),
                 location: error
                     .location
-                    .and_then(|span| project_expression_location(project, span)),
+                    .and_then(|span| project_expression_location(project, span))
+                    .or_else(|| Some(import.location.clone())),
             };
             match &import.binding {
                 ImportBinding::Function { signature, .. } => {
@@ -413,21 +619,40 @@ impl Program {
                 }
             }
         }
-        let declarations = self.ordered_declarations()?;
-        let rendered = render::render(&declarations, &compiled)?;
-        let mut source = verify_proof::PRELUDE.to_owned();
-        source.push_str(model.prelude());
-        source.push_str(&aliases);
-        source.push_str(model.helper_definitions());
-        source.push_str(&templates);
-        source.push_str(&rendered.source);
-        verify_proof::check_artifact(source, &rendered.theorem_symbols, settings)
-            .map_err(Into::into)
+        let source = [aliases.as_str(), model.helper_definitions(), &templates].concat();
+        let owners: std::collections::HashMap<_, _> = project
+            .graph
+            .modules
+            .iter()
+            .zip(&checked.typeck)
+            .map(|(module, result)| (std::ptr::from_ref(&result.type_registry), &module.name))
+            .collect();
+        let declared: BTreeMap<_, _> = declarations
+            .iter()
+            .map(|decl| {
+                (
+                    decl.name.as_str(),
+                    owners[&std::ptr::from_ref(decl.registry)],
+                )
+            })
+            .collect();
+        let families = model
+            .into_families()
+            .into_iter()
+            .map(|family| (declared[family.name.as_str()].clone(), family))
+            .collect();
+        Ok(NativeModel {
+            families,
+            source,
+            symbols: compiled,
+        })
     }
 
-    pub(super) fn verification_lowering(&self) -> crate::VerificationLowering {
-        let mut lowering = crate::VerificationLowering::default();
-        for import in self.imports.values() {
+    fn request_specializations(&self, lowering: &mut crate::VerificationLowering) {
+        for (name, import) in &self.imports {
+            if self.is_entry_import(name) {
+                continue;
+            }
             if let ImportBinding::Function {
                 signature,
                 request_specialization: true,
@@ -436,7 +661,6 @@ impl Program {
                 crate::push_usage_type(&mut lowering.requested, &import.source_name, signature);
             }
         }
-        lowering
     }
 
     fn dependency_scope(&self) -> DependencyScope<'_> {
@@ -560,6 +784,7 @@ impl Program {
 fn bind_import(
     project: &ProjectData,
     checked: &CheckedProject,
+    owner: Option<&Path>,
     import: &logic::LogicImport,
     location: Location,
     source: &SourceFile,
@@ -579,7 +804,7 @@ fn bind_import(
         .ok_or_else(|| invalid("has no module"))?;
     let idx = module_id.0 as usize;
     let module = project.graph.get(module_id);
-    if module.path.is_absolute() {
+    if module.dependency_root.as_deref() != owner {
         return Err(invalid("must belong to this package"));
     }
     let exports = checked.exports[idx]
@@ -601,15 +826,9 @@ fn bind_import(
         let specialized = function.ty.has_type_vars();
         let signature = match &import.signature {
             Some((params, result)) => {
-                let parse_type = |term| {
-                    source_type(term, registry).ok_or_else(|| {
-                        signature_mismatch("has an unsupported type in its signature")
-                    })
-                };
-                let chosen = Ty::Fun(
-                    params.iter().map(parse_type).collect::<Result<_, _>>()?,
-                    Box::new(parse_type(result)?),
-                );
+                let chosen = explicit_import_type(params, result, registry).ok_or_else(|| {
+                    signature_mismatch("has an unsupported type in its signature")
+                })?;
                 if !signature_instance(&function.ty, &chosen, &mut BTreeMap::new()) {
                     return Err(signature_mismatch(
                         "has a signature that is not an instance of its checked declaration",
@@ -630,6 +849,8 @@ fn bind_import(
                         )
                     })?;
                 return Ok(Import {
+                    original_signature: None,
+                    syntax: import.clone(),
                     module: module.name.clone(),
                     module_id,
                     source_name: name.to_owned(),
@@ -675,6 +896,8 @@ fn bind_import(
         if arity > 0 && import.arguments.is_empty() {
             let registry = &checked.typeck[idx].type_registry;
             return Ok(Import {
+                original_signature: None,
+                syntax: import.clone(),
                 module: module.name.clone(),
                 module_id,
                 source_name: name.to_owned(),
@@ -700,6 +923,8 @@ fn bind_import(
         (ImportBinding::Nominal { ty, constructors }, requirements)
     };
     Ok(Import {
+        original_signature: None,
+        syntax: import.clone(),
         module: module.name.clone(),
         module_id,
         source_name: name.to_owned(),
@@ -868,6 +1093,41 @@ fn nat_index(term: &Term) -> Option<NatIndex> {
             }
         }
         _ => None,
+    }
+}
+
+fn explicit_import_type(params: &[Term], result: &Term, registry: &TypeRegistry) -> Option<Ty> {
+    Some(Ty::Fun(
+        params
+            .iter()
+            .map(|term| source_type(term, registry))
+            .collect::<Option<_>>()?,
+        Box::new(source_type(result, registry)?),
+    ))
+}
+
+impl Import {
+    fn matches_entry_import(&self, candidate: &logic::LogicImport) -> bool {
+        if self.module != candidate.module
+            || self.source_name != candidate.name
+            || self.syntax.arguments != candidate.arguments
+        {
+            return false;
+        }
+        if self.syntax.signature == candidate.signature {
+            return true;
+        }
+        let (Some((registry, monomorphic)), ImportBinding::Function { signature, .. }) =
+            (&self.original_signature, &self.binding)
+        else {
+            return false;
+        };
+        match &candidate.signature {
+            None => *monomorphic,
+            Some((params, result)) => {
+                explicit_import_type(params, result, registry).as_ref() == Some(signature)
+            }
+        }
     }
 }
 
@@ -1100,6 +1360,14 @@ impl<'a> References<'a, '_> {
                 return;
             }
         }
+        if let [owner, _, _, ..] = name {
+            if self.scope.globals.contains(owner.as_str())
+                && render::builtin_constructor(&name.join(".")).is_none()
+            {
+                self.names.insert(owner.clone());
+            }
+            return;
+        }
         self.constructor(name);
     }
 
@@ -1111,7 +1379,7 @@ impl<'a> References<'a, '_> {
                         .extend(owners.iter().map(|owner| (*owner).to_owned()));
                 }
             }
-            [owner, ..] if self.scope.globals.contains(owner.as_str()) => {
+            [owner, _] if self.scope.globals.contains(owner.as_str()) => {
                 self.names.insert(owner.clone());
             }
             _ => {}
@@ -1209,7 +1477,12 @@ impl<'a> References<'a, '_> {
                 self.name(name);
                 self.proof(body);
             }
-            Proof::Cases(_, arms) | Proof::Induction(_, arms) => self.branches(arms, Self::proof),
+            Proof::Cases(subject, arms) | Proof::Induction(subject, arms) => {
+                let enclosing = self.bindings.clone();
+                self.bindings.retain(|name| *name != subject);
+                self.branches(arms, Self::proof);
+                self.bindings = enclosing;
+            }
             Proof::Left(body) | Proof::Right(body) => self.proof(body),
         }
     }
