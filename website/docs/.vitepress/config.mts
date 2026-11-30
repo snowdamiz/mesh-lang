@@ -67,8 +67,29 @@ function pageOgType(relativePath: string): 'website' | 'article' {
   return relativePath.startsWith('docs/') ? 'article' : 'website'
 }
 
+type SocialImage = { url: string; alt: string }
+const DEFAULT_SOCIAL_IMAGE: SocialImage = { url: SOCIAL_IMAGE_URL, alt: SOCIAL_IMAGE_ALT }
 
-function pageStructuredData(pageData: PageData, title: string, description: string, canonicalUrl: string): string {
+function pageSocialImage(pageData: PageData): SocialImage {
+  const { socialImage, socialImageAlt } = pageData.frontmatter
+  if (typeof socialImage === 'string' && typeof socialImageAlt === 'string') {
+    return { url: new URL(socialImage, SITE_URL).href, alt: socialImageAlt }
+  }
+  return DEFAULT_SOCIAL_IMAGE
+}
+
+function imageObject(image: SocialImage) {
+  return {
+    '@type': 'ImageObject',
+    '@id': `${image.url}#image`,
+    url: image.url,
+    width: 1200,
+    height: 630,
+    caption: image.alt,
+  }
+}
+
+function pageStructuredData(pageData: PageData, title: string, description: string, canonicalUrl: string, socialImage: SocialImage): string {
   const relativePath = pageData.relativePath
   const isHome = relativePath === 'index.md'
   const isDocsPage = relativePath.startsWith('docs/')
@@ -83,8 +104,8 @@ function pageStructuredData(pageData: PageData, title: string, description: stri
     inLanguage: 'en-US',
     isPartOf: { '@id': `${SITE_URL}/#website` },
     publisher: { '@id': `${SITE_URL}/#organization` },
-    image: { '@id': `${SOCIAL_IMAGE_URL}#image` },
-    primaryImageOfPage: { '@id': `${SOCIAL_IMAGE_URL}#image` },
+    image: { '@id': `${socialImage.url}#image` },
+    primaryImageOfPage: { '@id': `${socialImage.url}#image` },
   }
 
   if (isDocsPage) {
@@ -128,14 +149,8 @@ function pageStructuredData(pageData: PageData, title: string, description: stri
         publisher: { '@id': `${SITE_URL}/#organization` },
         image: { '@id': `${SOCIAL_IMAGE_URL}#image` },
       },
-      {
-        '@type': 'ImageObject',
-        '@id': `${SOCIAL_IMAGE_URL}#image`,
-        url: SOCIAL_IMAGE_URL,
-        width: 1200,
-        height: 630,
-        caption: SOCIAL_IMAGE_ALT,
-      },
+      imageObject(DEFAULT_SOCIAL_IMAGE),
+      ...(socialImage.url === SOCIAL_IMAGE_URL ? [] : [imageObject(socialImage)]),
       pageNode,
     ],
   })
@@ -173,21 +188,10 @@ export default defineConfig({
     ['link', { rel: 'icon', type: 'image/png', sizes: '16x16', href: '/favicon-16.png' }],
     ['link', { rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg' }],
     ['link', { rel: 'apple-touch-icon', sizes: '180x180', href: '/icon-180.png' }],
-    ['link', { rel: 'image_src', href: SOCIAL_IMAGE_URL }],
     ['script', { id: 'check-dark-mode' }, THEME_SCRIPT],
     ['meta', { property: 'og:site_name', content: SITE_NAME }],
     ['meta', { property: 'og:locale', content: 'en_US' }],
-    ['meta', { property: 'og:image', content: SOCIAL_IMAGE_URL }],
-    ['meta', { property: 'og:image:url', content: SOCIAL_IMAGE_URL }],
-    ['meta', { property: 'og:image:secure_url', content: SOCIAL_IMAGE_URL }],
-    ['meta', { property: 'og:image:type', content: 'image/png' }],
-    ['meta', { property: 'og:image:width', content: '1200' }],
-    ['meta', { property: 'og:image:height', content: '630' }],
-    ['meta', { property: 'og:image:alt', content: SOCIAL_IMAGE_ALT }],
     ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
-    ['meta', { name: 'twitter:image', content: SOCIAL_IMAGE_URL }],
-    ['meta', { name: 'twitter:image:src', content: SOCIAL_IMAGE_URL }],
-    ['meta', { name: 'twitter:image:alt', content: SOCIAL_IMAGE_ALT }],
     ['meta', { name: 'twitter:site', content: '@meshlang' }],
   ],
 
@@ -196,8 +200,10 @@ export default defineConfig({
     const canonicalUrl = toCanonicalUrl(pageData.relativePath)
     const title = pageTitle(pageData)
     const description = pageDescription(pageData)
+    const socialImage = pageSocialImage(pageData)
     const pageHead: HeadConfig[] = [
       ['link', { rel: 'canonical', href: canonicalUrl }],
+      ['link', { rel: 'image_src', href: socialImage.url }],
       ['meta', { name: 'description', content: description }],
       ['meta', { name: 'robots', content: INDEX_ROBOTS }],
       ['meta', { name: 'googlebot', content: INDEX_ROBOTS }],
@@ -205,9 +211,19 @@ export default defineConfig({
       ['meta', { property: 'og:description', content: description }],
       ['meta', { property: 'og:url', content: canonicalUrl }],
       ['meta', { property: 'og:type', content: pageOgType(pageData.relativePath) }],
+      ['meta', { property: 'og:image', content: socialImage.url }],
+      ['meta', { property: 'og:image:url', content: socialImage.url }],
+      ['meta', { property: 'og:image:secure_url', content: socialImage.url }],
+      ['meta', { property: 'og:image:type', content: 'image/png' }],
+      ['meta', { property: 'og:image:width', content: '1200' }],
+      ['meta', { property: 'og:image:height', content: '630' }],
+      ['meta', { property: 'og:image:alt', content: socialImage.alt }],
       ['meta', { name: 'twitter:title', content: title }],
       ['meta', { name: 'twitter:description', content: description }],
-      ['script', { type: 'application/ld+json' }, pageStructuredData(pageData, title, description, canonicalUrl)],
+      ['meta', { name: 'twitter:image', content: socialImage.url }],
+      ['meta', { name: 'twitter:image:src', content: socialImage.url }],
+      ['meta', { name: 'twitter:image:alt', content: socialImage.alt }],
+      ['script', { type: 'application/ld+json' }, pageStructuredData(pageData, title, description, canonicalUrl, socialImage)],
     ]
 
     pageData.frontmatter.head ??= []

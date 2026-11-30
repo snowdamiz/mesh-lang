@@ -7,6 +7,7 @@
     "dev": "vitepress dev docs",
     "prebuild": "node --test scripts/tests/docs-current-surface.test.mjs scripts/tests/verify-m036-s01-syntax-parity.test.mjs scripts/tests/landing-benchmarks.test.mjs scripts/tests/landing-jobs.test.mjs",
     "build": "vitepress build docs",
+    "postbuild": "node --test scripts/tests/social-card-output.test.mjs",
     "preview": "vitepress preview docs",
     "generate:og": "node scripts/generate-og-image.mjs"
   },
