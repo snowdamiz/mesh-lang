@@ -196,3 +196,16 @@ test('laws and proofs have a language guide and retain the old tooling deep link
       `missing compatibility link for #${anchor}`)
   }
 })
+
+test('social card metadata points to the generated 1200 by 630 PNG', () => {
+  const config = read('website/docs/.vitepress/config.mts')
+  const generator = read('website/scripts/generate-og-image.mjs')
+  const [, imagePath] = config.match(/const SOCIAL_IMAGE_PATH = '(\/[^']+\.png)'/)
+  const png = fs.readFileSync(path.join(root, 'website/docs/public', imagePath))
+
+  assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a')
+  assert.equal(png.subarray(12, 16).toString('ascii'), 'IHDR')
+  assert.equal(png.readUInt32BE(16), 1200)
+  assert.equal(png.readUInt32BE(20), 630)
+  assert.ok(generator.includes(`'docs/public${imagePath}'`))
+})

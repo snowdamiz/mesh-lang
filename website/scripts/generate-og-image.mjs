@@ -1,4 +1,4 @@
-// Renders og-image.html to docs/public/og-image-v3.png (1200x630) with a local
+// Renders og-image.html to docs/public/og-image-v4.png (1200x630) with a local
 // Chrome or Chromium: CHROME_PATH if set, else the first one found on PATH, in
 // the usual macOS app locations, or in the Playwright browser cache.
 import { execFileSync } from 'node:child_process'
@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const site = path.resolve(here, '..')
-const out = path.join(site, 'docs/public/og-image-v3.png')
+const out = path.join(site, 'docs/public/og-image-v4.png')
 
 const PATH_NAMES = ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'chrome']
 const MAC_APPS = ['Google Chrome.app/Contents/MacOS/Google Chrome', 'Chromium.app/Contents/MacOS/Chromium']

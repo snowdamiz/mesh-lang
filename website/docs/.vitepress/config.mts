@@ -8,7 +8,7 @@ import { THEME_COLOR, THEME_KEY } from './theme/site'
 const SITE_URL = 'https://meshlang.dev'
 const SITE_NAME = 'Mesh Programming Language'
 const DEFAULT_DESCRIPTION = 'Mesh is a statically typed, actor-based programming language for native services and distributed systems.'
-const SOCIAL_IMAGE_PATH = '/og-image-v3.png'
+const SOCIAL_IMAGE_PATH = '/og-image-v4.png'
 const SOCIAL_IMAGE_URL = `${SITE_URL}${SOCIAL_IMAGE_PATH}`
 const SOCIAL_IMAGE_ALT = 'Mesh social card reading “Typed actors. Native binaries.” A statically typed, actor-based language for native services and distributed systems.'
 const SITE_LOGO_URL = `${SITE_URL}/icon-512.png`
