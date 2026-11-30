@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import { defineConfig, type HeadConfig, type PageData } from 'vitepress'
 import meshGrammar from '../../../tools/editors/vscode-mesh/syntaxes/mesh.tmLanguage.json'
+import meshLawGrammar from '../../../tools/editors/vscode-mesh/syntaxes/mesh-law.tmLanguage.json'
 import meshLight from './theme/shiki/mesh-light.json'
 import meshDark from './theme/shiki/mesh-dark.json'
 import { THEME_COLOR, THEME_KEY } from './theme/site'
@@ -249,6 +250,11 @@ export default defineConfig({
       {
         ...(meshGrammar as any),
         name: 'mesh',
+      },
+      {
+        ...(meshLawGrammar as any),
+        name: 'law',
+        embeddedLangs: ['mesh'],
       },
     ],
     theme: {

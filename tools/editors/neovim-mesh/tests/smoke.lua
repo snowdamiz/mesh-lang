@@ -220,7 +220,8 @@ local function find_literal_position_or_fail(case_id, file_path, lines, literal,
   return line_nr, col
 end
 
-local function assert_mesh_syntax_fixture(case_id, file_path)
+local function assert_mesh_syntax_fixture(case_id, file_path, expected_filetype)
+  expected_filetype = expected_filetype or 'mesh'
   if vim.fn.filereadable(file_path) ~= 1 then
     fail('syntax', string.format('case=%s file=%s reason=missing_fixture', case_id, rel(file_path)))
   end
@@ -237,10 +238,10 @@ local function assert_mesh_syntax_fixture(case_id, file_path)
     current_syntax
   ))
 
-  if filetype ~= 'mesh' then
-    fail('syntax', string.format('case=%s file=%s reason=wrong_filetype expected=mesh actual=%s', case_id, rel(file_path), filetype))
+  if filetype ~= expected_filetype then
+    fail('syntax', string.format('case=%s file=%s reason=wrong_filetype expected=%s actual=%s', case_id, rel(file_path), expected_filetype, filetype))
   end
-  if current_syntax ~= 'mesh' then
+  if current_syntax ~= expected_filetype then
     fail('syntax', string.format('case=%s file=%s reason=missing_mesh_syntax actual=%s', case_id, rel(file_path), current_syntax))
   end
 
@@ -290,6 +291,58 @@ local function assert_named_syntax_probe(case_id, file_path, probe, line_nr, col
       detail
     ))
   end
+end
+
+local function run_verification_syntax_cases()
+  local proofs = vim.fs.joinpath(repo_root, 'compiler', 'meshc', 'tests', 'fixtures', 'proofs')
+  local cases = {
+    { file = 'flags.law', filetype = 'meshlaw', probes = {
+      { 'law drop_false_prefix', 0, 'meshVerificationKeyword' },
+      { 'law drop_false_prefix', #'law ', 'meshVerificationName' },
+      { 'proof drop_false_prefix', 0, 'meshVerificationKeyword' },
+      { 'induction xs do', 0, 'meshProofTactic' },
+      { '[] -> refl', #'[] -> ', 'meshProofTactic' },
+      { 'cases head do', 0, 'meshProofTactic' },
+      { 'false -> exact ih', #'false -> ', 'meshProofTactic' },
+    } },
+    { file = 'propositions.law', filetype = 'meshlaw', probes = {
+      { 'logic', 0, 'meshLogicMarker' },
+      { 'inductive Chain', 0, 'meshVerificationKeyword' },
+      { 'inductive Chain', #'inductive ', 'meshInductiveName' },
+      { 'theorem copy_is_identity', 0, 'meshVerificationKeyword' },
+      { 'exists value :: Nat', 0, 'meshLogicalQuantifier' },
+      { 'witness 7 do exact h end', 0, 'meshProofTactic' },
+      { 'witness 7 do exact h end', #'witness 7 do ', 'meshProofTactic' },
+      { 'intro equal do', 0, 'meshProofTactic' },
+      { 'rewrite equal do refl end', 0, 'meshProofTactic' },
+      { 'rewrite equal do refl end', #'rewrite equal do ', 'meshProofTactic' },
+    } },
+    { file = 'native_generics/parametric.law', filetype = 'meshlaw', probes = {
+      { 'change Tree.Branch', 0, 'meshProofTactic' },
+      { 'rewrite ih_left do rewrite ih_right do refl end end', #'rewrite ih_left do ', 'meshProofTactic' },
+      { 'Tree.Branch(left, right', #'Tree.Branch(', 'meshVariable', 'meshProofTactic' },
+      { 'Tree.Branch(left, right', #'Tree.Branch(left, ', 'meshVariable', 'meshProofTactic' },
+    } },
+    { file = 'evidence_native/vector.mpl', filetype = 'mesh', probes = {
+      { 'logic do', 0, 'meshLogicMarker' },
+      { 'pub theorem allowed_two', #'pub ', 'meshVerificationKeyword' },
+      { 'exact fits_when_equal', 0, 'meshProofTactic' },
+      { 'witness :: Proof', 0, 'meshVariable', 'meshProofTactic' },
+    } },
+  }
+  local count = 0
+  for _, case in ipairs(cases) do
+    local file = vim.fs.joinpath(proofs, case.file)
+    local lines = assert_mesh_syntax_fixture('verification', file, case.filetype)
+    for _, probe in ipairs(case.probes) do
+      local line, col = find_literal_position_or_fail('verification', file, lines, probe[1], probe[1])
+      assert_named_syntax_probe('verification', file, probe[1], line, col + probe[2], {
+        expected_prefix = probe[3], unexpected_prefix = probe[4],
+      })
+      count = count + 1
+    end
+  end
+  return count
 end
 
 local function run_unicode_identifier_boundary_syntax_case()
@@ -905,14 +958,16 @@ local function run_syntax_phase()
   local unicode_identifier_probe_count = run_unicode_identifier_boundary_syntax_case()
   local current_surface_probe_count = run_current_syntax_surface_case()
   local compiler_token_probe_count = run_compiler_token_syntax_case()
+  local verification_probe_count = run_verification_syntax_cases()
 
   io.stdout:write(string.format(
-    '[m036-s02] phase=syntax result=pass checked_cases=%d decorator_probes=%d unicode_identifier_probes=%d current_surface_probes=%d compiler_token_probes=%d\n',
+    '[m036-s02] phase=syntax result=pass checked_cases=%d decorator_probes=%d unicode_identifier_probes=%d current_surface_probes=%d compiler_token_probes=%d verification_probes=%d\n',
     #selected_cases,
     decorator_probe_count,
     unicode_identifier_probe_count,
     current_surface_probe_count,
-    compiler_token_probe_count
+    compiler_token_probe_count,
+    verification_probe_count
   ))
 end
 

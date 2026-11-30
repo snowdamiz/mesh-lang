@@ -55,6 +55,16 @@
           "light": "./images/icon.png",
           "dark": "./images/icon.png"
         }
+      },
+      {
+        "id": "mesh-law",
+        "aliases": ["Mesh Laws", "law"],
+        "extensions": [".law"],
+        "configuration": "./language-configuration.json",
+        "icon": {
+          "light": "./images/icon.png",
+          "dark": "./images/icon.png"
+        }
       }
     ],
     "grammars": [
@@ -62,6 +72,11 @@
         "language": "mesh",
         "scopeName": "source.mesh",
         "path": "./syntaxes/mesh.tmLanguage.json"
+      },
+      {
+        "language": "mesh-law",
+        "scopeName": "source.mesh.law",
+        "path": "./syntaxes/mesh-law.tmLanguage.json"
       }
     ],
     "configuration": {

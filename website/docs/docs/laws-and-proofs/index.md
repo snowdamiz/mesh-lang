@@ -65,7 +65,7 @@ end
 
 Create `laws/http/eligibility.law` with the expected result.
 
-```text
+```law
 from Policy import retry
 
 law retry(status :: Int, left :: Int) -> Bool do
@@ -125,7 +125,7 @@ end
 
 Save the law and its proof as `laws/flags.law`.
 
-```text
+```law
 from Flags import drop_false_prefix
 
 law drop_false_prefix(xs :: List<Bool>) -> List<Bool> do
@@ -180,7 +180,7 @@ conjunction, disjunction, and universal or existential quantification.
 The following file proves a property of the native function from the
 preceding example. It also gives a witness for a dependent predicate.
 
-```text
+```law
 logic
 from Flags import drop_false_prefix
 
@@ -208,7 +208,7 @@ Use `inductive` to define a proof-side datatype with type parameters or
 value indices. The constructors of an indexed family specify their result
 types.
 
-```text
+```law
 logic
 
 inductive Vector(T :: Type) -> Nat -> Type do
@@ -252,7 +252,7 @@ including private helpers.
 To check one specialization, give the concrete type arguments or function
 signature. An alias gives the theorem a short name for that specialization.
 
-```text
+```law
 logic
 from Trees import Tree<List<Int>> as IntTree
 from Trees import mirror(Tree<List<Int>>) -> Tree<List<Int>> as mirror_int
@@ -266,7 +266,7 @@ To prove a theorem for all type arguments, import the generic type and
 function without arguments. Pass the type explicitly when you call the
 function in a theorem.
 
-```text
+```law
 logic
 from Trees import Tree
 from Trees import mirror
@@ -295,7 +295,7 @@ Native indexed functions can quantify over Nat indices as well as types.
 For example, this `.law` file proves that a recursive `copy` preserves the
 contents of a compiled `Vec<T, n>` at every length.
 
-```text
+```law
 logic
 from Vector import Vec
 from Vector import copy

@@ -22,6 +22,7 @@ VS Code is a **first-class** editor host in the public Mesh tooling contract. Th
 The bundled grammar recognizes:
 
 - declarations and names for functions, handlers, modules, structs, sum types, type aliases, actors, services, supervisors, and interfaces
+- standalone `.law` files and embedded `logic do` blocks, including laws, theorems, inductive types, quantifiers, and proof tactics; `.law` uses its own language ID for highlighting while `meshc lsp` remains scoped to `.mpl` programs
 - imports, multi-segment module paths, bare function calls, Unicode identifiers, built-in types, and constructors
 - `@cluster`, `@cluster(N)`, and `@native(...)`
 - ORM schema forms including `table`, `primary_key`, `timestamps`, `belongs_to`, `has_one`, `has_many`, and `deriving(...)`

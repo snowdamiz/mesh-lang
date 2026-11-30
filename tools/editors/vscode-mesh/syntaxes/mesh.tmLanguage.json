@@ -12,6 +12,7 @@
     { "include": "#decorators" },
     { "include": "#interface-block" },
     { "include": "#supervisor-block" },
+    { "include": "#verification-declarations" },
     { "include": "#declarations" },
     { "include": "#imports" },
     { "include": "#contextual-keywords" },
@@ -480,6 +481,73 @@
         }
       ]
     },
+    "verification-declarations": {
+      "patterns": [
+        { "include": "#proof-block" },
+        {
+          "name": "keyword.declaration.mesh",
+          "match": "(?<![\\p{Alphabetic}\\p{N}_])logic(?![\\p{Alphabetic}\\p{N}_])(?=(?:[\\t ]|#=.*=#)+do(?![\\p{Alphabetic}\\p{N}_]))"
+        },
+        {
+          "match": "(?<![\\p{Alphabetic}\\p{N}_])(law|theorem)((?:[\\t ]|#=.*=#)+)([\\p{Alphabetic}_][\\p{Alphabetic}\\p{N}_]*)(?![\\p{Alphabetic}\\p{N}_])(?=(?:[\\t ]|#=.*=#)*(?:\\(|->|do(?![\\p{Alphabetic}\\p{N}_])|$))",
+          "captures": {
+            "1": { "name": "keyword.declaration.mesh" },
+            "2": { "name": "comment.block.mesh" },
+            "3": { "name": "entity.name.function.mesh" }
+          }
+        },
+        {
+          "match": "(?<![\\p{Alphabetic}\\p{N}_])(inductive)((?:[\\t ]|#=.*=#)+)([\\p{Alphabetic}_][\\p{Alphabetic}\\p{N}_]*)(?![\\p{Alphabetic}\\p{N}_])(?=(?:[\\t ]|#=.*=#)*(?:\\(|->|do(?![\\p{Alphabetic}\\p{N}_])|$))",
+          "captures": {
+            "1": { "name": "keyword.declaration.mesh" },
+            "2": { "name": "comment.block.mesh" },
+            "3": { "name": "entity.name.type.mesh" }
+          }
+        },
+        {
+          "name": "keyword.control.proof.mesh",
+          "match": "(?<![\\p{Alphabetic}\\p{N}_])(?:forall|exists)(?![\\p{Alphabetic}\\p{N}_])(?=(?:[\\t ]|#=.*=#)+[\\p{Alphabetic}_][\\p{Alphabetic}\\p{N}_]*(?:[\\t ]|#=.*=#)*::)"
+        }
+      ]
+    },
+    "proof-block": {
+      "begin": "(?<![\\p{Alphabetic}\\p{N}_])(proof)((?:[\\t ]|#=.*=#)+)([\\p{Alphabetic}_][\\p{Alphabetic}\\p{N}_]*)(?![\\p{Alphabetic}\\p{N}_])(?=(?:[\\t ]|#=.*=#)*(?:do(?![\\p{Alphabetic}\\p{N}_])|#|$))",
+      "beginCaptures": {
+        "1": { "name": "keyword.declaration.mesh" },
+        "2": { "name": "comment.block.mesh" },
+        "3": { "name": "entity.name.function.mesh" }
+      },
+      "end": "(?<![\\p{Alphabetic}\\p{N}_])end(?![\\p{Alphabetic}\\p{N}_])",
+      "endCaptures": { "0": { "name": "keyword.control.mesh" } },
+      "patterns": [
+        {
+          "begin": "\\G",
+          "end": "(?<![\\p{Alphabetic}\\p{N}_])do(?![\\p{Alphabetic}\\p{N}_])",
+          "endCaptures": { "0": { "name": "keyword.control.mesh" } },
+          "patterns": [{ "include": "#comments" }]
+        },
+        { "include": "#proof-contents" }
+      ]
+    },
+    "proof-contents": {
+      "patterns": [
+        { "include": "#comments" },
+        { "include": "#strings" },
+        {
+          "match": "(?:^|(?<=->)|(?<=\\bdo)|(?<=;))[\\t ]*(refl|goal|exact|congr|intro|split|witness|cases|induction|rewrite|branch|change|unfold|left|right)(?![\\p{Alphabetic}\\p{N}_])",
+          "captures": { "1": { "name": "keyword.control.proof.mesh" } }
+        },
+        { "include": "#proof-do-block" },
+        { "include": "source.mesh" }
+      ]
+    },
+    "proof-do-block": {
+      "begin": "(?<![\\p{Alphabetic}\\p{N}_])do(?![\\p{Alphabetic}\\p{N}_])",
+      "beginCaptures": { "0": { "name": "keyword.control.mesh" } },
+      "end": "(?<![\\p{Alphabetic}\\p{N}_])end(?![\\p{Alphabetic}\\p{N}_])",
+      "endCaptures": { "0": { "name": "keyword.control.mesh" } },
+      "patterns": [{ "include": "#proof-contents" }]
+    },
     "declarations": {
       "patterns": [
         {
@@ -544,6 +612,18 @@
     },
     "imports": {
       "patterns": [
+        {
+          "match": "(?<![\\p{Alphabetic}\\p{N}_])(from)((?:[\\t ]|#=.*=#)+)([\\p{Alphabetic}_][\\p{Alphabetic}\\p{N}_]*(?:\\.[\\p{Alphabetic}_][\\p{Alphabetic}\\p{N}_]*)*)((?:[\\t ]|#=.*=#)+)(import)((?:[\\t ]|#=.*=#)+)(private)(?![\\p{Alphabetic}\\p{N}_])(?=(?:[\\t ]|#=.*=#)+[\\p{Alphabetic}_][\\p{Alphabetic}\\p{N}_]*)",
+          "captures": {
+            "1": { "name": "keyword.control.import.mesh" },
+            "2": { "name": "comment.block.mesh" },
+            "3": { "name": "entity.name.type.module.mesh" },
+            "4": { "name": "comment.block.mesh" },
+            "5": { "name": "keyword.control.import.mesh" },
+            "6": { "name": "comment.block.mesh" },
+            "7": { "name": "keyword.control.import.mesh" }
+          }
+        },
         {
           "match": "(?<![\\p{Alphabetic}\\p{N}_])(from)((?:[\\t ]|#=.*=#)+)([\\p{Alphabetic}_][\\p{Alphabetic}\\p{N}_]*(?:\\.[\\p{Alphabetic}_][\\p{Alphabetic}\\p{N}_]*)*)((?:[\\t ]|#=.*=#)+)(import)(?![\\p{Alphabetic}\\p{N}_])",
           "captures": {

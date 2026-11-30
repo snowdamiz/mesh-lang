@@ -285,6 +285,11 @@ export async function runSmokeSuite(): Promise<void> {
     const extension = vscode.extensions.getExtension<MeshExtensionApi>(extensionId);
     assert.ok(extension, `[activation] Missing extension ${extensionId}.`);
 
+    const lawDocument = await vscode.workspace.openTextDocument(
+      vscode.Uri.file(path.join(repoRoot, "compiler", "meshc", "tests", "fixtures", "proofs", "flags.law"))
+    );
+    assert.equal(lawDocument.languageId, "mesh-law", "standalone laws must use the Mesh law grammar");
+
     log(`Using PostgreSQL Todo example root ${todoPostgresRoot}`);
     const healthDocument = await openDocument(todoHealthPath, "health");
 

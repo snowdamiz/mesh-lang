@@ -60,6 +60,11 @@ let s:mesh_pub_word = s:mesh_id_left . 'pub' . s:mesh_id_right
 let s:mesh_where_word = s:mesh_id_left . 'where' . s:mesh_id_right
 let s:mesh_when_word = s:mesh_id_left . 'when' . s:mesh_id_right
 
+" Verification words are contextual, not reserved Mesh identifiers. The
+" proof body gets its own balanced do/end region, so ordinary names such as
+" left, right, exact, and proof still receive their normal syntax groups.
+syntax cluster meshClosureHeaderTop add=meshLogicMarker,meshVerificationDeclaration,meshInductiveDeclaration,meshProofDeclaration,meshLogicalQuantifier,meshLawPrivateImport
+
 execute 'syntax region meshRegex start=+' . s:mesh_nfa . '\~r/\ze\%(\_[^/\\]\|\\\_.\)*/[ims]*\%([A-Za-z]\)\@!+ skip=+' . s:mesh_nfa . '\\\_.+ end=+' . s:mesh_nfa . '/[ims]*\%([A-Za-z]\)\@!+ keepend'
 execute 'syntax match meshAtom /' . s:mesh_nfa . ':[a-z_]' . s:mesh_id_continue . '*/'
 
@@ -110,6 +115,26 @@ execute 'syntax match meshHandlerName /' . s:mesh_nfa . s:mesh_id_left . s:mesh_
 let s:mesh_type_declaration_word = s:mesh_id_left . '\%(module\|struct\|type\|actor\|service\|supervisor\|interface\)' . s:mesh_id_right
 execute 'syntax match meshTypeDeclaration /' . s:mesh_nfa . s:mesh_type_declaration_word . s:mesh_gap . s:mesh_identifier . s:mesh_id_right . '/ contains=meshDeclarationKeyword,meshCommentBlock,meshTypeDeclarationName'
 execute 'syntax match meshTypeDeclarationName /' . s:mesh_nfa . '\%(' . s:mesh_type_declaration_word . s:mesh_gap . '\)\@<=' . s:mesh_identifier . s:mesh_id_right . '/ contained'
+
+if &l:filetype ==# 'meshlaw'
+  execute 'syntax match meshLogicMarker /' . s:mesh_nfa . '^\s*\zslogic' . s:mesh_id_right . '\ze\s*\%($\|#\)/'
+endif
+execute 'syntax match meshLogicMarker /' . s:mesh_nfa . s:mesh_id_left . 'logic' . s:mesh_id_right . '\ze' . s:mesh_gap . s:mesh_do_word . '/'
+let s:mesh_verification_decl = s:mesh_id_left . '\%(law\|theorem\)' . s:mesh_id_right
+let s:mesh_proof_word = s:mesh_id_left . 'proof' . s:mesh_id_right
+let s:mesh_inductive_word = s:mesh_id_left . 'inductive' . s:mesh_id_right
+let s:mesh_verification_tail = '\%((\|->\|' . s:mesh_do_word . '\|$\)'
+execute 'syntax match meshVerificationDeclaration /' . s:mesh_nfa . s:mesh_verification_decl . s:mesh_gap . s:mesh_identifier . s:mesh_id_right . '\ze' . s:mesh_optional_gap . s:mesh_verification_tail . '/ transparent contains=meshVerificationKeyword,meshVerificationName,meshCommentBlock'
+execute 'syntax match meshInductiveDeclaration /' . s:mesh_nfa . s:mesh_inductive_word . s:mesh_gap . s:mesh_identifier . s:mesh_id_right . '\ze' . s:mesh_optional_gap . s:mesh_verification_tail . '/ transparent contains=meshVerificationKeyword,meshInductiveName,meshCommentBlock'
+execute 'syntax match meshProofDeclaration /' . s:mesh_nfa . s:mesh_proof_word . s:mesh_gap . s:mesh_identifier . s:mesh_id_right . '\ze' . s:mesh_optional_gap . '\%(' . s:mesh_do_word . '\|$\)/ transparent contains=meshVerificationKeyword,meshVerificationName,meshCommentBlock nextgroup=meshProofBlock skipwhite skipnl skipempty'
+execute 'syntax match meshVerificationKeyword /' . s:mesh_nfa . s:mesh_id_left . '\%(law\|theorem\|proof\|inductive\)' . s:mesh_id_right . '/ contained'
+execute 'syntax match meshVerificationName /' . s:mesh_nfa . '\%(' . s:mesh_id_left . '\%(law\|theorem\|proof\)' . s:mesh_id_right . s:mesh_gap . '\)\@<=' . s:mesh_identifier . s:mesh_id_right . '/ contained'
+execute 'syntax match meshInductiveName /' . s:mesh_nfa . '\%(' . s:mesh_inductive_word . s:mesh_gap . '\)\@<=' . s:mesh_identifier . s:mesh_id_right . '/ contained'
+execute 'syntax match meshLogicalQuantifier /' . s:mesh_nfa . s:mesh_id_left . '\%(forall\|exists\)' . s:mesh_id_right . '\ze' . s:mesh_gap . s:mesh_identifier . s:mesh_id_right . s:mesh_optional_gap . '::/'
+execute 'syntax match meshLawPrivateImport /' . s:mesh_nfa . s:mesh_id_left . 'from' . s:mesh_id_right . s:mesh_gap . s:mesh_identifier . '\%(\.' . s:mesh_identifier . '\)*' . s:mesh_gap . s:mesh_id_left . 'import' . s:mesh_id_right . s:mesh_gap . s:mesh_id_left . 'private' . s:mesh_id_right . '\ze' . s:mesh_gap . s:mesh_identifier . '/ transparent contains=meshImportKeyword,meshModulePath,meshLawPrivate,meshCommentBlock'
+execute 'syntax match meshLawPrivate /' . s:mesh_nfa . s:mesh_id_left . 'private' . s:mesh_id_right . '/ contained'
+execute 'syntax match meshProofTactic /' . s:mesh_nfa . '\%(^\s*\|->\s*\|' . s:mesh_do_word . '\s*\|;\s*\)\@<=' . s:mesh_id_left . '\%(refl\|goal\|exact\|congr\|intro\|split\|witness\|cases\|induction\|rewrite\|branch\|change\|unfold\|left\|right\)' . s:mesh_id_right . '/ contained'
+execute 'syntax region meshProofBlock matchgroup=meshDoKeyword start=/' . s:mesh_nfa . s:mesh_do_word . '/ matchgroup=meshEndKeyword end=/' . s:mesh_nfa . s:mesh_end_word . '/ contained transparent contains=@meshTopNoEnd,meshProofTactic,meshProofBlock'
 
 execute 'syntax match meshInterfaceMethodDeclaration /' . s:mesh_nfa . '^\s*\zs' . s:mesh_id_left . '\%(fn\|def\)' . s:mesh_id_right . s:mesh_gap . s:mesh_identifier . s:mesh_id_right . '/ contained transparent contains=meshDeclarationKeyword,meshCommentBlock,meshFunctionName'
 execute 'syntax match meshInterfaceHeader /' . s:mesh_nfa . '\%(' . s:mesh_pub_word . s:mesh_gap . '\)\?' . s:mesh_id_left . 'interface' . s:mesh_id_right . s:mesh_gap . s:mesh_identifier . s:mesh_id_right . '\%(' . s:mesh_optional_gap . '<.\{-}>\)\?' . s:mesh_gap . '\ze' . s:mesh_do_word . '/ transparent contains=@meshTop nextgroup=meshInterfaceBlock skipwhite'
@@ -218,6 +243,13 @@ highlight default link meshElseIfDocComment SpecialComment
 highlight default link meshElseIfComment Comment
 highlight default link meshElseIfCommentBlock Comment
 highlight default link meshDeclarationKeyword Keyword
+highlight default link meshLogicMarker Keyword
+highlight default link meshVerificationKeyword Keyword
+highlight default link meshVerificationName Function
+highlight default link meshInductiveName Type
+highlight default link meshLogicalQuantifier Keyword
+highlight default link meshLawPrivate Include
+highlight default link meshProofTactic Keyword
 highlight default link meshWordOperator Operator
 highlight default link meshBoolean Boolean
 highlight default link meshBuiltinType Type

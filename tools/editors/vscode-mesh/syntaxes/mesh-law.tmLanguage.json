@@ -1,0 +1,12 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Mesh Laws",
+  "scopeName": "source.mesh.law",
+  "patterns": [
+    {
+      "match": "^[\\t ]*(logic)(?![\\p{Alphabetic}\\p{N}_])(?=[\\t ]*(?:#|$))",
+      "captures": { "1": { "name": "keyword.declaration.mesh" } }
+    },
+    { "include": "source.mesh" }
+  ]
+}

@@ -8,6 +8,7 @@ const scriptDir = path.dirname(fileURLToPath(import.meta.url))
 const root = path.resolve(scriptDir, '..', '..', '..')
 const corpusPath = path.join(root, 'scripts/fixtures/m036-s01-syntax-corpus.json')
 const sharedGrammarPath = path.join(root, 'tools/editors/vscode-mesh/syntaxes/mesh.tmLanguage.json')
+const lawGrammarPath = path.join(root, 'tools/editors/vscode-mesh/syntaxes/mesh-law.tmLanguage.json')
 const shikiLightThemePath = path.join(root, 'website/docs/.vitepress/theme/shiki/mesh-light.json')
 const shikiDarkThemePath = path.join(root, 'website/docs/.vitepress/theme/shiki/mesh-dark.json')
 const clusterDecoratorFixturePath = path.join(root, 'scripts/fixtures/cluster-decorators.mpl')
@@ -705,6 +706,7 @@ async function createTextMateHarness(options = {}) {
   ])
 
   const grammar = readJson(path.join(root, grammarPath), 'shared grammar')
+  const lawGrammar = readJson(lawGrammarPath, 'law grammar')
   const regexEngine = createJavaScriptRegexEngine()
   const registry = new Registry({
     onigLib: {
@@ -716,11 +718,11 @@ async function createTextMateHarness(options = {}) {
       },
     },
     loadGrammar(scopeName) {
-      return scopeName === grammar.scopeName ? grammar : null
+      return scopeName === grammar.scopeName ? grammar : scopeName === lawGrammar.scopeName ? lawGrammar : null
     },
   })
 
-  const loadedGrammar = registry.loadGrammar(grammar.scopeName)
+  const loadedGrammar = registry.loadGrammar(options.language === 'law' ? lawGrammar.scopeName : grammar.scopeName)
   if (!loadedGrammar) {
     throw new Error(`[m036-s01] failed to load textmate grammar from ${grammarPath}`)
   }
@@ -740,17 +742,19 @@ async function createShikiHarness(options = {}) {
   ])
 
   const grammar = readJson(path.join(root, grammarPath), 'shared grammar')
+  const lawGrammar = readJson(lawGrammarPath, 'law grammar')
   const meshLight = readJson(shikiLightThemePath, 'mesh light theme')
   const meshDark = readJson(shikiDarkThemePath, 'mesh dark theme')
 
   const highlighter = await withTimeout('shiki highlighter load', 5000, () =>
     shikiModule.createHighlighter({
       themes: [meshLight, meshDark],
-      langs: [{ ...grammar, name: 'mesh' }],
+      langs: [{ ...grammar, name: 'mesh' }, { ...lawGrammar, name: 'law', embeddedLangs: ['mesh'] }],
     }),
   )
 
-  const loadedGrammar = highlighter.getLanguage('mesh')
+  const language = options.language ?? 'mesh'
+  const loadedGrammar = highlighter.getLanguage(language)
   if (!loadedGrammar || typeof loadedGrammar.tokenizeLine !== 'function') {
     throw new Error(`[m036-s01] failed to resolve the docs-side shiki grammar for mesh from ${grammarPath}`)
   }
@@ -758,7 +762,7 @@ async function createShikiHarness(options = {}) {
   return {
     render(code) {
       return highlighter.codeToHtml(code, {
-        lang: 'mesh',
+        lang: language,
         themes: { light: 'mesh-light', dark: 'mesh-dark' },
         defaultColor: false,
       })
@@ -779,6 +783,68 @@ test('corpus manifest resolves audited repo snippets and keeps cases named', () 
     assert.ok(corpusCase.id, 'case ids must be present')
     assert.ok(corpusCase.path, `case ${corpusCase.id} must carry its source path`)
     assert.ok(corpusCase.snippet.includes('"'), `case ${corpusCase.id} should resolve string-bearing source text`)
+  }
+})
+
+test('Mesh laws and embedded proofs highlight declarations and contextual tactics in both engines', async () => {
+  const declaration = 'keyword.declaration.mesh'
+  const tactic = 'keyword.control.proof.mesh'
+  const probes = [
+    { id: 'law-declaration', code: 'law retry(left :: Int) -> Bool do left > 0 end', token: 'law', expectedScopes: [declaration] },
+    { id: 'law-name', code: 'law retry(left :: Int) -> Bool do left > 0 end', token: 'retry', expectedScopes: [FUNCTION_SCOPE] },
+    { id: 'private-import', code: 'from Policy import private retry', token: 'private', expectedScopes: ['keyword.control.import.mesh'] },
+    { id: 'logic-marker', code: 'logic\n', token: 'logic', expectedScopes: [declaration] },
+    { id: 'theorem-declaration', code: 'pub theorem t(n :: Nat) do n == n end', token: 'theorem', expectedScopes: [declaration] },
+    { id: 'theorem-name', code: 'theorem same(n :: Nat) do n == n end', token: 'same', expectedScopes: [FUNCTION_SCOPE] },
+    { id: 'inductive-declaration', code: 'inductive Vec(T :: Type) do Empty() end', token: 'inductive', expectedScopes: [declaration] },
+    { id: 'inductive-type', code: 'inductive Vec(T :: Type) do Empty() end', token: 'Vec', expectedScopes: [USER_TYPE_SCOPE] },
+    { id: 'proof-declaration', code: 'proof t do refl end', token: 'proof', expectedScopes: [declaration] },
+    { id: 'proof-name', code: 'proof same do refl end', token: 'same', expectedScopes: [FUNCTION_SCOPE] },
+    { id: 'inline-proof-refl', code: 'proof t do refl end', token: 'refl', expectedScopes: [tactic] },
+    ...['forall', 'exists'].map((token) => ({ id: token, code: `theorem t() do ${token} n :: Nat do n == n end end`, token, expectedScopes: [tactic] })),
+    ...Object.entries({
+      refl: 'refl', goal: 'goal', exact: 'exact ih', congr: 'congr List.cons(head), ih',
+      intro: 'intro h do refl end', split: 'split do refl; refl end',
+      witness: 'witness 7 do refl end', cases: 'cases head do true -> refl; false -> refl end',
+      induction: 'induction xs do [] -> refl; head :: tail, ih -> exact ih end',
+      rewrite: 'rewrite h do refl end', branch: 'branch P(x) do yes(h) -> refl; no(h) -> refl end',
+      change: 'change x == x do refl end', unfold: 'unfold f do refl end',
+      left: 'left do refl end', right: 'right do refl end',
+    }).map(([token, body]) => ({ id: `proof-${token}`, code: `proof t do\n  ${body}\nend`, token, expectedScopes: [tactic] })),
+    { id: 'inline-nested-refl', code: 'proof t do\n  rewrite h do rewrite g do refl end end\nend', token: 'refl', expectedScopes: [tactic] },
+    { id: 'multiline-proof-header', code: 'proof t\ndo\n  refl\nend', token: 'refl', expectedScopes: [tactic] },
+    { id: 'proof-arm-tactic', code: 'proof t do\n  induction xs do\n    [] -> refl\n  end\nend', token: 'refl', expectedScopes: [tactic] },
+    { id: 'proof-variable-left', code: 'proof t do\n  induction left do\n    [] -> refl\n  end\nend', token: 'left', expectedScopes: [VARIABLE_SCOPE], unexpectedScopePrefixes: [KEYWORD_SCOPE_PREFIX] },
+    { id: 'ordinary-after-proof', code: 'proof t do\n  rewrite h do refl end\nend\nleft', token: 'left', expectedScopes: [VARIABLE_SCOPE], unexpectedScopePrefixes: [KEYWORD_SCOPE_PREFIX] },
+  ]
+
+  for (const language of ['law', 'mesh']) {
+    const [textmate, shiki] = await Promise.all([createTextMateHarness({ language }), createShikiHarness({ language })])
+    try {
+      const cases = language === 'law' ? probes : [
+        ...probes.filter((probe) => probe.id !== 'logic-marker'),
+        { id: 'embedded-logic', code: 'logic do\n  pub theorem t() do true end\n  proof t do refl end\nend', token: 'logic', expectedScopes: [declaration] },
+        { id: 'ordinary-logic', code: 'fn f(logic :: Int) -> Int do\n  logic\nend', token: 'logic', start: 'fn f(logic :: Int) -> Int do\n  '.length, expectedScopes: [VARIABLE_SCOPE], unexpectedScopePrefixes: [KEYWORD_SCOPE_PREFIX] },
+      ]
+      for (const probe of cases) {
+        assertTokenProbe(`textmate/${language}`, textmate.tokenize, probe)
+        assertTokenProbe(`shiki/${language}`, shiki.tokenize, probe)
+      }
+      for (const token of ['law', 'theorem', 'proof', 'induction', 'left', 'right', 'exact', 'refl', 'exists', 'private']) {
+        const probe = { id: `ordinary-${token}`, code: `let ${token} = 1`, token, expectedScopes: [VARIABLE_SCOPE], unexpectedScopePrefixes: [KEYWORD_SCOPE_PREFIX] }
+        assertTokenProbe(`textmate/${language}`, textmate.tokenize, probe)
+        assertTokenProbe(`shiki/${language}`, shiki.tokenize, probe)
+      }
+      const doc = readText(path.join(root, 'website/docs/docs/laws-and-proofs/index.md'), 'laws and proofs guide')
+      const snippets = [...doc.matchAll(/^```(mesh|law)\n([\s\S]*?)^```$/gm)]
+        .filter(([, tag]) => tag === language).map(([, , code]) => code)
+      assert.ok(snippets.length > 0, `missing ${language} snippets`)
+      for (const code of snippets) {
+        assert.match(shiki.render(code), /--shiki-light:[^;"]+;/, `${language} example must be rendered with the Mesh theme`)
+      }
+    } finally {
+      shiki.dispose()
+    }
   }
 })
 
