@@ -2,6 +2,11 @@
 
 Repo-owned Neovim support pack for Mesh.
 
+Both `.mpl` programs and `.law` files receive Mesh syntax highlighting,
+including embedded logic, theorem declarations, quantifiers, and proof
+tactics. Standalone law files use the `meshlaw` filetype; the ordinary
+`meshc lsp` configuration remains scoped to `.mpl` programs.
+
 Together with VS Code, Neovim is a **first-class** editor host in the public Mesh tooling contract: <https://meshlang.dev/docs/tooling/>.
 
 This pack is installed through Neovim's native package runtime under `pack/*/start/mesh-nvim`, stays intentionally bounded to the audited classic syntax plus native `meshc lsp` path proven in this repository, and requires **Neovim 0.11+**. The audited syntax now covers the current language surface described below.

@@ -1151,9 +1151,10 @@ The JSON-RPC transport is shared across editors, but Mesh only publishes repo-ow
 ### Syntax-highlighting model
 
 VS Code and this documentation site use the same repo-owned TextMate grammar:
-`tools/editors/vscode-mesh/syntaxes/mesh.tmLanguage.json`. VitePress loads that
-grammar into Shiki, so fenced `mesh` examples and VS Code are checked against
-the same scopes. Neovim does not consume that file; its repo-owned support pack
+`tools/editors/vscode-mesh/syntaxes/mesh.tmLanguage.json`, with a small
+`mesh-law.tmLanguage.json` wrapper for standalone law files. VitePress loads
+both into Shiki, so fenced `mesh` and `law` examples and VS Code are checked
+against the same scopes. Neovim does not consume those files; its repo-owned support pack
 uses a separate classic Vim grammar at
 `tools/editors/neovim-mesh/syntax/mesh.vim`.
 
@@ -1165,6 +1166,9 @@ Both editor grammars cover the current audited language surface:
   token is tracked as vocabulary but has no visible glyph to scope
 - declarations, imports and multi-segment module paths, calls, Unicode
   identifiers, current built-in types, and constructors
+- [laws and proofs](/docs/laws-and-proofs/), including standalone `.law`
+  files, embedded `logic do` blocks, theorem declarations, quantifiers,
+  and contextual proof tactics such as `induction`, `cases`, and `refl`
 - `@cluster`, `@cluster(N)`, and `@native(...)`
 - ORM schema clauses and relationships, supervisor clauses and values, maps and
   struct updates, result and optional types, patterns and wildcards, pipes and
@@ -1273,6 +1277,8 @@ ln -s \
 ```
 
 After installation, opening any `*.mpl` file should load the classic syntax runtime files and auto-enable the native `meshc lsp` config when the binary is available.
+Standalone `*.law` files load Mesh law syntax without attaching the ordinary
+`.mpl` language server. Use `meshc verify` for their verification diagnostics.
 
 Override binary discovery with either:
 
