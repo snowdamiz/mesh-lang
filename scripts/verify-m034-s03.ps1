@@ -1,6 +1,7 @@
 # Run on Windows x64 with PowerShell 7 and Python. Prebuilt releases also need the native Mesh linker.
 # Set M034_S03_PREBUILT_RELEASE_DIR to the directory containing both Windows ZIPs and the shared SHA256SUMS.
 # Set M034_S03_REQUIRE_SKILLS=1 for prebuilt candidates that include the skill picker.
+# Set M034_S03_NATIVE_ARTIFACT_OUTPUT_DIR to a new directory to retain replayed fixture artifacts.
 # Add -InteractiveSkills in a console to exercise the documented irm | iex entry point with real input.
 param([switch]$InteractiveSkills)
 
@@ -1044,7 +1045,11 @@ try {
     $nativeSmoke = Join-Path $PSScriptRoot 'native-verification-install-smoke.py'
     $python = Get-PythonCommand
     Invoke-LoggedCommand -Phase 'native' -Label '09-native-preview' -Display 'installed meshc.exe native verification preview' -Command {
-        & $python $nativeSmoke --meshc $installedMeshc --home $goodHome
+        $nativeArgs = @('--meshc', $installedMeshc, '--home', $goodHome)
+        if ($env:M034_S03_NATIVE_ARTIFACT_OUTPUT_DIR) {
+            $nativeArgs += @('--artifact-output-dir', $env:M034_S03_NATIVE_ARTIFACT_OUTPUT_DIR)
+        }
+        & $python $nativeSmoke @nativeArgs
     }
     Get-Content -LiteralPath $LastStdoutPath
 

@@ -6,6 +6,7 @@ use std::fmt::{Display, Write};
 
 #[path = "verify_logic_model.rs"]
 pub(super) mod model;
+pub(super) use model::builtin_constructor;
 use model::*;
 
 const SIGNED_INT_ORDER: &str = "
@@ -31,6 +32,7 @@ pub(super) struct NativeImports {
     pub(super) constructors: BTreeMap<(String, String), NativeConstructor>,
 }
 
+#[derive(Clone)]
 pub(super) struct NativeConstructor {
     pub(super) symbol: String,
     pub(super) term_alias: Option<String>,
@@ -64,7 +66,7 @@ impl NativeImports {
                 format!("missing checked family for constructor `{owner}.{variant}`")
             })?;
             if let Some(term) = &imported.term_alias {
-                if !is_lean_identifier(term) {
+                if !unroot(term).split('.').all(is_lean_identifier) {
                     return Err(format!(
                         "invalid checked constructor term `{owner}.{variant}`"
                     ));
@@ -95,7 +97,11 @@ impl NativeImports {
                 ImportedConstructor {
                     family,
                     checked_key: symbol.to_owned(),
-                    term_key: imported.term_alias.clone(),
+                    term_key: imported
+                        .term_alias
+                        .as_deref()
+                        .map(unroot)
+                        .map(str::to_owned),
                 },
             );
         }
@@ -942,6 +948,41 @@ end
         assert_eq!(render(&file.declarations, &imports).unwrap().source, concat!(
             "def mesh_logic_decl_0 (_mesh_logic_local_0 : _root_.checked_alias) : _root_.checked_alias :=\n",
             "  (match _mesh_logic_local_0 with | _root_.Checked.Make => _root_.checked_specialization)\n",
+        ));
+    }
+
+    #[test]
+    fn namespace_preserves_original_entry_constructor_bindings() {
+        let file = parse(
+            r#"logic
+fn copy(x :: Alias) -> Alias do
+  match x do
+    Alias.Make -> Alias.Make()
+  end
+end
+"#,
+        )
+        .unwrap();
+        let imports = NativeImports {
+            names: BTreeMap::from([("Alias".into(), "MeshApplicationEntry.checked_alias".into())]),
+            constructors: BTreeMap::from([(
+                ("Alias".into(), "Make".into()),
+                NativeConstructor {
+                    symbol: "_root_.MeshApplicationEntry.Checked.Make".into(),
+                    term_alias: Some("MeshApplicationEntry.checked_specialization".into()),
+                },
+            )]),
+        };
+        let plan = binding_plan(&file.declarations, &imports).unwrap();
+        assert_eq!(
+            plan.imports.constructors[&(ImportId(0), "Make".into())]
+                .term_key
+                .as_deref(),
+            Some("MeshApplicationEntry.checked_specialization")
+        );
+        assert_eq!(render(&file.declarations, &imports).unwrap().source, concat!(
+            "def mesh_logic_decl_0 (_mesh_logic_local_0 : _root_.MeshApplicationEntry.checked_alias) : _root_.MeshApplicationEntry.checked_alias :=\n",
+            "  (match _mesh_logic_local_0 with | _root_.MeshApplicationEntry.Checked.Make => _root_.MeshApplicationEntry.checked_specialization)\n",
         ));
     }
 

@@ -9,6 +9,7 @@ use super::render::{binding_plan, NativeConstructor, NativeImports};
 use super::{CheckedImport, PreparedImports, Program, ProofFailure};
 use crate::verify_proof::dependent_builtins as bi;
 use crate::verify_proof::dependent_model::DependentModel;
+use mesh_diagnostics::Code;
 use mesh_parser::logic::{Binary, Declaration as SourceDecl};
 use mesh_verify_core::dependent::{
     check_environment, substitute, Budget, CheckError, CheckedEnv, Constructor, Declaration,
@@ -30,7 +31,73 @@ struct ImportedCtor {
     carrier: Option<Expr>,
 }
 
-type Result<T> = std::result::Result<T, String>;
+type Result<T> = std::result::Result<T, ElaborationError>;
+type ImportResult<T> = std::result::Result<T, String>;
+
+/// A failed type judgment is a rejected proof only when it occurs while
+/// checking evidence for an already elaborated proposition. Malformed
+/// declarations, unsupported tactics and exhausted budgets remain distinct.
+#[derive(Debug)]
+struct ElaborationError {
+    reason: String,
+    kind: ErrorKind,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ErrorKind {
+    Unsupported,
+    FailedJudgment,
+    ProofRejected,
+}
+
+impl ElaborationError {
+    fn failed_judgment(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            kind: ErrorKind::FailedJudgment,
+        }
+    }
+
+    fn in_proof(mut self) -> Self {
+        if self.kind == ErrorKind::FailedJudgment {
+            self.kind = ErrorKind::ProofRejected;
+        }
+        self
+    }
+
+    fn context(mut self, context: impl std::fmt::Display) -> Self {
+        self.reason = format!("{context}: {}", self.reason);
+        self
+    }
+
+    fn code(&self) -> Code {
+        match self.kind {
+            ErrorKind::ProofRejected => Code::ProofRejected,
+            _ => Code::LawUnsupported,
+        }
+    }
+}
+
+impl From<String> for ElaborationError {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            kind: ErrorKind::Unsupported,
+        }
+    }
+}
+
+impl From<&str> for ElaborationError {
+    fn from(reason: &str) -> Self {
+        reason.to_owned().into()
+    }
+}
+
+impl std::fmt::Display for ElaborationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
 pub(super) type DependentEvidence = (Vec<Declaration>, BTreeMap<String, GlobalId>);
 
 /// Separate experimental entry point. No imported program code or axioms.
@@ -39,10 +106,10 @@ pub(super) fn evidence(program: &Program) -> std::result::Result<DependentEviden
         return Err("dependent logic does not admit imports".to_owned().into());
     }
     validate_proofs(program)?;
-    elaborate(&program.ordered_declarations()?).map_err(Into::into)
+    elaborate(&program.ordered_declarations()?).map_err(|reason| located_failure(program, reason))
 }
 
-fn validate_proofs(program: &Program) -> Result<()> {
+fn validate_proofs(program: &Program) -> ImportResult<()> {
     for name in program.proofs.keys() {
         if !matches!(
             program.specifications.get(name),
@@ -67,7 +134,8 @@ pub(super) fn evidence_with_imports(
             .to_owned()
             .into());
     }
-    elaborate_with_model(&program.ordered_declarations()?, prepared, model).map_err(Into::into)
+    elaborate_with_model(&program.ordered_declarations()?, prepared, model)
+        .map_err(|reason| located_failure(program, reason))
 }
 
 fn elaborate_with_model(
@@ -75,10 +143,66 @@ fn elaborate_with_model(
     prepared: &PreparedImports,
     model: DependentModel,
 ) -> Result<DependentEvidence> {
-    // The shared binder currently accepts the reference adapter's table
-    // shape. Supply synthetic labels derived only from structural IDs, not
-    // the reference renderer's names (even for constructor-family grouping).
-    // These labels are never looked up to elaborate a proof.
+    let imports = resolve_imports(prepared, &model)?;
+    elaborate_resolved(source, model.declarations, &imports)
+}
+
+/// Names are resolved against their originating session BEFORE composition.
+/// This avoids interpreting a private family of the same spelling in another
+/// session or accidentally using a staged ordinal for an original function.
+#[derive(Default)]
+pub(super) struct NamedImports {
+    terms: BTreeMap<String, Expr>,
+    constructors: BTreeMap<(String, String), ImportedCtor>,
+}
+
+impl NamedImports {
+    pub(super) fn contains(&self, name: &str) -> bool {
+        self.terms.contains_key(name)
+    }
+
+    pub(super) fn merge(
+        &self,
+        staged: Self,
+        ids: &BTreeMap<GlobalId, GlobalId>,
+    ) -> ImportResult<Self> {
+        use crate::verify_proof::dependent_model::{remap_expr, remap_id};
+        let mut result = Self {
+            terms: self.terms.clone(),
+            constructors: self.constructors.clone(),
+        };
+        for (alias, term) in staged.terms {
+            if result
+                .terms
+                .insert(alias, remap_expr(&term, ids).map_err(|e| e.to_string())?)
+                .is_some()
+            {
+                return Err("duplicate original/staged import alias".into());
+            }
+        }
+        for (key, ctor) in staged.constructors {
+            let remapped = ImportedCtor {
+                family: remap_id(ctor.family, ids).map_err(|e| e.to_string())?,
+                constructor: remap_id(ctor.constructor, ids).map_err(|e| e.to_string())?,
+                carrier: ctor
+                    .carrier
+                    .as_ref()
+                    .map(|e| remap_expr(e, ids))
+                    .transpose()
+                    .map_err(|e| e.to_string())?,
+            };
+            if result.constructors.insert(key, remapped).is_some() {
+                return Err("duplicate original/staged constructor alias".into());
+            }
+        }
+        Ok(result)
+    }
+}
+
+pub(super) fn resolve_imports(
+    prepared: &PreparedImports,
+    model: &DependentModel,
+) -> ImportResult<NamedImports> {
     if !prepared.compiled.names.keys().eq(prepared.imports.keys())
         || !prepared
             .compiled
@@ -88,44 +212,9 @@ fn elaborate_with_model(
     {
         return Err("dependent prepared import table mismatch".into());
     }
-    let mut bindings = NativeImports::default();
-    for (i, alias) in prepared.imports.keys().enumerate() {
-        bindings
-            .names
-            .insert(alias.clone(), format!("dependent_import_{i}"));
-    }
-    for (key, reference) in &prepared.constructors {
-        let family_id = model
-            .family(&reference.family)
-            .map_err(|e| e.to_string())?
-            .id;
-        let family = model
-            .families
-            .iter()
-            .position(|f| f.id == family_id)
-            .ok_or("unknown imported constructor family ID")?;
-        bindings.constructors.insert(
-            key.clone(),
-            NativeConstructor {
-                symbol: format!("dependent_family_{family}.ctor{}", reference.ordinal),
-                term_alias: None,
-            },
-        );
-    }
-    let plan = binding_plan(source, &bindings)?;
-    if plan.imports.names.len() != prepared.imports.len()
-        || plan.imports.constructors.len() != prepared.constructors.len()
-    {
-        return Err("dependent prepared import table mismatch".into());
-    }
-    let mut imports = Imports::default();
-    for (i, bound) in plan.imports.names.iter().enumerate() {
-        let id = ImportId(i);
-        let term = match prepared
-            .imports
-            .get(&bound.alias)
-            .ok_or("missing checked import")?
-        {
+    let mut imports = NamedImports::default();
+    for (alias, binding) in &prepared.imports {
+        let term = match binding {
             CheckedImport::Function(definition) => {
                 let g = *model
                     .definitions
@@ -138,7 +227,7 @@ fn elaborate_with_model(
                 {
                     return Err("imported function is not a model definition".into());
                 }
-                global(g)?
+                global(g).map_err(|e| e.to_string())?
             }
             CheckedImport::Nominal(ty) => {
                 model.model_type(ty, &[], &[]).map_err(|e| e.to_string())?
@@ -151,10 +240,124 @@ fn elaborate_with_model(
                 let (Some(family), None) = (found.next(), found.next()) else {
                     return Err("unknown or ambiguous imported nominal family".into());
                 };
-                global(family.id)?
+                global(family.id).map_err(|e| e.to_string())?
             }
         };
-        imports.terms.insert(id, term);
+        imports.terms.insert(alias.clone(), term);
+    }
+    for ((alias, variant), reference) in &prepared.constructors {
+        let family = model
+            .family(&reference.family)
+            .map_err(|e| e.to_string())?
+            .id;
+        let constructor = model.constructor(reference).map_err(|e| e.to_string())?;
+        let term = imports
+            .terms
+            .get(alias)
+            .ok_or("unknown constructor alias")?;
+        let carrier = match prepared
+            .imports
+            .get(alias)
+            .ok_or("unknown constructor alias")?
+        {
+            CheckedImport::Nominal(_) => Some(term.clone()),
+            CheckedImport::NominalFamily { .. } => None,
+            CheckedImport::Function(_) => {
+                return Err("function import cannot own constructors".into())
+            }
+        };
+        let (head, _) = spine(term);
+        if !matches!(head.node(), Node::Global(g) if *g == family) {
+            return Err("import constructor does not belong to its exact family".into());
+        }
+        imports.constructors.insert(
+            (alias.clone(), variant.clone()),
+            ImportedCtor {
+                family,
+                constructor,
+                carrier,
+            },
+        );
+    }
+    Ok(imports)
+}
+
+pub(super) fn evidence_with_composed_imports(
+    program: &Program,
+    declarations: Vec<Declaration>,
+    imports: &NamedImports,
+) -> std::result::Result<DependentEvidence, ProofFailure> {
+    validate_proofs(program)?;
+    if !program.imports.keys().eq(imports.terms.keys()) {
+        return Err("dependent composed import aliases do not match source"
+            .to_owned()
+            .into());
+    }
+    elaborate_resolved(&program.ordered_declarations()?, declarations, imports)
+        .map_err(|reason| located_failure(program, reason))
+}
+
+fn located_failure(program: &Program, error: ElaborationError) -> ProofFailure {
+    let code = error.code();
+    let mut failure = ProofFailure {
+        code,
+        reason: error.reason,
+        location: None,
+    };
+    // Elaboration identifies the failing bound declaration before its
+    // message. Prefer the proof itself when one exists, including displaced
+    // entry locations retained in the original diagnostic source table.
+    let name = failure.reason.split([' ', ':']).next().unwrap_or("");
+    failure.location = program
+        .proofs
+        .get(name)
+        .or_else(|| program.specifications.get(name))
+        .map(|(_, location)| location.clone());
+    failure
+}
+
+fn elaborate_resolved(
+    source: &[SourceDecl],
+    declarations: Vec<Declaration>,
+    named: &NamedImports,
+) -> Result<DependentEvidence> {
+    // Shared binder accepts a reference-shaped table; use labels derived
+    // solely from resolved core identities, never Lean symbol spellings.
+    let mut bindings = NativeImports::default();
+    for (i, alias) in named.terms.keys().enumerate() {
+        bindings
+            .names
+            .insert(alias.clone(), format!("dependent_import_{i}"));
+    }
+    let mut families = BTreeMap::new();
+    for (key, ctor) in &named.constructors {
+        let next = families.len();
+        let family = *families.entry(ctor.family).or_insert(next);
+        let ordinal = ctor.constructor.ordinal;
+        bindings.constructors.insert(
+            key.clone(),
+            NativeConstructor {
+                symbol: format!("dependent_family_{family}.ctor{ordinal}"),
+                term_alias: None,
+            },
+        );
+    }
+    let plan = binding_plan(source, &bindings)?;
+    if plan.imports.names.len() != named.terms.len()
+        || plan.imports.constructors.len() != named.constructors.len()
+    {
+        return Err("dependent prepared import table mismatch".into());
+    }
+    let mut imports = Imports::default();
+    for (i, bound) in plan.imports.names.iter().enumerate() {
+        imports.terms.insert(
+            ImportId(i),
+            named
+                .terms
+                .get(&bound.alias)
+                .ok_or("missing checked import")?
+                .clone(),
+        );
     }
     for ((id, variant), _) in &plan.imports.constructors {
         let alias = &plan
@@ -163,40 +366,15 @@ fn elaborate_with_model(
             .get(id.0)
             .ok_or("unknown constructor import")?
             .alias;
-        let reference = prepared
+        let ctor = named
             .constructors
             .get(&(alias.clone(), variant.clone()))
             .ok_or("missing structural constructor reference")?;
-        let family = model
-            .family(&reference.family)
-            .map_err(|e| e.to_string())?
-            .id;
-        let constructor = model.constructor(reference).map_err(|e| e.to_string())?;
-        let carrier = match prepared
-            .imports
-            .get(alias)
-            .ok_or("unknown constructor alias")?
-        {
-            CheckedImport::Nominal(_) => Some(imports.terms[id].clone()),
-            CheckedImport::NominalFamily { .. } => None,
-            CheckedImport::Function(_) => {
-                return Err("function import cannot own constructors".into())
-            }
-        };
-        let (head, _) = spine(&imports.terms[id]);
-        if !matches!(head.node(), Node::Global(g) if *g == family) {
-            return Err("import constructor does not belong to its exact family".into());
-        }
-        imports.constructors.insert(
-            (*id, variant.clone()),
-            ImportedCtor {
-                family,
-                constructor,
-                carrier,
-            },
-        );
+        imports
+            .constructors
+            .insert((*id, variant.clone()), ctor.clone());
     }
-    elaborate_plan(plan, model.declarations, &imports)
+    elaborate_plan(plan, declarations, &imports)
 }
 
 /// Ordered parser declarations, including their associated proof entries.
@@ -322,13 +500,20 @@ fn elaborate_plan(
             recursion: None,
         };
         let core = elab.declaration(decl, id).map_err(|e| {
-            format!(
-                "{} (source bytes {}..{}): {e}",
+            e.context(format_args!(
+                "{} (source bytes {}..{})",
                 decl.name, decl.span.start, decl.span.end
-            )
+            ))
         })?;
-        env.append(&core, &mut budget)
-            .map_err(|e| format!("{}: {}", decl.name, kernel_error(e)))?;
+        env.append(&core, &mut budget).map_err(|e| {
+            let error = kernel_error(e);
+            let error = if matches!(&core, Declaration::Theorem { .. }) {
+                error.in_proof()
+            } else {
+                error
+            };
+            error.context(&decl.name)
+        })?;
         declarations.push(core);
         match declarations.last().unwrap() {
             Declaration::Inductive(family) => {
@@ -419,8 +604,20 @@ fn uses_extension(decl: &BoundDeclaration) -> bool {
         }
 }
 
-fn kernel_error(error: CheckError) -> String {
-    format!("dependent kernel: {error:?}")
+fn kernel_error(error: CheckError) -> ElaborationError {
+    fn type_mismatch(error: &CheckError) -> bool {
+        match error {
+            CheckError::TypeMismatch => true,
+            CheckError::InDeclaration(_, cause) => type_mismatch(cause),
+            _ => false,
+        }
+    }
+    let reason = format!("dependent kernel: {error:?}");
+    if type_mismatch(&error) {
+        ElaborationError::failed_judgment(reason)
+    } else {
+        reason.into()
+    }
 }
 fn expr(node: Node) -> Result<Expr> {
     Expr::new(node).map_err(kernel_error)
@@ -537,7 +734,7 @@ fn builtin_constructor(family: &str, tag: &str) -> Result<(GlobalId, GlobalId)> 
         ("Or", "inl") => (bi::OR, bi::OR_INL),
         ("Or", "inr") => (bi::OR, bi::OR_INR),
         ("Exists", "intro") => (bi::EXISTS, bi::EXISTS_INTRO),
-        _ => return Err(format!("unsupported dependent constructor {family}.{tag}")),
+        _ => return Err(format!("unsupported dependent constructor {family}.{tag}").into()),
     })
 }
 
@@ -829,7 +1026,7 @@ impl Elaborator<'_> {
             .convertible_open(&ctx.domains, &actual, expected, self.budget)
             .map_err(kernel_error)?
         {
-            return Err("dependent type mismatch".into());
+            return Err(ElaborationError::failed_judgment("dependent type mismatch"));
         }
         Ok(())
     }
@@ -881,7 +1078,9 @@ impl Elaborator<'_> {
         };
         match head.node() {
             Node::Eq(a, b, c) => Ok((a.clone(), b.clone(), c.clone())),
-            _ => Err("expected a dependent equality".into()),
+            _ => Err(ElaborationError::failed_judgment(
+                "expected a dependent equality",
+            )),
         }
     }
     fn binders(&mut self, ctx: &mut Context, binders: &[Binder]) -> Result<()> {
@@ -1037,7 +1236,9 @@ impl Elaborator<'_> {
                 if self.sort(&ctx, &goal)? != 0 {
                     return Err("theorem goal must be Prop".into());
                 }
-                let evidence = self.proof(&ctx, proof, &goal)?;
+                let evidence = self
+                    .proof(&ctx, proof, &goal)
+                    .map_err(ElaborationError::in_proof)?;
                 Ok(Declaration::Theorem {
                     id,
                     proposition: close(&ctx.domains, goal, false)?,
@@ -1393,7 +1594,7 @@ impl Elaborator<'_> {
                         done[i] = true;
                         progress = true;
                     }
-                    Err(e) => last_error = e,
+                    Err(e) => last_error = e.to_string(),
                 }
             }
             if done.iter().all(|b| *b) || !progress {
@@ -1404,7 +1605,8 @@ impl Elaborator<'_> {
             return Err(format!(
                 "cannot elaborate inferred arguments for {}: {last_error}",
                 id.ordinal
-            ));
+            )
+            .into());
         }
         let values = slots
             .into_iter()
@@ -1907,8 +2109,11 @@ impl Elaborator<'_> {
                     }
                     Ok(None)
                 })?;
-                let (ite, yes, no) =
-                    selected.ok_or("no matching typed conditional in rewrite goal")?;
+                let (ite, yes, no) = selected.ok_or_else(|| {
+                    ElaborationError::failed_judgment(
+                        "no matching typed conditional in rewrite goal",
+                    )
+                })?;
                 let carrier = self.infer(ctx, &ite)?;
                 let value = apps(
                     global(builtin_id(*b).unwrap())?,
@@ -1923,7 +2128,9 @@ impl Elaborator<'_> {
                     .convertible_open(&ctx.domains, &left, &ite, self.budget)
                     .map_err(kernel_error)?
                 {
-                    return Err("conditional lemma does not match selected goal occurrence".into());
+                    return Err(ElaborationError::failed_judgment(
+                        "conditional lemma does not match selected goal occurrence",
+                    ));
                 }
                 return self.rewrite_equality_at(ctx, value, rest, &normalized, Some(ite));
             } else {
@@ -1972,7 +2179,9 @@ impl Elaborator<'_> {
             }
         })?;
         if !found {
-            return Err("rewrite left endpoint does not occur in goal".into());
+            return Err(ElaborationError::failed_judgment(
+                "rewrite left endpoint does not occur in goal",
+            ));
         }
         let rewritten = substitute(&body, &right, 0, self.budget).map_err(kernel_error)?;
         let motive = expr(Node::Lam(carrier.clone(), body))?;
@@ -2124,7 +2333,9 @@ impl Elaborator<'_> {
                     .convertible_open(&ctx.domains, &target, goal, self.budget)
                     .map_err(kernel_error)?
                 {
-                    return Err("change requires a definitionally equal proposition".into());
+                    return Err(ElaborationError::failed_judgment(
+                        "change requires a definitionally equal proposition",
+                    ));
                 }
                 self.proof(ctx, rest, &target)?
             }
@@ -2174,7 +2385,7 @@ impl Elaborator<'_> {
                     this.proof(branch, proof, goal)
                 })?
             }
-            _ => return Err("unsupported dependent proof tactic".into()),
+            Proof::Goal => return Err("open Mesh proof goal".into()),
         };
         self.check(ctx, &evidence, goal)?;
         Ok(evidence)
@@ -3483,7 +3694,8 @@ proof one_is_odd do cases impossible do end end
             assert_ne!(source, INDEXED_LAW);
             let error = run(&source).err().expect("malformed family must fail");
             assert!(
-                error.starts_with("Vector: dependent kernel:") && error.contains(reason),
+                error.reason.starts_with("Vector: dependent kernel:")
+                    && error.reason.contains(reason),
                 "expected final kernel rejection ({reason}), got {error}"
             );
         }
@@ -3685,6 +3897,35 @@ proof append_nil do
 end
 "#,
         );
+    }
+
+    #[test]
+    fn dependent_rejection_diagnostics_distinguish_the_proof_phase() {
+        for source in [
+            "theorem t() do 1 == 2 end\nproof t do refl end",
+            "theorem t() do 1 == 2 end\nproof t do change 1 == 1 do refl end end",
+            "theorem t(x :: Nat,y :: Nat,h :: x == y) do 1 == 1 end\nproof t do rewrite h do refl end end",
+            "theorem t() do 1 == 1 end\nproof t do rewrite True.intro do refl end end",
+            "theorem t(xs :: List<Nat>) do List.append(xs,List.nil) == xs end\nproof t do induction xs do List.nil() -> refl; List.cons(h,t,ih) -> exact ih end end",
+        ] {
+            let error = run(source).expect_err("invalid evidence must be rejected");
+            assert_eq!(error.code(), Code::ProofRejected, "{source}: {error}");
+        }
+        for source in [
+            "theorem t() do true == 1 end\nproof t do refl end",
+            "theorem t() do 1 == 1 end\nproof t do goal end",
+            "fn malformed() -> Nat do true end\ntheorem t() do 1 == 1 end\nproof t do refl end",
+        ] {
+            let error = run(source).expect_err("unsupported declaration or open goal");
+            assert_eq!(error.code(), Code::LawUnsupported, "{source}: {error}");
+        }
+        for error in [
+            CheckError::StepLimit,
+            CheckError::DepthLimit,
+            CheckError::SizeLimit,
+        ] {
+            assert_eq!(kernel_error(error).in_proof().code(), Code::LawUnsupported);
+        }
     }
 
     #[test]

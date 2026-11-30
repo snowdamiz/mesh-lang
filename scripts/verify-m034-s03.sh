@@ -529,6 +529,10 @@ fi
 # asserts missing reference-tool paths but does not claim network isolation.
 native_smoke=(python3 "$ROOT_DIR/scripts/native-verification-install-smoke.py"
   --meshc "$GOOD_HOME/.mesh/bin/meshc" --home "$GOOD_HOME")
+# Optional persistent fixture evidence is written only after the native smoke passes.
+if [[ -n "${M034_S03_NATIVE_ARTIFACT_OUTPUT_DIR:-}" ]]; then
+  native_smoke+=(--artifact-output-dir "$M034_S03_NATIVE_ARTIFACT_OUTPUT_DIR")
+fi
 if [[ "${M034_S03_NATIVE_NETNS:-0}" == 1 ]]; then
   [[ "$(uname -s)" == Linux ]] || fail_phase native "network namespace requires Linux"
   native_smoke=(sudo -n unshare --net -- setpriv --reuid "$(id -u)" --regid "$(id -g)" --init-groups

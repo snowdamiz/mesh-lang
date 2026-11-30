@@ -304,6 +304,13 @@ before evidence supports it.
 reference checker versions and benchmark environment. No source behavior
 changes.
 
+The retained M0 receipt is historical and pinned to `79e4c6e89`.
+The upstream policy/proof audit merged at `0a688e88d` expanded the
+authoritative law/proof integration suite from 36 to 81 cases, adding package
+ownership, source-type, Boolean ordering, and staged-entry contracts. Those
+new gates apply to the integrated candidate; they do not silently replace
+M0's recorded fixture identities or performance budgets.
+
 ### M1 — Separate model and backends
 
 - [ ] Introduce typed verification model and backend interface.
@@ -445,7 +452,9 @@ trusted baseline; extend it rather than introducing an unrelated gate.
 Focused existing checks during migration include:
 
 ```sh
-cargo test --locked -p meshc --bin meshc --test e2e_laws -- --test-threads=2
+cargo test --locked -p meshc --bin meshc --test e2e_laws --test e2e_test_entry_proofs \
+  --test e2e_law_inventory_audit --test e2e_proof_evidence_audit --test e2e_proof_model_audit \
+  --test e2e_scalar_audit --test e2e_test_proof_packages -- --test-threads=2
 cargo test --locked -p meshc --bin meshc verify_solver::tests::pinned_z3 -- --ignored
 ```
 

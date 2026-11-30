@@ -1151,6 +1151,55 @@ fn native_sort_proof_preservation_artifact_and_execution() {
 }
 
 #[test]
+fn native_indexed_embedded_evidence_checks_before_execution() {
+    artifacts::ensure_mesh_rt_staticlib();
+    let dir = project();
+    let root = dir.path();
+    let vector = include_str!("fixtures/proofs/evidence_native/vector.mpl");
+    let main = include_str!("fixtures/proofs/evidence_native/main.mpl");
+    write(root, "vector.mpl", vector);
+    write(root, "main.mpl", main);
+    let artifact = emit_checked(root, &root.join(".vector-proof"), 2);
+    assert_fresh_native_verdict(root, &artifact, 2);
+    assert_native_replay_independent(root, &artifact);
+    let binary = root.join(if cfg!(windows) {
+        "evidence.exe"
+    } else {
+        "evidence"
+    });
+    let build = || {
+        run(cli(root)
+            .arg("build")
+            .arg(root)
+            .arg("--output")
+            .arg(&binary)
+            .env("MESH_VERIFY_BUILD_BACKEND", "native"))
+    };
+    let built = build();
+    assert!(
+        built.status.success(),
+        "{}",
+        artifacts::command_output_text(&built)
+    );
+    let executed = Command::new(&binary).output().unwrap();
+    assert!(executed.status.success());
+    assert_eq!(executed.stdout, b"42\n");
+    write(
+        root,
+        "main.mpl",
+        &main.replace("deliver(double,", "deliver(single,"),
+    );
+    assert!(!build().status.success(), "mismatched index was accepted");
+    write(root, "main.mpl", main);
+    write(
+        root,
+        "vector.mpl",
+        &vector.replace("exact fits_when_equal(2, Eq.refl(2))", "goal"),
+    );
+    assert!(!build().status.success(), "open evidence was accepted");
+}
+
+#[test]
 fn native_embedded_proof_gate_builds_checked_evidence_and_rejects_open_proof() {
     artifacts::ensure_mesh_rt_staticlib();
     let dir = project();

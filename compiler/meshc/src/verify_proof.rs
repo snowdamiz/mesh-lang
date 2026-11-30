@@ -23,6 +23,7 @@ use mesh_codegen::mir::{lower::LoweredSignature, MirFunction, MirModule};
 use mesh_parser::ast::item::Item;
 use mesh_parser::law::ProofTerm;
 use mesh_pkg::project::{CheckedProject, ProjectData};
+#[cfg(test)]
 use mesh_typeck::ty::Ty;
 use mesh_typeck::TypeRegistry;
 use sha2::{Digest, Sha256};
@@ -30,7 +31,7 @@ use sha2::{Digest, Sha256};
 use crate::verify_process::{self, RunError};
 use crate::verify_solver::{EncodingError, Verdict};
 
-pub(crate) use model::{CheckedCallee, ModelSession};
+pub(crate) use model::{CheckedCallee, FamilyDeclaration, ModelSession};
 
 const LEAN_VERSION: &str = "4.36.0";
 const LEAN_COMMIT: &str = "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9";
@@ -45,13 +46,12 @@ pub(crate) struct Settings<'a> {
 pub(crate) fn check(
     session: &mut ModelSession<'_>,
     actual: (&MirFunction, &TypeRegistry),
-    expected: (&MirFunction, &TypeRegistry),
-    signature: &Ty,
+    expected: CheckedCallee<'_>,
     proof: &ProofTerm,
     settings: Settings<'_>,
 ) -> Result<Verdict, EncodingError> {
-    let model = session.translate(actual.0, actual.1, expected.0, expected.1, signature)?;
-    let source = render(model, expected.0, proof)
+    let model = session.translate(actual.0, actual.1, expected)?;
+    let source = render(model, expected.function, proof)
         .map_err(|reason| EncodingError::new(Code::ProofRejected, reason))?;
     check_artifact(source, &["mesh_law".to_owned()], settings)?;
     Ok(Verdict::Verified)
@@ -69,7 +69,16 @@ pub(crate) fn check_native(
 ) -> Result<Verdict, EncodingError> {
     // Synthetic test fixtures lack a checked project. Exercise the same
     // calculus with a session-local identity, not project replay evidence.
-    let model = session.translate(actual.0, actual.1, expected.0, expected.1, signature)?;
+    let model = session.translate(
+        actual.0,
+        actual.1,
+        CheckedCallee {
+            function: expected.0,
+            registry: expected.1,
+            signature,
+            lowering: None,
+        },
+    )?;
     let source_digest = session.canonical_digest(&[model.actual, model.expected])?;
     native_model_evidence(session, &model, expected.0, proof, source_digest)?;
     Ok(Verdict::Verified)
@@ -93,13 +102,12 @@ pub(crate) enum NativeProofEvidence {
 pub(crate) fn check_native_evidence(
     session: &mut ModelSession<'_>,
     actual: (&MirFunction, &TypeRegistry),
-    expected: (&MirFunction, &TypeRegistry),
-    signature: &Ty,
+    expected: CheckedCallee<'_>,
     proof: &ProofTerm,
 ) -> Result<NativeProofEvidence, EncodingError> {
-    let model = session.translate(actual.0, actual.1, expected.0, expected.1, signature)?;
+    let model = session.translate(actual.0, actual.1, expected)?;
     let source_digest = session.project_model_digest(&[model.actual, model.expected])?;
-    native_model_evidence(session, &model, expected.0, proof, source_digest)
+    native_model_evidence(session, &model, expected.function, proof, source_digest)
 }
 
 fn native_model_evidence(

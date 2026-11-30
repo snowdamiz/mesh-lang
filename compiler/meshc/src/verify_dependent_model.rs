@@ -10,6 +10,8 @@ use mesh_verify_core::dependent::{
     Node, Primitive,
 };
 use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 type Result<T> = std::result::Result<T, EncodingError>;
 fn unsupported(message: &str) -> EncodingError {
@@ -315,6 +317,330 @@ impl DependentModel {
             })
             .ok_or_else(|| unsupported("missing checked family declaration"))
     }
+}
+
+/// Source identity for a nominal declaration, not a rendered family label.
+/// Displaced source families never unify with a synthetic test declaration,
+/// even when both module and family names happen to coincide.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct FamilyOwner {
+    package: String,
+    module: String,
+    path: PathBuf,
+    name: String,
+}
+
+pub(crate) struct OwnedFamily {
+    owner: FamilyOwner,
+    private: bool,
+    origin: Option<String>,
+    kind: NominalKind,
+    constructor_names: Vec<String>,
+    field_names: Vec<Vec<Option<String>>>,
+    index_positions: Vec<usize>,
+}
+
+pub(crate) fn checked_family_owners(
+    project: &mesh_pkg::project::ProjectData,
+    checked: &mesh_pkg::project::CheckedProject,
+    package: &str,
+    displaced: &[&Path],
+    session: &ModelSession<'_>,
+    model: &DependentModel,
+) -> Result<BTreeMap<GlobalId, OwnedFamily>> {
+    let declarations = super::nominal_declarations(project, checked);
+    if model.families.len() != session.family_definitions().len() {
+        return Err(unsupported("family ownership table disagrees with model"));
+    }
+    let mut owners = BTreeMap::new();
+    for (family, ids) in session.family_definitions().iter().zip(&model.families) {
+        if family.name != ids.name || family.origin != ids.origin {
+            return Err(unsupported("family identity disagrees with model"));
+        }
+        // Only registries of actual declaring modules are candidates; copied
+        // imported type definitions in other checked registries do not own it.
+        let mut found = declarations.iter().filter(|decl| decl.name == family.name);
+        let (Some(decl), None) = (found.next(), found.next()) else {
+            return Err(unsupported("missing unique checked family owner"));
+        };
+        let mut found = project
+            .graph
+            .modules
+            .iter()
+            .zip(&checked.typeck)
+            .filter(|(_, result)| std::ptr::eq(decl.registry, &result.type_registry));
+        let (Some((module, _)), None) = (found.next(), found.next()) else {
+            return Err(unsupported("missing declaring module for family owner"));
+        };
+        let (owner_package, path) = if let Some(root) = &module.dependency_root {
+            let manifest = mesh_pkg::manifest::Manifest::from_file(&root.join("mesh.toml"))
+                .map_err(|error| crate::diagnostic_reason(&error))?;
+            let path = module
+                .path
+                .strip_prefix(root)
+                .map_err(|_| unsupported("dependency family outside its package"))?;
+            (manifest.package.name, path.to_owned())
+        } else {
+            (package.to_owned(), module.path.clone())
+        };
+        let owner = OwnedFamily {
+            owner: FamilyOwner {
+                package: owner_package,
+                module: module.name.clone(),
+                path,
+                name: family.name.clone(),
+            },
+            private: displaced.contains(&module.path.as_path()),
+            origin: family.origin.clone(),
+            kind: family.kind,
+            constructor_names: family.constructors.iter().map(|c| c.name.clone()).collect(),
+            field_names: family
+                .constructors
+                .iter()
+                .map(|c| c.fields.iter().map(|(name, _)| name.clone()).collect())
+                .collect(),
+            index_positions: family.index_positions.clone(),
+        };
+        if owners.insert(ids.id, owner).is_some() {
+            return Err(unsupported("duplicate checked family owner ID"));
+        }
+    }
+    Ok(owners)
+}
+
+fn declaration_id(declaration: &Declaration) -> GlobalId {
+    match declaration {
+        Declaration::Definition { id, .. } | Declaration::Theorem { id, .. } => *id,
+        Declaration::Inductive(family) => family.id,
+    }
+}
+fn declaration_ids(declaration: &Declaration) -> impl Iterator<Item = GlobalId> + '_ {
+    std::iter::once(declaration_id(declaration)).chain(
+        match declaration {
+            Declaration::Inductive(family) => family.constructors.as_slice(),
+            _ => &[],
+        }
+        .iter()
+        .map(|constructor| constructor.id),
+    )
+}
+
+pub(crate) fn remap_id(id: GlobalId, ids: &BTreeMap<GlobalId, GlobalId>) -> Result<GlobalId> {
+    ids.get(&id)
+        .copied()
+        .ok_or_else(|| unsupported("unmapped staged global"))
+}
+
+/// Alpha-rename all staged globals, including elimination family metadata.
+/// A remapped executable model cannot contain theorem or scalar evidence:
+/// those are elaborated and kernel checked against the composed environment.
+pub(crate) fn remap_expr(e: &Expr, ids: &BTreeMap<GlobalId, GlobalId>) -> Result<Expr> {
+    let r = |e: &Expr| remap_expr(e, ids);
+    let rs = |es: &[Expr]| es.iter().map(r).collect::<Result<Vec<_>>>();
+    use Node::*;
+    node(match e.node() {
+        Global(id) => Global(remap_id(*id, ids)?),
+        Pi(a, b) => Pi(r(a)?, r(b)?),
+        Lam(a, b) => Lam(r(a)?, r(b)?),
+        App(a, b) => App(r(a)?, r(b)?),
+        Let(a, b, c) => Let(r(a)?, r(b)?, r(c)?),
+        Prim(op, args) => Prim(*op, rs(args)?),
+        BoolEliminate {
+            motive_sort,
+            motive,
+            subject,
+            on_false,
+            on_true,
+        } => BoolEliminate {
+            motive_sort: *motive_sort,
+            motive: r(motive)?,
+            subject: r(subject)?,
+            on_false: r(on_false)?,
+            on_true: r(on_true)?,
+        },
+        NatEliminate {
+            kind,
+            motive_sort,
+            motive,
+            subject,
+            zero,
+            succ,
+        } => NatEliminate {
+            kind: *kind,
+            motive_sort: *motive_sort,
+            motive: r(motive)?,
+            subject: r(subject)?,
+            zero: r(zero)?,
+            succ: r(succ)?,
+        },
+        Eliminate {
+            family,
+            kind,
+            motive_sort,
+            motive,
+            subject,
+            branches,
+        } => Eliminate {
+            family: remap_id(*family, ids)?,
+            kind: *kind,
+            motive_sort: *motive_sort,
+            motive: r(motive)?,
+            subject: r(subject)?,
+            branches: rs(branches)?,
+        },
+        Sort(_) | Local(_) | Bool | Int | Nat | BoolLit(_) | IntLit(_) | NatLit(_) => {
+            return Ok(e.clone())
+        }
+        Eq(..) | Refl(..) | Transport(..) | ScalarProof { .. } => {
+            return Err(unsupported(
+                "unexpected proof form in staged executable model",
+            ));
+        }
+    })
+}
+
+fn remap_family(
+    family: &InductiveFamily,
+    ids: &BTreeMap<GlobalId, GlobalId>,
+) -> Result<InductiveFamily> {
+    let r = |e: &Expr| remap_expr(e, ids);
+    let rs = |es: &[Expr]| es.iter().map(r).collect::<Result<Vec<_>>>();
+    Ok(InductiveFamily {
+        id: remap_id(family.id, ids)?,
+        parameters: rs(&family.parameters)?,
+        indices: rs(&family.indices)?,
+        sort: family.sort,
+        constructors: family
+            .constructors
+            .iter()
+            .map(|c| {
+                Ok(Constructor {
+                    id: remap_id(c.id, ids)?,
+                    fields: rs(&c.fields)?,
+                    result: r(&c.result)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?,
+    })
+}
+
+// Model family signatures use only first-order type/index syntax. If a
+// future adapter produces anything else, this comparison rejects sharing
+// rather than accepting a different inductive declaration under the same ID.
+fn same_family(a: &InductiveFamily, b: &InductiveFamily) -> bool {
+    let same_vec =
+        |a: &[Expr], b: &[Expr]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b));
+    a.id == b.id
+        && a.sort == b.sort
+        && same_vec(&a.parameters, &b.parameters)
+        && same_vec(&a.indices, &b.indices)
+        && a.constructors.len() == b.constructors.len()
+        && a.constructors.iter().zip(&b.constructors).all(|(a, b)| {
+            a.id == b.id && same_vec(&a.fields, &b.fields) && same(&a.result, &b.result)
+        })
+}
+
+/// Compose independently kernel-checked original and staged executable
+/// models. Only checked shared nominal owners with exactly matching
+/// re-identified signatures are coalesced. Definitions remain distinct, even
+/// if both sessions' canonical digests or display names happen to match.
+/// The consumer must kernel-check the entire resulting declaration list.
+pub(crate) fn compose_entry_models(
+    original: &DependentModel,
+    original_owners: &BTreeMap<GlobalId, OwnedFamily>,
+    staged: &DependentModel,
+    staged_owners: &BTreeMap<GlobalId, OwnedFamily>,
+) -> Result<(Vec<Declaration>, BTreeMap<GlobalId, GlobalId>)> {
+    let existing: BTreeSet<_> = original
+        .declarations
+        .iter()
+        .flat_map(declaration_ids)
+        .collect();
+    let fresh_owner = [[2; 32], [3; 32]]
+        .into_iter()
+        .find(|owner| *owner != builtin::OWNER && !existing.iter().any(|id| id.owner == *owner))
+        .ok_or_else(|| unsupported("no disjoint staged owner"))?;
+    let mut ids = BTreeMap::new();
+    let mut shared = BTreeMap::new();
+    let mut originals = BTreeMap::new();
+    for (id, owner) in original_owners.iter().filter(|(_, owner)| !owner.private) {
+        if originals.insert(&owner.owner, (id, owner)).is_some() {
+            return Err(unsupported("duplicate original nominal source owner"));
+        }
+    }
+    for (id, owner) in staged_owners.iter().filter(|(_, owner)| !owner.private) {
+        if let Some(&(old, original_owner)) = originals.get(&owner.owner) {
+            if original_owner.origin != owner.origin
+                || original_owner.kind != owner.kind
+                || original_owner.constructor_names != owner.constructor_names
+                || original_owner.field_names != owner.field_names
+                || original_owner.index_positions != owner.index_positions
+            {
+                return Err(unsupported(
+                    "conflicting shared nominal owner in original and staged models",
+                ));
+            }
+            let a = original.shell(*old)?;
+            let b = staged.shell(*id)?;
+            if a.constructors.len() != b.constructors.len() {
+                return Err(unsupported("conflicting shared nominal constructors"));
+            }
+            shared.insert(*id, *old);
+            ids.insert(*id, *old);
+            for (a, b) in a.constructors.iter().zip(&b.constructors) {
+                ids.insert(b.id, a.id);
+            }
+        }
+    }
+    let mut ordinal = 0u32;
+    for id in staged.declarations.iter().flat_map(declaration_ids) {
+        if id.owner == builtin::OWNER {
+            if !existing.contains(&id) {
+                return Err(unsupported("staged builtin missing in original model"));
+            }
+            ids.insert(id, id);
+        } else if let std::collections::btree_map::Entry::Vacant(entry) = ids.entry(id) {
+            entry.insert(GlobalId {
+                owner: fresh_owner,
+                ordinal,
+            });
+            ordinal = ordinal
+                .checked_add(1)
+                .ok_or_else(|| unsupported("staged ID overflow"))?;
+        }
+    }
+    let mut declarations = original.declarations.clone();
+    for declaration in &staged.declarations {
+        let id = declaration_id(declaration);
+        if id.owner == builtin::OWNER {
+            // Both translates generate the same versioned builtin declarations
+            // and checked each complete environment before composition.
+            continue;
+        }
+        match declaration {
+            Declaration::Inductive(family) => {
+                let remapped = remap_family(family, &ids)?;
+                if let Some(old) = shared.get(&id) {
+                    if !same_family(original.shell(*old)?, &remapped) {
+                        return Err(unsupported("conflicting shared nominal signature"));
+                    }
+                } else {
+                    declarations.push(Declaration::Inductive(remapped));
+                }
+            }
+            Declaration::Definition { id, ty, body } => {
+                declarations.push(Declaration::Definition {
+                    id: remap_id(*id, &ids)?,
+                    ty: remap_expr(ty, &ids)?,
+                    body: remap_expr(body, &ids)?,
+                })
+            }
+            Declaration::Theorem { .. } => {
+                return Err(unsupported("unexpected theorem in staged executable model"))
+            }
+        }
+    }
+    Ok((declarations, ids))
 }
 
 pub(crate) fn translate(session: &ModelSession<'_>, budget: &mut Budget) -> Result<DependentModel> {
@@ -1927,6 +2253,74 @@ mod tests {
         let actual = env.infer(&actual, &mut budget).unwrap();
         let expected = env.infer(&expected, &mut budget).unwrap();
         assert!(actual.convertible(&expected, &mut budget).unwrap());
+    }
+
+    #[test]
+    fn entry_composition_remaps_same_session_ids_and_reuses_only_shared_nominals() {
+        with_model(
+            r#"
+type Flag do
+  On
+  Off
+end
+fn selected() -> Flag = On
+"#,
+            &["Flag"],
+            &["selected"],
+            |session, roots| {
+                let model = translate(session, &mut budget()).unwrap();
+                let family = &model.families[0];
+                let definition = model.definitions[roots[0].0];
+                let owners = |private| {
+                    BTreeMap::from([(
+                        family.id,
+                        OwnedFamily {
+                            owner: FamilyOwner {
+                                package: "fixture".into(),
+                                module: "Main".into(),
+                                path: PathBuf::from("main.mpl"),
+                                name: "Flag".into(),
+                            },
+                            private,
+                            origin: family.origin.clone(),
+                            kind: NominalKind::Sum,
+                            constructor_names: vec!["On".into(), "Off".into()],
+                            field_names: vec![vec![], vec![]],
+                            index_positions: vec![],
+                        },
+                    )])
+                };
+                for private in [false, true] {
+                    // Identical source/digest means even raw IDs coincide.
+                    // This is deliberately not sufficient to share an
+                    // executable definition or a displaced nominal family.
+                    let (declarations, ids) =
+                        compose_entry_models(&model, &owners(private), &model, &owners(false))
+                            .unwrap();
+                    assert_ne!(ids[&definition], definition);
+                    assert_eq!(ids[&family.id] != family.id, private);
+                    for constructor in &family.constructors {
+                        assert_eq!(ids[constructor] != *constructor, private);
+                    }
+                    let mut b = budget();
+                    let env = core::check_environment(&declarations, &mut b).unwrap();
+                    let a = global(definition).unwrap();
+                    let c = global(ids[&definition]).unwrap();
+                    if private {
+                        assert!(env.convertible_open(&[], &a, &c, &mut b).is_err());
+                    } else {
+                        assert!(env.convertible_open(&[], &a, &c, &mut b).unwrap());
+                    }
+                }
+                let mut changed = owners(false);
+                changed
+                    .get_mut(&family.id)
+                    .unwrap()
+                    .constructor_names
+                    .swap(0, 1);
+                assert!(compose_entry_models(&model, &owners(false), &model, &changed).is_err());
+            },
+        );
     }
 
     #[test]

@@ -208,3 +208,60 @@ fn a_logic_syntax_error_is_a_parse_error_not_an_invalid_index() {
         mesh_diagnostics::Code::InvalidNatIndex.info().repair
     );
 }
+
+#[test]
+fn exported_predicate_identity_survives_reexports_and_import_collisions() {
+    fn module(name: &str, source: &str, imports: &ImportContext) -> ModuleExports {
+        let imports = ImportContext {
+            current_module: Some(name.to_owned()),
+            module_exports: imports.module_exports.clone(),
+            ..ImportContext::empty()
+        };
+        let parse = mesh_parser::parse(source);
+        assert!(parse.errors().is_empty(), "{:?}", parse.errors());
+        let checked = check_with_imports(&parse, &imports);
+        assert!(checked.errors.is_empty(), "{:?}", checked.errors);
+        ModuleExports::new(name.to_owned(), &collect_exports(&parse, &checked))
+    }
+
+    let mut context = ImportContext::empty();
+    for (name, theorem) in [("First", "first"), ("Second", "second")] {
+        let source = format!("logic do\n  fn Fits(n :: Nat) -> Prop do n == 1 end\n  pub theorem {theorem}() do Fits(1) end\n  proof {theorem} do refl end\nend\n");
+        let exports = module(name, &source, &context);
+        context.module_exports.insert(name.to_owned(), exports);
+    }
+    let first_only = ImportContext {
+        module_exports: [("First".into(), context.module_exports["First"].clone())]
+            .into_iter()
+            .collect(),
+        ..ImportContext::empty()
+    };
+    let forwarding = module("Forward", "from First import first\nlogic do\n  pub theorem forwarded() do Fits(1) end\n  proof forwarded do exact first end\nend\n", &first_only);
+    assert_eq!(
+        forwarding.functions["forwarded"].ty,
+        context.module_exports["First"].functions["first"].ty
+    );
+    let reexport_only = ImportContext {
+        current_module: Some("Use".into()),
+        module_exports: [("Forward".into(), forwarding.clone())]
+            .into_iter()
+            .collect(),
+        ..ImportContext::empty()
+    };
+    let source = "from Forward import forwarded\nfn accepts(p :: Proof<First.Fits<1>>) -> Int = 1\nfn use() -> Int = accepts(forwarded)";
+    let checked = check_with_imports(&mesh_parser::parse(source), &reexport_only);
+    assert!(checked.errors.is_empty(), "{:?}", checked.errors);
+    context.module_exports.insert("Forward".into(), forwarding);
+    let ambiguous = check_with_imports(
+        &mesh_parser::parse(
+            "logic do\n pub theorem ambiguous() do Fits(1) end\n proof ambiguous do refl end\nend",
+        ),
+        &context,
+    );
+    assert!(ambiguous.errors.iter().any(|error| matches!(error, TypeError::InvalidProposition { reason, .. } if reason.contains("ambiguous"))), "{:?}", ambiguous.errors);
+    let local = module("Local", "from First import first\nfrom Second import second\nlogic do\n  fn Fits(n :: Nat) -> Prop do n == 1 end\n  pub theorem local() do Fits(1) end\n  proof local do refl end\nend\nfn own(p :: Proof<Fits<1>>) -> Int = 1\nfn accepts_first(p :: Proof<First.Fits<1>>) -> Int = 1\nfn accepts_second(p :: Proof<Second.Fits<1>>) -> Int = 1\npub fn use() -> Int = own(local) + accepts_first(first) + accepts_second(second)", &context);
+    assert_ne!(
+        local.functions["local"].ty,
+        context.module_exports["First"].functions["first"].ty
+    );
+}

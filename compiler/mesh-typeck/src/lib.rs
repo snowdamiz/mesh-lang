@@ -328,6 +328,20 @@ pub struct ClusteredRouteWrapperMetadata {
 
 // ── TypeckResult ────────────────────────────────────────────────────────
 
+#[derive(Clone, Debug)]
+pub enum FunctionReference {
+    Defined(String),
+    Imported(String),
+}
+
+impl FunctionReference {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Defined(name) | Self::Imported(name) => name,
+        }
+    }
+}
+
 /// The result of type checking a Mesh program.
 ///
 /// Contains a mapping from source ranges to their inferred types, plus
@@ -336,6 +350,10 @@ pub struct ClusteredRouteWrapperMetadata {
 /// to determine memory layouts, and the trait registry for trait method
 /// dispatch resolution during MIR lowering.
 pub struct TypeckResult {
+    /// References resolved to a top-level function and its selected arity.
+    pub function_references: FxHashMap<TextRange, FunctionReference>,
+    /// Each name reference bound by a named let, mapped to that declaration.
+    pub let_references: FxHashMap<TextRange, TextRange>,
     /// Local proof-value bindings with types checked against their embedded theorem statements.
     pub proof_values: FxHashMap<String, Ty>,
     /// Map from source text ranges to their inferred types.

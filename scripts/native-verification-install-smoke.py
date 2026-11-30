@@ -18,6 +18,8 @@ import subprocess
 import sys
 import tempfile
 
+from native_verification_evidence import FIXTURE_FORMATS, require_exact_names
+
 FIXTURES = Path(__file__).resolve().parents[1] / "compiler/meshc/tests/fixtures"
 MANIFEST = '[package]\nname = "native-install-smoke"\nversion = "0.1.0"\n'
 SIMPLE_IMPL = """pub fn choose(flag :: Bool, value :: Int) -> Int do
@@ -85,6 +87,7 @@ class Smoke:
     def __init__(self, meshc, home, root):
         self.meshc = meshc
         self.root = root
+        self.evidence = {}
         self.env = os.environ.copy()
         for key in (
             "MESH_VERIFY_TIMEOUT_MS", "MESH_VERIFY_BUILD_BACKEND", "LEAN_PATH",
@@ -181,6 +184,26 @@ class Smoke:
         require(data["format"] == expected_format, f"unexpected artifact format: {path}")
         return path, data
 
+    def remember_artifact(self, fixture, artifact):
+        """Snapshot the exact positive bytes after both local replays succeed."""
+        name = f"{fixture}.mesh-proof.json"
+        require(name in FIXTURE_FORMATS and name not in self.evidence,
+                f"unexpected or duplicate evidence fixture: {name}")
+        raw = artifact.read_bytes()
+        require(artifact.name == f"Proof_{hashlib.sha256(raw).hexdigest()}.mesh-proof.json",
+                f"replayed artifact content changed: {artifact}")
+        require(json.loads(raw)["format"] == FIXTURE_FORMATS[name],
+                f"unexpected evidence format for {name}")
+        self.evidence[name] = raw
+
+    def export_evidence(self, directory):
+        require_exact_names(self.evidence, FIXTURE_FORMATS, "smoke evidence fixtures")
+        # No stale files and no rewriting/normalization of the checked artifact.
+        directory.mkdir(parents=True, exist_ok=False)
+        for name, raw in self.evidence.items():
+            (directory / name).write_bytes(raw)
+        print(f"Saved {len(self.evidence)} locally replayed fixtures to {directory}")
+
     @staticmethod
     def replay_result(report, data, *, independent, project_match="matched", status="verified"):
         require(report["format"] == "mesh-native-replay-report"
@@ -219,9 +242,11 @@ class Smoke:
         requirement = dict(listed["target"], access=listed["access"],
                            requirement_digest=listed["requirement_digest"])
         require(data["requirement"] == requirement, "scalar artifact does not bind inventory")
-        result = self.replay(project, artifact, "--verdict", "--preserve", baseline)
-        self.replay_result(result, data, independent=True)
-        require(result["preservation"]["preserved"] is True, "replay did not preserve inventory")
+        for options, independent in [((), False), (("--verdict",), True)]:
+            result = self.replay(project, artifact, *options, "--preserve", baseline)
+            self.replay_result(result, data, independent=independent)
+            require(result["preservation"]["preserved"] is True, "replay did not preserve inventory")
+        self.remember_artifact("scalar", artifact)
 
         # Same law, different implementation: old replay must fail; fresh
         # verification must falsify it and must not export positive evidence.
@@ -289,7 +314,7 @@ class Smoke:
                     "rejected verdict emitted proof")
 
     def authored(self, name, module, implementation, law_source, function, artifact_format,
-                 *, proof_mutation, rejection_reason):
+                 *, evidence_name, proof_mutation, rejection_reason):
         project = self.project(name)
         write(project / f"{module}.mpl", implementation)
         law_path = project / "laws" / f"{module}.law"
@@ -304,6 +329,7 @@ class Smoke:
         artifact, data = self.fresh_verdict(project, emit, artifact_format, identity)
         self.replay_result(self.replay(project, artifact), data, independent=False)
         self.replay_result(self.replay(project, artifact, "--verdict"), data, independent=True)
+        self.remember_artifact(evidence_name, artifact)
 
         # The requirement remains true, but the authored proof is invalid.
         # Do not silently switch to automatic checking or produce evidence.
@@ -322,12 +348,14 @@ class Smoke:
     def authored_proofs(self):
         self.authored("simple proof", "policy", SIMPLE_IMPL, SIMPLE_LAW,
                       "choose", "mesh-native-proof-replay",
+                      evidence_name="first-order",
                       proof_mutation=("cases enabled do\n    false -> refl\n    true -> refl\n  end", "refl"),
                       rejection_reason="native result proof did not check")
         self.authored("structural proof", "flags",
                       (FIXTURES / "proofs/flags.mpl").read_text(encoding="utf-8"),
                       (FIXTURES / "proofs/flags.law").read_text(encoding="utf-8"),
                       "drop_false_prefix", "mesh-native-list-replay",
+                      evidence_name="list",
                       proof_mutation=("false -> exact ih\n        true -> refl",
                                       "false -> refl\n        true -> exact ih"),
                       rejection_reason="native list proof did not check")
@@ -403,6 +431,8 @@ class Smoke:
             self.replay_result(result, data, independent=independent, project_match="not_checked")
             require(result["preservation"] is None, "detached replay claimed preservation")
         require(baseline.read_bytes() == baseline_bytes, "named baseline was overwritten")
+        self.remember_artifact({"native_generics": "tree", "indexed_native": "vector"}.get(fixture, fixture),
+                               artifact)
         return project, baseline, artifact, data
 
     def reject_dependent(self, project, baseline, functions, source_path, mutation, failed_emit):
@@ -550,12 +580,16 @@ def main():
     parser.add_argument("--home", required=True, type=Path)
     parser.add_argument("--binary-only", action="store_true")
     parser.add_argument("--network-isolated", action="store_true")
+    parser.add_argument("--artifact-output-dir", type=Path,
+                        help="new directory for exact positive, locally replayed fixture artifacts")
     args = parser.parse_args()
     meshc, home = args.meshc.resolve(strict=True), args.home.resolve(strict=True)
     require(meshc.is_file() and home.is_dir(), "expected compiler file and home directory")
     if not args.binary_only:
         require(meshc == (home / ".mesh/bin" / ("meshc.exe" if os.name == "nt" else "meshc")).resolve(),
                 "expected meshc under the staged install home")
+    if args.artifact_output_dir is not None:
+        require(not args.artifact_output_dir.exists(), "artifact output directory must be fresh")
     check_network(args.network_isolated)
     with tempfile.TemporaryDirectory(prefix="mesh native smoke ") as directory:
         smoke = Smoke(meshc, home, Path(directory).resolve())
@@ -566,6 +600,8 @@ def main():
             print("Binary-only scope: sort execution, embedded build/test and installer not exercised.")
         else:
             smoke.embedded(home)
+        if args.artifact_output_dir is not None:
+            smoke.export_evidence(args.artifact_output_dir)
         print("Native preview smoke: scalar, preservation, falsification, simple, structural,"
               " named, generic Tree, indexed Vector and sort fresh native verdict/export/replay"
               " (including rejected mutations) passed"

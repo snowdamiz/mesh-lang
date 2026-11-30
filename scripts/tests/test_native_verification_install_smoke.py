@@ -16,8 +16,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-SMOKE = runpy.run_path(str(Path(__file__).resolve().parents[1] /
-                            "native-verification-install-smoke.py"))
+SCRIPTS = Path(__file__).resolve().parents[1]
+with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
+    import native_verification_evidence as EVIDENCE
+    SMOKE = runpy.run_path(str(SCRIPTS / "native-verification-install-smoke.py"))
 
 
 class InstallSmokeTests(unittest.TestCase):
@@ -100,6 +102,7 @@ class InstallSmokeTests(unittest.TestCase):
                 home = root / "staged home"
                 home.mkdir()
                 commands = []
+                replays = []
 
                 def export(emit, data):
                     raw = json.dumps(data).encode()
@@ -117,7 +120,9 @@ class InstallSmokeTests(unittest.TestCase):
                         return subprocess.CompletedProcess(command, 0, "meshc test", "")
                     independent = "--verdict" in args
                     if args[0] == "replay":
-                        artifact = json.loads(Path(args[1]).read_bytes())
+                        raw = Path(args[1]).read_bytes()
+                        replays.append((Path(args[1]), independent, raw))
+                        artifact = json.loads(raw)
                         data = {key: artifact[key] for key in ("requirement", "requirements") if key in artifact}
                         data.update(format="mesh-native-replay-report", schema_version=1,
                                     status="verified", project_match="matched",
@@ -182,6 +187,14 @@ class InstallSmokeTests(unittest.TestCase):
                                 (True, False, False), (True, True, False), (False, True, False),
                                 (True, False, True), (True, True, True),
                             ])
+                        self.assertEqual(set(smoke.evidence),
+                                         {"first-order.mesh-proof.json", "list.mesh-proof.json"})
+                        for project, name in (("simple proof", "first-order.mesh-proof.json"),
+                                              ("structural proof", "list.mesh-proof.json")):
+                            accepted = [(independent, raw) for artifact, independent, raw in replays
+                                        if artifact.parent.name == f"{project} artifacts"]
+                            self.assertEqual(accepted, [(False, smoke.evidence[name]),
+                                                        (True, smoke.evidence[name])])
                         self.assertEqual(len(list(root.rglob("*.mesh-proof.json"))), 4)
                         self.assertFalse(list(root.glob("failed * artifacts")))
 
@@ -196,6 +209,7 @@ class InstallSmokeTests(unittest.TestCase):
                     runtime.touch()
                 smoke = SMOKE["Smoke"].__new__(SMOKE["Smoke"])
                 smoke.root = root
+                smoke.evidence = {}
                 commands = []
                 artifacts = {}
 
@@ -312,6 +326,12 @@ class InstallSmokeTests(unittest.TestCase):
                     replays = [args for args, kw in commands if args[:2] == ["replay", ordinary]]
                     self.assertTrue(any("--project" in args and "--verdict" in args for args in replays))
                     self.assertTrue(any("--project" not in args and "--verdict" in args for args in replays))
+                    self.assertTrue(any("--project" in args and "--verdict" not in args for args in replays))
+                    filename = {"named project": "named", "native_generics project": "tree",
+                                "indexed_native project": "vector", "sort project": "sort"}[project.name]
+                    self.assertEqual(smoke.evidence[f"{filename}.mesh-proof.json"], ordinary.read_bytes())
+                self.assertEqual(set(smoke.evidence),
+                                 {f"{fixture}.mesh-proof.json" for fixture in ("named", "tree", "vector", "sort")})
                 self.assertEqual(sum(bool(args) and args[0] == "build" for args, _ in commands),
                                  0 if binary_only else 1)
                 self.assertEqual(sum(not args for args, _ in commands), 0 if binary_only else 1)
@@ -333,6 +353,121 @@ class InstallSmokeTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "unexpected replay result"):
             check(dict(report, independent_verdict=False), data, independent=True, project_match="not_checked")
 
+    def test_scalar_positive_replays_are_both_required_before_capture(self):
+        for fail_primary, fail_secondary in ((False, False), (True, False), (False, True)):
+            with self.subTest(fail_primary=fail_primary, fail_secondary=fail_secondary), \
+                    tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                smoke = SMOKE["Smoke"].__new__(SMOKE["Smoke"])
+                smoke.root = root
+                smoke.evidence = {}
+                target = {"package": "native-install-smoke", "function": "retry"}
+                listed = {"target": target, "access": "public", "requirement_digest": "a" * 64}
+                law = dict(listed, status="verified", backend="native",
+                           assurance="native_second_checker")
+                data = {"format": "mesh-native-replay", "obligation_digest": "b" * 64,
+                        "requirement": dict(target, access="public", requirement_digest="a" * 64)}
+                raw = json.dumps(data, indent=2).encode() + b"\n"
+                replays = []
+
+                def report(law, preserved=True):
+                    return {"schema_version": 1, "laws": [law],
+                            "preservation": {"preserved": preserved,
+                                             "changes": [] if preserved else [{"change": "changed"}]}}
+
+                def verify(project, *args, **kwargs):
+                    if "--emit-proof" in args and kwargs.get("success", True):
+                        output = args[args.index("--emit-proof") + 1]
+                        output.mkdir()
+                        (output / f"Proof_{hashlib.sha256(raw).hexdigest()}.mesh-proof.json").write_bytes(raw)
+                        return report(law)
+                    if "--emit-proof" in args:
+                        return report(dict(law, status="falsified", assurance=None,
+                                           inputs={"status": 429, "left": 9}, expected=True, actual=False))
+                    return report(dict(law, assurance="native_checked"), preserved=False)
+
+                def replay(project, artifact, *args, **kwargs):
+                    independent = "--verdict" in args
+                    self.assertEqual(artifact.read_bytes(), raw)
+                    if kwargs.get("success", True):
+                        self.assertFalse(smoke.evidence)  # Neither replay on its own suffices.
+                        replays.append(independent)
+                        status = "unverified" if (fail_secondary if independent else fail_primary) else "verified"
+                        return dict(data, format="mesh-native-replay-report", schema_version=1,
+                                    status=status, project_match="matched",
+                                    assurance="native_second_checker" if independent else "native_replay",
+                                    independent_verdict=independent, preservation={"preserved": True})
+                    return {"status": "unverified", "project_match": "not_matched",
+                            "independent_verdict": False}
+
+                with patch.object(smoke, "run", return_value=json.dumps(report(listed))), \
+                        patch.object(smoke, "verify", side_effect=verify), \
+                        patch.object(smoke, "replay", side_effect=replay):
+                    if fail_primary or fail_secondary:
+                        with self.assertRaisesRegex(RuntimeError, "unexpected replay result"):
+                            smoke.scalar()
+                        self.assertEqual(smoke.evidence, {})
+                        self.assertEqual(replays, [False] if fail_primary else [False, True])
+                    else:
+                        smoke.scalar()
+                        self.assertEqual(replays, [False, True])
+                        self.assertEqual(smoke.evidence, {"scalar.mesh-proof.json": raw})
+
+    def test_optional_export_and_temporary_cleanup(self):
+        for retain, fail in ((False, False), (True, False), (True, True)):
+            with self.subTest(retain=retain, fail=fail), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                output = root / "evidence with spaces"
+                args = ["smoke", "--meshc", sys.executable, "--home", str(root), "--binary-only"]
+                if retain:
+                    args += ["--artifact-output-dir", str(output)]
+
+                raw = {name: json.dumps({"format": fmt}, indent=2).encode() + b"\n"
+                       for name, fmt in EVIDENCE.FIXTURE_FORMATS.items()}
+                temporary_roots = []
+
+                def scalar(smoke):
+                    temporary_roots.append(smoke.root)
+                    for name, payload in raw.items():
+                        fixture_dir = smoke.root / name.removesuffix(".mesh-proof.json")
+                        fixture_dir.mkdir()
+                        artifact = fixture_dir / f"Proof_{hashlib.sha256(payload).hexdigest()}.mesh-proof.json"
+                        artifact.write_bytes(payload)
+                        smoke.remember_artifact(fixture_dir.name, artifact)
+
+                def dependent(smoke, home, *, binary_only):
+                    self.assertTrue(binary_only)
+                    if fail:
+                        raise RuntimeError("late smoke failure")
+
+                with patch.object(sys, "argv", args), contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO())), \
+                        patch.object(SMOKE["Smoke"], "scalar", scalar), \
+                        patch.object(SMOKE["Smoke"], "authored_proofs"), \
+                        patch.object(SMOKE["Smoke"], "dependent_proofs", dependent):
+                    if fail:
+                        with self.assertRaisesRegex(RuntimeError, "late smoke failure"):
+                            SMOKE["main"]()
+                    else:
+                        SMOKE["main"]()
+                self.assertEqual(len(temporary_roots), 1)
+                self.assertFalse(temporary_roots[0].exists())
+                self.assertEqual(output.exists(), retain and not fail)
+                if retain and not fail:
+                    self.assertEqual({p.name: p.read_bytes() for p in output.iterdir()}, raw)
+                    with patch.object(sys, "argv", args), \
+                            contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO())), \
+                            self.assertRaisesRegex(RuntimeError, "artifact output directory must be fresh"):
+                        SMOKE["main"]()
+
+    def test_export_requires_complete_fixture_set(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "evidence"
+            smoke = SMOKE["Smoke"].__new__(SMOKE["Smoke"])
+            smoke.evidence = {}
+            with self.assertRaisesRegex(RuntimeError, "missing=.*scalar"):
+                smoke.export_evidence(output)
+            self.assertFalse(output.exists())
+
     def test_network_claim_requires_loopback_only_and_unreachable_route(self):
         with contextlib.redirect_stdout(io.StringIO()), patch.object(sys, "platform", "linux"):
             with patch.object(socket, "if_nameindex", return_value=[(1, "lo"), (2, "eth0")]):
@@ -346,6 +481,53 @@ class InstallSmokeTests(unittest.TestCase):
                     SMOKE["check_network"](True)
                 connection.connect_ex.return_value = errno.ENETUNREACH
                 SMOKE["check_network"](True)
+
+
+class ReleaseEvidenceTests(unittest.TestCase):
+    def test_exact_targets_fixtures_formats_and_bytes(self):
+        cases = {
+            None: None,
+            "missing target": "target evidence: missing=",
+            "extra target": "target evidence: .*unexpected=",
+            "missing fixture": "fixtures: missing=",
+            "extra fixture": "fixtures: .*unexpected=",
+            "nested fixture": "expected regular file",
+            "different bytes": "byte mismatch",
+            "wrong format": "wrong artifact format",
+        }
+        for case, error in cases.items():
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                for target in EVIDENCE.TARGETS:
+                    child = root / (EVIDENCE.ARTIFACT_PREFIX + target)
+                    child.mkdir()
+                    for name, fmt in EVIDENCE.FIXTURE_FORMATS.items():
+                        (child / name).write_bytes(json.dumps({"format": fmt}).encode())
+                fixture = child / "scalar.mesh-proof.json"
+                if case == "missing target":
+                    for path in child.iterdir():
+                        path.unlink()
+                    child.rmdir()
+                elif case == "extra target":
+                    (root / (EVIDENCE.ARTIFACT_PREFIX + "unexpected")).mkdir()
+                elif case == "missing fixture":
+                    fixture.unlink()
+                elif case == "extra fixture":
+                    (child / "unexpected.mesh-proof.json").touch()
+                elif case == "nested fixture":
+                    fixture.unlink()
+                    fixture.mkdir()
+                elif case == "different bytes":
+                    # Same JSON model, different bytes: must not normalize.
+                    fixture.write_bytes(fixture.read_bytes() + b"\n")
+                elif case == "wrong format":
+                    fixture.write_bytes(b'{"format":"mesh-native-dependent-replay"}')
+                with contextlib.redirect_stdout(io.StringIO()):
+                    if error:
+                        with self.assertRaisesRegex(RuntimeError, error):
+                            EVIDENCE.compare(root)
+                    else:
+                        EVIDENCE.compare(root)
 
 
 if __name__ == "__main__":

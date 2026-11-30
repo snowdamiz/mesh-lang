@@ -728,7 +728,7 @@ fn proof_subject<'a>(variable: &str, scope: &Scope<'a>) -> Result<(LocalId, Scop
     Ok((subject, remaining))
 }
 
-fn builtin_constructor(name: &str) -> Option<(&'static str, &'static str)> {
+pub(crate) fn builtin_constructor(name: &str) -> Option<(&'static str, &'static str)> {
     let (family, tag) = match name {
         "List.nil" | "List.Nil" | "nil" | "Nil" => ("List", "nil"),
         "List.cons" | "List.Cons" | "cons" | "Cons" => ("List", "cons"),

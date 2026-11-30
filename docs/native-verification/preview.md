@@ -38,6 +38,12 @@ Unset it or set it to `reference` to restore the default. This gate requires
 ordinary native proof acceptance, not an independent verdict. Failed
 embedded checks stop compilation; neither gate verifies standalone
 `.law` files automatically. Run `meshc verify` separately for those laws.
+For staged tests, the gate checks displaced original-entry proofs before
+substitution and retains the original checked executable bindings of
+captured imports. It checks the combined original/staged declaration
+environment and proof evidence again. Captured aliases are restricted to
+imports admitted from the original program; arbitrary staged-only aliases
+are not inferred from displaced executable names.
 
 | Verification form | Native preview scope | Reference path (unchanged) |
 | --- | --- | --- |
@@ -114,7 +120,10 @@ Use separate fresh output directories when comparing runs.
 The exporter writes canonical, versioned `Proof_HASH.mesh-proof.json`
 artifacts, named by SHA-256 of their bytes. Each verified result law (automatic
 scalar, authored scalar or concrete list) can have its own artifact. Named
-theorems are exported together in a first-order or dependent proof batch.
+theorems are exported together in a first-order or dependent proof batch **per
+checked package program**. Distinct dependency packages can have the same
+local theorem name. Replay selects precisely one matching complete target
+set; preservation still checks the entire project inventory.
 Artifacts contain the typed model, requirement identity, obligation digest
 and the same positive evidence accepted by the requested checker(s). They
 are not a whole-project receipt; even a
@@ -138,7 +147,8 @@ meshc replay .proof-artifacts/Proof_HASH.mesh-proof.json --project . --preserve 
   A changed admitted model invalidates that match even if the law is unchanged.
   For authored proofs, project matching also checks the current proof in the
   selected scope rather than allowing an old artifact to excuse a rejected
-  proof. A named batch must match the current named-theorem coverage.
+  proof. A named batch must match the complete current theorem coverage of its
+  package program.
   Independent project-bound replay checks the saved evidence with both
   checkers and matches it to the freshly primary-checked obligation; it
   does not independently recheck a different replacement proof script.
@@ -199,7 +209,7 @@ corresponding commands are:
 
 ```sh
 cargo test --locked -p mesh-verify-core
-cargo test --locked -p meshc --test e2e_native_verification -- --test-threads=2
+cargo test --locked -p meshc --test e2e_native_verification --test e2e_native_verification_upstream -- --test-threads=2
 ```
 
 Run the explicit numerical reference test with pinned Z3 4.15.7 selected by

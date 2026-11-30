@@ -28,6 +28,7 @@ use crate::{ReportResult, ReportText};
 use mesh_diagnostics::{Code, Diagnostic, Failed, Lookup, Reporter, Severity, SourceFile};
 
 use mesh_parser::test_harness::{preprocess_test_source, TestProgram};
+use mesh_parser::SyntaxKind;
 use mesh_pkg::frontend::{self, CheckOptions, Target};
 use mesh_pkg::manifest::{
     resolve_entrypoint, rewrite_test_manifest_source, Manifest, DEFAULT_ENTRYPOINT,
@@ -65,10 +66,17 @@ fn resolve_target_path(target: Option<&Path>) -> Result<PathBuf, Diagnostic> {
     }
 }
 
+pub(crate) struct TestBuild<'a> {
+    project: &'a ResolvedTestProject,
+    entry_modules: std::collections::BTreeSet<String>,
+    context: std::cell::OnceCell<crate::verify::EntryLogic>,
+}
+
 struct ResolvedTestProject {
     project_dir: PathBuf,
     manifest_source: String,
     entry_relative_path: PathBuf,
+    package_name: String,
 }
 
 /// The nearest directory holding a `mesh.toml`, from the target up.
@@ -112,7 +120,156 @@ fn resolve_test_project(target: &Path) -> Result<ResolvedTestProject, Diagnostic
         project_dir,
         manifest_source,
         entry_relative_path,
+        package_name: manifest.package.name,
     })
+}
+
+fn contains_embedded_logic(source: &str) -> bool {
+    if !source.contains("logic") {
+        return false;
+    }
+    let parsed = mesh_parser::parse(source);
+    parsed.syntax().descendants().any(|node| match node.kind() {
+        SyntaxKind::LOGIC_BLOCK => true,
+        SyntaxKind::ERROR_NODE => {
+            let mut tokens = node
+                .children_with_tokens()
+                .filter_map(mesh_parser::SyntaxElement::into_token)
+                .filter(|token| !token.kind().is_trivia());
+            tokens
+                .next()
+                .is_some_and(|token| token.kind() == SyntaxKind::IDENT && token.text() == "logic")
+                && tokens
+                    .next()
+                    .is_some_and(|token| token.kind() == SyntaxKind::DO_KW)
+        }
+        _ => false,
+    })
+}
+
+impl<'a> TestBuild<'a> {
+    fn prepare(project: &'a ResolvedTestProject, reporter: &mut Reporter) -> Result<Self, Failed> {
+        use mesh_parser::{ast::item::ModuleDef, AstNode};
+        let mut build = Self {
+            project,
+            entry_modules: Default::default(),
+            context: Default::default(),
+        };
+        let mut has_logic = false;
+        for path in project.entry_paths() {
+            let full = project.project_dir.join(path);
+            match full.symlink_metadata() {
+                Ok(metadata) if !metadata.is_file() => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                _ => {}
+            }
+            let source = mesh_pkg::project::read_file(&full).reported(reporter)?;
+            has_logic |= contains_embedded_logic(&source);
+            build.entry_modules.insert(
+                mesh_pkg::project::path_to_module_name(path).unwrap_or_else(|| "Main".to_owned()),
+            );
+            if source.contains("module") {
+                build.entry_modules.extend(
+                    mesh_parser::parse(&source)
+                        .syntax()
+                        .descendants()
+                        .filter_map(ModuleDef::cast)
+                        .filter_map(|module| module.name()?.text()),
+                );
+            }
+        }
+        if has_logic {
+            build.check_original(reporter)?;
+        }
+        Ok(build)
+    }
+
+    pub(crate) fn package(&self) -> &Path {
+        &self.project.project_dir
+    }
+
+    fn check_original(
+        &self,
+        reporter: &mut Reporter,
+    ) -> Result<&crate::verify::EntryLogic, Failed> {
+        if let Some(context) = self.context.get() {
+            return Ok(context);
+        }
+
+        let frontend::Analysis {
+            project,
+            mut checked,
+            files,
+            ..
+        } = frontend::check(
+            Target::Project {
+                root: self.package(),
+            },
+            &CheckOptions::cli(),
+        )
+        .report(reporter)?;
+        let mut context = crate::verify::EntryLogic::default();
+        let paths: Vec<_> = self.project.entry_paths().collect();
+        crate::verify::lower_for_build(
+            &project,
+            &mut checked,
+            &files,
+            &self.project.package_name,
+            crate::verify::BuildProofs::Capture(&paths, &mut context),
+            reporter,
+        )?;
+        Ok(self.context.get_or_init(|| context))
+    }
+
+    pub(crate) fn proofs(
+        &self,
+        staged: &mesh_pkg::project::ProjectData,
+        checked: &mesh_pkg::project::CheckedProject,
+        reporter: &mut Reporter,
+    ) -> Result<Option<&crate::verify::EntryLogic>, Failed> {
+        if let Some(context) = self.context.get() {
+            return Ok(Some(context));
+        }
+        for module in &staged.graph.modules {
+            if module.dependency_root.is_some() || self.entry_modules.is_empty() {
+                continue;
+            }
+            let idx = module.id.0 as usize;
+            for block in staged.module_parses[idx].tree().logic_blocks() {
+                let Some(body) = block.body_range() else {
+                    continue;
+                };
+                let range = usize::from(body.start())..usize::from(body.end());
+                let Ok(parsed) = mesh_parser::logic::parse_body(&staged.module_sources[idx][range])
+                else {
+                    continue;
+                };
+                if parsed.imports.iter().any(|import| {
+                    self.entry_modules.contains(&import.module)
+                        && !staged
+                            .graph
+                            .resolve(&import.module)
+                            .and_then(|id| checked.exports[id.0 as usize].as_ref())
+                            .is_some_and(|exports| {
+                                exports.functions.contains_key(&import.name)
+                                    || exports.struct_defs.contains_key(&import.name)
+                                    || exports.sum_type_defs.contains_key(&import.name)
+                            })
+                }) {
+                    return self.check_original(reporter).map(Some);
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl ResolvedTestProject {
+    fn entry_paths(&self) -> impl Iterator<Item = &Path> {
+        let entry = self.entry_relative_path.as_path();
+        let default = Path::new(DEFAULT_ENTRYPOINT);
+        std::iter::once(entry).chain((entry != default).then_some(default))
+    }
 }
 
 pub(crate) fn is_test_file(path: &Path) -> bool {
@@ -226,9 +383,15 @@ pub(crate) fn check_tests(target: &Path, reporter: &mut Reporter) -> Result<(), 
                     require_entrypoint: true,
                     ..CheckOptions::cli()
                 };
-                frontend::check(Target::Project { root }, &options)
-                    .report(reporter)
-                    .map(|_| ())
+                frontend::check(
+                    Target::StagedTest {
+                        root,
+                        package: &project.project_dir,
+                    },
+                    &options,
+                )
+                .report(reporter)
+                .map(|_| ())
             },
         ) {
             failure = Some(error);
@@ -270,6 +433,8 @@ pub fn run_tests(
         )));
     }
 
+    let build = TestBuild::prepare(&test_project, reporter)?;
+
     let start = Instant::now();
     let mut passed = 0usize;
     let mut failed = 0usize;
@@ -297,7 +462,7 @@ pub fn run_tests(
                     Some(&bin_path),
                     None,
                     crate::BuildArtifact::Executable,
-                    true,
+                    Some(&build),
                     reporter,
                 )
                 .inspect_err(|_| report_problem("COMPILE ERROR"))?;
@@ -445,7 +610,7 @@ fn runtime_diagnostic(line: &str, root: &Path) -> Option<Diagnostic> {
 /// Files excluded from copying:
 /// - `*.test.mpl` files (they are test DSL, not regular Mesh modules)
 /// - `*.test-support.mpl` files as standalone modules (they are merged into their sibling module)
-/// - The resolved executable entry file for the original project (replaced by synthetic `main.mpl`)
+/// - The original entry file and root `main.mpl` (displaced by synthetic `main.mpl`)
 /// - Hidden directories (names starting with `.`)
 /// - The `target` directory (build artifacts)
 fn copy_project_sources_to_tmp(
@@ -494,6 +659,11 @@ fn copy_sources_recursive(
         }
 
         if file_type.is_dir() {
+            if mesh_pkg::project::is_package_boundary(&path)
+                .map_err(|e| format!("Failed to inspect '{}': {e}", path.display()))?
+            {
+                continue;
+            }
             copy_sources_recursive(
                 project_root,
                 &relative,
@@ -577,7 +747,9 @@ fn discover_recursive(dir: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<(
             continue;
         }
         if path.is_dir() {
-            discover_recursive(&path, files)?;
+            if !mesh_pkg::project::is_package_boundary(&path)? {
+                discover_recursive(&path, files)?;
+            }
         } else if path
             .file_name()
             .and_then(|n| n.to_str())

@@ -757,7 +757,16 @@ mod tests {
             },
         )]));
         let admitted = session
-            .translate(&actual, &registry, &expected, &registry, &sig)
+            .translate(
+                &actual,
+                &registry,
+                CheckedCallee {
+                    function: &expected,
+                    registry: &registry,
+                    signature: &sig,
+                    lowering: None,
+                },
+            )
             .unwrap();
         let result = check_with_evidence(
             session.definitions(),
@@ -795,7 +804,16 @@ mod tests {
         let mut changed = expected.clone();
         changed.body = int(0);
         let admitted = session
-            .translate(&actual, &registry, &changed, &registry, &sig)
+            .translate(
+                &actual,
+                &registry,
+                CheckedCallee {
+                    function: &changed,
+                    registry: &registry,
+                    signature: &sig,
+                    lowering: None,
+                },
+            )
             .unwrap();
         assert_eq!(
             check_with_evidence(session.definitions(), &admitted, &changed, &ProofTerm::Refl)

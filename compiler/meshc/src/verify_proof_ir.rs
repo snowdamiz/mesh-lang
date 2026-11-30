@@ -403,6 +403,14 @@ impl Term {
             Binary(op, left, right) => {
                 let (l, r) = (left.lean(), right.lean());
                 match op {
+                    // BitVec BEq depends on Classical.choice and Quot.sound.
+                    // Constructive DecidableEq has the same native semantics.
+                    BinaryOperator::Eq if left.ty == ModelType::Int => {
+                        format!("(decide ({l} = {r}))")
+                    }
+                    BinaryOperator::NotEq if left.ty == ModelType::Int => {
+                        format!("(!decide ({l} = {r}))")
+                    }
                     BinaryOperator::Eq => format!("({l} == {r})"),
                     BinaryOperator::NotEq => format!("(!({l} == {r}))"),
                     BinaryOperator::And => format!("({l} && {r})"),

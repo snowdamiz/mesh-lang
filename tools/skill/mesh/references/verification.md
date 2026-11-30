@@ -30,7 +30,9 @@ supported checked imports, generic `Tree`, indexed vectors, Nat cases and
 induction, and the compiled sort fixture. Ordinary native verification of
 admitted obligations does not require external checkers. Unsupported constructs,
 rejected evidence, and exhausted budgets remain `unverified`; there is no
-automatic reference fallback. `--backend reference` is still the default
+automatic reference fallback. Named proofs are grouped and exported by checked
+package, and project replay matches a complete package theorem target set.
+Preservation compares the entire project inventory. `--backend reference` is still the default
 and supports proof forms outside native admission.
 
 For the offline independent verdict, explicitly select

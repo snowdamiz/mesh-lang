@@ -547,11 +547,14 @@ impl<'a> Encoder<'a> {
                 last
             }
             MirExpr::Match {
-                scrutinee, arms, ..
+                scrutinee,
+                arms,
+                ty,
+                ..
             } => {
                 let value = self.expression(scrutinee, locals, next)?;
                 value.require(scrutinee.ty())?;
-                self.match_arms(&value.scalar()?, arms, locals, next)?
+                self.match_arms(&value.scalar()?, arms, ty, locals, next)?
             }
             MirExpr::Call { func, args, .. } => {
                 let MirExpr::Var(name, _) = func.as_ref() else {
@@ -588,6 +591,32 @@ impl<'a> Encoder<'a> {
         }
         if lhs.sort != rhs.sort {
             return Err(format!("different MIR operand types for {op:?}"));
+        }
+        // Bool orders false before true. Normalize ordering into the existing
+        // logical DAG operations, rather than using the signed Int operators.
+        let bool_order = match (op, lhs.sort) {
+            (BinOp::Lt, Sort::Bool) => Some((lhs, rhs, BinaryOp::And)),
+            (BinOp::Gt, Sort::Bool) => Some((rhs, lhs, BinaryOp::And)),
+            (BinOp::LtEq, Sort::Bool) => Some((lhs, rhs, BinaryOp::Or)),
+            (BinOp::GtEq, Sort::Bool) => Some((rhs, lhs, BinaryOp::Or)),
+            _ => None,
+        };
+        if let Some((negated, other, operator)) = bool_order {
+            let not = self.emit(
+                Sort::Bool,
+                Node::Unary {
+                    op: UnaryOp::Not,
+                    arg: negated.id,
+                },
+            );
+            return Ok(self.emit(
+                Sort::Bool,
+                Node::Binary {
+                    op: operator,
+                    lhs: not.id,
+                    rhs: other.id,
+                },
+            ));
         }
         let (operator, result) = match (op, lhs.sort) {
             (BinOp::Eq, _) => (BinaryOp::Eq, Sort::Bool),
@@ -637,10 +666,13 @@ impl<'a> Encoder<'a> {
         &mut self,
         scrutinee: &Term,
         arms: &'a [MirMatchArm],
+        result_type: &MirType,
         locals: &mut Locals<'a>,
         depth: usize,
     ) -> Result<Value, EncodingError> {
         let mut encoded = Vec::new();
+        let mut fallback = None;
+        let mut bool_covered = [false; 2];
         for arm in arms {
             let locals_before = locals.len();
             let mut condition = match &arm.pattern {
@@ -668,22 +700,30 @@ impl<'a> Encoder<'a> {
                     Some(pattern) => self.binary(BinOp::And, &pattern, &guard)?,
                     None => guard,
                 });
+            } else if let MirPattern::Literal(MirLiteral::Bool(value)) = &arm.pattern {
+                bool_covered[usize::from(*value)] = true;
+                if bool_covered == [true; 2] {
+                    // Earlier arms cover the other Bool; if none matched,
+                    // this unguarded arm must match.
+                    condition = None;
+                }
             }
+            // Visit and type-check all bodies and guards, even after coverage.
+            // The DAG may evaluate unused nodes, so they too must be total.
             let value = self.expression(&arm.body, locals, depth)?;
+            value.require(result_type)?;
             locals.truncate(locals_before);
-            encoded.push((condition, value));
+            if fallback.is_none() {
+                match condition {
+                    Some(condition) => encoded.push((condition, value)),
+                    None => fallback = Some(value),
+                }
+            }
         }
 
-        // Require syntactic coverage and visit even shadowed arms. When only
-        // total, effect-free terms are admitted, SMT ite preserves first match.
-        let Some((None, mut result)) = encoded.pop() else {
-            return Err("unsupported case without a final unguarded catchall".into());
-        };
+        let mut result = fallback.ok_or("unsupported non-exhaustive case")?;
         for (condition, value) in encoded.into_iter().rev() {
-            result = match condition {
-                Some(condition) => self.select(&condition, value, result)?,
-                None => value,
-            };
+            result = self.select(&condition, value, result)?;
         }
         Ok(result)
     }
@@ -694,7 +734,7 @@ mod tests {
     use super::*;
     use crate::verify_process;
     use mesh_verify_core::scalar::Value as ScalarValue;
-    use reference::{parse_witness, solver_timeout, Query, Solver};
+    use reference::{parse_scalar, parse_witness, solver_timeout, Query, Solver};
 
     const POLICY: &str = r#"
 fn eligible(code :: Int) -> Bool do
@@ -1170,6 +1210,238 @@ end
     }
 
     #[test]
+    fn typed_bool_ordering_has_a_complete_truth_table() {
+        for (op, expected, truth_table) in [
+            ("<", "!a && b", [false, true, false, false]),
+            (">", "a && !b", [false, false, true, false]),
+            ("<=", "!a || b", [true, true, false, true]),
+            (">=", "a || !b", [true, false, true, true]),
+        ] {
+            let program = [lower(
+                &format!("fn retry(a :: Bool, b :: Bool) -> Bool do a {op} b end"),
+                "Policy",
+            )];
+            let law = lower(
+                &format!("fn decision(a :: Bool, b :: Bool) -> Bool do {expected} end"),
+                "",
+            );
+            let (model, names, _) = bound_policy(&program, &law);
+            let query = Query::render(&model, &names).unwrap();
+            assert!(!query.assertions.contains("bvs"), "{op}");
+            for ((a, b), result) in [(false, false), (false, true), (true, false), (true, true)]
+                .into_iter()
+                .zip(truth_table)
+            {
+                let result = ScalarValue::Bool(result);
+                assert_eq!(
+                    model
+                        .evaluate(&[ScalarValue::Bool(a), ScalarValue::Bool(b)])
+                        .unwrap(),
+                    (result, result),
+                    "{a} {op} {b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn typed_integer_arithmetic_wraps_before_signed_comparison() {
+        let program = [lower(
+            "fn retry(x :: Int) -> Bool do x * 2 + 3 < 0 end",
+            "Policy",
+        )];
+        let law = lower("fn decision(x :: Int) -> Bool do x + x + 3 <= -1 end", "");
+        let (model, _, _) = bound_policy(&program, &law);
+        for x in [i64::MIN, -2, -1, 0, 1, i64::MAX / 2, i64::MAX] {
+            let expected = ScalarValue::Bool(x.wrapping_mul(2).wrapping_add(3) < 0);
+            assert_eq!(
+                model.evaluate(&[ScalarValue::Int(x)]).unwrap(),
+                (expected, expected),
+                "{x}"
+            );
+        }
+    }
+
+    #[test]
+    fn typed_bool_cases_cover_both_literals_and_preserve_guard_priority() {
+        for (body, guarded) in [
+            ("case a do\n true -> 1\n false -> 2\nend", false),
+            ("case a do\n false -> 2\n true -> 1\nend", false),
+            (
+                "case a do\n true when b -> 9\n false -> 2\n true -> 1\nend",
+                true,
+            ),
+            (
+                "case a do\n x when x && b -> 9\n false -> 2\n true -> 1\nend",
+                true,
+            ),
+            (
+                "case a do\n true when b -> 9\n x -> if x do 1 else 2 end\nend",
+                true,
+            ),
+        ] {
+            let program = [lower(
+                &format!("fn retry(a :: Bool, b :: Bool) -> Int do {body} end"),
+                "Policy",
+            )];
+            let expected = if guarded {
+                "if a do if b do 9 else 1 end else 2 end"
+            } else {
+                "if a do 1 else 2 end"
+            };
+            let law = lower(
+                &format!("fn decision(a :: Bool, b :: Bool) -> Int do {expected} end"),
+                "",
+            );
+            let (model, _, _) = bound_policy(&program, &law);
+            for a in [false, true] {
+                for b in [false, true] {
+                    let result = ScalarValue::Int(if !a {
+                        2
+                    } else if guarded && b {
+                        9
+                    } else {
+                        1
+                    });
+                    assert_eq!(
+                        model
+                            .evaluate(&[ScalarValue::Bool(a), ScalarValue::Bool(b)])
+                            .unwrap(),
+                        (result, result),
+                        "{body}: {a}, {b}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn raw_shadowed_arms_still_require_supported_well_typed_bodies() {
+        let literal = |pattern, value| MirMatchArm {
+            pattern,
+            guard: None,
+            body: MirExpr::IntLit(value, MirType::Int),
+        };
+        let truth = || MirPattern::Literal(MirLiteral::Bool(true));
+        let falsehood = || MirPattern::Literal(MirLiteral::Bool(false));
+        for mut arms in [
+            vec![
+                literal(truth(), 1),
+                literal(truth(), 9),
+                literal(falsehood(), 2),
+            ],
+            vec![literal(truth(), 1), literal(MirPattern::Wildcard, 2)],
+        ] {
+            let mut program = [lower("fn retry(x :: Bool) -> Int do 1 end", "Policy")];
+            let law = lower(
+                "fn decision(x :: Bool) -> Int do if x do 1 else 2 end end",
+                "",
+            );
+            arms.push(literal(MirPattern::Wildcard, 99));
+            let retry = program[0]
+                .functions
+                .iter_mut()
+                .find(|function| function.name == "Policy__retry")
+                .unwrap();
+            retry.body = MirExpr::Match {
+                source_span: None,
+                scrutinee: Box::new(MirExpr::Var("x".into(), MirType::Bool)),
+                arms,
+                ty: MirType::Int,
+            };
+            let (model, _, _) = bound_policy(&program, &law);
+            for (x, result) in [(false, 2), (true, 1)] {
+                let result = ScalarValue::Int(result);
+                assert_eq!(
+                    model.evaluate(&[ScalarValue::Bool(x)]).unwrap(),
+                    (result, result)
+                );
+            }
+
+            for (bad_body, reason) in [
+                (
+                    MirExpr::BinOp {
+                        source_span: None,
+                        op: BinOp::Div,
+                        lhs: Box::new(MirExpr::IntLit(1, MirType::Int)),
+                        rhs: Box::new(MirExpr::IntLit(0, MirType::Int)),
+                        ty: MirType::Int,
+                    },
+                    "division",
+                ),
+                (MirExpr::BoolLit(true, MirType::Bool), "declared type"),
+            ] {
+                let retry = program[0]
+                    .functions
+                    .iter_mut()
+                    .find(|function| function.name == "Policy__retry")
+                    .unwrap();
+                let MirExpr::Match { arms, .. } = &mut retry.body else {
+                    unreachable!();
+                };
+                arms.last_mut().unwrap().body = bad_body;
+                let error = extract(
+                    &program,
+                    function(&program[0], "Policy__retry"),
+                    function(&law, "decision"),
+                )
+                .unwrap_err();
+                assert_eq!(error.code, Code::LawUnsupported);
+                assert!(error.reason.contains(reason), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_raw_scalar_cases_fail_before_starting_z3() {
+        let arm = |pattern, guard| MirMatchArm {
+            pattern,
+            guard,
+            body: MirExpr::IntLit(1, MirType::Int),
+        };
+        let truth = || arm(MirPattern::Literal(MirLiteral::Bool(true)), None);
+        let falsehood = |guard| arm(MirPattern::Literal(MirLiteral::Bool(false)), guard);
+        let guarded = || Some(MirExpr::BoolLit(false, MirType::Bool));
+        for (source_type, mir_type, arms) in [
+            ("Bool", MirType::Bool, vec![]),
+            ("Bool", MirType::Bool, vec![truth()]),
+            ("Bool", MirType::Bool, vec![truth(), falsehood(guarded())]),
+            (
+                "Int",
+                MirType::Int,
+                vec![
+                    arm(MirPattern::Literal(MirLiteral::Int(0)), None),
+                    arm(MirPattern::Wildcard, guarded()),
+                ],
+            ),
+        ] {
+            let source = format!("fn retry(x :: {source_type}) -> Int do 1 end");
+            let mut program = [lower(&source, "Policy")];
+            let law = lower(&source.replace("retry", "decision"), "");
+            let actual = program[0]
+                .functions
+                .iter_mut()
+                .find(|function| function.name == "Policy__retry")
+                .unwrap();
+            actual.body = MirExpr::Match {
+                source_span: None,
+                scrutinee: Box::new(MirExpr::Var("x".into(), mir_type)),
+                arms,
+                ty: MirType::Int,
+            };
+            let Err(error) = extract(
+                &program,
+                function(&program[0], "Policy__retry"),
+                function(&law, "decision"),
+            ) else {
+                panic!("non-exhaustive {source_type} case extracted a model");
+            };
+            assert_eq!(error.code, Code::LawUnsupported);
+            assert!(error.reason.contains("non-exhaustive"), "{error}");
+        }
+    }
+
+    #[test]
     fn expected_expression_cannot_use_an_implementation_body() {
         let program = [lower(POLICY, "")];
         let law = lower(
@@ -1211,11 +1483,17 @@ end
             "((actual true) (expected true) (input0 #x0000000000000001) (input1 #x0000000000000000))",
             "((actual true) (expected false) (input0 #x0000000000000001) (input0 #x0000000000000000))",
             "((actual true) (expected false) (input0 #x1) (input1 #x0000000000000000))",
+            "((actual true) (expected false) (input0 #x+000000000000001) (input1 #x0000000000000000))",
+            "((actual true) (expected false) (input0 #b+000000000000000000000000000000000000000000000000000000000000001) (input1 #x0000000000000000))",
             "((actual true) (expected false) (input0 #x0000000000000001))",
             "((actual true) (expected false) (input0 #x0000000000000001) (input1 #x0000000000000000)))",
         ] {
             assert!(parse_witness(&query, invalid).is_err(), "{invalid}");
         }
+        assert_eq!(
+            parse_scalar(&format!("#b1{}", "0".repeat(63)), Sort::Int),
+            Some(Json::from(i64::MIN))
+        );
     }
 
     #[test]

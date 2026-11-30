@@ -51,7 +51,16 @@ pub(super) fn translate(
     signature: &Ty,
 ) -> Result<KernelModel, EncodingError> {
     let registry = TypeRegistry::default();
-    ModelSession::new(&[], &[]).translate(target, &registry, expected, &registry, signature)
+    ModelSession::new(&[], &[]).translate(
+        target,
+        &registry,
+        CheckedCallee {
+            function: expected,
+            registry: &registry,
+            signature,
+            lowering: None,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -126,26 +135,16 @@ impl ProjectOwners {
             .modules
             .iter()
             .map(|module| {
-                // ProjectData stores project-owned paths relative to the selected
-                // package and dependency paths absolute. Source discovery stops
-                // at nested package manifests, so the closest such manifest for
-                // a dependency is its package boundary (also for inline modules).
-                let package = if module.path.is_relative() {
-                    package.to_owned()
-                } else {
-                    let manifest = module
-                        .path
-                        .ancestors()
-                        .skip(1)
-                        .map(|dir| dir.join("mesh.toml"))
-                        .find(|path| path.is_file())
-                        .ok_or_else(|| {
-                            format!("missing package owner for module `{}`", module.name)
-                        })?;
-                    mesh_pkg::manifest::Manifest::from_file(&manifest)
+                // Source discovery records the owning dependency root even
+                // for inline modules. Paths and nearest manifests are not
+                // authoritative ownership metadata.
+                let package = if let Some(root) = &module.dependency_root {
+                    mesh_pkg::manifest::Manifest::from_file(&root.join("mesh.toml"))
                         .map_err(|error| crate::diagnostic_reason(&error))?
                         .package
                         .name
+                } else {
+                    package.to_owned()
                 };
                 Ok(ModuleOwner {
                     package,
@@ -344,6 +343,7 @@ pub(crate) struct ModelSession<'a> {
     families: BTreeMap<String, CheckedNominal>,
     active_families: Vec<String>,
     prelude: String,
+    family_parts: Vec<(String, usize)>,
     callees: BTreeMap<&'a str, CheckedCallee<'a>>,
     active_functions: Vec<String>,
     helpers: BTreeMap<&'a str, Helper>,
@@ -367,6 +367,7 @@ impl<'a> ModelSession<'a> {
             families: BTreeMap::new(),
             active_families: Vec::new(),
             prelude: String::new(),
+            family_parts: Vec::new(),
             callees: BTreeMap::new(),
             active_functions: Vec::new(),
             helpers: BTreeMap::new(),
@@ -565,6 +566,26 @@ impl<'a> ModelSession<'a> {
     /// Prepend this once, after translating every import in the artifact.
     pub(crate) fn prelude(&self) -> &str {
         &self.prelude
+    }
+
+    pub(crate) fn into_families(mut self) -> Vec<FamilyDeclaration> {
+        let mut start = 0;
+        self.family_parts
+            .into_iter()
+            .map(|(name, end)| {
+                let source = self.prelude[start..end].to_owned();
+                start = end;
+                let checked = self
+                    .families
+                    .remove(&name)
+                    .expect("a rendered family is checked");
+                FamilyDeclaration {
+                    name,
+                    source,
+                    checked,
+                }
+            })
+            .collect()
     }
 
     /// Append after the type prelude and before the requested definitions.
@@ -892,6 +913,7 @@ impl<'a> ModelSession<'a> {
             registry,
             symbol,
             DefinitionScope::Project,
+            None,
         )
         .map(|(definition, _)| definition)
         .map_err(|mut error| {
@@ -907,6 +929,7 @@ impl<'a> ModelSession<'a> {
         registry: &TypeRegistry,
         symbol: &str,
         definition_scope: DefinitionScope,
+        law_lowering: Option<&LoweredSignature>,
     ) -> Result<(String, Vec<ModelType>), EncodingError> {
         let lowering = if definition_scope == DefinitionScope::Project {
             self.callees
@@ -923,7 +946,7 @@ impl<'a> ModelSession<'a> {
                 .transpose()?
                 .flatten()
         } else {
-            None
+            law_lowering
         };
         let (params, result) = TypeScope::new(self, registry).signature(signature)?;
         let definition = self.encode_function(
@@ -1031,32 +1054,40 @@ impl<'a> ModelSession<'a> {
         &mut self,
         actual: &MirFunction,
         actual_registry: &TypeRegistry,
-        expected: &MirFunction,
-        expected_registry: &TypeRegistry,
-        signature: &Ty,
+        expected: CheckedCallee<'_>,
     ) -> Result<KernelModel, EncodingError> {
+        let signature = expected.signature;
         let mut definitions = String::new();
         let mut parameter_types = Vec::new();
         let mut parameter_models = Vec::new();
         let mut roots = Vec::new();
-        for (function, registry, symbol, label, definition_scope) in [
+        for (function, registry, symbol, label, definition_scope, lowering) in [
             (
                 actual,
                 actual_registry,
                 "mesh_actual",
                 "implementation",
                 DefinitionScope::Project,
+                None,
             ),
             (
-                expected,
-                expected_registry,
+                expected.function,
+                expected.registry,
                 "mesh_expected",
                 "expected expression",
                 DefinitionScope::StandaloneLaw,
+                expected.checked_lowering()?,
             ),
         ] {
             let (definition, params) = self
-                .checked_definition(function, signature, registry, symbol, definition_scope)
+                .checked_definition(
+                    function,
+                    signature,
+                    registry,
+                    symbol,
+                    definition_scope,
+                    lowering,
+                )
                 .map_err(|mut error| {
                     error.reason = format!("{label}: {}", error.reason);
                     error.location = error.location.or(function.body.source_span());
@@ -1331,6 +1362,13 @@ impl<'a> IndexForm<'a> {
         }
         index
     }
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct FamilyDeclaration {
+    pub name: String,
+    pub source: String,
+    checked: CheckedNominal,
 }
 
 #[derive(PartialEq, Eq)]
@@ -1944,6 +1982,9 @@ impl<'session, 'project, 'registry> TypeScope<'session, 'project, 'registry> {
         let definition = definition?;
         self.session.prelude.push_str(&definition.lean());
         self.session.family_definitions.push(definition);
+        self.session
+            .family_parts
+            .push((name.to_owned(), self.session.prelude.len()));
         self.session.families.insert(name.to_owned(), checked);
         Ok(family)
     }
@@ -2972,6 +3013,26 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
         let left = self.expression(lhs, None, depth)?;
         let right = self.expression(rhs, Some(&left.ty), depth)?;
         use BinOp::*;
+        // Native Bool values order false before true. Admit both checked
+        // operands and normalize comparisons to the existing logical terms,
+        // matching the scalar DAG without extending any proof calculus.
+        if left.ty == ModelType::Bool && matches!(op, Lt | Gt | LtEq | GtEq) {
+            let (negated, other, operator) = match op {
+                Lt => (left, right, BinaryOperator::And),
+                Gt => (right, left, BinaryOperator::And),
+                LtEq => (left, right, BinaryOperator::Or),
+                GtEq => (right, left, BinaryOperator::Or),
+                _ => unreachable!(),
+            };
+            let not = Term::new(
+                TermKind::Unary(UnaryOp::Not, Box::new(negated)),
+                ModelType::Bool,
+            );
+            return Ok(Term::new(
+                TermKind::Binary(operator, Box::new(not), Box::new(other)),
+                ModelType::Bool,
+            ));
+        }
         let (operator, result) = match (op, &left.ty) {
             (Eq, ModelType::Bool | ModelType::Int) => (BinaryOperator::Eq, ModelType::Bool),
             (NotEq, ModelType::Bool | ModelType::Int) => (BinaryOperator::NotEq, ModelType::Bool),
@@ -3623,6 +3684,108 @@ mod tests {
     }
 
     #[test]
+    fn project_model_owner_uses_dependency_root_not_path_spelling() {
+        let mut project = mesh_pkg::project::single_source_project("fn f() -> Int = 1").unwrap();
+        let dependency = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dependency.path().join("mesh.toml"),
+            "[package]\nname = \"dependency\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let id = project.compilation_order[0];
+        let module = &mut project.graph.modules[id.0 as usize];
+        module.path = dependency.path().join("inline.mpl");
+        let root_owners = ProjectOwners::new(&project, "root");
+        assert_eq!(root_owners.module(id).unwrap().package, "root");
+
+        let module = &mut project.graph.modules[id.0 as usize];
+        module.path = "inline.mpl".into();
+        module.dependency_root = Some(dependency.path().to_owned());
+        let dependency_owners = ProjectOwners::new(&project, "root");
+        assert_eq!(dependency_owners.module(id).unwrap().package, "dependency");
+        assert_eq!(
+            dependency_owners.module(id).unwrap().module,
+            root_owners.module(id).unwrap().module
+        );
+    }
+
+    #[test]
+    fn scalar_model_uses_constructive_equality_and_normalized_bool_ordering() {
+        for (operator, rendering) in [
+            ("==", "(decide (_mesh_p0 = _mesh_p1))"),
+            ("!=", "(!decide (_mesh_p0 = _mesh_p1))"),
+        ] {
+            let (function, signature) = lower(&format!(
+                "fn compare(a :: Int, b :: Int) -> Bool = a {operator} b\n"
+            ));
+            let definition = translate_definition(&function, &signature, "compare").unwrap();
+            assert!(definition.contains(rendering), "{definition}");
+        }
+        for (operator, rendering, normalized) in [
+            ("<", "((!_mesh_p0) && _mesh_p1)", "(!a) && b"),
+            (">", "((!_mesh_p1) && _mesh_p0)", "(!b) && a"),
+            ("<=", "((!_mesh_p0) || _mesh_p1)", "(!a) || b"),
+            (">=", "((!_mesh_p1) || _mesh_p0)", "(!b) || a"),
+        ] {
+            let (actual, signature) = lower(&format!(
+                "fn compare(a :: Bool, b :: Bool) -> Bool = a {operator} b\n"
+            ));
+            let (expected, _) = lower(&format!(
+                "fn expected(a :: Bool, b :: Bool) -> Bool = {normalized}\n"
+            ));
+            let definition = translate_definition(&actual, &signature, "compare").unwrap();
+            assert!(definition.contains(rendering), "{definition}");
+            let registry = TypeRegistry::default();
+            assert_eq!(
+                super::super::check_native(
+                    &mut ModelSession::new(&[], &[]),
+                    (&actual, &registry),
+                    (&expected, &registry),
+                    &signature,
+                    &mesh_parser::law::ProofTerm::Refl,
+                ),
+                Ok(crate::verify_solver::Verdict::Verified)
+            );
+        }
+    }
+
+    #[test]
+    fn family_capture_matches_typed_dependency_order_and_deduplicates() {
+        let (_, registry, _) = checked_program(
+            "struct Inner do\n  value :: Int\nend\nstruct Outer do\n  inner :: Inner\nend\n",
+        );
+        let declarations = ["Inner", "Outer"].map(|name| NominalDeclaration {
+            name: name.into(),
+            registry: &registry,
+        });
+        let mut session = ModelSession::new(&[], &declarations);
+        session.checked_nominal_family("Outer", &registry).unwrap();
+        session.checked_nominal_family("Inner", &registry).unwrap();
+        session.checked_nominal_family("Outer", &registry).unwrap();
+        let prelude = session.prelude().to_owned();
+        let typed = session
+            .family_definitions()
+            .iter()
+            .map(|family| (family.name.clone(), family.lean()))
+            .collect::<Vec<_>>();
+        let captured = session.into_families();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[0].name, "Inner");
+        assert_eq!(captured[1].name, "Outer");
+        assert!(captured
+            .iter()
+            .zip(&typed)
+            .all(|(family, (name, source))| &family.name == name && &family.source == source));
+        assert_eq!(
+            captured
+                .iter()
+                .map(|family| family.source.as_str())
+                .collect::<String>(),
+            prelude
+        );
+    }
+
+    #[test]
     fn project_model_binds_checked_owners_not_source_positions() {
         use mesh_pkg::project::{check_project, load_modules, read_file};
 
@@ -3881,7 +4044,16 @@ mod tests {
         )]);
         let mut session = ModelSession::new(&[], &[]).with_callees(callees);
         let model = session
-            .translate(&actual, &registry, &expected, &registry, &signature)
+            .translate(
+                &actual,
+                &registry,
+                CheckedCallee {
+                    function: &expected,
+                    registry: &registry,
+                    signature: &signature,
+                    lowering: None,
+                },
+            )
             .unwrap();
         assert_eq!(model.actual, DefinitionId(1));
         assert_eq!(model.expected, DefinitionId(2));
@@ -4012,13 +4184,7 @@ end
         let run = callees["run"];
         let mut session = ModelSession::new(&modules, &declarations).with_callees(callees);
         let error = session
-            .translate(
-                run.function,
-                run.registry,
-                run.function,
-                run.registry,
-                run.signature,
-            )
+            .translate(run.function, run.registry, run)
             .err()
             .unwrap();
         assert!(error
@@ -4033,9 +4199,12 @@ end
             .translate(
                 run.function,
                 run.registry,
-                &expected,
-                &TypeRegistry::default(),
-                run.signature,
+                CheckedCallee {
+                    function: &expected,
+                    registry: &TypeRegistry::default(),
+                    signature: run.signature,
+                    lowering: None,
+                },
             )
             .unwrap();
         // A private and a public `payload`, `pack`, structural `copy`, and two
@@ -5099,7 +5268,16 @@ end
             let mut session = ModelSession::new(std::slice::from_ref(&module), &owners);
             let identity = function(&module, "identity");
             session
-                .translate(identity, &registry, identity, &registry.clone(), signature)
+                .translate(
+                    identity,
+                    &registry,
+                    CheckedCallee {
+                        function: identity,
+                        registry: &registry.clone(),
+                        signature,
+                        lowering: None,
+                    },
+                )
                 .unwrap();
             let error = session
                 .definition(identity, signature, &other, "wrongScope")

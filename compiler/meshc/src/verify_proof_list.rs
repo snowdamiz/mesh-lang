@@ -918,8 +918,14 @@ mod tests {
             let mut session = ModelSession::new(&[], &[]);
             // Earlier obligations remain in the session but must not be
             // included in the returned dependency closure or its core IDs.
-            session.translate(actual.0, actual.1, expected.0, expected.1, signature)?;
-            let model = session.translate(actual.0, actual.1, expected.0, expected.1, signature)?;
+            let checked_expected = crate::verify_proof::CheckedCallee {
+                function: expected.0,
+                registry: expected.1,
+                signature,
+                lowering: None,
+            };
+            session.translate(actual.0, actual.1, checked_expected)?;
+            let model = session.translate(actual.0, actual.1, checked_expected)?;
             let defs = session.definitions();
             let deps = dependencies(defs, &model)?.unwrap();
             assert_eq!(deps, vec![DefinitionId(2), DefinitionId(3)]);

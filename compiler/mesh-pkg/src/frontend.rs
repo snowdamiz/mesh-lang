@@ -27,6 +27,8 @@ pub enum Target<'a> {
     /// A project directory, or a lone `.mpl` file, as `meshc check` and
     /// `meshc build` take them.
     Project { root: &'a Path },
+    /// Generated test sources in `root` use dependencies and native artifacts from `package`.
+    StagedTest { root: &'a Path, package: &'a Path },
     /// A `*.test.mpl` file of the project at `root`: the program `meshc test`
     /// makes of it, in place of the project's entry, checked with the
     /// project's other modules and its test helpers.
@@ -169,7 +171,8 @@ impl Frontend {
 ///   when the modules they compare are free of errors.
 pub fn check(target: Target<'_>, options: &CheckOptions<'_>) -> Frontend {
     let loaded = match target {
-        Target::Project { root } => load(root, options, None),
+        Target::Project { root } => load(root, root, options, None),
+        Target::StagedTest { root, package } => load(root, package, options, None),
         Target::TestFile { root, test } => load_test(root, test, options),
         Target::Source { path, text } => load_source(path, text),
     };
@@ -199,6 +202,7 @@ struct Loaded {
 /// text.
 fn load(
     root: &Path,
+    package: &Path,
     options: &CheckOptions<'_>,
     entry_text: Option<&str>,
 ) -> Result<Loaded, Diagnostic> {
@@ -227,11 +231,41 @@ fn load(
         .exists()
         .then(|| Manifest::from_file(&manifest_path))
         .transpose()?;
-    let native_bindings = if manifest.is_some() {
-        crate::resolve_native_bindings(root)?
+    let mut native_bindings = if manifest.is_some() {
+        crate::resolve_native_bindings(package)?
     } else {
         Vec::new()
     };
+    if package != root && !native_bindings.is_empty() {
+        let owner = package
+            .canonicalize()
+            .map_err(|error| project::module_unreadable(package, error.to_string()))?;
+        if native_bindings
+            .iter()
+            .any(|binding| binding.package_root == owner)
+        {
+            let original = Manifest::from_file(&package.join("mesh.toml"))?;
+            let entry = original
+                .package
+                .entrypoint
+                .as_deref()
+                .unwrap_or(Path::new(DEFAULT_ENTRYPOINT));
+            native_bindings.retain(|binding| {
+                binding.package_root != owner
+                    || (binding.relative_path != entry
+                        && binding.relative_path != Path::new(DEFAULT_ENTRYPOINT))
+            });
+        }
+        for binding in native_bindings
+            .iter_mut()
+            .filter(|binding| binding.package_root == owner)
+        {
+            let staged = root.join(&binding.relative_path);
+            binding.path = staged
+                .canonicalize()
+                .map_err(|error| project::module_unreadable(&staged, error.to_string()))?;
+        }
+    }
     let has_configured_entrypoint = manifest
         .as_ref()
         .is_some_and(|manifest| manifest.package.entrypoint.is_some());
@@ -244,8 +278,9 @@ fn load(
         None
     };
     let entry_file = entry.as_ref().map(|entry| root.join(entry));
-    let project = project::load_modules(
+    let project = project::load_modules_from_package(
         root,
+        package,
         entry.as_deref(),
         &native_bindings,
         options.test_builtins,
@@ -294,7 +329,7 @@ fn load_test(root: &Path, test: &Path, options: &CheckOptions<'_>) -> Result<Loa
     let written = SourceFile::new(root.join(&path), source.as_str());
     let program = mesh_parser::test_harness::preprocess_test_source(&source)
         .map_err(|error| error.to_diagnostic(&written))?;
-    let mut loaded = load(root, &options, Some(&program.text))?;
+    let mut loaded = load(root, root, &options, Some(&program.text))?;
     loaded.test_file = Some((mesh_parser::parse(&source), written));
     loaded.test_map = Some(program.map);
     let project = &mut loaded.project;

@@ -305,7 +305,7 @@ struct Lowerer<'a> {
     monomorphized_trait_fns: HashSet<String>,
     /// Let-bound polymorphic closures: for each name, the compiled copies
     /// keyed by the use type they were specialized for (`poly_closure_specs`).
-    poly_closure_specs: HashMap<String, Vec<(Ty, String)>>,
+    poly_closure_specs: HashMap<TextRange, Vec<(Ty, String)>>,
     /// User-defined module namespaces for qualified access (Phase 39).
     /// Maps module namespace name (e.g., "Math") to list of exported function names.
     user_modules: HashMap<String, Vec<String>>,
@@ -377,6 +377,8 @@ struct Lowerer<'a> {
     /// Top-level fn names this module defines at more than one arity: each
     /// arity is its own function, named `name__N` (see `fn_def_name`).
     overloaded_fn_names: &'a FxHashSet<String>,
+    function_references: &'a FxHashMap<TextRange, mesh_typeck::FunctionReference>,
+    let_references: &'a FxHashMap<TextRange, TextRange>,
     /// Metadata for `HTTP.clustered(...)` wrappers keyed by wrapper call range.
     clustered_route_wrappers: &'a FxHashMap<TextRange, ClusteredRouteWrapperMetadata>,
     /// Wrapper spans that successfully lowered to a concrete bare route shim.
@@ -782,6 +784,8 @@ impl<'a> Lowerer<'a> {
                 .map(|(k, v)| (*k, v.clone()))
                 .collect(),
             overloaded_fn_names: &typeck.overloaded_fn_names,
+            function_references: &typeck.function_references,
+            let_references: &typeck.let_references,
             clustered_route_wrappers: &typeck.clustered_route_wrappers,
             consumed_clustered_route_wrappers: HashSet::new(),
             discarded_callback_results: &typeck.discarded_callback_results,
@@ -1387,13 +1391,12 @@ impl<'a> Lowerer<'a> {
         };
         let range = callee.syntax().text_range();
         let ty = self.resolve_range(range);
-        let symbol = if self.user_fn_defs.contains(&target) {
-            let qualified = self.qualify_name(&target);
-            self.lowered_fn_symbol_name(&target, &qualified, range)
-        } else {
-            self.lowered_fn_symbol_name(&target, &target, range)
+        let base = match self.function_references.get(&range) {
+            Some(mesh_typeck::FunctionReference::Defined(name)) => self.qualify_name(name),
+            _ => target,
         };
-        MirExpr::Var(symbol, ty)
+        let symbol = self.lowered_fn_symbol_name(&base, range);
+        self.as_fn_item(MirExpr::Var(symbol, ty))
     }
 
     /// A top-level fn's name: `name__N` when the module defines the name at
@@ -1413,29 +1416,6 @@ impl<'a> Lowerer<'a> {
         } else {
             name
         }
-    }
-
-    /// The fn `name_ref` names: its text, or, as the callee of a call to an
-    /// overloaded fn, the arity the call runs (`name__N`).
-    fn name_ref_fn_name(&self, name_ref: &NameRef) -> String {
-        let range = name_ref.syntax().text_range();
-        let call_range = name_ref
-            .syntax()
-            .parent()
-            .and_then(CallExpr::cast)
-            .filter(|call| {
-                call.callee()
-                    .is_some_and(|c| c.syntax().text_range() == range)
-            })
-            .map_or(range, |call| call.syntax().text_range());
-        self.overloaded_call_targets
-            .get(&call_range)
-            .cloned()
-            .unwrap_or_else(|| {
-                name_ref
-                    .text()
-                    .expect("the parser makes a name reference of an identifier")
-            })
     }
 
     // ── Message shapes ───────────────────────────────────────────────
@@ -1614,48 +1594,19 @@ impl<'a> Lowerer<'a> {
     ) -> HashMap<String, Vec<Ty>> {
         let mut map: HashMap<String, Vec<Ty>> = HashMap::new();
         for name_ref in root.descendants().filter_map(NameRef::cast) {
-            let name = self.name_ref_fn_name(&name_ref);
-            if !self.user_fn_defs.contains(&name) {
+            let Some(mesh_typeck::FunctionReference::Defined(name)) = self
+                .function_references
+                .get(&name_ref.syntax().text_range())
+            else {
                 continue;
-            }
+            };
+            let name = self.qualify_name(name);
             // Only record concrete function types — skip Ty::Var results.
             if let Some(ty @ Ty::Fun(..)) = self.types.get(&name_ref.syntax().text_range()) {
-                map.entry(name.clone()).or_default().push(ty.clone());
+                map.entry(name).or_default().push(ty.clone());
             }
-            // `let g = f`: `g`'s uses are uses of `f`.
-            let uses = self.alias_use_types(&name_ref);
-            map.entry(name).or_default().extend(uses);
         }
         map
-    }
-
-    /// When `name_ref` is the whole initializer of `let g = name_ref`, the
-    /// types `g` is used at after it (through further aliases too). A name
-    /// reference right under a `let` is its initializer; a `let` that takes
-    /// it apart with a pattern (a local tuple named like a function) aliases
-    /// nothing.
-    fn alias_use_types(&self, name_ref: &NameRef) -> Vec<Ty> {
-        let Some(alias) = name_ref.syntax().parent().and_then(LetBinding::cast) else {
-            return Vec::new();
-        };
-        let Some(alias_name) = alias.name().and_then(|name| name.text()) else {
-            return Vec::new();
-        };
-        let scope = alias.syntax().parent().expect("a `let` is inside a block");
-        let after = alias.syntax().text_range().end();
-        let mut types = Vec::new();
-        for use_ref in scope.descendants().filter_map(NameRef::cast) {
-            if use_ref.text().as_deref() != Some(alias_name.as_str())
-                || use_ref.syntax().text_range().start() < after
-            {
-                continue;
-            }
-            if let Some(ty @ Ty::Fun(..)) = self.types.get(&use_ref.syntax().text_range()) {
-                types.push(ty.clone());
-            }
-            types.extend(self.alias_use_types(&use_ref));
-        }
-        types
     }
 
     /// Add the specializations generic functions need because other code
@@ -1674,7 +1625,7 @@ impl<'a> Lowerer<'a> {
         let mut bodies: Vec<(usize, mesh_parser::SyntaxNode)> = Vec::new();
         for item in sf.items() {
             let Item::FnDef(fn_def) = item else { continue };
-            let name = self.fn_def_name(&fn_def);
+            let name = self.qualify_name(&self.fn_def_name(&fn_def));
             let index = match fns.iter().position(|(fn_name, _, _)| *fn_name == name) {
                 Some(index) => index,
                 None => {
@@ -1761,42 +1712,20 @@ impl<'a> Lowerer<'a> {
         node: &mesh_parser::SyntaxNode,
         fns: &[(String, Ty, Vec<(String, TextRange)>)],
     ) -> Option<(String, TextRange)> {
-        let open_at = |range: TextRange| self.types.get(&range).is_some_and(Self::ty_contains_var);
-        if let Some(name_ref) = NameRef::cast(node.clone()) {
-            let callee = self.name_ref_fn_name(&name_ref);
-            let range = name_ref.syntax().text_range();
-            let generic = match fns.iter().find(|(name, _, _)| *name == callee) {
-                Some((_, ty, _)) => Self::ty_contains_var(ty),
-                None => {
-                    name_ref
-                        .text()
-                        .is_some_and(|name| self.imported_functions.contains(&name))
-                        && open_at(range)
-                }
-            };
-            return generic.then_some((callee, range));
-        }
-        let field_access = FieldAccess::cast(node.clone())?;
-        let Some(Expr::NameRef(base)) = field_access.base() else {
-            return None;
+        let range = node.text_range();
+        let callee = match self.function_references.get(&range)? {
+            mesh_typeck::FunctionReference::Defined(name) => {
+                let symbol = self.qualify_name(name);
+                let (_, ty, _) = fns.iter().find(|(name, _, _)| *name == symbol)?;
+                Self::ty_contains_var(ty).then_some(symbol)?
+            }
+            mesh_typeck::FunctionReference::Imported(name) => {
+                self.types
+                    .get(&range)
+                    .filter(|ty| Self::ty_contains_var(ty))?;
+                name.clone()
+            }
         };
-        let exports = self.user_modules.get(&base.text()?)?;
-        let range = field_access.syntax().text_range();
-        let field = field_access.field()?.text().to_string();
-        if !exports.contains(&field) || !open_at(range) {
-            return None;
-        }
-        // A call to an overloaded function names its arity (`name__N`).
-        let callee = field_access
-            .syntax()
-            .parent()
-            .and_then(CallExpr::cast)
-            .and_then(|call| {
-                self.overloaded_call_targets
-                    .get(&call.syntax().text_range())
-            })
-            .cloned()
-            .unwrap_or(field);
         Some((callee, range))
     }
 
@@ -1825,7 +1754,7 @@ impl<'a> Lowerer<'a> {
         // ABI, and multi-signature cases need per-signature MIR clones.
         for item in sf.items() {
             if let Item::FnDef(fn_def) = item {
-                let name = self.fn_def_name(&fn_def);
+                let name = self.qualify_name(&self.fn_def_name(&fn_def));
                 let range = fn_def.syntax().text_range();
                 if self.get_ty(range).is_some_and(Self::ty_contains_var) {
                     if let Some(usage_tys) = self.fn_value_usage_types.get(&name).cloned() {
@@ -1934,19 +1863,10 @@ impl<'a> Lowerer<'a> {
         format!("{}__spec__{}", base_name, parts.join("__"))
     }
 
-    /// The function a use of `original_name` at `range` runs: a function
-    /// specialized at several types, the specialization at the use's type
-    /// (what nothing fixed is Unit, as `close_specializations` took it);
-    /// any other, `base_name`.
-    fn lowered_fn_symbol_name(
-        &self,
-        original_name: &str,
-        base_name: &str,
-        range: TextRange,
-    ) -> String {
+    fn lowered_fn_symbol_name(&self, base_name: &str, range: TextRange) -> String {
         let specialization = self
             .inferred_fn_specializations
-            .get(original_name)
+            .get(base_name)
             .filter(|variants| variants.len() > 1)
             .and_then(|variants| {
                 let ty = apply_default_unit(self.get_ty(range)?);
@@ -2004,10 +1924,9 @@ impl<'a> Lowerer<'a> {
     }
 
     fn is_inferred_specialization_name(&self, name: &str) -> bool {
-        self.inferred_fn_specializations.keys().any(|base| {
-            name.starts_with(&format!("{}__spec__", base))
-                || name.starts_with(&format!("{}__spec__", self.qualify_name(base)))
-        })
+        self.inferred_fn_specializations
+            .keys()
+            .any(|base| name.starts_with(&format!("{base}__spec__")))
     }
 
     // ── Top-level lowering ───────────────────────────────────────────
@@ -5250,7 +5169,7 @@ impl<'a> Lowerer<'a> {
 
         let specialization_tys = self
             .inferred_fn_specializations
-            .get(&original_name)
+            .get(&self.qualify_name(&original_name))
             .cloned()
             .unwrap_or_default();
 
@@ -7568,7 +7487,7 @@ impl<'a> Lowerer<'a> {
                             let ty = value.ty().clone();
                             self.insert_var(spec_name.clone(), ty.clone());
                             self.poly_closure_specs
-                                .entry(name.clone())
+                                .entry(let_.syntax().text_range())
                                 .or_default()
                                 .push((use_ty, spec_name.clone()));
                             parts.push(Part::Binding {
@@ -8106,9 +8025,6 @@ impl<'a> Lowerer<'a> {
 
     // ── Name reference lowering ──────────────────────────────────────
 
-    /// The concrete function types the let-bound closure `name` is used at
-    /// within `block` after its `let`, each with the variable name that will
-    /// hold that specialization.
     /// The concrete types the closure bound to `name` by `let_` is used at
     /// in `block`, each with the name of its specialized copy, and whether
     /// every use is at a concrete type (so the generic copy is never used).
@@ -8118,16 +8034,14 @@ impl<'a> Lowerer<'a> {
         let_: &LetBinding,
         name: &str,
     ) -> (Vec<(Ty, String)>, bool) {
-        let after = let_.syntax().text_range().end();
+        let definition = let_.syntax().text_range();
         let mut uses: Vec<(Ty, String)> = Vec::new();
         let mut all_concrete = true;
         for node in block.syntax().descendants() {
             let Some(name_ref) = NameRef::cast(node) else {
                 continue;
             };
-            if name_ref.text().as_deref() != Some(name)
-                || name_ref.syntax().text_range().start() < after
-            {
+            if self.let_references.get(&name_ref.syntax().text_range()) != Some(&definition) {
                 continue;
             }
             // `let g = name`: the uses of `g` are uses of this value.
@@ -8209,11 +8123,11 @@ impl<'a> Lowerer<'a> {
 
     /// The specialization of the let-bound closure `name` for the type it
     /// is used at in `range`, when one was compiled and is in scope.
-    fn poly_closure_spec_for(&self, name: &str, range: TextRange) -> Option<MirExpr> {
+    fn poly_closure_spec_for(&self, range: TextRange) -> Option<MirExpr> {
         let use_ty = self.get_ty(range)?;
         let (_, spec_name) = self
             .poly_closure_specs
-            .get(name)?
+            .get(self.let_references.get(&range)?)?
             .iter()
             .find(|(ty, _)| ty == use_ty)?;
         let ty = self.lookup_non_global_var(spec_name)?;
@@ -8264,7 +8178,7 @@ impl<'a> Lowerer<'a> {
         // `node_name`) shadow top-level function names without breaking normal
         // function references registered in the root scope.
         if let Some(scope_ty) = self.lookup_non_global_var(&name) {
-            if let Some(spec) = self.poly_closure_spec_for(&name, range) {
+            if let Some(spec) = self.poly_closure_spec_for(range) {
                 return spec;
             }
             return self.lower_local_ref(name, scope_ty, range);
@@ -8273,7 +8187,7 @@ impl<'a> Lowerer<'a> {
         if let Some(scope_ty) = self.lookup_var(&name) {
             if self.user_fn_defs.contains(&name) {
                 let qualified_name = self.qualify_name(&name);
-                let lowered_name = self.lowered_fn_symbol_name(&name, &qualified_name, range);
+                let lowered_name = self.lowered_fn_symbol_name(&qualified_name, range);
                 return MirExpr::Var(lowered_name, resolved_ty);
             }
             return self.lower_local_ref(name, scope_ty, range);
@@ -8295,7 +8209,7 @@ impl<'a> Lowerer<'a> {
         // The functions this module defines are in scope, found above; an
         // imported one keeps its own name.
         let lowered_name = if self.imported_functions.contains(&mapped_name) {
-            self.lowered_fn_symbol_name(&mapped_name, &mapped_name, range)
+            self.lowered_fn_symbol_name(&mapped_name, range)
         } else {
             mapped_name
         };
@@ -9875,6 +9789,9 @@ impl<'a> Lowerer<'a> {
         fn_ty: Option<Ty>,
         fallback: MirType,
     ) -> MirExpr {
+        if (base_name, field) == ("Math", "pi") {
+            return MirExpr::FloatLit(std::f64::consts::PI, MirType::Float, None);
+        }
         if let ("Option" | "Result", Some(Ty::Fun(params, ret))) = (base_name, &fn_ty) {
             return self.option_result_function(base_name, field, params, ret);
         }
@@ -9904,8 +9821,6 @@ impl<'a> Lowerer<'a> {
                     .strip_prefix("mesh_set_")
                     .map(|op| ("set", "Set", op))
             });
-        // Each of the functions handled below is typed as the function it is
-        // (a module's constant, `Math.pi`, is none of them).
         let function_type =
             || fun_parts(fn_ty.as_ref().expect("the type checker types a function"));
         if let Some((collection, type_name, op)) = table_op {
@@ -10105,7 +10020,7 @@ impl<'a> Lowerer<'a> {
                     return MirExpr::Unit;
                 }
                 let ty = self.resolve_range(range);
-                let lowered_name = self.lowered_fn_symbol_name(&field, &field, range);
+                let lowered_name = self.lowered_fn_symbol_name(&field, range);
                 return MirExpr::Var(lowered_name, ty);
             }
 
@@ -11766,6 +11681,9 @@ impl<'a> Lowerer<'a> {
             )
         };
         let ptr3 = vec![MirType::Ptr, MirType::Ptr, MirType::Ptr];
+        if ty.is_proof() {
+            return always(lhs, rhs);
+        }
         if is_pid(ty) {
             return hardware(lhs, rhs);
         }
@@ -12150,6 +12068,9 @@ impl<'a> Lowerer<'a> {
     /// of type `ty`. The operands must be variables: they are read twice.
     fn cmp_expr(&mut self, lhs: MirExpr, rhs: MirExpr, ty: &Ty) -> MirExpr {
         let int = |n: i64| MirExpr::IntLit(n, MirType::Int);
+        if ty.is_proof() {
+            return MirExpr::Block(vec![lhs, rhs, int(0)], MirType::Int);
+        }
         let three_way = |lt: MirExpr, gt: MirExpr| MirExpr::If {
             source_span: None,
             cond: Box::new(lt),
@@ -12267,6 +12188,9 @@ impl<'a> Lowerer<'a> {
         let constant = |value: MirExpr| {
             MirExpr::Block(vec![value, MirExpr::IntLit(0, MirType::Int)], MirType::Int)
         };
+        if ty.is_proof() {
+            return constant(value);
+        }
         let (name, args) = match ty {
             Ty::Con(_) | Ty::App(..) => ty_head(ty).expect("a named type has a head"),
             Ty::Tuple(elems) if elems.is_empty() => return constant(value),
@@ -13024,6 +12948,9 @@ impl<'a> Lowerer<'a> {
                 MirType::String,
             )
         };
+        if ty.is_proof() {
+            return Some(unit(expr));
+        }
         match ty {
             Ty::Tuple(elems) if elems.is_empty() => Some(unit(expr)),
             Ty::Tuple(elems) => {
@@ -15598,7 +15525,6 @@ fn map_builtin_name(name: &str) -> String {
         "math_abs" => "mesh_math_abs".to_string(),
         "math_min" => "mesh_math_min".to_string(),
         "math_max" => "mesh_math_max".to_string(),
-        "math_pi" => "mesh_math_pi".to_string(),
         "math_pow" => "mesh_math_pow".to_string(),
         "math_sqrt" => "mesh_math_sqrt".to_string(),
         "math_floor" => "mesh_math_floor".to_string(),
