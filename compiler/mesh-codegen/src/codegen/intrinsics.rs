@@ -2583,11 +2583,34 @@ pub fn declare_intrinsics<'ctx>(module: &Module<'ctx>) {
         Some(inkwell::module::Linkage::External),
     );
 
+    // mesh_http_serve_on(router: ptr, address: ptr, port: i64) -> void
+    module.add_function(
+        "mesh_http_serve_on",
+        void_type.fn_type(&[ptr_type.into(), ptr_type.into(), i64_type.into()], false),
+        Some(inkwell::module::Linkage::External),
+    );
+
     // mesh_http_serve_tls(router: ptr, port: i64, cert_path: ptr, key_path: ptr) -> void
     module.add_function(
         "mesh_http_serve_tls",
         void_type.fn_type(
             &[
+                ptr_type.into(),
+                i64_type.into(),
+                ptr_type.into(),
+                ptr_type.into(),
+            ],
+            false,
+        ),
+        Some(inkwell::module::Linkage::External),
+    );
+
+    // mesh_http_serve_tls_on(router: ptr, address: ptr, port: i64, cert_path: ptr, key_path: ptr) -> void
+    module.add_function(
+        "mesh_http_serve_tls_on",
+        void_type.fn_type(
+            &[
+                ptr_type.into(),
                 ptr_type.into(),
                 i64_type.into(),
                 ptr_type.into(),
@@ -5355,7 +5378,9 @@ mod tests {
         assert!(module.get_function("mesh_http_router").is_some());
         assert!(module.get_function("mesh_http_route").is_some());
         assert!(module.get_function("mesh_http_serve").is_some());
+        assert!(module.get_function("mesh_http_serve_on").is_some());
         assert!(module.get_function("mesh_http_serve_tls").is_some());
+        assert!(module.get_function("mesh_http_serve_tls_on").is_some());
         assert!(module.get_function("mesh_http_response_new").is_some());
         assert!(module.get_function("mesh_http_request_method").is_some());
         assert!(module.get_function("mesh_http_request_path").is_some());

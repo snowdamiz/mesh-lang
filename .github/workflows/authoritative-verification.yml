@@ -289,6 +289,8 @@ jobs:
             --test e2e_performance --test e2e_library --test e2e_crypto_v2 --test e2e_secret \
             --test catalog_examples --test e2e_lsp --test e2e_fmt --test e2e_plaintext --test e2e_migrate \
             --test e2e_supervisors
+          cargo test --locked -p meshc --test e2e_stdlib e2e_http_serve_on
+          cargo test --locked -p meshc --test e2e_stdlib e2e_http_serve_tls_on
 
       - name: Prove durable jobs on PostgreSQL
         if: matrix.shard == 'e2e-proof'
