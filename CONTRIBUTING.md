@@ -73,11 +73,13 @@ Release and deployment workflows retain their own concurrency policies.
 
 | Compiler change | Pull request verification |
 | --- | --- |
-| Only formatter, linter or LSP source/tests | All three tooling crates, tooling and LSP integration tests, and lint/format checks |
+| Only formatter, linter or LSP source/tests | Tooling crates and their package dependents, CLI tooling/format/LSP integration tests, and lint/format checks |
 | Lexer, parser or type checker source/tests | Workspace, compiler integration and proofs, Linux PostgreSQL 17.11, and performance smoke |
 | Other compiler inputs, build configuration, scripts or unknown paths | Full verification, including all six release-build targets and all six PostgreSQL version/OS combinations |
 
-Mixed compiler changes do not qualify for the focused tooling shard. Compiler changes
+Mixed compiler changes do not qualify for the focused tooling shard. The
+shard checks the Cargo dependency graph and fails if a new dependent crate
+is not covered. Compiler changes
 on `main` and manual dispatches retain full verification. The grouped
 PostgreSQL jobs build versions 17.11, 18.7 and 19.0 on Linux and macOS.
 Version 17.11 also runs version-independent unit tests; later versions run

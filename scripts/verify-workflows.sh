@@ -147,7 +147,8 @@ core_steps = core.fetch("steps").to_h { |step| [step["name"], step] }
 tooling = core_steps.fetch("Verify formatter, linter and LSP")
 assert_expression(tooling.fetch("if"), "matrix.shard == 'tooling'", "tooling shard gate changed")
 [
-  "cargo test --locked -p mesh-fmt -p mesh-lint -p mesh-lsp",
+  "cargo metadata --locked --offline --no-deps --format-version 1 | python3 scripts/tests/ci-tooling-dependencies.test.py",
+  "cargo test --locked -p mesh-fmt -p mesh-lint -p mesh-lsp -p mesh-pkg -p meshpkg",
   "cargo build --locked -p meshc -p mesh-rt -p mesh-test-rt",
   "cargo test --locked -p meshc --test tooling_e2e --test e2e_lsp --test e2e_fmt",
   './target/debug/meshc lint "$path"', './target/debug/meshc fmt --check "$path"'
