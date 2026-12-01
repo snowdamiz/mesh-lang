@@ -6,6 +6,7 @@ pub use bounds::{Error, Limits, MAX_DEPTH, MAX_INPUT, MAX_NODES, MAX_OUTPUT, MAX
 use bounds::{Deadline, Output};
 use serde::Serialize;
 use std::io::Write;
+use std::ops::ControlFlow;
 use tree_sitter::{Language as Grammar, Node, ParseOptions, ParseState, Parser, Point, Tree};
 
 #[cfg(all(feature = "mesh-abi", not(test)))]
@@ -171,7 +172,13 @@ fn parse_tree(
     source: &[u8],
     mut expired: impl FnMut() -> bool,
 ) -> Option<Tree> {
-    let mut progress = |_: &ParseState| expired();
+    let mut progress = |_: &ParseState| {
+        if expired() {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    };
     let mut input = |offset: usize, _: Point| source.get(offset..).unwrap_or_default();
     parser.parse_with_options(
         &mut input,

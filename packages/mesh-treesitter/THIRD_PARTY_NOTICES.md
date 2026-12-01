@@ -19,7 +19,7 @@ branches.
 | tree-sitter-swift | 0.7.3 | MIT | https://github.com/alex-pinkus/tree-sitter-swift |
 | serde | 1.0.228 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |
 | serde_json | 1.0.149 | MIT OR Apache-2.0 | https://github.com/serde-rs/json |
-| libfuzzer-sys (fuzz tests only) | 0.4.13 | MIT OR Apache-2.0 (review bundled libFuzzer notices as well) | https://github.com/rust-fuzz/libfuzzer |
+| libfuzzer-sys (fuzz tests only) | 0.4.13 | (MIT OR Apache-2.0) AND NCSA (review bundled libFuzzer notices as well) | https://github.com/rust-fuzz/libfuzzer |
 
 Before publishing a built native archive, generate a complete license
 inventory from the locked production dependency graph, review the grammar
