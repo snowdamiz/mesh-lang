@@ -71,7 +71,7 @@ const { hero, install, demo, features, art, distribution, jobs, benchmarks, agen
             <a class="link-arrow" :href="agents.link.href">{{ agents.link.text }} <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4" /></svg></a>
           </div>
         </div>
-        <AgentTools :agents="agents" />
+        <AgentTools :agents="agents" :install="install" />
       </div>
     </section>
 

@@ -1,0 +1,55 @@
+# Mesh
+
+> Mesh is a statically typed, actor-based programming language that compiles to native binaries for services and distributed systems.
+
+Mesh ships the `meshc` compiler and the `meshpkg` package registry CLI. The offline language guide is built into the compiler.
+
+## Install for coding agents and CI
+
+Use agent mode even in an interactive terminal. It installs the default version into the default location without prompts, menus, arrow keys, or automatic fresh skill setup. Status output is plain text, one line at a time, without ANSI escapes.
+
+macOS and GNU libc Linux (x86_64 and arm64):
+
+```bash
+curl -sSf https://meshlang.dev/install.sh | sh -s -- --agent
+"$HOME/.mesh/bin/meshc" --version
+"$HOME/.mesh/bin/meshpkg" --version
+```
+
+Windows x86_64 (PowerShell):
+
+```powershell
+& ([scriptblock]::Create((irm https://meshlang.dev/install.ps1))) -Agent
+& "$env:USERPROFILE\.mesh\bin\meshc.exe" --version
+& "$env:USERPROFILE\.mesh\bin\meshpkg.exe" --version
+```
+
+Refresh PATH in the current shell to use the installed commands by name. For a specific version, pass `--version VERSION` (Unix) or `-Version VERSION` (Windows).
+
+From your project directory, optionally install the Mesh skill for your coding tool. This example selects Codex. Run `meshc skills setup --help` for supported target IDs.
+
+```bash
+meshc skills setup --yes --target codex
+```
+
+Read the installed compiler’s syntax guide, even without skill setup:
+
+```bash
+meshc guide syntax
+```
+
+Use `meshc guide` to list offline guide topics. For a human-guided installation, see Getting Started.
+
+## Documentation
+
+- [Getting Started](https://meshlang.dev/docs/getting-started/): Install, verify, and build your first program.
+- [Developer Tools](https://meshlang.dev/docs/tooling/): Installer flags, offline guide, skills, compiler and package CLI commands, and JSON diagnostics.
+- [Language Basics](https://meshlang.dev/docs/language-basics/): Syntax and expressions.
+- [Type System](https://meshlang.dev/docs/type-system/): Types and inference.
+- [Language Reference](https://meshlang.dev/docs/reference/): Language syntax reference.
+- [Actor Concurrency](https://meshlang.dev/docs/concurrency/): Actors, messages, and supervision.
+- [Laws and Proofs](https://meshlang.dev/docs/laws-and-proofs/): Verify pure code.
+- [Testing](https://meshlang.dev/docs/testing/): Write and run tests.
+- [Standard Library](https://meshlang.dev/docs/stdlib/): Built-in modules and functions.
+- [Packages and Registry](https://meshlang.dev/docs/packages/): Dependency management and publishing.
+- [Diagnostic Catalog](https://meshlang.dev/docs/errors/): Diagnostic codes and repairs.

@@ -272,7 +272,8 @@ export type DarkToken = [string, string, 1?]
 
 export interface Tile { id: TileId; span: 4 | 5 | 7; dark?: boolean; title: string; line: string }
 
-export interface InstallOption { id: 'unix' | 'win'; label: string; command: string; note: string }
+export type InstallMode = 'human' | 'agent'
+export interface InstallOption { id: 'unix' | 'win'; label: string; commands: Record<InstallMode, string>; note: string }
 
 export interface LandingData {
   hero: { title: string[]; lead: string; cta: { text: string; href: string }; firstRun: string[] }
@@ -306,8 +307,8 @@ const COPY: Copy = {
     firstRun: ['meshc init hello_mesh', 'cd hello_mesh', 'meshc build .', './output'],
   },
   install: [
-    { id: 'unix', label: 'macOS & Linux', command: 'curl -sSf https://meshlang.dev/install.sh | sh', note: 'macOS and Linux (glibc), x86_64 and arm64.' },
-    { id: 'win', label: 'Windows', command: 'irm https://meshlang.dev/install.ps1 | iex', note: 'Windows x86_64, in PowerShell.' },
+    { id: 'unix', label: 'macOS & Linux', commands: { human: 'curl -sSf https://meshlang.dev/install.sh | sh', agent: 'curl -sSf https://meshlang.dev/install.sh | sh -s -- --agent' }, note: 'macOS and Linux (glibc), x86_64 and arm64.' },
+    { id: 'win', label: 'Windows', commands: { human: 'irm https://meshlang.dev/install.ps1 | iex', agent: '& ([scriptblock]::Create((irm https://meshlang.dev/install.ps1))) -Agent' }, note: 'Windows x86_64, in PowerShell.' },
   ],
   features: {
     title: ['Erlang-style actors,', 'compiled to native code.'],

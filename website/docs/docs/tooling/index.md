@@ -13,6 +13,9 @@ client. See [Tool Summary](#tool-summary) for a command index.
 The installers support macOS and GNU libc Linux
 (`x86_64` and `arm64`), and Windows `x86_64`.
 
+Run the guided installer to choose options before installing. If the installer
+has no usable interactive terminal, it installs with default options.
+
 **macOS and Linux:**
 
 ```bash
@@ -25,11 +28,49 @@ curl -sSf https://meshlang.dev/install.sh | sh
 irm https://meshlang.dev/install.ps1 | iex
 ```
 
+### Install for agents and CI
+
+For coding agents, CI, and other automation, use the explicit agent mode.
+It never prompts, requires no arrow keys, and prints plain, line-oriented
+status without ANSI escapes. It installs the default toolchain version and
+does not set up new Mesh skills automatically.
+
+**macOS and Linux**
+
+```bash
+curl -sSf https://meshlang.dev/install.sh | sh -s -- --agent
+```
+
+**Windows (PowerShell)**
+
+```powershell
+& ([scriptblock]::Create((irm https://meshlang.dev/install.ps1))) -Agent
+```
+
+### Verify the install
+
 Verify both binaries:
 
 ```bash
 meshc --version
 meshpkg --version
+```
+
+If you are continuing in the same shell after installation, refresh its
+`PATH` or verify the binaries by their absolute paths instead.
+
+**macOS and Linux**
+
+```bash
+"$HOME/.mesh/bin/meshc" --version
+"$HOME/.mesh/bin/meshpkg" --version
+```
+
+**Windows (PowerShell)**
+
+```powershell
+& "$env:USERPROFILE\.mesh\bin\meshc.exe" --version
+& "$env:USERPROFILE\.mesh\bin\meshpkg.exe" --version
 ```
 
 When built from a Git checkout, `meshc --version` includes the commit if the
@@ -72,9 +113,10 @@ sh /tmp/mesh-install.sh --version <version>
 sh /tmp/mesh-install.sh --uninstall
 ```
 
-Use `--yes` for unattended installation or `--help` for options.
+Use `--agent` for plain, unattended installation or `--yes` to accept
+default choices without prompts. Use `--help` for options.
 On Windows, invoke the downloaded PowerShell script with `-Version`,
-`-Uninstall`, `-Yes`, or `-Help`. Uninstall removes the whole `~/.mesh`
+`-Uninstall`, `-Agent`, `-Yes`, or `-Help`. Uninstall removes the whole `~/.mesh`
 directory (both commands, the runtime libraries, and the `meshpkg` registry
 credentials) and the PATH changes managed by the installer.
 
@@ -110,13 +152,19 @@ the same copy.
 On Windows, `~` refers to `%USERPROFILE%`. Your coding tool manages its own
 workspace trust and permissions.
 
-Fresh unattended installs (`--yes`, `-Yes`) leave skill setup optional.
+Fresh unattended installs (`--agent`, `-Agent`, `--yes`, `-Yes`) leave skill setup optional.
 Upgrades refresh only Mesh-installed account copies that match their recorded
 digest. Mesh reports paths with local edits, extra files, symlinks, or copies
 managed by another tool. Project copies stay pinned until you confirm setup
 again at project scope.
 
-For unattended project setup, run `meshc skills setup --yes --target <agent>`.
+For optional unattended project setup, run the following from your project
+directory, using the ID of your coding tool (here, Codex):
+
+```bash
+meshc skills setup --yes --target codex
+```
+
 Repeat `--target` to select multiple hosts. Run `meshc skills setup --help`
 for the supported agent IDs.
 

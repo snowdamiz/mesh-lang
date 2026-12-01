@@ -9,7 +9,9 @@ Install Mesh and build a program that prints `Hello, World!`.
 
 ## Installation
 
-Use the documented installer scripts to install both `meshc` and `meshpkg`.
+Install both `meshc` and `meshpkg`. Run the guided installer to choose options
+before installing. If the installer has no usable interactive terminal, it
+installs with default options.
 
 **macOS and Linux** (x86_64 or arm64, GNU libc on Linux)
 
@@ -26,6 +28,28 @@ irm https://meshlang.dev/install.ps1 | iex
 The installers put executables in `~/.mesh/bin` and runtime libraries in
 `~/.mesh/lib`. On Windows, both directories are under `%USERPROFILE%\.mesh`.
 
+### Install for agents and CI
+
+For coding agents, CI, and other automation, use the explicit agent mode.
+It never prompts, requires no arrow keys, and prints plain, line-oriented
+status without ANSI escapes. It installs the default toolchain version and
+does not set up new Mesh skills automatically.
+
+**macOS and Linux**
+
+```bash
+curl -sSf https://meshlang.dev/install.sh | sh -s -- --agent
+```
+
+**Windows (PowerShell)**
+
+```powershell
+& ([scriptblock]::Create((irm https://meshlang.dev/install.ps1))) -Agent
+```
+
+See the [machine-readable Mesh guide](/llms.txt) for links to the language
+and tool references.
+
 ### Verify the install
 
 Both commands should print a version number.
@@ -33,6 +57,23 @@ Both commands should print a version number.
 ```bash
 meshc --version
 meshpkg --version
+```
+
+If you are continuing in the same shell after installation, refresh its
+`PATH` or verify the binaries by their absolute paths instead.
+
+**macOS and Linux**
+
+```bash
+"$HOME/.mesh/bin/meshc" --version
+"$HOME/.mesh/bin/meshpkg" --version
+```
+
+**Windows (PowerShell)**
+
+```powershell
+& "$env:USERPROFILE\.mesh\bin\meshc.exe" --version
+& "$env:USERPROFILE\.mesh\bin\meshpkg.exe" --version
 ```
 
 ### Read the guide and set up your coding tools
@@ -43,6 +84,15 @@ recognize `guide`, [build from source](#alternative-build-from-source).
 
 To install the Mesh skill later, run `meshc skills setup`, choose your tools
 and account or project scope, then confirm the directories.
+
+For an optional unattended project skill setup, run the following from your
+project directory. Use `codex` or another supported target from
+`meshc skills setup --help`.
+
+```bash
+meshc skills setup --yes --target codex
+```
+
 [Skill setup and upgrades](/docs/tooling/#read-the-offline-guide-and-install-the-mesh-skill)
 
 ### Alternative: Build from source

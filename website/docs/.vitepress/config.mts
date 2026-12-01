@@ -184,6 +184,7 @@ export default defineConfig({
 
   // Site-wide SEO defaults
   head: [
+    ['link', { rel: 'alternate', type: 'text/plain', title: 'Machine-readable Mesh guide', href: '/llms.txt' }],
     ['link', { rel: 'icon', type: 'image/png', sizes: '64x64', href: '/favicon-64.png' }],
     ['link', { rel: 'icon', type: 'image/png', sizes: '32x32', href: '/favicon-32.png' }],
     ['link', { rel: 'icon', type: 'image/png', sizes: '16x16', href: '/favicon-16.png' }],
