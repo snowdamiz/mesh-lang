@@ -268,6 +268,18 @@ impl Scope {
         }
         self.slots[source as usize].available = false;
     }
+    // Bind fresh kernel arguments in the original source parameter slots.
+    // Unlike push(), this must not shift the source levels of match fields
+    // or nested lets. Only used in definition branches (no hypotheses).
+    fn rebind_parameters(&mut self, count: usize, decreasing: usize) -> Result<()> {
+        for j in 0..count {
+            if j != decreasing {
+                let fresh = self.binder()?;
+                self.slots[j].value = Value::Binder(fresh);
+            }
+        }
+        Ok(())
+    }
 }
 
 struct Recursion {
@@ -447,12 +459,23 @@ impl Translator<'_> {
                         .filter(|r| r.definition == i)
                         .ok_or(Error::UnsupportedRecursion)?;
                     let def = &self.defs[i];
-                    // Exact source-level tail and unchanged other parameters.
-                    // No argument that would be erased is left unchecked.
-                    if args.len() != def.params.len() || args.iter().enumerate().any(|(j,a)| {
-                        !matches!(a, Term::Var(v) if *v == if j == r.decreasing { r.tail } else { j as u32 })
-                    }) { return Err(Error::UnsupportedRecursion); }
-                    (scope.relative(r.ih)?, def.result.clone())
+                    // The IH is for exactly this constructor's tail. Its
+                    // remaining arguments are generalized in parameter order.
+                    if args.len() != def.params.len()
+                        || !matches!(&args[r.decreasing], Term::Var(v) if *v == r.tail)
+                    {
+                        return Err(Error::UnsupportedRecursion);
+                    }
+                    let mut translated = Vec::with_capacity(args.len() - 1);
+                    for (j, (arg, expected)) in args.iter().zip(&def.params).enumerate() {
+                        let (arg, actual) = sub(self, arg)?;
+                        require(&actual, expected)?;
+                        // Only the checked direct tail is implicit in the IH.
+                        if j != r.decreasing {
+                            translated.push(arg);
+                        }
+                    }
+                    (app(scope.relative(r.ih)?, translated)?, def.result.clone())
                 } else {
                     if i >= visible {
                         return Err(Error::UnknownDefinition(*definition));
@@ -531,10 +554,23 @@ impl Translator<'_> {
             if !matches!(subject.as_ref(), Term::Var(v) if *v == dec) {
                 return Err(Error::UnsupportedRecursion);
             }
+            // Induct on x : List(A) with motive
+            //   fun x => Π (all parameters except x), R.
+            // In particular, the tail IH is a function, not a recursive
+            // result specialized to the original values of those parameters.
+            let other_domains: Vec<_> = domains
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != dec as usize)
+                .map(|(_, ty)| ty.clone())
+                .collect();
+            let generalized = wrap(&other_domains, result.clone(), pi)?;
             let mut base = scope.clone();
             base.replace(dec, level, Value::Nil);
+            base.rebind_parameters(def.params.len(), dec as usize)?;
             let (nil, nt) = self.term(&base, nil, i, None, 0)?;
             require(&nt, &def.result)?;
+            let nil = wrap(&other_domains, nil, lam)?;
             let mut step = scope.clone();
             let h = step.push(a.clone())?;
             let t = step.push(ty.clone())?;
@@ -544,6 +580,7 @@ impl Translator<'_> {
                 level,
                 Value::Cons(Rc::new(Value::Binder(h)), Rc::new(Value::Binder(t))),
             );
+            step.rebind_parameters(def.params.len(), dec as usize)?;
             let rec = Recursion {
                 definition: i,
                 decreasing: dec as usize,
@@ -552,15 +589,22 @@ impl Translator<'_> {
             };
             let (cons, ct) = self.term(&step, cons, i, Some(&rec), 0)?;
             require(&ct, &def.result)?;
+            let cons = wrap(&other_domains, cons, lam)?;
             let lt = self.ty(ty, 0)?;
-            eliminate(
+            let recursor = eliminate(
                 Elimination::Induction,
                 1,
-                lam(lt.clone(), result.clone())?,
+                lam(lt.clone(), generalized.clone())?,
                 scope.relative(level)?,
                 nil,
-                lam(self.ty(a, 0)?, lam(lt, lam(result.clone(), cons)?)?)?,
-            )?
+                lam(self.ty(a, 0)?, lam(lt, lam(generalized, cons)?)?)?,
+            )?;
+            // Restore the exact original declaration's argument order.
+            let other_args = (0..def.params.len())
+                .filter(|j| *j != dec as usize)
+                .map(|j| scope.relative(j as u32))
+                .collect::<Result<Vec<_>>>()?;
+            app(recursor, other_args)?
         } else {
             let (body, actual) = self.term(&scope, &def.body, i, None, 0)?;
             require(&actual, &def.result)?;
@@ -967,12 +1011,39 @@ mod tests {
         assert!(check(&defs, &goal, &ev).is_err());
     }
     #[test]
-    fn only_direct_strict_tail_and_fixed_other_arguments() {
+    fn only_direct_strict_tail_and_well_typed_other_arguments() {
         let (defs, _, _) = append();
         for body in [
             cases(Var(0), Var(1), call(0, vec![Var(0), Var(1)])),
-            cases(Var(0), Var(1), call(0, vec![Var(3), Var(3)])),
+            cases(Var(0), Var(1), call(0, vec![Var(3), Var(2)])),
+            cases(Var(0), Var(1), call(0, vec![Var(3), Var(4)])),
             cases(Var(0), Var(1), call(0, vec![Var(3)])),
+            cases(Var(0), Var(1), call(0, vec![Var(3), Var(1), Var(1)])),
+            cases(Var(0), Var(1), call(0, vec![cons(Var(2), Var(3)), Var(1)])),
+            cases(
+                Var(0),
+                Var(1),
+                call(0, vec![Var(3), cond(Bool(true), Var(1), Int(0))]),
+            ),
+            cases(
+                Var(0),
+                Var(1),
+                call(0, vec![Var(3), call(0, vec![Var(0), Var(1)])]),
+            ),
+            // Aliased or deeper tails remain outside this direct-tail adapter.
+            cases(
+                Var(0),
+                Var(1),
+                Let {
+                    value: b(Var(3)),
+                    body: b(call(0, vec![Var(4), Var(1)])),
+                },
+            ),
+            cases(
+                Var(0),
+                Var(1),
+                cases(Var(3), Var(1), call(0, vec![Var(5), Var(1)])),
+            ),
             cases(Var(0), call(0, vec![Var(0), Var(1)]), Var(3)),
             cases(Var(1), Var(0), call(0, vec![Var(3), Var(1)])),
             cases(
@@ -999,6 +1070,118 @@ mod tests {
             actual: call(0, vec![Nil(Type::Int), cons(Int(7), Nil(Type::Int))]),
             expected: cons(Int(7), Nil(Type::Int)),
         };
+        assert_eq!(check(&[def], &goal, &Refl), Ok(()));
+    }
+    #[test]
+    fn exact_reverse_acc_sample_with_changing_accumulator() {
+        let ty = list_of(Type::Int);
+        let defs = vec![
+            Definition {
+                params: vec![ty.clone(), ty.clone()],
+                result: ty.clone(),
+                decreasing: Some(0),
+                body: cases(
+                    Var(0),
+                    Var(1),
+                    call(
+                        0,
+                        vec![Var(3), concat(cons(Var(2), Nil(Type::Int)), Var(1))],
+                    ),
+                ),
+            },
+            Definition {
+                params: vec![],
+                result: ty,
+                decreasing: None,
+                body: call(
+                    0,
+                    vec![cons(Int(1), cons(Int(2), Nil(Type::Int))), Nil(Type::Int)],
+                ),
+            },
+        ];
+        let mut goal = Goal {
+            params: vec![],
+            actual: call(1, vec![]),
+            expected: cons(Int(2), cons(Int(1), Nil(Type::Int))),
+        };
+        assert_eq!(
+            crate::list_proof::check(&defs, &goal, &Refl, crate::list_proof::Limits::default()),
+            Ok(())
+        );
+        assert_eq!(check(&defs, &goal, &Refl), Ok(()));
+        goal.expected = cons(Int(1), cons(Int(2), Nil(Type::Int)));
+        assert!(check(&defs, &goal, &Refl).is_err());
+    }
+    #[test]
+    fn changing_arguments_on_both_sides_of_decreasing_parameter() {
+        // Distinct scalar arguments before and after the decreasing list;
+        // the source let still binds at level 5, not at a kernel IH or
+        // one of the generalized parameter binder levels.
+        let def = Definition {
+            params: vec![Type::Int, list_of(Type::Int), Type::Int],
+            result: Type::Int,
+            decreasing: Some(1),
+            body: cases(
+                Var(1),
+                Binary(BinaryOp::Sub, b(Var(0)), b(Var(2))),
+                call(
+                    0,
+                    vec![
+                        Let {
+                            value: b(Binary(BinaryOp::Add, b(Var(0)), b(Var(3)))),
+                            body: b(Var(5)),
+                        },
+                        Var(4),
+                        Binary(BinaryOp::Add, b(Var(2)), b(Int(1))),
+                    ],
+                ),
+            ),
+        };
+        let goal = Goal {
+            params: vec![],
+            actual: call(
+                0,
+                vec![Int(10), cons(Int(3), cons(Int(5), Nil(Type::Int))), Int(2)],
+            ),
+            expected: Int(14),
+        };
+        assert_eq!(
+            crate::list_proof::check(
+                std::slice::from_ref(&def),
+                &goal,
+                &Refl,
+                crate::list_proof::Limits::default()
+            ),
+            Ok(())
+        );
+        assert_eq!(check(&[def], &goal, &Refl), Ok(()));
+    }
+    #[test]
+    fn changed_argument_can_use_specialized_list_and_nested_strict_call() {
+        let ty = list_of(Type::Int);
+        let mut def = Definition {
+            params: vec![ty.clone(), ty.clone()],
+            result: ty,
+            decreasing: Some(0),
+            body: cases(Var(0), Var(1), call(0, vec![Var(3), Var(0)])),
+        };
+        let mut goal = Goal {
+            params: vec![],
+            actual: call(
+                0,
+                vec![cons(Int(1), cons(Int(2), Nil(Type::Int))), Nil(Type::Int)],
+            ),
+            expected: cons(Int(2), Nil(Type::Int)),
+        };
+        assert_eq!(check(std::slice::from_ref(&def), &goal, &Refl), Ok(()));
+        // Both calls decrease on the exact same tail. The inner result
+        // becomes the outer call's accumulator rather than being erased.
+        def.body = cases(
+            Var(0),
+            Var(1),
+            call(0, vec![Var(3), call(0, vec![Var(3), cons(Var(2), Var(1))])]),
+        );
+        goal.expected = cons(Int(2), cons(Int(2), cons(Int(1), Nil(Type::Int))));
         assert_eq!(check(&[def], &goal, &Refl), Ok(()));
     }
     #[test]

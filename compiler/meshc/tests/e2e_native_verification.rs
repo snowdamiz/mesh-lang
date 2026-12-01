@@ -487,24 +487,32 @@ fn native_authored_list_induction_checks_proof_and_implementation() {
 }
 
 #[test]
-fn native_secondary_rejection_does_not_emit_or_downgrade_verdict() {
+fn native_structural_list_accumulator_verdict_and_secondary_limit() {
     let dir = project();
     let root = dir.path();
-    write(
-        root,
-        "policy.mpl",
-        r#"fn reverse_acc(xs :: List<Int>, acc :: List<Int>) -> List<Int> do
+    let implementation = r#"fn reverse_acc(xs :: List<Int>, acc :: List<Int>) -> List<Int> do
   case xs do
     [] -> acc
     head :: tail -> reverse_acc(tail, List.concat([head], acc))
   end
 end
 pub fn sample() -> List<Int> do reverse_acc([1, 2], []) end
-"#,
-    );
+"#;
+    write(root, "policy.mpl", implementation);
     write(root, "laws/sample.law", "from Policy import sample\nlaw sample() -> List<Int> do [2, 1] end\nproof sample do refl end\n");
-    // Primary structural recursion permits a changing accumulator, while the
-    // independent list adapter accepts only fixed nondecreasing arguments.
+    // Generalized list induction validates the changing accumulator through
+    // both checkers, including the exact evidence from standalone replay.
+    let artifact = emit_checked(root, &root.join(".accumulator-artifact"), 1);
+    assert_fresh_native_verdict(root, &artifact, 1);
+    assert_native_replay_independent(root, &artifact);
+
+    // The independent adapter still restricts recursive calls to the direct
+    // matched tail, not an alias. Primary success must not be downgraded to
+    // positive assurance if the separately requested check cannot finish.
+    write(root, "policy.mpl", &implementation.replace(
+        "head :: tail -> reverse_acc(tail, List.concat([head], acc))",
+        "head :: tail ->\n      let rest = tail\n      reverse_acc(rest, List.concat([head], acc))",
+    ));
     let primary = report(&run(&mut verify(root)), true);
     checked(only_law(&primary));
     let emit = root.join(".rejected-verdict");

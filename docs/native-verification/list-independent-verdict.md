@@ -40,21 +40,33 @@ authoritative reference path.
 
 A designated decreasing parameter must be a list. The definition body must
 be a direct list match on that parameter. Translate the body as structural
-induction on it, with a constant motive returning the declared result type.
-In the nil branch, the parameter denotes nil; in the cons branch, it denotes
-cons of the fresh head and tail. Only self calls whose decreasing argument is
-exactly that cons branch's tail variable and all other arguments are exactly
-their original parameter variables are replaced by the recursive result
-binder. This check applies before erasing the call, including inside nested
-expressions and inactive branches. Self calls in the nil arm or a definition
-without a decreasing parameter are rejected. There is no unchecked recursive
-global or recursion axiom.
+induction on it, with motive `fun xs => Π other_parameters, result_type`.
+The other parameters retain their original relative order, even when the
+decreasing parameter is not the first. In the nil branch, the decreasing
+parameter denotes nil; in the cons branch, it denotes cons of the fresh
+head and tail. Both branches abstract fresh binders for the generalized
+parameters while preserving the original source slot indices. The cons
+branch's induction hypothesis is therefore a function from any typed
+instantiation of the other parameters to the result at the direct tail.
+The recursor result is applied to the original other parameters, preserving
+the exact declared signature and call argument order.
+
+Only self calls whose decreasing argument is exactly that cons branch's
+tail variable are admitted. Every argument is translated and type-checked,
+including inside nested expressions and inactive branches. The translated
+self call applies the tail induction hypothesis to all its non-decreasing
+arguments in order, so accumulator updates and other changes to these
+arguments are supported. The direct tail is the only implicit argument.
+Self calls in the nil arm or a definition without a decreasing parameter
+are rejected. There is no unchecked recursive global or recursion axiom.
 
 The broader first-order provenance judgment in
 [list-proof-judgments.md](list-proof-judgments.md) admits aliases, nested
-descent and changing non-decreasing arguments. This adapter intentionally
-does not implement those recursive shapes; rejecting them is a coverage
-limitation rather than evidence that their laws are false.
+descent and more general recursive body shapes. This adapter still does
+not implement recursion on aliased or deeper tails, or recursion outside
+a direct outer list match on the designated parameter. Rejecting those
+shapes is a coverage limitation rather than evidence that their laws
+are false.
 
 ### Proof translation
 
@@ -78,10 +90,11 @@ pretending a dependent hypothesis at the original list still holds.
 
 ## Limits and shared assumptions
 
-This adapter is focused on the existing Boolean flags (drop-false-prefix)
-and recursive integer-list append artifacts. It has a bounded syntax traversal
-and transform budget, a 64-binder scope bound, expression size/depth and
-declaration bounds from the dependent core, and one shared kernel budget
+This adapter is focused on the existing Boolean flags (drop-false-prefix),
+recursive integer-list append and accumulator-based list reversal artifacts.
+It has a bounded syntax traversal and transform budget, a 64-binder scope
+bound (including the additional generalized branch binders), expression
+size/depth and declaration bounds from the dependent core, and one shared kernel budget
 for all declaration and final proof checks. Exhaustion and translation or
 kernel errors produce no verdict of success. The public API takes borrowed
 in-memory syntax, not unrestricted serialized inputs.
@@ -101,7 +114,7 @@ requested source law, and the modeled data/primitive semantics. Independent
 kernel acceptance does not independently establish extraction fidelity,
 actual runtime correspondence, artifact authentication, or general Lean
 parity. The dependent kernel and this adapter themselves remain subject to
-correctness review. Tests for the two concrete artifacts, modified proofs,
+correctness review. Tests for the concrete artifacts, modified proofs,
 invalid definitions and recursive calls, typed nested lists and local
 scope are regression evidence, not formal assurance. No CLI selection or
 default verification behavior is changed by this module.
