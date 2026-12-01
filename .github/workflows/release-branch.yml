@@ -41,7 +41,7 @@ jobs:
       tag: ${{ steps.version.outputs.tag }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           # Every tag is needed to find the newest release.
           fetch-depth: 0

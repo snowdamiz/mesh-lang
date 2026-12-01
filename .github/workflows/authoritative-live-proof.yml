@@ -19,14 +19,14 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Verify live-proof entrypoint
         shell: bash
         run: test -f scripts/verify-m034-s01.sh
 
       - name: Cache LLVM
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         id: cache-llvm
         with:
           path: ~/llvm
@@ -89,7 +89,7 @@ jobs:
 
       - name: Upload live proof diagnostics
         if: ${{ failure() && steps.proof.outcome == 'failure' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         timeout-minutes: 5
         with:
           name: authoritative-live-proof-diagnostics

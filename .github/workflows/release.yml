@@ -92,13 +92,13 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # ── LLVM 21 Installation ──────────────────────────────────────
 
       - name: Cache LLVM
         if: matrix.llvm_method == 'tarball'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         id: cache-llvm
         with:
           path: ~/llvm
@@ -107,7 +107,10 @@ jobs:
       - name: Install LLVM 21 (Homebrew)
         if: matrix.llvm_method == 'brew'
         run: |
-          brew install llvm@21
+          # Install as a build dependency without disturbing the runner's linked LLVM.
+          if ! brew list --formula --versions llvm@21 >/dev/null; then
+            brew install --as-dependency --skip-link llvm@21
+          fi
           echo "LLVM_SYS_211_PREFIX=$(brew --prefix llvm@21)" >> "$GITHUB_ENV"
 
       - name: Install LLVM 21 (Linux x86_64)
@@ -298,6 +301,7 @@ jobs:
 
       - name: Build meshc (Windows)
         if: runner.os == 'Windows'
+        shell: pwsh
         run: |
           cargo build --release -p meshc --target ${{ matrix.target }}
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -357,7 +361,7 @@ jobs:
             -DestinationPath "meshc-v${{ steps.version.outputs.version }}-${{ matrix.target }}.zip"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: meshc-${{ matrix.target }}
           path: meshc-v${{ steps.version.outputs.version }}-${{ matrix.target }}.${{ matrix.archive_ext }}
@@ -389,7 +393,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -445,7 +449,7 @@ jobs:
             -DestinationPath "meshpkg-v${{ steps.version.outputs.version }}-${{ matrix.target }}.zip"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: meshpkg-${{ matrix.target }}
           path: meshpkg-v${{ steps.version.outputs.version }}-${{ matrix.target }}.${{ matrix.archive_ext }}
@@ -459,10 +463,10 @@ jobs:
     timeout-minutes: 90
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Cache LLVM
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         id: cache-llvm-evidence
         with:
           path: ~/llvm
@@ -505,7 +509,7 @@ jobs:
 
       - name: Upload cryptographic release evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: cryptographic-release-evidence
           path: ${{ runner.temp }}/crypto-release-evidence/**
@@ -518,7 +522,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install nightly Rust
         uses: dtolnay/rust-toolchain@nightly
@@ -533,7 +537,7 @@ jobs:
 
       - name: Upload fuzz evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: cryptographic-fuzz-smoke
           path: ${{ runner.temp }}/fuzz-smoke/**
@@ -573,7 +577,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download compiler and package manager archives
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: 'mesh{c,pkg}-*'
           path: artifacts/
@@ -588,7 +592,7 @@ jobs:
           cat SHA256SUMS
 
       - name: Upload the manifest used for smoke tests and publication
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-checksum-manifest
           path: artifacts/SHA256SUMS
@@ -615,22 +619,22 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download meshc artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: meshc-${{ matrix.target }}
           path: release-assets/
 
       - name: Download meshpkg artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: meshpkg-${{ matrix.target }}
           path: release-assets/
 
       - name: Download shared release manifest
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-checksum-manifest
           path: release-assets/
@@ -640,7 +644,7 @@ jobs:
 
       - name: Restore LLVM for Windows smoke verifier
         if: runner.os == 'Windows'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ~/llvm
           key: llvm-21.1.8-v4-x86_64-pc-windows-msvc
@@ -711,7 +715,7 @@ jobs:
 
       - name: Set up Python for the Windows console proof
         if: runner.os == 'Windows'
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
           architecture: x64
@@ -733,7 +737,7 @@ jobs:
 
       - name: Upload release smoke diagnostics
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-smoke-${{ matrix.target }}-diagnostics
           path: .tmp/m034-s03/**
@@ -757,13 +761,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: artifacts/
           merge-multiple: true
 
       - name: Download the smoke-tested release manifest
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-checksum-manifest
           path: release-manifest/
@@ -778,7 +782,7 @@ jobs:
 
       - name: Upload the verified publication assets
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: verified-publication-assets
           path: artifacts/
@@ -795,13 +799,13 @@ jobs:
       contents: write
     steps:
       - name: Download the verified publication assets
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: verified-publication-assets
           path: artifacts/
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: artifacts/*
           generate_release_notes: false
