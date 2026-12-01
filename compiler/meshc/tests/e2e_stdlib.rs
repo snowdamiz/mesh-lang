@@ -1111,37 +1111,56 @@ fn compile_and_start_server_with(
     }
 }
 
-/// Wait for a spawned Mesh HTTP or HTTPS server to emit its runtime
-/// listening log. Generous: a host that assesses each new process before it
-/// starts (macOS, under cargo) can hold the server for many seconds.
-fn wait_for_server_ready(guard: &mut ServerGuard) {
+/// Keep draining stderr even after the caller has seen the log it needs.
+fn server_logs(guard: &mut ServerGuard) -> std::sync::mpsc::Receiver<String> {
     let stderr = guard.child.stderr.take().expect("no stderr pipe");
-    let stderr_reader = BufReader::new(stderr);
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut said = String::new();
-        let mut lines = stderr_reader.lines().map_while(Result::ok);
+        let mut lines = BufReader::new(stderr).lines().map_while(Result::ok);
         for line in lines.by_ref() {
-            if line.contains("server listening on") {
-                let _ = tx.send(Ok(()));
-                // Keep reading so the server never blocks on a full pipe.
+            if tx.send(line).is_err() {
+                // The receiver was dropped; keep the server's pipe drained.
                 lines.for_each(drop);
                 return;
             }
-            said.push_str(&line);
-            said.push('\n');
         }
-        let _ = tx.send(Err(said));
     });
+    rx
+}
 
-    match rx.recv_timeout(artifacts::LAUNCH_ALLOWANCE) {
-        Ok(Ok(())) => {}
-        Ok(Err(said)) => panic!("the server exited without listening:\n{said}"),
-        Err(_) => panic!(
-            "the server did not start within {:?}",
-            artifacts::LAUNCH_ALLOWANCE
-        ),
+fn wait_for_server_log(
+    logs: &std::sync::mpsc::Receiver<String>,
+    expected: &str,
+    timeout: std::time::Duration,
+) -> String {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut said = String::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "the server did not log {expected:?} within {timeout:?}:\n{said}"
+        );
+        match logs.recv_timeout(remaining) {
+            Ok(line) if line.contains(expected) => return line,
+            Ok(line) => {
+                said.push_str(&line);
+                said.push('\n');
+            }
+            Err(error) => panic!("waiting for {expected:?}: {error}\n{said}"),
+        }
     }
+}
+
+/// Wait for a spawned Mesh HTTP or HTTPS server to emit its runtime
+/// listening log. Generous: a host that assesses each new process before it
+/// starts (macOS, under cargo) can hold the server for many seconds.
+fn wait_for_server_ready(guard: &mut ServerGuard) -> String {
+    wait_for_server_log(
+        &server_logs(guard),
+        "server listening on",
+        artifacts::LAUNCH_ALLOWANCE,
+    )
 }
 
 /// A port nothing listens on now.
@@ -1239,9 +1258,23 @@ fn localhost_certificate(directory: &Path) -> (PathBuf, PathBuf, PathBuf) {
 /// through its CA, and a client without that CA refuses it.
 #[test]
 fn e2e_https_server_serves_with_a_pem_certificate() {
+    https_server_serves_with_a_pem_certificate(false);
+}
+
+#[test]
+fn e2e_http_serve_tls_on_serves_with_a_pem_certificate() {
+    https_server_serves_with_a_pem_certificate(true);
+}
+
+fn https_server_serves_with_a_pem_certificate(explicit_address: bool) {
     let certificates = tempfile::tempdir().unwrap();
     let (ca, cert, key) = localhost_certificate(certificates.path());
     let port = free_port();
+    let (function, address) = if explicit_address {
+        ("serve_tls_on", r#""127.0.0.1", "#)
+    } else {
+        ("serve_tls", "")
+    };
     let source = format!(
         r#"
 fn hello(request) do
@@ -1251,17 +1284,32 @@ end
 fn main() do
   let r = HTTP.router()
   let r = HTTP.on_get(r, "/hello", hello)
-  HTTP.serve_tls(r, {port}, "{cert}", "{key}")
+  HTTP.{function}(r, {address}{port}, "{cert}", "{key}")
 end
 "#,
         cert = cert.display(),
         key = key.display(),
     );
     let mut guard = compile_and_start_server(&source);
-    wait_for_server_ready(&mut guard);
+    let listening = wait_for_server_ready(&mut guard);
+    if explicit_address {
+        assert!(
+            listening.ends_with(&format!("127.0.0.1:{port}")),
+            "{listening}"
+        );
+    }
     let url = format!("https://127.0.0.1:{port}/hello");
     let trusted = Command::new("curl")
-        .args(["--silent", "--show-error", "--max-time", "30", "--cacert"])
+        .args([
+            "-q",
+            "--noproxy",
+            "*",
+            "--silent",
+            "--show-error",
+            "--max-time",
+            "30",
+            "--cacert",
+        ])
         .arg(&ca)
         .arg(&url)
         .output()
@@ -1273,7 +1321,7 @@ end
     );
     assert_eq!(String::from_utf8_lossy(&trusted.stdout), "hello over tls");
     let untrusted = Command::new("curl")
-        .args(["--silent", "--max-time", "30", &url])
+        .args(["-q", "--noproxy", "*", "--silent", "--max-time", "30", &url])
         .output()
         .expect("curl runs");
     assert!(
@@ -1481,6 +1529,49 @@ fn e2e_http_server_runtime() {
     );
 }
 
+/// Qualify the compiled API against the real IPv6 loopback, which is also
+/// required by the runtime explicit-listener tests.
+#[test]
+fn e2e_http_serve_on_ipv6_loopback() {
+    let address = std::net::TcpListener::bind("[::1]:0")
+        .expect("listener qualification requires IPv6 loopback")
+        .local_addr()
+        .unwrap();
+    let port = address.port();
+    let source = format!(
+        r#"
+fn hello(_request) do
+  HTTP.response(200, "hello ipv6")
+end
+
+fn main() do
+  HTTP.router()
+    |> HTTP.on_get("/hello", hello)
+    |> HTTP.serve_on("::1", {port})
+end
+"#
+    );
+    let mut guard = compile_and_start_server(&source);
+    let listening = wait_for_server_ready(&mut guard);
+    assert!(listening.ends_with(&format!("[::1]:{port}")), "{listening}");
+    let mut stream =
+        std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(5))
+            .expect("failed to connect to IPv6 loopback listener");
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .write_all(b"GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+    assert!(response.ends_with("\r\n\r\nhello ipv6"), "{response}");
+}
+
 /// A closure, with what it captured, as a route handler and as middleware.
 /// Registration used to drop the environment and pass a box as the function.
 #[test]
@@ -1545,9 +1636,24 @@ end
 
 #[test]
 fn e2e_http_server_drains_accepted_requests_before_returning() {
+    http_server_drains_accepted_requests_before_returning(false);
+}
+
+#[test]
+fn e2e_http_serve_on_drains_accepted_requests_before_returning() {
+    http_server_drains_accepted_requests_before_returning(true);
+}
+
+fn http_server_drains_accepted_requests_before_returning(explicit_address: bool) {
     let markers = tempfile::tempdir().expect("failed to create marker directory");
     let started = markers.path().join("started");
     let stopped = markers.path().join("stopped");
+    let port = free_port();
+    let serve = if explicit_address {
+        format!(r#"HTTP.serve_on("127.0.0.1", {port})"#)
+    } else {
+        format!("HTTP.serve({port})")
+    };
     let source = r#"
 fn slow(_request) do
   File.write("__STARTED__", "started")
@@ -1559,13 +1665,21 @@ fn main() do
   Process.install_shutdown_signals()
   HTTP.router()
     |> HTTP.on_get("/slow", slow)
-    |> HTTP.serve(18084)
+    |> __SERVE__
   File.write("__STOPPED__", "stopped")
 end
 "#
     .replace("__STARTED__", started.to_str().unwrap())
-    .replace("__STOPPED__", stopped.to_str().unwrap());
-    let (guard, port) = serve_on_free_port(&source, 18084);
+    .replace("__STOPPED__", stopped.to_str().unwrap())
+    .replace("__SERVE__", &serve);
+    let mut guard = compile_and_start_server(&source);
+    let listening = wait_for_server_ready(&mut guard);
+    if explicit_address {
+        assert!(
+            listening.ends_with(&format!("127.0.0.1:{port}")),
+            "{listening}"
+        );
+    }
 
     let request = std::thread::spawn(move || {
         let mut stream =
@@ -1599,12 +1713,244 @@ end
         "HTTP.serve returned before the accepted request completed"
     );
 
-    assert!(request.join().unwrap().contains("200"));
+    let response = request.join().unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+    assert!(response.ends_with("done"), "{response}");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
     while !stopped.exists() && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert!(stopped.exists(), "HTTP.serve did not return after draining");
+}
+
+#[test]
+fn e2e_http_serve_tls_on_drains_accepted_requests_before_returning() {
+    let certificates = tempfile::tempdir().unwrap();
+    let (ca, cert, key) = localhost_certificate(certificates.path());
+    let markers = tempfile::tempdir().unwrap();
+    let started = markers.path().join("started");
+    let release = markers.path().join("release");
+    let stopped = markers.path().join("stopped");
+    let port = free_port();
+    let source = format!(
+        r#"
+fn slow(_request) do
+  File.write("{started}", "started")
+  while !File.exists("{release}") do
+    Timer.sleep(10)
+  end
+  HTTP.response(200, "done")
+end
+
+fn main() do
+  Process.install_shutdown_signals()
+  HTTP.router()
+    |> HTTP.on_get("/slow", slow)
+    |> HTTP.serve_tls_on("127.0.0.1", {port}, "{cert}", "{key}")
+  File.write("{stopped}", "stopped")
+end
+"#,
+        started = started.display(),
+        release = release.display(),
+        stopped = stopped.display(),
+        cert = cert.display(),
+        key = key.display(),
+    );
+    let mut guard = compile_and_start_server(&source);
+    let logs = server_logs(&mut guard);
+    let listening = wait_for_server_log(&logs, "server listening on", artifacts::LAUNCH_ALLOWANCE);
+    assert!(
+        listening.ends_with(&format!("HTTPS server listening on 127.0.0.1:{port}")),
+        "{listening}"
+    );
+
+    // A real, CA-verified HTTPS request. Do not let proxy or curl config
+    // from the host route this loopback request elsewhere.
+    let request = std::thread::spawn(move || {
+        Command::new("curl")
+            .args([
+                "-q",
+                "--noproxy",
+                "*",
+                "--silent",
+                "--show-error",
+                "--http1.1",
+                "--max-time",
+                "30",
+                "--write-out",
+                "\n%{http_code}",
+                "--cacert",
+            ])
+            .arg(&ca)
+            .arg(format!("https://127.0.0.1:{port}/slow"))
+            .output()
+            .expect("curl runs")
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !started.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(started.exists(), "TLS request handler did not start");
+    assert!(Command::new("kill")
+        .args(["-TERM", &guard.child.id().to_string()])
+        .status()
+        .expect("failed to send SIGTERM")
+        .success());
+
+    // Wait for the server to observe shutdown with the request still held
+    // by the handler. Unlike a fixed handler sleep, the gate cannot expire
+    // before the parent has signalled and observed the drain.
+    wait_for_server_log(
+        &logs,
+        "draining 1 accepted HTTP connections",
+        std::time::Duration::from_secs(5),
+    );
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(
+        !stopped.exists(),
+        "HTTP.serve_tls_on returned while the accepted request was held"
+    );
+    assert!(guard.child.try_wait().unwrap().is_none());
+    std::fs::write(&release, "release").unwrap();
+
+    let response = request.join().unwrap();
+    assert!(
+        response.status.success(),
+        "{}",
+        String::from_utf8_lossy(&response.stderr)
+    );
+    assert_eq!(response.stdout.as_slice(), b"done\n200");
+    wait_for_server_log(
+        &logs,
+        "HTTPS server stopped",
+        std::time::Duration::from_secs(5),
+    );
+    let status = wait_for_server_exit(
+        &mut guard,
+        "HTTP.serve_tls_on did not return after draining",
+    );
+    assert!(status.success(), "HTTPS server exit: {status}");
+    assert!(stopped.exists(), "main did not resume after TLS drain");
+}
+
+#[test]
+fn e2e_http_serve_on_rejects_invalid_addresses_ports_and_bind_errors() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let certificates = tempfile::tempdir().unwrap();
+    let missing = certificates.path().join("missing.pem");
+    let source = format!(
+        r#"
+fn main() do
+  HTTP.serve_on(HTTP.router(), "localhost", 0)
+  HTTP.serve_on(HTTP.router(), "127.0.0.1:80", 0)
+  HTTP.serve_on(HTTP.router(), "127.0.0.1", -1)
+  HTTP.serve_on(HTTP.router(), "127.0.0.1", 65536)
+  HTTP.serve_on(HTTP.router(), "127.0.0.1", {port})
+  HTTP.serve_tls_on(HTTP.router(), "[::1]", 0, "{missing}", "{missing}")
+  HTTP.serve_tls_on(HTTP.router(), "127.0.0.1", 0, "{missing}", "{missing}")
+  println("returned")
+end
+"#,
+        missing = missing.display(),
+    );
+    let stderr = rejected_listener_stderr(&source);
+    assert_eq!(
+        stderr
+            .matches("address must be a numeric IPv4 or IPv6 literal")
+            .count(),
+        3,
+        "{stderr}"
+    );
+    assert_eq!(
+        stderr.matches("port must be in 0..=65535").count(),
+        2,
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("Failed to start HTTP server on 127.0.0.1:{port}:")),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("Failed to load TLS certificates: open cert file"),
+        "{stderr}"
+    );
+}
+
+/// Use loadable PEM files so an invalid port or failed bind cannot be masked
+/// by an unrelated TLS setup failure.
+#[test]
+fn e2e_http_serve_tls_on_rejects_invalid_ports_and_bind_errors() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let certificates = tempfile::tempdir().unwrap();
+    let (_, cert, key) = localhost_certificate(certificates.path());
+    let source = format!(
+        r#"
+fn main() do
+  HTTP.serve_tls_on(HTTP.router(), "127.0.0.1", -1, "{cert}", "{key}")
+  HTTP.serve_tls_on(HTTP.router(), "127.0.0.1", 65536, "{cert}", "{key}")
+  HTTP.serve_tls_on(HTTP.router(), "127.0.0.1", {port}, "{cert}", "{key}")
+  println("returned")
+end
+"#,
+        cert = cert.display(),
+        key = key.display(),
+    );
+    let stderr = rejected_listener_stderr(&source);
+    assert_eq!(
+        stderr
+            .matches("Failed to start HTTPS server: port must be in 0..=65535")
+            .count(),
+        2,
+        "{stderr}"
+    );
+    let bind_error = format!("Failed to start HTTPS server on 127.0.0.1:{port}:");
+    assert_eq!(stderr.matches(bind_error.as_str()).count(), 1, "{stderr}");
+    assert!(
+        !stderr.contains("Failed to load TLS certificates"),
+        "{stderr}"
+    );
+}
+
+fn wait_for_server_exit(guard: &mut ServerGuard, failure: &str) -> std::process::ExitStatus {
+    let deadline = std::time::Instant::now() + artifacts::LAUNCH_ALLOWANCE;
+    loop {
+        if let Some(status) = guard.child.try_wait().unwrap() {
+            return status;
+        }
+        assert!(std::time::Instant::now() < deadline, "{failure}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn rejected_listener_stderr(source: &str) -> String {
+    let mut guard = compile_and_start_server_with(source, |binary| {
+        let mut command = Command::new(binary);
+        command.stdout(Stdio::piped());
+        command
+    });
+    let status = wait_for_server_exit(&mut guard, "invalid listener did not return");
+    let mut stderr = String::new();
+    guard
+        .child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    let mut stdout = String::new();
+    guard
+        .child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut stdout)
+        .unwrap();
+    assert!(status.success(), "{stderr}");
+    assert_eq!(stdout, "returned\n");
+    assert!(!stderr.contains("server listening on"), "{stderr}");
+    stderr
 }
 
 /// A server out of file descriptors cannot accept: it waits a moment and

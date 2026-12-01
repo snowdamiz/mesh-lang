@@ -3,6 +3,7 @@ name = "mesh-codegen"
 version = "0.1.13"
 edition = "2021"
 description = "LLVM code generation for the Mesh compiler"
+license = "MIT"
 
 [dependencies]
 inkwell = { workspace = true }

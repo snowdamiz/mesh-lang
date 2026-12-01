@@ -3,6 +3,7 @@ name = "mesh-rt"
 version = "0.1.13"
 edition = "2021"
 description = "Mesh language runtime library (GC, strings, panic handler, actor scheduler)"
+license = "MIT"
 
 [lib]
 crate-type = ["staticlib", "lib"]

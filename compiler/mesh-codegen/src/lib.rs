@@ -257,8 +257,8 @@ pub fn lower_to_mir_module(
 }
 
 /// Lower one module of a project to MIR without monomorphization, which
-/// needs the merged program's entry point; the project's other modules are
-/// there for the default methods its impls may inherit.
+/// needs the merged program's entry point; the project's other modules
+/// supply nominal layouts and default methods its impls may inherit.
 pub fn lower_module_to_mir_raw<'a>(
     parse: &'a mesh_parser::Parse,
     typeck: &'a mesh_typeck::TypeckResult,
@@ -449,10 +449,11 @@ pub fn compile_mir_to_llvm_ir(
 
 /// Merge multiple MIR modules into a single module.
 ///
-/// Functions, struct definitions, and sum type definitions from all modules
-/// are combined. The entry function is taken from the designated entry module.
-/// Duplicate struct/sum type definitions (e.g., builtins registered in every
-/// module) are deduplicated by name.
+/// `modules` must be in compilation order (dependencies before importers).
+/// Struct and sum type definitions are deduplicated in that order, so the
+/// defining module's layout wins over a copy emitted by an importer.
+/// Functions and other executable metadata retain entry-first precedence;
+/// the designated entry module supplies the entry function.
 ///
 /// After merging, runs the monomorphization pass to eliminate unreachable
 /// functions (which requires the entry point from the merged module).
@@ -479,6 +480,22 @@ pub fn merge_mir_modules(
     let mut seen_structs: HashSet<String> = HashSet::new();
     let mut seen_sum_types: HashSet<String> = HashSet::new();
 
+    // Layouts belong to the declaring modules, not to the entry module.
+    // Importers can also emit layouts (including generic specializations);
+    // keep the first definition in dependency order.
+    for module in &modules {
+        for s in &module.structs {
+            if seen_structs.insert(s.name.clone()) {
+                merged.structs.push(s.clone());
+            }
+        }
+        for st in &module.sum_types {
+            if seen_sum_types.insert(st.name.clone()) {
+                merged.sum_types.push(st.clone());
+            }
+        }
+    }
+
     // Process entry module first so its lowered `mesh_main` wins if multiple
     // modules define a source-level `fn main()`.
     if let Some(entry) = modules.get(entry_module_idx) {
@@ -494,16 +511,6 @@ pub fn merge_mir_modules(
         for function in &module.native_functions {
             if seen_native_functions.insert(function.name.clone()) {
                 merged.native_functions.push(function.clone());
-            }
-        }
-        for s in &module.structs {
-            if seen_structs.insert(s.name.clone()) {
-                merged.structs.push(s.clone());
-            }
-        }
-        for st in &module.sum_types {
-            if seen_sum_types.insert(st.name.clone()) {
-                merged.sum_types.push(st.clone());
             }
         }
         for (key, value) in &module.service_dispatch {
@@ -957,6 +964,571 @@ end
         let key = jobs_handler_key(&first, "handler");
         assert_eq!(jobs_handler_key(&repeated, "handler"), key);
         assert_ne!(jobs_handler_key(&changed, "handler"), key);
+    }
+
+    #[test]
+    fn lowering_transitive_nominal_payloads_uses_the_declared_representation() {
+        use mesh_typeck::{ImportContext, ModuleExports};
+
+        let imports =
+            |module: &str, parse: &mesh_parser::Parse, checked: &mesh_typeck::TypeckResult| {
+                let exports = mesh_typeck::collect_exports(parse, checked);
+                let mut ctx = ImportContext::empty();
+                ctx.module_exports
+                    .insert(module.into(), ModuleExports::new(module.into(), &exports));
+                ctx.all_trait_defs = exports.trait_defs;
+                ctx.all_trait_impls = exports.trait_impls;
+                ctx
+            };
+        let shades = mesh_parser::parse("pub type Shade do\n  Pale\n  Deep(Int)\nend");
+        assert!(shades.ok(), "{:?}", shades.errors());
+        let shades_checked = mesh_typeck::check(&shades);
+        assert!(
+            shades_checked.errors.is_empty(),
+            "{:?}",
+            shades_checked.errors
+        );
+        let swatches = mesh_parser::parse(
+            "from Shades import Shade\npub type Swatch do\n  Painted(Shade)\n  Blank\nend",
+        );
+        assert!(swatches.ok(), "{:?}", swatches.errors());
+        let swatches_checked = mesh_typeck::check_with_imports(
+            &swatches,
+            &imports("Shades", &shades, &shades_checked),
+        );
+        assert!(
+            swatches_checked.errors.is_empty(),
+            "{:?}",
+            swatches_checked.errors
+        );
+        let main = mesh_parser::parse(
+            r#"from Swatches import Swatch
+fn choose(swatch :: Swatch) do
+  case swatch do
+    Painted(shade) -> Some(shade)
+    Blank -> None
+  end
+end
+"#,
+        );
+        assert!(main.ok(), "{:?}", main.errors());
+        let main_checked = mesh_typeck::check_with_imports(
+            &main,
+            &imports("Swatches", &swatches, &swatches_checked),
+        );
+        assert!(main_checked.errors.is_empty(), "{:?}", main_checked.errors);
+        assert!(!main_checked
+            .type_registry
+            .sum_type_defs
+            .contains_key("Shade"));
+
+        let mir = lower_module_to_mir_raw(
+            &main,
+            &main_checked,
+            "Main",
+            &HashSet::new(),
+            &HashMap::new(),
+            &[(&shades, &shades_checked), (&swatches, &swatches_checked)],
+        )
+        .unwrap();
+        let shade_type = MirType::SumType("Shade".into());
+        let swatch = mir
+            .sum_types
+            .iter()
+            .find(|def| def.name == "Swatch")
+            .unwrap();
+        assert_eq!(swatch.variants[0].fields, vec![shade_type.clone()]);
+        assert!(!mir.sum_types.iter().any(|def| def.name == "Shade"));
+        let choose = mir
+            .functions
+            .iter()
+            .find(|f| f.name == "Main__choose")
+            .unwrap();
+        assert!(choose.body.descendants().iter().any(|expr| {
+            matches!(
+                expr,
+                MirExpr::Var(name, ty) if name == "shade" && ty == &shade_type
+            )
+        }));
+    }
+
+    #[test]
+    fn transitive_generic_sum_cleanup_uses_the_base_storage_layout() {
+        use crate::mir::MirResourceDestructor;
+        use mesh_typeck::{ImportContext, ModuleExports};
+
+        let imports =
+            |module: &str, parse: &mesh_parser::Parse, checked: &mesh_typeck::TypeckResult| {
+                let exports = mesh_typeck::collect_exports(parse, checked);
+                let mut ctx = ImportContext::empty();
+                ctx.module_exports
+                    .insert(module.into(), ModuleExports::new(module.into(), &exports));
+                ctx.all_trait_defs = exports.trait_defs;
+                ctx.all_trait_impls = exports.trait_impls;
+                ctx
+            };
+
+        let slots =
+            mesh_parser::parse("pub type HiddenSlot<T> do\n  Vacant\n  Stored(Int, T)\nend");
+        assert!(slots.ok(), "{:?}", slots.errors());
+        let slots_checked = mesh_typeck::check(&slots);
+        assert!(
+            slots_checked.errors.is_empty(),
+            "{:?}",
+            slots_checked.errors
+        );
+
+        let bridge = mesh_parser::parse(
+            r#"from Slots import HiddenSlot
+pub fn pack(connection :: PgConn) -> (HiddenSlot<PgConn>, Int) do
+  (Stored(7, connection), 9)
+end
+"#,
+        );
+        assert!(bridge.ok(), "{:?}", bridge.errors());
+        let bridge_checked =
+            mesh_typeck::check_with_imports(&bridge, &imports("Slots", &slots, &slots_checked));
+        assert!(
+            bridge_checked.errors.is_empty(),
+            "{:?}",
+            bridge_checked.errors
+        );
+
+        let main = mesh_parser::parse(
+            r#"from Bridge import pack
+fn discard(connection :: PgConn, early :: Bool) -> Int do
+  let pending = pack(connection)
+  if early do return 1 else nil end
+  2
+end
+"#,
+        );
+        assert!(main.ok(), "{:?}", main.errors());
+        let main_checked =
+            mesh_typeck::check_with_imports(&main, &imports("Bridge", &bridge, &bridge_checked));
+        assert!(main_checked.errors.is_empty(), "{:?}", main_checked.errors);
+        assert!(!main_checked
+            .type_registry
+            .sum_type_defs
+            .contains_key("HiddenSlot"));
+
+        let mir = lower_module_to_mir_raw(
+            &main,
+            &main_checked,
+            "Main",
+            &HashSet::new(),
+            &HashMap::new(),
+            &[(&slots, &slots_checked), (&bridge, &bridge_checked)],
+        )
+        .unwrap();
+        assert!(!mir.sum_types.iter().any(|def| def.name == "HiddenSlot"));
+
+        let discard = mir
+            .functions
+            .iter()
+            .find(|function| function.name == "Main__discard")
+            .unwrap();
+        let drops: Vec<_> = discard
+            .body
+            .descendants()
+            .into_iter()
+            .filter_map(|expr| match expr {
+                MirExpr::ResourceDrop {
+                    value, destructor, ..
+                } if value.var_name() == Some("pending") => Some(destructor),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            drops.len(),
+            2,
+            "normal and early cleanup: {:?}",
+            discard.body
+        );
+        for plan in drops {
+            let MirResourceDestructor::Aggregate(fields) = plan else {
+                panic!("expected tuple cleanup, got {plan:?}");
+            };
+            assert_eq!(fields.len(), 1);
+            assert_eq!(fields[0].index, 0);
+            assert_eq!(fields[0].ty, MirType::SumType("HiddenSlot_PgConn".into()));
+            let MirResourceDestructor::SumVariants(variants) = &fields[0].destructor else {
+                panic!("expected sum cleanup, got {plan:?}");
+            };
+            // T's canonical storage is boxed even when T is the integer
+            // PostgreSQL handle. The destructor still closes that handle.
+            assert!(
+                matches!(
+                    variants.as_slice(),
+                    [variant] if variant.tag == 1
+                        && variant.field_types == [MirType::Int, MirType::Ptr]
+                        && matches!(variant.resource_fields.as_slice(), [field]
+                            if field.index == 1
+                                && field.ty == MirType::Int
+                                && matches!(field.destructor, MirResourceDestructor::PgConnection))
+                ),
+                "{plan:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lowering_transitive_resource_payloads_uses_declared_representation() {
+        use crate::mir::MirResourceDestructor;
+        use mesh_typeck::{ImportContext, ModuleExports};
+
+        let imports =
+            |module: &str, parse: &mesh_parser::Parse, checked: &mesh_typeck::TypeckResult| {
+                let exports = mesh_typeck::collect_exports(parse, checked);
+                let mut ctx = ImportContext::empty();
+                ctx.module_exports
+                    .insert(module.into(), ModuleExports::new(module.into(), &exports));
+                ctx.all_trait_defs = exports.trait_defs;
+                ctx.all_trait_impls = exports.trait_impls;
+                ctx
+            };
+
+        let receipts = mesh_parser::parse(
+            r#"resource ReceiptToken
+
+pub type Receipt do
+  Absent
+  Available(ReceiptToken)
+end
+"#,
+        );
+        assert!(receipts.ok(), "{:?}", receipts.errors());
+        let receipts_checked = mesh_typeck::check(&receipts);
+        assert!(
+            receipts_checked.errors.is_empty(),
+            "{:?}",
+            receipts_checked.errors
+        );
+        assert!(receipts_checked.type_registry.is_resource_name("Receipt"));
+        assert!(receipts_checked
+            .type_registry
+            .is_resource_name("ReceiptToken"));
+
+        let bridge = mesh_parser::parse(
+            r#"from Receipts import Receipt
+
+pub fn empty_receipt() -> Receipt do
+  Absent
+end
+"#,
+        );
+        assert!(bridge.ok(), "{:?}", bridge.errors());
+        let bridge_checked = mesh_typeck::check_with_imports(
+            &bridge,
+            &imports("Receipts", &receipts, &receipts_checked),
+        );
+        assert!(
+            bridge_checked.errors.is_empty(),
+            "{:?}",
+            bridge_checked.errors
+        );
+
+        // Exercise both a directly imported sum definition whose payload
+        // is private, and a transitive sum inferred from a function call.
+        // Neither program constructs or names the opaque resource.
+        for (source, context, visible_sum) in [
+            (
+                "from Receipts import Receipt\nfn discard(pending :: Receipt) -> Int do 1 end",
+                imports("Receipts", &receipts, &receipts_checked),
+                true,
+            ),
+            (
+                "from Bridge import empty_receipt\nfn discard() -> Int do\n  let pending = empty_receipt()\n  1\nend",
+                imports("Bridge", &bridge, &bridge_checked),
+                false,
+            ),
+        ] {
+            let main = mesh_parser::parse(source);
+            assert!(main.ok(), "{:?}", main.errors());
+            let main_checked = mesh_typeck::check_with_imports(&main, &context);
+            assert!(main_checked.errors.is_empty(), "{:?}", main_checked.errors);
+            assert!(!main_checked.type_registry.struct_defs.contains_key("ReceiptToken"));
+            assert!(!main_checked.type_registry.resource_types.contains("ReceiptToken"));
+            assert!(main_checked.type_registry.is_resource_name("ReceiptToken"));
+            assert!(main_checked.type_registry.is_resource_name("Receipt"));
+            assert_eq!(
+                main_checked.type_registry.sum_type_defs.contains_key("Receipt"),
+                visible_sum
+            );
+
+            let mir = lower_module_to_mir_raw(
+                &main,
+                &main_checked,
+                "Main",
+                &HashSet::new(),
+                &HashMap::new(),
+                &[(&receipts, &receipts_checked), (&bridge, &bridge_checked)],
+            )
+            .unwrap();
+            assert!(!mir.structs.iter().any(|def| def.name == "ReceiptToken"));
+            let receipt = mir.sum_types.iter().find(|def| def.name == "Receipt");
+            if visible_sum {
+                assert_eq!(receipt.unwrap().variants[1].fields, [MirType::Ptr]);
+            } else {
+                assert!(receipt.is_none());
+            }
+
+            let discard = mir
+                .functions
+                .iter()
+                .find(|function| function.name == "Main__discard")
+                .unwrap();
+            let drops: Vec<_> = discard
+                .body
+                .descendants()
+                .into_iter()
+                .filter_map(|expr| match expr {
+                    MirExpr::ResourceDrop {
+                        value, resource_ty, destructor,
+                    } if value.var_name() == Some("pending") => Some((resource_ty, destructor)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(drops.len(), 1, "{:?}", discard.body);
+            let (resource_ty, destructor) = drops[0];
+            assert_eq!(*resource_ty, MirType::SumType("Receipt".into()));
+            assert!(matches!(
+                destructor,
+                MirResourceDestructor::SumVariants(variants)
+                    if matches!(variants.as_slice(), [variant]
+                        if variant.tag == 1
+                            && variant.field_types == [MirType::Ptr]
+                            && matches!(variant.resource_fields.as_slice(), [field]
+                                if field.index == 0
+                                    && field.ty == MirType::Ptr
+                                    && matches!(field.destructor, MirResourceDestructor::Opaque)))
+            ), "{destructor:?}");
+        }
+    }
+
+    #[test]
+    fn inferred_private_nominal_resource_types_keep_semantic_metadata() {
+        use mesh_typeck::ty::Ty;
+        use mesh_typeck::{ExportedSymbols, ImportContext, ModuleExports};
+
+        let check = |name: &str, source: &str, dependency: Option<(&str, &ExportedSymbols)>| {
+            let parse = mesh_parser::parse(source);
+            assert!(parse.ok(), "{:?}", parse.errors());
+            let mut imports = ImportContext::empty();
+            imports.current_module = Some(name.into());
+            if let Some((module, exports)) = dependency {
+                imports
+                    .module_exports
+                    .insert(module.into(), ModuleExports::new(module.into(), exports));
+                imports.all_trait_defs = exports.trait_defs.clone();
+                imports.all_trait_impls = exports.trait_impls.clone();
+            }
+            let checked = mesh_typeck::check_with_imports(&parse, &imports);
+            assert!(checked.errors.is_empty(), "{:?}", checked.errors);
+            let exports = mesh_typeck::collect_exports(&parse, &checked);
+            (parse, checked, exports, imports)
+        };
+
+        // An ordinary API can return an empty state without exporting its
+        // implementation types. No opaque handle is constructed here.
+        let (badges, badges_checked, badges_exports, _) = check(
+            "Badges",
+            r#"resource BadgePermit
+
+type BadgeState do
+  Waiting
+  Issued(BadgePermit)
+end
+
+type BadgeEnvelope<T> do
+  EmptyEnvelope
+  Delivered(T)
+end
+
+pub fn waiting_badge() do
+  Waiting
+end
+
+pub fn empty_envelope() -> BadgeEnvelope<BadgeState> do
+  EmptyEnvelope
+end
+"#,
+            None,
+        );
+        let (bridge, bridge_checked, bridge_exports, _) = check(
+            "Bridge",
+            r#"from Badges import waiting_badge, empty_envelope
+
+pub fn pending_badge() do
+  waiting_badge()
+end
+
+pub fn pending_envelope() do
+  empty_envelope()
+end
+"#,
+            Some(("Badges", &badges_exports)),
+        );
+        let (main, main_checked, _, imports) = check(
+            "Main",
+            r#"from Bridge import pending_badge, pending_envelope
+
+fn routine() -> Int do
+  let pending = pending_badge()
+  let envelope = pending_envelope()
+  1
+end
+"#,
+            Some(("Bridge", &bridge_exports)),
+        );
+
+        for (exports, function, expected) in [
+            (&badges_exports, "waiting_badge", "BadgeState"),
+            (&badges_exports, "empty_envelope", "BadgeEnvelope"),
+            (&bridge_exports, "pending_badge", "BadgeState"),
+            (&bridge_exports, "pending_envelope", "BadgeEnvelope"),
+        ] {
+            let Ty::Fun(_, result) = &exports.functions[function].ty else {
+                panic!("expected exported function scheme");
+            };
+            assert_eq!(result.con_name(), Some(expected));
+            assert!(main_checked.type_registry.is_resource_type(result));
+        }
+
+        for name in ["BadgePermit", "BadgeState", "BadgeEnvelope"] {
+            assert!(!badges_exports.struct_defs.contains_key(name));
+            assert!(!badges_exports.sum_type_defs.contains_key(name));
+            assert!(!badges_exports.resource_types.contains(name));
+            assert!(!bridge_exports.struct_defs.contains_key(name));
+            assert!(!bridge_exports.sum_type_defs.contains_key(name));
+            assert!(!bridge_exports.resource_types.contains(name));
+            let registry = &main_checked.type_registry;
+            assert!(!registry.struct_defs.contains_key(name));
+            assert!(!registry.sum_type_defs.contains_key(name));
+            assert!(!registry.resource_types.contains(name));
+        }
+        assert!(main_checked.type_registry.is_resource_name("BadgePermit"));
+        assert!(main_checked.type_registry.is_resource_name("BadgeState"));
+        assert!(!main_checked.type_registry.is_resource_name("BadgeEnvelope"));
+        for name in ["BadgeState", "BadgeEnvelope"] {
+            assert!(main_checked.types.values().any(|ty| {
+                ty.con_name() == Some(name) && main_checked.type_registry.is_resource_type(ty)
+            }));
+        }
+
+        // Semantic facts must not make these names available in annotations
+        // or register their constructors in the importer's environment.
+        for name in ["BadgePermit", "BadgeState", "BadgeEnvelope"] {
+            let invisible = mesh_parser::parse(&format!(
+                "from Bridge import pending_badge\nfn sample(value :: {name}) do nil end"
+            ));
+            assert!(invisible.ok(), "{:?}", invisible.errors());
+            let checked = mesh_typeck::check_with_imports(&invisible, &imports);
+            assert!(
+                checked.errors.iter().any(|error| {
+                    matches!(error, mesh_typeck::error::TypeError::UnknownType { name: unknown, .. }
+                    if unknown == name)
+                }),
+                "{:?}",
+                checked.errors
+            );
+        }
+        let invisible =
+            mesh_parser::parse("from Bridge import pending_badge\nfn sample() do Waiting end");
+        assert!(invisible.ok(), "{:?}", invisible.errors());
+        let checked = mesh_typeck::check_with_imports(&invisible, &imports);
+        assert!(
+            !checked.errors.is_empty(),
+            "private constructor was resolved"
+        );
+
+        let mir = lower_module_to_mir_raw(
+            &main,
+            &main_checked,
+            "Main",
+            &HashSet::new(),
+            &HashMap::new(),
+            &[(&badges, &badges_checked), (&bridge, &bridge_checked)],
+        )
+        .unwrap();
+        assert!(!mir
+            .sum_types
+            .iter()
+            .any(|def| { matches!(def.name.as_str(), "BadgeState" | "BadgeEnvelope") }));
+        let routine = mir
+            .functions
+            .iter()
+            .find(|f| f.name == "Main__routine")
+            .unwrap();
+        for name in ["pending", "envelope"] {
+            assert!(
+                routine.body.descendants().iter().any(|expr| {
+                    matches!(expr, MirExpr::ResourceDrop { value, .. }
+                    if value.var_name() == Some(name))
+                }),
+                "missing ordinary scoped cleanup for {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_mir_modules_prefers_dependency_layouts_over_importer_copies() {
+        use crate::mir::{MirStructDef, MirSumTypeDef, MirVariantDef};
+
+        let module = |field_ty: MirType, value| MirModule {
+            functions: vec![MirFunction {
+                name: "mesh_main".into(),
+                params: vec![],
+                return_type: MirType::Int,
+                body: MirExpr::IntLit(value, MirType::Int),
+                is_closure_fn: false,
+                captures: vec![],
+                has_tail_calls: false,
+            }],
+            native_functions: vec![],
+            structs: vec![MirStructDef {
+                name: "Frame".into(),
+                fields: vec![("shade".into(), field_ty.clone())],
+            }],
+            sum_types: vec![MirSumTypeDef {
+                name: "Swatch".into(),
+                variants: vec![
+                    MirVariantDef {
+                        name: "Painted".into(),
+                        fields: vec![field_ty],
+                        tag: 0,
+                    },
+                    MirVariantDef {
+                        name: "Blank".into(),
+                        fields: vec![],
+                        tag: 1,
+                    },
+                ],
+            }],
+            entry_function: Some("mesh_main".into()),
+            service_dispatch: Default::default(),
+            actors: vec![],
+            symbols: Default::default(),
+        };
+        let expected = MirType::SumType("Shade".into());
+        let merged = merge_mir_modules(
+            vec![
+                module(expected.clone(), 1),
+                module(MirType::Struct("Shade".into()), 2),
+            ],
+            1,
+            &[],
+        );
+
+        assert_eq!(merged.structs.len(), 1);
+        assert_eq!(merged.structs[0].fields[0].1, expected);
+        assert_eq!(merged.sum_types.len(), 1);
+        assert_eq!(merged.sum_types[0].variants[0].fields, vec![expected]);
+        assert_eq!(merged.entry_function.as_deref(), Some("mesh_main"));
+        assert!(matches!(
+            &merged.functions[0].body,
+            MirExpr::IntLit(2, MirType::Int)
+        ));
     }
 
     #[test]

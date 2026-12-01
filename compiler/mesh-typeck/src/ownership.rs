@@ -2002,8 +2002,7 @@ fn is_unsupported_resource_wrapper(registry: &TypeRegistry, ty: &Ty) -> bool {
             "List" | "Map" | "Set" | "Pid" | "Option" | "Result"
         )
         && !registry.is_resource_name(constructor)
-        && !registry.struct_defs.contains_key(constructor)
-        && !registry.sum_type_defs.contains_key(constructor)
+        && !registry.has_nominal_layout(constructor)
 }
 
 fn unsupported_wrapper_reason(ty: &Ty) -> String {

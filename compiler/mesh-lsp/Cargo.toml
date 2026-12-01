@@ -3,6 +3,7 @@ name = "mesh-lsp"
 version = "0.1.13"
 edition = "2021"
 description = "LSP server for the Mesh language"
+license = "MIT"
 
 [dependencies]
 mesh-lexer = { path = "../mesh-lexer" }

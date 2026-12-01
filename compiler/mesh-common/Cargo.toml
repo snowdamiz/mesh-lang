@@ -3,6 +3,7 @@ name = "mesh-common"
 version = "0.1.13"
 edition = "2021"
 description = "Shared types for the Mesh compiler (tokens, spans, errors)"
+license = "MIT"
 
 [dependencies]
 rustc-hash = { workspace = true }

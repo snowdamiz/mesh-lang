@@ -2,6 +2,7 @@
 name = "mesh-fmt"
 version = "0.1.13"
 edition = "2021"
+license = "MIT"
 
 [dependencies]
 mesh-parser = { path = "../mesh-parser" }

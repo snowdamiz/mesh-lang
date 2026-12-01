@@ -3,6 +3,7 @@ name = "mesh-pkg"
 version = "0.1.13"
 edition = "2021"
 description = "Mesh language package manager (manifest parsing, dependency resolution, lockfile)"
+license = "MIT"
 
 [features]
 vendored-openssl = ["git2/vendored-openssl"]
