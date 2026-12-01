@@ -4,7 +4,7 @@ import CopyButton from '../CopyButton.vue'
 import { useRovingTabs } from '../../composables/useRovingTabs'
 import type { InstallMode, InstallOption } from './landing.data.mjs'
 
-const props = defineProps<{ options: InstallOption[]; note?: boolean; firstRun?: string[] }>()
+const props = defineProps<{ options: InstallOption[]; firstRun?: string[] }>()
 
 const id = useId()
 const selected = ref(props.options[0].id)
@@ -41,13 +41,9 @@ onMounted(() => {
       </div>
     </div>
     <div :id="`${id}-panel`" class="cmd" role="tabpanel" :aria-labelledby="`${id}-${selected}`">
-      <code>{{ command }}</code>
+      <code tabindex="0" :title="command">{{ command }}</code>
       <CopyButton :key="command" :text="command" label="Copy" action="Copy install command" />
     </div>
-    <p class="install-note" aria-live="polite">
-      {{ mode === 'human' ? 'Choose options in your terminal. Without a usable terminal, the installer uses defaults.' : 'Installs unattended with plain text status. No menus, arrow keys, or prompts.' }}
-    </p>
-    <p v-if="note" class="install-note">{{ option.note }}</p>
     <div v-if="firstRun" class="install-then">
       <div class="install-then-head">
         <p>Then create a project in this terminal</p>

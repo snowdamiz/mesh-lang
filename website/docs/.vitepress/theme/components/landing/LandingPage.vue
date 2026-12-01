@@ -22,7 +22,7 @@ const { hero, install, demo, features, art, distribution, jobs, benchmarks, agen
         <p class="lead">{{ hero.lead }}</p>
         <div class="hero-actions"><a class="btn btn-ink btn-lg" :href="hero.cta.href">{{ hero.cta.text }}</a></div>
       </div>
-      <InstallCard :options="install" note :first-run="hero.firstRun" />
+      <InstallCard :options="install" :first-run="hero.firstRun" />
     </section>
 
     <ProductDemo :demo="demo" />
