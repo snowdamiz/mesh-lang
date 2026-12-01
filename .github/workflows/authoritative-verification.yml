@@ -228,7 +228,7 @@ jobs:
       - name: Cargo cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: authoritative-verification-rust-core-x86_64-unknown-linux-gnu-${{ matrix.shard }}
+          key: authoritative-verification-rust-core-x86_64-unknown-linux-gnu-${{ matrix.shard == 'tooling' && 'e2e-proof' || matrix.shard }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
 
@@ -294,7 +294,7 @@ jobs:
           # secret-resource contract through compiled Mesh.
           cargo test --locked -p meshc --test e2e --test tooling_e2e --test e2e_language_fixes \
             --test e2e_performance --test e2e_library --test e2e_crypto_v2 --test e2e_secret \
-            --test catalog_examples --test e2e_lsp --test e2e_plaintext --test e2e_migrate \
+            --test catalog_examples --test e2e_lsp --test e2e_fmt --test e2e_plaintext --test e2e_migrate \
             --test e2e_supervisors
 
       - name: Check skill updates and verify policy laws

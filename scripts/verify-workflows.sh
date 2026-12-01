@@ -144,6 +144,10 @@ assert_expression(core.fetch("strategy").fetch("matrix").fetch("shard"),
 assert_expression(core.fetch("services").fetch("postgres").fetch("image"),
                   "matrix.shard == 'e2e-proof' && 'postgres:17' || ''", "only E2E must provision PostgreSQL")
 core_steps = core.fetch("steps").to_h { |step| [step["name"], step] }
+assert_policy(core_steps.fetch("Run compiler E2E tests").fetch("run").include?("--test e2e_fmt"),
+              "full compiler verification must retain the formatter E2E suite")
+assert_policy(core_steps.fetch("Cargo cache").dig("with", "key").include?("matrix.shard == 'tooling' && 'e2e-proof'"),
+              "the focused tooling shard must reuse the main E2E cache")
 tooling = core_steps.fetch("Verify formatter, linter and LSP")
 assert_expression(tooling.fetch("if"), "matrix.shard == 'tooling'", "tooling shard gate changed")
 [
