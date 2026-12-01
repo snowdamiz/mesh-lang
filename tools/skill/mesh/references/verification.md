@@ -8,45 +8,63 @@ reported counterexamples on the executable.
 
 | Need | Form | Checker |
 | --- | --- | --- |
-| Compare a pure scalar function with an independently stated expected result | `.law` file with `law name(...) -> ResultType do ... end` | Z3 4.15.7 for supported `Int` and `Bool` arguments and results |
-| Prove a result law about a recursive function | Result law with a same-file `proof name do ... end` | Lean 4.36.0 |
-| State a property such as idempotence or sortedness, or reuse a lemma | `.law` file starting with `logic`, with paired `theorem` and `proof` declarations | Lean 4.36.0 |
-| Require proof evidence in ordinary code | `logic do ... end` in a `.mpl` file (or inline `module ... do ... end`) and `Proof<...>` annotations | Lean 4.36.0 during build and test |
+| Compare a pure scalar function with an independently stated expected result | `.law` file with `law name(...) -> ResultType do ... end` | Native scalar checker for supported `Int` and `Bool` arguments and results |
+| Prove a result law about a recursive function | Result law with a same-file `proof name do ... end` | Native proof checker |
+| State a property such as idempotence or sortedness, or reuse a lemma | `.law` file starting with `logic`, with paired `theorem` and `proof` declarations | Native proof checker |
+| Require proof evidence in ordinary code | `logic do ... end` in a `.mpl` file (or inline `module ... do ... end`) and `Proof<...>` annotations | Native proof checker during build and test |
 
-Set `MESH_VERIFY_Z3` or `MESH_VERIFY_LEAN` to the trusted executable, or
-put the pinned checker on `PATH`. Independent proof replay with `--verdict`
-runs `lean --print-prefix` and invokes `<prefix>/bin/leanexport` and
-`<prefix>/bin/con-leche --verified --jobs=1 Proof.ndjson` (never searching
-`PATH`), clears `LEAN_PATH`, `LEAN_SRC_PATH`, and `LEAN_SYSROOT`, and pins
-Lean commit `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9` and export format
-`3.1.0`.
+<a id="opt-in-to-native-verification"></a>
 
-## Opt in to native verification
+## Native verification and the reference path
 
-The default reference backend above is unchanged. For admitted automatic
-scalar laws, authored scalar and concrete list proofs, and named first-order
-or dependent theorems, the experimental native backend works without
-external checkers:
+The native-by-default compiler checks admitted automatic scalar laws,
+authored scalar and concrete list proofs, and named first-order or
+dependent theorems without external checkers:
 
 ```sh
-meshc verify . --backend native --json
-meshc verify . --backend native --verdict --json
-MESH_VERIFY_BUILD_BACKEND=native meshc build .
-MESH_VERIFY_BUILD_BACKEND=native meshc test .
+meshc verify . --json
+meshc verify . --verdict --json
+meshc build .
+meshc test .
 ```
 
 Ordinary native checking reports `native_checked`; `--verdict` requires both
-native evidence checkers to accept the same evidence (`native_second_checker`),
-including when no artifact is emitted. If either requested checker rejects
+native evidence checkers to accept the same obligation and evidence
+(`native_second_checker` on success), for automatic scalar laws as well as
+authored proofs, including when no artifact is emitted. Neither native
+path invokes an external checker. If either requested checker rejects
 or exhausts its budget, the obligation stays `unverified`. No fallback to
-Lean or Z3 occurs. The scope is restricted, not all reference proof forms.
-The build/test gate checks embedded proofs only; unset the variable or set
-it to `reference` to restore the default.
+Lean or Z3 occurs. The scope is restricted, not all reference proof forms;
+the second checker may reject proofs the primary checker supports.
+The build/test gate checks embedded proofs only, with ordinary acceptance.
 
-The checkers share translation and parts of the typed semantics. Their
-agreement does not prove faithful compiler extraction or arbitrary native
-execution, and the Rust implementation is not formally verified. The native
-preview is still being qualified for a default and release rollout.
+To retain the reference path explicitly during transition:
+
+```sh
+meshc verify . --backend reference --json
+MESH_VERIFY_BUILD_BACKEND=reference meshc build .
+MESH_VERIFY_BUILD_BACKEND=reference meshc test .
+```
+
+For reference checking, set `MESH_VERIFY_Z3` (Z3 4.15.7) or
+`MESH_VERIFY_LEAN` (Lean 4.36.0) to the trusted executable, or put the
+pinned checker on `PATH`. Reference `--verdict` for authored proofs runs
+`lean --print-prefix` and invokes `<prefix>/bin/leanexport` and
+`<prefix>/bin/con-leche --verified --jobs=1 Proof.ndjson` (never searching
+`PATH` for those two tools), clears `LEAN_PATH`, `LEAN_SRC_PATH`, and
+`LEAN_SYSROOT`, and pins Lean commit
+`611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9` and export format `3.1.0`.
+Automatic reference result laws still use Z3 even with `--verdict`.
+No proof checker is needed at runtime.
+
+Older versions keep their own defaults. For the opt-in native preview,
+use `--backend native` and `MESH_VERIFY_BUILD_BACKEND=native` explicitly.
+Unset the variable to restore the installed compiler's default.
+
+The native checkers share translation and parts of the typed semantics.
+Their agreement does not prove faithful compiler extraction or arbitrary
+native execution. Formal checks concern abstract judgments; the Rust
+implementation is not formally verified.
 
 ## State a scalar policy independently
 
@@ -109,14 +127,14 @@ proof some_429_may_retry do
 end
 ```
 
-Run `meshc verify . --verdict` with both checkers available for this project.
-`--verdict` rechecks Mesh-authored proofs with ConLeche while automatic result
-laws still use Z3. `refl` proves equality by reduction, and `exact` applies a
-term with the required type. `witness` supplies the value in an existential.
-Proofs can apply theorems from other discovered `logic` files in the package.
+Run `meshc verify . --verdict` to have both native checkers check the
+evidence for this project's result law and authored proofs.
+`refl` proves equality by reduction, and `exact` applies a term with the
+required type. `witness` supplies the value in an existential. Proofs can
+apply theorems from other discovered `logic` files in the package.
 
 The existential still holds at budget `1` if you cap the implementation at
-`8`. The result law catches the regression outside that witness. Both
+`8`. The result law catches the regression outside that witness. Both native
 checkers support the scalar equality and Boolean expressions in this policy.
 
 In a standalone `logic` file, `logic` must stand alone on the first
@@ -212,35 +230,46 @@ evidence argument still run. See the [indexed vector and evidence tutorial](http
   outside the candidate's writable checkout. A moved file can retain the same
   requirement. Dropping the law, rebinding its target, or changing its
   requirement digest fails preservation.
-- Run `meshc verify . --verdict --emit-proof .proof-artifacts` to check
-  required theorem exports with ConLeche. `--emit-proof` creates the directory
-  if absent, writes SHA-256-named files (`Proof_<sha256>.lean` and, with
-  `--verdict`, `Proof_<sha256>.ndjson`), and fails rather than overwriting an
-  existing file with different content. Replay each export with
-  `con-leche --verified path/to/artifact.ndjson`. Regenerate the receipt
-  after changing the implementation, law, or proof.
+- For reference proof exports, run
+  `meshc verify . --backend reference --verdict --emit-proof .reference-proof-artifacts`
+  to check required theorem exports with ConLeche. Reference `--emit-proof`
+  creates the directory if absent, writes SHA-256-named files
+  (`Proof_<sha256>.lean` and, with `--verdict`, `Proof_<sha256>.ndjson`),
+  and fails rather than overwriting an existing file with different content.
+  Replay existing reference exports with
+  `con-leche --verified path/to/artifact.ndjson` using the pinned reference
+  toolchain. Automatic reference result laws still use Z3. Regenerate
+  evidence after changing the implementation, law, or proof.
 - Explicitly run `meshc verify` for standalone `.law` files. `meshc check`
-  skips Lean proof verification entirely. `meshc build` and `meshc test` check
+  skips proof verification entirely. `meshc build` and `meshc test` check
   embedded `.mpl` proofs (including application-entry proofs and entry lemmas
-  for test support) with Lean only (`verdict: false`), so run `meshc verify --verdict`
-  for ConLeche replay.
+  for test support) with ordinary acceptance (`verdict: false`), so run
+  `meshc verify . --verdict` for independent native acceptance, or
+  `meshc verify . --backend reference --verdict` for ConLeche rechecking
+  of reference proofs.
 
-For native artifacts, opt in to export and independent replay:
+Export native evidence and replay it independently without external tools:
 
 ```sh
-meshc verify . --backend native --verdict --emit-proof .proof-artifacts
+meshc verify . --verdict --emit-proof .proof-artifacts
 meshc replay .proof-artifacts/Proof_HASH.mesh-proof.json --verdict --json
 meshc replay .proof-artifacts/Proof_HASH.mesh-proof.json --project . --verdict --json
 ```
 
+Use a fresh export directory; even a failed run can leave checked artifacts.
 Use the actual SHA-256-named artifact filename. Named theorems form a complete
 batch per package program; result laws have individual artifacts. Detached
 replay checks the recorded evidence, not the current source. Project-bound
 replay checks the current model and exact requirement identities, including
 current authored evidence. Add `--preserve <inventory.json>` with `--project`
 to compare the whole project inventory. Replay checks one selected law or
-batch, not all laws. Version 2 artifacts bind admitted models; regenerate
-older experimental artifacts. The repository also has the standalone
+batch, not all laws. Artifact version 2 binds admitted models; version 1
+preview artifacts and unsupported version combinations are rejected.
+Regenerate them with compatible tools. Model and semantics versions are 1;
+evidence and verifier versions are 2 for automatic scalar and dependent
+artifacts and 1 for first-order and list artifacts. The requirement
+inventory remains version 1. Native replay does not consume reference
+exports. The repository also has the standalone
 `mesh-proof-replay` binary for detached replay without LLVM.
 
 `verified` means the checker accepted the property over the supported
@@ -250,20 +279,22 @@ missing checker, or exhausted budget. `unsupported_at` in JSON locates
 unsupported expressions, falls back to the explicit `proof` location when one
 exists, and is omitted for automatic result laws without an explicit `proof`
 when the error carries no expression location. `MESH_VERIFY_TIMEOUT_MS`
-(unsigned 32-bit integer) overrides defaults of `5000` ms for Z3 and `30000` ms
-for Lean. Verification succeeds when it checks at least one law and every
-discovered law verifies. See [diagnostics](diagnostics.md) for `V*`,
+(unsigned 32-bit integer) overrides defaults of `5000` ms for automatic
+result laws and `30000` ms for authored proofs (Z3 and Lean, respectively,
+on the reference path). Verification succeeds when at least one law exists,
+all discovered laws verify, and any requested preservation passes. See [diagnostics](diagnostics.md) for `V*`,
 `P02*`/`P03*`, and `E0095` through `E0100`.
 
 Model only supported pure, total operations. Integer `/` and `%` fail
-verification in both Z3 and Lean, and effects fail even on dead branches.
+verification in the reference Z3 and Lean paths, and effects fail even on
+dead branches.
 An effect or foreign call in a transitive dependency can prevent verification.
-Lean rejects `case` guards and `resource`/`Plaintext<T>` types. The compiled
+Reference Lean checking rejects `case` guards and `resource`/`Plaintext<T>` types. The compiled
 proof model supports dependent cases with one Nat index and explicit, unguarded
 constructor arms. Mesh `Int` uses wrapping 64-bit arithmetic and signed
-comparisons. Proof-side `Nat` represents natural numbers. The proof check
-permits Lean's `propext` axiom. A report naming other axiom dependencies
-is `unverified`. A verified proof applies to the translated checked code,
+comparisons. Proof-side `Nat` represents natural numbers. The reference proof check
+permits Lean's `propext` axiom. A reference report naming other axiom
+dependencies is `unverified`. A verified proof applies to the translated checked code,
 with native behavior depending on the runtime and lowering. Keep the
 [verification limits and CI workflow](https://meshlang.dev/docs/laws-and-proofs/#preserve-requirements-in-ci)
 at hand when deciding what a result proves.

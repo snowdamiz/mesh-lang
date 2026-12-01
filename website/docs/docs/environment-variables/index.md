@@ -18,7 +18,7 @@ them from owner-only files or a secret store. Prefer `--cookie-file` and
 
 ## Compiler and tools
 
-See [Laws and Proofs](/docs/laws-and-proofs/) for verification checker setup.
+See [Laws and Proofs](/docs/laws-and-proofs/) for native verification and optional reference checker setup. Older compiler versions retain their original defaults.
 
 | Variable | Read by | Accepted values | Default | Effect |
 | --- | --- | --- | --- | --- |
@@ -30,9 +30,10 @@ See [Laws and Proofs](/docs/laws-and-proofs/) for verification checker setup.
 | `LLVM_SYS_211_PREFIX` | Source builds; `meshc` on Windows MSVC | LLVM 21 install prefix | `clang` from `PATH` | Locates LLVM 21 for source builds. MSVC linking uses `<prefix>\bin\clang.exe` and fails if it is missing. See [Build from source](/docs/getting-started/#alternative-build-from-source). |
 | `ANDROID_NDK_HOME`, `ANDROID_NDK_ROOT` | `meshc build --target *-linux-android` | Android NDK root | None | Required for Android targets. `ANDROID_NDK_HOME` wins. Uses API 26 `clang` in `toolchains/llvm/prebuilt/*/bin`. |
 | `MESH_BUILD_TRACE_PATH` | `meshc` | File path | Unset: no trace | Writes JSON with the last build stage, target, runtime path, and error. |
-| `MESH_VERIFY_Z3` | `meshc verify` | Executable name or path | `z3` on `PATH` | Selects the trusted Z3 4.15.7 executable. `--list` works without a solver. |
-| `MESH_VERIFY_LEAN` | `meshc verify`, embedded proofs during `meshc build` and `meshc test` | Executable name or path | `lean` on `PATH` | Selects the Lean 4.36.0 executable for Mesh proofs. `--verdict` also requires `leanexport` and `con-leche` in the toolchain. |
-| `MESH_VERIFY_TIMEOUT_MS` | `meshc verify`, embedded proofs during `meshc build` and `meshc test` | Unsigned 32-bit integer (milliseconds) | `5000` for Z3, `30000` for Mesh proofs | Sets the checker budget per result law or theorem group. `0` exhausts the budget immediately. |
+| `MESH_VERIFY_BUILD_BACKEND` | Embedded proofs during `meshc build` and `meshc test` | `native`, `reference` | Unset: `native` | Selects the embedded proof gate. Use `reference` to retain the pinned Lean path; neither gate verifies standalone `.law` files automatically. For `meshc verify`, select the backend with `--backend` instead. |
+| `MESH_VERIFY_Z3` | `meshc verify --backend reference` | Executable name or path | `z3` on `PATH` | Selects the trusted Z3 4.15.7 executable for reference automatic result laws. Native checking and `--list` do not require it. |
+| `MESH_VERIFY_LEAN` | `meshc verify --backend reference`, embedded reference proofs during `meshc build` and `meshc test` | Executable name or path | `lean` on `PATH` | Selects the Lean 4.36.0 executable for reference proofs. Reference `--verdict` for authored proofs also requires `leanexport` and `con-leche` in the toolchain. Native checking does not require these tools. |
+| `MESH_VERIFY_TIMEOUT_MS` | `meshc verify`, embedded proofs during `meshc build` and `meshc test` | Unsigned 32-bit integer (milliseconds) | `5000` for automatic result laws, `30000` for authored proofs | Sets the checker budget per result law or theorem group. `0` exhausts the budget immediately. |
 | `DATABASE_URL` | `meshc migrate up`, `down`, `status` | PostgreSQL URL | None; required | **Secret.** Migration target database. Not required by `generate`. See [Database migrations](/docs/tooling/#database-migrations). |
 | `HOME` | `meshc repl`, `meshpkg` | Directory | None | REPL history lives in `$HOME/.mesh_repl_history`. No `HOME` means no history, even on Windows. On macOS and Linux, `meshpkg` stores its token in `$HOME/.mesh/credentials`. |
 | `HOME`, `USERPROFILE` | `meshc skills` | Absolute directory | Inherited | Account root for setup and refresh: `USERPROFILE` on Windows, `HOME` elsewhere. |

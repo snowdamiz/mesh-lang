@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the native preview using a staged installed meshc (no Cargo builds).
+"""Exercise default native verification using a staged installed meshc (no Cargo builds).
 
 --binary-only is deliberately narrower: it exercises an extracted compiler
 archive without asserting installer or runtime/linker support (currently musl).
@@ -149,7 +149,7 @@ class Smoke:
         return project
 
     def verify(self, project, *args, **kwargs):
-        return json.loads(self.run(["verify", project, "--backend", "native", "--json", *args],
+        return json.loads(self.run(["verify", project, "--json", *args],
                                    **kwargs))
 
     def replay(self, project, artifact, *args, **kwargs):
@@ -217,6 +217,39 @@ class Smoke:
         field = "requirement" if "requirement" in data else "requirements"
         require(report[field] == data[field], "replay requirement does not match artifact")
 
+    def backend_selection(self):
+        # Exercise automatic and authored routes with both checker paths
+        # nonexistent, including their explicit reference escape.
+        for name, implementation, law_source, function, diagnostic, reason in (
+            ("scalar backend", (FIXTURES / "laws/policy.mpl").read_text(encoding="utf-8"),
+             (FIXTURES / "laws/retry.law").read_text(encoding="utf-8"),
+             "retry", "V0201", "set MESH_VERIFY_Z3"),
+            ("proof backend", SIMPLE_IMPL, SIMPLE_LAW,
+             "choose", "V0202", "set MESH_VERIFY_LEAN"),
+        ):
+            project = self.project(name)
+            write(project / "policy.mpl", implementation)
+            write(project / "laws/policy.law", law_source)
+            inventory = self.law(self.verify(project, "--list"), function)
+            for flags, assurance in (((), "native_checked"), (("--verdict",), "native_second_checker")):
+                default = self.verify(project, *flags)
+                explicit = self.verify(project, "--backend", "native", *flags)
+                law = self.law(default, function, "verified", assurance)
+                self.law(explicit, function, "verified", assurance)
+                require(default == explicit, "default and explicit native reports differ")
+                require(law["target"] == inventory["target"]
+                        and law["requirement_digest"] == inventory["requirement_digest"],
+                        "backend changed requirement identity")
+                reference = self.verify(project, "--backend", "reference", *flags,
+                                        success=False, diagnostic=diagnostic, reason=reason)
+                require(reference["schema_version"] == 1 and len(reference["laws"]) == 1,
+                        f"unexpected reference report: {reference}")
+                law = reference["laws"][0]
+                require(law["status"] == "unverified" and not {"backend", "assurance"} & law.keys()
+                        and law["target"] == inventory["target"]
+                        and law["requirement_digest"] == inventory["requirement_digest"],
+                        f"reference escape did not fail closed: {law}")
+
     def scalar(self):
         project = self.project("scalar project")
         impl_path = project / "policy.mpl"
@@ -227,7 +260,7 @@ class Smoke:
         write(law_path, expectation)
         # This baseline is frozen before mutations, outside the candidate project.
         baseline = self.root / "baseline.json"
-        inventory = self.run(["verify", project, "--backend", "native", "--list", "--json"])
+        inventory = self.run(["verify", project, "--list", "--json"])
         listed = self.law(json.loads(inventory), "retry")
         write(baseline, inventory)
         baseline_bytes = baseline.read_bytes()
@@ -399,7 +432,7 @@ class Smoke:
 
     def check_dependent(self, project, fixture, functions, *, source_bound):
         baseline = self.root / f"{fixture} baseline.json"
-        inventory = self.run(["verify", project, "--backend", "native", "--list", "--json"])
+        inventory = self.run(["verify", project, "--list", "--json"])
         requirements = self.named_requirements(json.loads(inventory), functions)
         write(baseline, inventory)
         baseline_bytes = baseline.read_bytes()
@@ -516,10 +549,13 @@ class Smoke:
         require(baseline.read_bytes() == baseline_bytes, "sort baseline was overwritten")
         require(artifact.read_bytes() == artifact_bytes, "sort artifact was overwritten")
 
-    def traced(self, args, runtime, label):
+    def traced(self, args, runtime, label, *, backend=None):
         trace = self.root / f"{label}.trace.json"
-        stdout = self.run(args, build_env={"MESH_VERIFY_BUILD_BACKEND": "native",
-                                           "MESH_BUILD_TRACE_PATH": str(trace)})
+        require(not trace.exists(), f"{label} build trace must be fresh")
+        build_env = {"MESH_BUILD_TRACE_PATH": str(trace)}
+        if backend is not None:
+            build_env["MESH_VERIFY_BUILD_BACKEND"] = backend
+        stdout = self.run(args, build_env=build_env)
         record = json.loads(trace.read_text(encoding="utf-8"))
         require(record["success"] is True and record["linkCompleted"] is True
                 and Path(record["runtimeLibraryPath"]).samefile(runtime),
@@ -541,13 +577,8 @@ fn for_two() -> Proof<NatEq<2, 2>> do reflexive(2) end
 fn consume(evidence :: Proof<NatEq<2, 2>>) -> Int = 2
 fn main() do println("${consume(for_two())}") end
 """)
-        output = self.root / ("checked.exe" if os.name == "nt" else "checked")
-        build_env = {"MESH_VERIFY_BUILD_BACKEND": "native"}
-
-        self.traced(["build", project, "--output", output, "--no-color"],
-                    library_dir / libraries[0], "build")
-        require(self.run([], executable=output).strip() == "2", "embedded executable output mismatch")
-        write(project / "tests" / "evidence.test.mpl", """from Receipt import reflexive
+        test_file = project / "tests" / "evidence.test.mpl"
+        write(test_file, """from Receipt import reflexive
 
 fn checked_value(evidence :: Proof<NatEq<2, 2>>) -> Int = 2
 
@@ -555,20 +586,41 @@ test("checked evidence") do
   assert_eq(checked_value(reflexive(2)), 2)
 end
 """)
-        stdout = self.traced(["test", project / "tests" / "evidence.test.mpl", "--no-color"],
-                             library_dir / libraries[1], "test")
-        require("1 test file passed" in stdout and "checked evidence" in stdout,
-                "embedded test did not execute")
+        suffix = ".exe" if os.name == "nt" else ""
+        for backend in (None, "native"):
+            label = backend or "default"
+            output = self.root / f"checked-{label}{suffix}"
+            self.traced(["build", project, "--output", output, "--no-color"],
+                        library_dir / libraries[0], f"{label} build", backend=backend)
+            require(self.run([], executable=output).strip() == "2", "embedded executable output mismatch")
+            stdout = self.traced(["test", test_file, "--no-color"],
+                                 library_dir / libraries[1], f"{label} test", backend=backend)
+            require("1 test file passed" in stdout and "checked evidence" in stdout,
+                    "embedded test did not execute")
+
+        # An explicit reference selection must still require Lean, even
+        # for a valid proof. No executable or passing test may result.
+        reference_env = {"MESH_VERIFY_BUILD_BACKEND": "reference"}
+        missing = {"diagnostic": "V0202", "reason": "set MESH_VERIFY_LEAN"}
+        rejected = self.root / f"rejected-reference{suffix}"
+        self.run(["build", project, "--output", rejected, "--json"],
+                 success=False, build_env=reference_env, **missing)
+        require(not rejected.exists(), "reference build produced executable without Lean")
+        stdout = self.run(["test", test_file, "--json"], success=False, build_env=reference_env, **missing)
+        require("1 test file passed" not in stdout, "reference test ran without Lean")
 
         write(source, EMBEDDED.replace("do refl end", "do goal end"))
-        rejected = self.root / ("rejected.exe" if os.name == "nt" else "rejected")
         # An open goal may be rejected during elaboration (V0003) or proof
         # checking (V0301). Require the actual reason, not an arbitrary error.
         open_goal = {"diagnostic": ("V0003", "V0301"), "reason": "open Mesh proof goal"}
-        self.run(["build", project, "--output", rejected, "--json"],
-                 success=False, build_env=build_env, **open_goal)
-        require(not rejected.exists(), "invalid embedded proof produced executable")
-        self.run(["test", project / "tests" / "evidence.test.mpl", "--json"], success=False, build_env=build_env, **open_goal)
+        for backend in (None, "native"):
+            rejected = self.root / f"rejected-{backend or 'default'}{suffix}"
+            build_env = {"MESH_VERIFY_BUILD_BACKEND": backend} if backend else {}
+            self.run(["build", project, "--output", rejected, "--json"],
+                     success=False, build_env=build_env, **open_goal)
+            require(not rejected.exists(), "invalid embedded proof produced executable")
+            stdout = self.run(["test", test_file, "--json"], success=False, build_env=build_env, **open_goal)
+            require("1 test file passed" not in stdout, "invalid embedded proof test ran")
 
 
 def main():
@@ -593,6 +645,7 @@ def main():
     check_network(args.network_isolated)
     with tempfile.TemporaryDirectory(prefix="mesh native smoke ") as directory:
         smoke = Smoke(meshc, home, Path(directory).resolve())
+        smoke.backend_selection()
         smoke.scalar()
         smoke.authored_proofs()
         smoke.dependent_proofs(home, binary_only=args.binary_only)
@@ -602,7 +655,7 @@ def main():
             smoke.embedded(home)
         if args.artifact_output_dir is not None:
             smoke.export_evidence(args.artifact_output_dir)
-        print("Native preview smoke: scalar, preservation, falsification, simple, structural,"
+        print("Native default smoke: backend selection, scalar, preservation, falsification, simple, structural,"
               " named, generic Tree, indexed Vector and sort fresh native verdict/export/replay"
               " (including rejected mutations) passed"
               + (" (binary only)." if args.binary_only else "; sort execution and embedded build/test passed."))

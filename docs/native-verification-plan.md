@@ -1,9 +1,10 @@
 # Native Mesh laws and proof verification
 
-**Status:** opt-in native implementation under qualification. The reference
-backend remains the production default until the applicable acceptance gates
-pass. See the [native preview](native-verification/preview.md) and the
-[recorded baseline](native-verification/baseline-measurement.md) and the
+**Status:** native-by-default candidate. The opt-in preview passed its
+applicable authoritative and six-target installer gates before the default
+switch. Final exact-revision default and installed-toolchain qualification
+is in progress. See the [native verification guide](native-verification/preview.md),
+[recorded baseline](native-verification/baseline-measurement.md), and
 [qualification ledger](native-verification/qualification.md). No release or
 formal verification of the Rust implementation is claimed.
 
@@ -399,12 +400,12 @@ do not claim the final self-contained goal is complete.
   public flags stable until the native path is qualified.
 - [x] Publish side-by-side results and solicit real users' proof and law
   workloads; record acceptance, counterexamples, latency and resource use.
-- [ ] Switch normal `meshc verify`, embedded build/test checks and native
+- [x] Switch normal `meshc verify`, embedded build/test checks and native
   replay to the new checker only after all applicable gates pass.
 - [x] Retain a clearly labeled optional reference-backend escape hatch for
   a documented transition period. Do not silently fall back or report
   a reference result as a native result.
-- [ ] Remove mandatory external process invocation and checker version
+- [x] Remove mandatory external process invocation and checker version
   requirements from ordinary installs, examples, guides and verification CI.
 
 **Gate:** users can run every documented verification form offline on a
@@ -418,12 +419,12 @@ remain independent of verifier libraries.
 - [ ] Qualify normal verification and native replay on the repo's actual
   release targets and staged installers; measure binary-size and toolchain
   impact.
-- [ ] Split normal workspace verification from optional pinned reference
+- [x] Split normal workspace verification from optional pinned reference
   and formal-assurance CI lanes. Keep the reference lanes exercised.
 - [x] Publish API/model format versions, checker version and compatibility
   policy. Address old artifact replay and external-checker environment
   variables transparently; provide a deprecation window if removed.
-- [ ] Update docs, offline guides, skills, examples, diagnostics catalog,
+- [x] Update docs, offline guides, skills, examples, diagnostics catalog,
   release notes and CLI help. Do not promise unsupported proof forms.
 
 **Gate:** authoritative workspace, staged release, and proof gates pass

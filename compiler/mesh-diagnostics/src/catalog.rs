@@ -1482,20 +1482,20 @@ catalog! {
         topic: "verification",
     },
     SolverMissing = V0201 "solver-missing" Error {
-        title: "required Z3 solver unavailable",
-        summary: "Verification could not use the required Z3 4.15.7 solver.",
-        repair: "Install Z3 4.15.7 and put it on `PATH` or set `MESH_VERIFY_Z3` to its executable.",
+        title: "reference Z3 solver unavailable",
+        summary: "The explicitly selected reference backend could not use Z3 4.15.7.",
+        repair: "For reference verification, install Z3 4.15.7 and put it on `PATH` or set `MESH_VERIFY_Z3` to its executable. Normal native verification needs no Z3.",
         topic: "verification",
     },
     ProverMissing = V0202 "prover-missing" Error {
-        title: "required Lean toolchain unavailable",
-        summary: "Verification could not use the required Lean 4.36.0 toolchain.",
-        repair: "Install Lean 4.36.0 and set `MESH_VERIFY_LEAN` to the trusted Lean executable. For `--verdict`, install the replay tools in the toolchain as well.",
+        title: "reference Lean toolchain unavailable",
+        summary: "The explicitly selected reference backend could not use Lean 4.36.0.",
+        repair: "For reference verification, install Lean 4.36.0 and set `MESH_VERIFY_LEAN` to the trusted Lean executable. Reference `--verdict` also needs the replay tools. Normal native verification needs no Lean.",
         topic: "verification",
     },
     SolverTimeout = V0203 "solver-timeout" Error {
         title: "verification time budget exhausted",
-        summary: "A verification tool did not finish within the time budget.",
+        summary: "Native or reference verification did not finish within the configured time budget.",
         repair: "Simplify the obligation or increase `MESH_VERIFY_TIMEOUT_MS` in milliseconds and retry.",
         topic: "verification",
     },
@@ -1507,8 +1507,8 @@ catalog! {
     },
     ProofReplayMismatch = V0302 "proof-replay-mismatch" Error {
         title: "proof replay mismatch",
-        summary: "The independent replay failed to confirm the exported proof.",
-        repair: "Inspect the export and independent checker output, fix the proof or replay toolchain, and rerun `meshc verify --verdict`.",
+        summary: "An independent checker could not establish the required verdict or replayed evidence.",
+        repair: "Inspect the reported mismatch, unsupported evidence, or checker error, then correct the proof or regenerate the artifact from the checked source. Rerun `meshc verify --verdict` or `meshc replay --verdict`; do not treat unconfirmed evidence as verified.",
         topic: "verification",
     },
     RedundantArm = W0001 "redundant-arm" Warning {

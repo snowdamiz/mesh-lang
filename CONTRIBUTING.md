@@ -48,12 +48,14 @@ test fixtures, logs, and pull requests.
 
 Run the checks for the area you changed. The
 [authoritative verification workflow](.github/workflows/authoritative-verification.yml)
-defines the workspace tests, pinned Z3 and Lean tools, and integration checks.
+defines the checker-free workspace and native verification tests, separate
+pinned Z3 and Lean reference lanes, and integration checks.
 
 | Change | Run from the repository root |
 | --- | --- |
 | Rust code | `cargo fmt --all -- --check`, then the affected crate’s tests, for example `cargo test --locked -p mesh-parser` |
-| Laws and proofs | Configure `MESH_VERIFY_Z3` and `MESH_VERIFY_LEAN` as in the workflow, then run `cargo test --locked -p meshc --test e2e_laws` |
+| Native laws and proofs | `cargo test --locked -p meshc --test e2e_native_verification -- --test-threads=2` (no external checkers) |
+| Reference law/proof compatibility | Configure `MESH_VERIFY_Z3` and `MESH_VERIFY_LEAN` as in the reference lane, then run `cargo test --locked -p meshc --test e2e_laws -- --test-threads=2` |
 | Language docs and examples | `cargo test --locked -p mesh-lint --test website_examples` and `cargo test --locked -p mesh-fmt --test corpus` |
 | Docs website | `npm --prefix website ci` then `npm --prefix website run build` |
 | Package website | `npm --prefix packages-website ci`, `npm --prefix packages-website test`, then `npm --prefix packages-website run build` |

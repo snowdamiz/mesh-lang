@@ -68,6 +68,136 @@ class InstallSmokeTests(unittest.TestCase):
                         smoke.run(["verify"])
                     run.assert_not_called()
 
+    def test_backend_selection_checks_default_native_and_reference(self):
+        regressions = {
+            None: None,
+            "wrong default": "unexpected verdict",
+            "changed explicit": "default and explicit native reports differ",
+            "reference succeeds": "unexpected exit",
+            "reference diagnostic": "expected diagnostic",
+            "reference assurance": "reference escape did not fail closed",
+        }
+        for regression, error in regressions.items():
+            with self.subTest(regression=regression), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                home = root / "staged home"
+                home.mkdir()
+                commands = []
+
+                def compiler(command, **kwargs):
+                    env = kwargs["env"]
+                    self.assertNotIn("MESH_VERIFY_BUILD_BACKEND", env)
+                    for key in ("MESH_VERIFY_Z3", "MESH_VERIFY_LEAN"):
+                        self.assertFalse(Path(env[key]).exists())
+                    args = command[1:]
+                    if args == ["-V"]:
+                        return subprocess.CompletedProcess(command, 0, "meshc test", "")
+                    self.assertEqual(args[0], "verify")
+                    project = Path(args[1])
+                    scalar = project.name == "scalar backend"
+                    self.assertIn(project.name, ("scalar backend", "proof backend"))
+                    backend = args[args.index("--backend") + 1] if "--backend" in args else None
+                    verdict, listed = "--verdict" in args, "--list" in args
+                    commands.append((project.name, backend, verdict, listed))
+                    law = {"target": {"package": "native-install-smoke",
+                                      "function": "retry" if scalar else "choose"},
+                           "access": "public", "requirement_digest": "a" * 64}
+                    exit_code, diagnostic = 0, ""
+                    if not listed:
+                        if backend == "reference":
+                            law["status"] = "unverified"
+                            exit_code = int(regression != "reference succeeds")
+                            diagnostic = json.dumps({
+                                "code": "V0201" if scalar else "V0202",
+                                "message": "wrong reason" if regression == "reference diagnostic"
+                                else "set MESH_VERIFY_Z3" if scalar else "set MESH_VERIFY_LEAN",
+                            })
+                            if regression == "reference assurance":
+                                law["assurance"] = "native_checked"
+                        else:
+                            law.update(status="verified", backend="native",
+                                       assurance="native_second_checker" if verdict else "native_checked")
+                            if backend is None and regression == "wrong default":
+                                law["backend"] = "reference"
+                            if backend == "native" and regression == "changed explicit":
+                                law["requirement_digest"] = "b" * 64
+                    return subprocess.CompletedProcess(
+                        command, exit_code, json.dumps({"schema_version": 1, "laws": [law]}), diagnostic)
+
+                with patch.object(subprocess, "run", side_effect=compiler), contextlib.redirect_stdout(io.StringIO()):
+                    smoke = SMOKE["Smoke"](Path(sys.executable).resolve(), home, root)
+                    if error:
+                        with self.assertRaisesRegex(RuntimeError, error):
+                            smoke.backend_selection()
+                    else:
+                        smoke.backend_selection()
+                        for name in ("scalar backend", "proof backend"):
+                            self.assertEqual([cmd[1:] for cmd in commands if cmd[0] == name], [
+                                (None, False, True),
+                                (None, False, False), ("native", False, False), ("reference", False, False),
+                                (None, True, False), ("native", True, False), ("reference", True, False),
+                            ])
+
+    def test_embedded_default_and_explicit_backends(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "staged home"
+            library_dir = home / ".mesh/lib"
+            library_dir.mkdir(parents=True)
+            libraries = ("mesh_rt.lib", "mesh_test_rt.lib") if os.name == "nt" else (
+                "libmesh_rt.a", "libmesh_test_rt.a")
+            for library in libraries:
+                (library_dir / library).touch()
+            commands, executed = [], []
+
+            def compiler(command, **kwargs):
+                env = kwargs["env"]
+                for key in ("MESH_VERIFY_Z3", "MESH_VERIFY_LEAN"):
+                    self.assertFalse(Path(env[key]).exists())
+                args = command[1:]
+                if args == ["-V"]:
+                    return subprocess.CompletedProcess(command, 0, "meshc test", "")
+                if not args:
+                    self.assertTrue(Path(command[0]).exists())
+                    executed.append(Path(command[0]).stem)
+                    return subprocess.CompletedProcess(command, 0, "2\n", "")
+                action = args[0]
+                self.assertIn(action, ("build", "test"))
+                backend = env.get("MESH_VERIFY_BUILD_BACKEND")
+                rejected = "do goal end" in (root / "embedded project/receipt.mpl").read_text()
+                commands.append((action, backend, rejected))
+                if backend == "reference" or rejected:
+                    self.assertIn("--json", args)
+                    self.assertNotIn("MESH_BUILD_TRACE_PATH", env)
+                    if backend == "reference":
+                        self.assertFalse(rejected)
+                        diagnostic = {"code": "V0202", "message": "set MESH_VERIFY_LEAN"}
+                    else:
+                        diagnostic = {"code": "V0301", "message": "open Mesh proof goal"}
+                    return subprocess.CompletedProcess(command, 1, "", json.dumps(diagnostic))
+                self.assertIn("--no-color", args)
+                runtime = library_dir / libraries[int(action == "test")]
+                Path(env["MESH_BUILD_TRACE_PATH"]).write_text(json.dumps({
+                    "success": True, "linkCompleted": True, "runtimeLibraryPath": str(runtime),
+                }))
+                if action == "build":
+                    Path(args[args.index("--output") + 1]).touch()
+                return subprocess.CompletedProcess(command, 0, "1 test file passed: checked evidence", "")
+
+            with patch.dict(os.environ, {"MESH_VERIFY_BUILD_BACKEND": "reference"}), \
+                    patch.object(subprocess, "run", side_effect=compiler), contextlib.redirect_stdout(io.StringIO()):
+                smoke = SMOKE["Smoke"](Path(sys.executable).resolve(), home, root)
+                smoke.embedded(home)
+            self.assertEqual(commands, [
+                (action, backend, rejected)
+                for backend, rejected in ((None, False), ("native", False), ("reference", False),
+                                          (None, True), ("native", True))
+                for action in ("build", "test")
+            ])
+            self.assertEqual(executed, ["checked-default", "checked-native"])
+            self.assertEqual(len(list(root.glob("*.trace.json"))), 4)
+            self.assertFalse(list(root.glob("rejected-*")))
+
     def test_content_address_and_fresh_artifact_required(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -130,7 +260,7 @@ class InstallSmokeTests(unittest.TestCase):
                                     independent_verdict=independent, obligation_digest=artifact["obligation_digest"])
                         return subprocess.CompletedProcess(command, 0, json.dumps(data), "")
                     self.assertEqual(args[0], "verify")
-                    self.assertEqual(args[args.index("--backend") + 1], "native")
+                    self.assertNotIn("--backend", args)
                     project = Path(args[1])
                     simple = project.name == "simple proof"
                     self.assertIn(project.name, ("simple proof", "structural proof"))
@@ -232,15 +362,14 @@ class InstallSmokeTests(unittest.TestCase):
                         self.assertFalse(binary_only)
                         self.assertEqual(args[1].name, "sort project")
                         self.assertIn("value <= head", (args[1] / "sort.mpl").read_text())
-                        self.assertEqual(kwargs["build_env"]["MESH_VERIFY_BUILD_BACKEND"], "native")
+                        self.assertNotIn("MESH_VERIFY_BUILD_BACKEND", kwargs["build_env"])
                         Path(kwargs["build_env"]["MESH_BUILD_TRACE_PATH"]).write_text(json.dumps({
                             "success": True, "linkCompleted": True, "runtimeLibraryPath": str(runtime),
                         }))
                         return ""
                     preserved = {"preserved": True, "changes": []}
                     if args[0] == "verify":
-                        self.assertIn("--backend", args)
-                        self.assertEqual(args[args.index("--backend") + 1], "native")
+                        self.assertNotIn("--backend", args)
                         project = args[1]
                         names = sorted(name for path in (project / "laws").glob("*.law")
                                        for name in re.findall(r"^theorem (\w+)\(", path.read_text(), re.M))
@@ -441,6 +570,7 @@ class InstallSmokeTests(unittest.TestCase):
                         raise RuntimeError("late smoke failure")
 
                 with patch.object(sys, "argv", args), contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO())), \
+                        patch.object(SMOKE["Smoke"], "backend_selection"), \
                         patch.object(SMOKE["Smoke"], "scalar", scalar), \
                         patch.object(SMOKE["Smoke"], "authored_proofs"), \
                         patch.object(SMOKE["Smoke"], "dependent_proofs", dependent):

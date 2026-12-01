@@ -109,7 +109,7 @@ pub(crate) fn lower_for_build(
     let backend = match std::env::var("MESH_VERIFY_BUILD_BACKEND") {
         Ok(value) if value == "native" => Backend::Native,
         Ok(value) if value == "reference" => Backend::Reference,
-        Err(std::env::VarError::NotPresent) => Backend::Reference,
+        Err(std::env::VarError::NotPresent) => Backend::Native,
         _ => {
             return Err(reporter.fail(Diagnostic::new(
                 Code::InvalidArguments,
@@ -185,8 +185,8 @@ pub(crate) fn lower_for_build(
 
 const INVENTORY_VERSION: u32 = 1;
 
-/// Reference remains the production backend until native parity, independent
-/// assurance and clean-install qualification have passed.
+/// The native backend is the default; reference is an explicit alternative.
+/// Neither backend falls back to the other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum Backend {
     Reference,
@@ -1182,7 +1182,7 @@ fn print_law(law: &LawReport<'_>) {
     );
     if let Some(backend) = law.backend {
         println!(
-            "  backend: {backend} (experimental){}",
+            "  backend: {backend}{}",
             law.assurance.map_or(String::new(), |assurance| format!(
                 "; assurance: {assurance}"
             ))

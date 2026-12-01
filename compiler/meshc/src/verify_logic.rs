@@ -429,7 +429,7 @@ impl Program {
         Ok(theorems)
     }
 
-    /// Experimental native path; reference verification remains the default.
+    /// Elaborate and check the native logic environment.
     pub(super) fn verify_native(&self) -> Result<(), ProofFailure> {
         self.native_evidence().map(|_| ())
     }

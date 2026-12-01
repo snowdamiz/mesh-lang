@@ -167,13 +167,13 @@ enum Commands {
         #[arg(long, conflicts_with = "list")]
         verdict: bool,
 
-        /// Select the verification backend (native is an experimental preview)
-        #[arg(long, value_enum, default_value = "reference")]
+        /// Select the verification backend (native needs no external checker; reference uses Z3/Lean)
+        #[arg(long, value_enum, default_value = "native")]
         backend: verify::Backend,
     },
     /// Replay a checked native artifact, optionally against a current project
     Replay {
-        /// Native .mesh-proof.json artifact exported by `verify --backend native`
+        /// Native .mesh-proof.json artifact exported by `verify --emit-proof`
         artifact: PathBuf,
         /// Regenerate and compare the obligation from this checked project
         #[arg(long)]
@@ -187,6 +187,9 @@ enum Commands {
         verdict: bool,
     },
     /// Compile a Mesh project to a native binary
+    ///
+    /// Embedded proofs use the native checker by default. Set MESH_VERIFY_BUILD_BACKEND=reference
+    /// to use the external reference checker instead.
     Build {
         /// Project directory with an entrypoint, or a standalone Mesh source file
         dir: PathBuf,
@@ -302,6 +305,9 @@ enum Commands {
     /// Start the LSP server (communicates via stdin/stdout)
     Lsp,
     /// Run test files (*.test.mpl) from a project root, tests directory, or specific test file
+    ///
+    /// Embedded proofs, including original entrypoint proofs, use the native checker by default.
+    /// Set MESH_VERIFY_BUILD_BACKEND=reference to use the external reference checker instead.
     Test {
         /// Path to a Mesh project, test directory, or specific *.test.mpl file (default: current directory)
         path: Option<PathBuf>,

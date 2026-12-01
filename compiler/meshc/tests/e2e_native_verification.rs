@@ -1208,7 +1208,7 @@ fn native_indexed_embedded_evidence_checks_before_execution() {
 }
 
 #[test]
-fn native_embedded_proof_gate_builds_checked_evidence_and_rejects_open_proof() {
+fn default_native_embedded_proof_gate_builds_checked_evidence_and_rejects_open_proof() {
     artifacts::ensure_mesh_rt_staticlib();
     let dir = project();
     let root = dir.path();
@@ -1221,12 +1221,7 @@ fn native_embedded_proof_gate_builds_checked_evidence_and_rejects_open_proof() {
         "checked"
     });
     let mut build = cli(root);
-    build
-        .arg("build")
-        .arg(root)
-        .arg("--output")
-        .arg(&binary)
-        .env("MESH_VERIFY_BUILD_BACKEND", "native");
+    build.arg("build").arg(root).arg("--output").arg(&binary);
     let built = run(&mut build);
     assert!(
         built.status.success(),
@@ -1239,15 +1234,45 @@ fn native_embedded_proof_gate_builds_checked_evidence_and_rejects_open_proof() {
 
     write(root, "tests/evidence.test.mpl", "from Receipt import reflexive\n\nfn checked_value(evidence :: Proof<NatEq<2, 2>>) -> Int = 2\n\ntest(\"checked evidence\") do\n  assert_eq(checked_value(reflexive(2)), 2)\nend\n");
     let mut test = cli(root);
-    test.arg("test")
-        .arg(root.join("tests/evidence.test.mpl"))
-        .env("MESH_VERIFY_BUILD_BACKEND", "native");
+    test.arg("test").arg(root.join("tests/evidence.test.mpl"));
     let checked_test = run(&mut test);
     assert!(
         checked_test.status.success(),
         "{}",
         artifacts::command_output_text(&checked_test)
     );
+
+    // Choosing the reference checker explicitly must still require Lean,
+    // even though the same evidence checked natively.
+    let reference_path = root.join(if cfg!(windows) {
+        "reference.exe"
+    } else {
+        "reference"
+    });
+    for (backend, code) in [("reference", "V0202"), ("invalid", "X0001")] {
+        let rejected_build = run(cli(root)
+            .arg("build")
+            .arg(root)
+            .arg("--output")
+            .arg(&reference_path)
+            .arg("--json")
+            .env("MESH_VERIFY_BUILD_BACKEND", backend));
+        diagnostic(&rejected_build, code);
+        assert!(!reference_path.exists());
+
+        let rejected_test = run(cli(root)
+            .arg("test")
+            .arg(root.join("tests/evidence.test.mpl"))
+            .arg("--json")
+            .env("MESH_VERIFY_BUILD_BACKEND", backend));
+        diagnostic(&rejected_test, code);
+        if backend == "invalid" {
+            for output in [&rejected_build, &rejected_test] {
+                assert!(String::from_utf8_lossy(&output.stderr)
+                    .contains("MESH_VERIFY_BUILD_BACKEND must be `reference` or `native`"));
+            }
+        }
+    }
 
     // An open proof is syntactically valid but cannot authorize a native build.
     write(
@@ -1266,19 +1291,54 @@ fn native_embedded_proof_gate_builds_checked_evidence_and_rejects_open_proof() {
         .arg(root)
         .arg("--output")
         .arg(&rejected_path)
-        .env("MESH_VERIFY_BUILD_BACKEND", "native");
+        .arg("--json");
     let rejected = run(&mut build);
-    assert!(
-        !rejected.status.success(),
-        "{}",
-        artifacts::command_output_text(&rejected)
-    );
+    diagnostic(&rejected, "V0003");
     assert!(!rejected_path.exists());
     let mut test = cli(root);
     test.arg("test")
         .arg(root.join("tests/evidence.test.mpl"))
-        .env("MESH_VERIFY_BUILD_BACKEND", "native");
-    assert!(!run(&mut test).status.success());
+        .arg("--json");
+    diagnostic(&run(&mut test), "V0003");
+}
+
+#[test]
+fn default_native_test_checks_original_entry_proofs() {
+    artifacts::ensure_mesh_rt_staticlib();
+    let dir = project();
+    let root = dir.path();
+    let entry = r#"from App import answer
+pub fn entry_answer() -> Int = answer()
+fn main() do println("original entry") end
+
+logic do
+  from Main import entry_answer
+  theorem entry_value() do entry_answer() == 42 end
+  proof entry_value do refl end
+end
+"#;
+    write(root, "app.mpl", "pub fn answer() -> Int = 42\n");
+    write(root, "main.mpl", entry);
+    write(
+        root,
+        "tests/answer.test.mpl",
+        "from App import answer\ntest(\"answer\") do\n  assert(answer() == 42)\nend\n",
+    );
+    let test = || run(cli(root).arg("test").arg(root).arg("--json"));
+    let passed = test();
+    assert!(
+        passed.status.success(),
+        "{}",
+        artifacts::command_output_text(&passed)
+    );
+    let stdout = String::from_utf8_lossy(&passed.stdout);
+    assert!(stdout.contains("1 test file passed"), "{stdout}");
+    assert!(!stdout.contains("original entry"));
+
+    write(root, "main.mpl", &entry.replace("== 42", "== 43"));
+    let rejected = test();
+    diagnostic(&rejected, "V0301");
+    assert!(!String::from_utf8_lossy(&rejected.stdout).contains("1 test file passed"));
 }
 
 #[test]
@@ -1455,30 +1515,61 @@ fn native_named_replay_preservation_covers_unrelated_result_law() {
     assert_eq!(fs::read(&snapshot).unwrap(), inventory.stdout);
 }
 
-#[test]
-fn verify_default_still_requires_reference_tools() {
-    let dir = retry_project();
-    let root = dir.path();
-    checked(only_law(&report(&run(&mut verify(root)), true)));
-    let reference = run(&mut verify_default(root));
+fn assert_default_native_and_reference_requires_tools(root: &Path, code: &str) {
+    let inventory = report(&run(verify_default(root).arg("--list")), true);
+    let listed = only_law(&inventory);
+    for key in ["status", "backend", "assurance"] {
+        assert!(listed.get(key).is_none(), "{listed}");
+    }
+    // Inventory is backend-independent and never needs either external tool.
+    assert_eq!(inventory, report(&run(verify(root).arg("--list")), true));
+    assert_eq!(
+        inventory,
+        report(
+            &run(verify_default(root).args(["--backend", "reference", "--list"])),
+            true,
+        )
+    );
+
+    let verified = report(&run(&mut verify_default(root)), true);
+    let law = only_law(&verified);
+    checked(law);
+    assert_eq!(law["target"], listed["target"]);
+    assert_eq!(law["requirement_digest"], listed["requirement_digest"]);
+
+    let reference = run(verify_default(root).args(["--backend", "reference"]));
     let result = report(&reference, false);
     let law = only_law(&result);
     assert_eq!(law["status"], "unverified");
     assert!(law.get("backend").is_none(), "{law}");
     assert!(law.get("assurance").is_none(), "{law}");
-    diagnostic(&reference, "V0201");
+    diagnostic(&reference, code);
+}
+
+#[test]
+fn verify_default_native_without_reference_tools() {
+    let dir = retry_project();
+    let root = dir.path();
+    assert_default_native_and_reference_requires_tools(root, "V0201");
+
+    // A default invocation must fail closed on a false automatic law.
+    write(
+        root,
+        "policy.mpl",
+        &POLICY.replace("remaining > 0", "remaining > 0 && remaining <= 8"),
+    );
+    let output = run(&mut verify_default(root));
+    let result = report(&output, false);
+    let law = only_law(&result);
+    assert_eq!(law["status"], "falsified");
+    assert_eq!(law["backend"], "native");
+    assert!(law.get("assurance").is_none());
+    diagnostic(&output, "V0001");
 
     let dir = project();
     let root = dir.path();
     write(root, "laws/reflexive.law", REFLEXIVITY);
-    checked(only_law(&report(&run(&mut verify(root)), true)));
-    let reference = run(&mut verify_default(root));
-    let result = report(&reference, false);
-    let law = only_law(&result);
-    assert_eq!(law["status"], "unverified");
-    assert!(law.get("backend").is_none(), "{law}");
-    assert!(law.get("assurance").is_none(), "{law}");
-    diagnostic(&reference, "V0202");
+    assert_default_native_and_reference_requires_tools(root, "V0202");
 
     let dir = project();
     let root = dir.path();
@@ -1488,14 +1579,13 @@ fn verify_default_still_requires_reference_tools() {
         "laws/choose.law",
         &format!("{CHOOSE_EXPECTATION}{CHOOSE_PROOF}"),
     );
-    checked(only_law(&report(&run(&mut verify(root)), true)));
-    let reference = run(&mut verify_default(root));
-    let result = report(&reference, false);
-    let law = only_law(&result);
-    assert_eq!(law["status"], "unverified");
-    assert!(law.get("backend").is_none(), "{law}");
-    assert!(law.get("assurance").is_none(), "{law}");
-    diagnostic(&reference, "V0202");
+    assert_default_native_and_reference_requires_tools(root, "V0202");
+
+    let dir = project();
+    let root = dir.path();
+    write(root, "flags.mpl", FLAGS);
+    write(root, "laws/flags.law", FLAGS_LAW);
+    assert_default_native_and_reference_requires_tools(root, "V0202");
 }
 
 #[test]

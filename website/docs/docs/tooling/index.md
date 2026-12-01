@@ -126,17 +126,22 @@ Run `meshc skills refresh` to refresh account copies without reinstalling Mesh.
 
 `meshc verify` checks pure code against laws and mathematical proofs, distinct
 from the [release proof commands](#proof-commands). See [Laws and Proofs](/docs/laws-and-proofs/)
-for examples, checker setup, and verification limits.
+for examples, optional reference checker setup, and verification limits. The
+default native backend needs no Z3 or Lean for admitted laws and proofs.
 
 | Command | Purpose |
 | --- | --- |
 | `meshc verify [dir]` | Verify the project's discovered laws and proofs |
-| `meshc verify [dir] --list` | List resolved requirements without running a solver |
+| `meshc verify [dir] --backend reference` | Select the pinned external reference checkers explicitly |
+| `meshc verify [dir] --list` | List resolved requirements without running a checker |
 | `meshc verify [dir] --json` | Report results and diagnostics in JSON |
 | `meshc verify [dir] --preserve <inventory>` | Require preservation and verification of a trusted baseline |
-| `meshc verify [dir] --verdict` | Independently recheck Mesh-authored proofs |
+| `meshc verify [dir] --verdict` | Require both native evidence checkers for admitted automatic laws and authored proofs |
 | `meshc verify [dir] --emit-proof <dir>` | Export checked proof artifacts |
+| `meshc replay <artifact> --verdict` | Independently recheck native evidence; add `--project <dir>` to bind it to current requirements and modeled code |
 | `meshc guide verification` | Read the offline verification guide |
+
+For embedded proofs during build/test, set `MESH_VERIFY_BUILD_BACKEND=reference` to select the pinned Lean path. Older compiler versions keep their original defaults.
 
 Verification tutorials:
 

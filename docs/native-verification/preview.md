@@ -1,43 +1,46 @@
-# Native verification preview
+# Native verification
 
-**Status:** opt-in development preview, not a default switch or release
-qualification. This guide describes the integrated native candidate, not a
-test receipt. The offline fresh native `--verdict` contract has focused local integration
-and independent-checker coverage. The [qualification ledger](qualification.md)
-records exact revisions, remaining acceptance gates and performance evidence. The existing reference backend remains the
-production default. See the
-[implementation plan](../native-verification-plan.md) and the
-[replay and release design](replay-release-design.md) for the outstanding gates,
-and the [offline verdict review](offline-verdict-review.md) for the
-conditional approval of this change.
+**Status:** the native-by-default candidate follows the qualified opt-in
+preview. Final exact-revision rollout gates are in progress; this guide
+is not a test receipt or a claim of a published release. Earlier compiler
+revisions with the native preview retain their opt-in behavior. See the
+[qualification ledger](qualification.md) for exact revisions and gate results,
+the [implementation plan](../native-verification-plan.md),
+the [replay and release design](replay-release-design.md), the
+[offline verdict review](offline-verdict-review.md), and the
+[proposed release notes](release-notes.md).
 
 ## Select a backend
 
 ```sh
-meshc verify . --backend native --json
-meshc verify . --backend native --verdict --json
+meshc verify . --json
+meshc verify . --verdict --json
 meshc verify . --backend reference --json
 ```
 
-Omitting `--backend` still selects `reference`. Both backends use the
-existing requirement discovery and binding; listing
+Omitting `--backend` selects `native`.
+Both backends use the existing requirement discovery and binding; listing
 requirements with `--list --json` does not run a checker. Use `--preserve`
 with a trusted inventory to prevent requirements from being removed or changed.
 Native failures do not silently fall back to the reference backend.
 
-Embedded proofs still use pinned Lean by default during build and test.
-To opt in to the native gate for embedded proofs, set the environment
-variable for the build or test command:
+Embedded proofs also use native checking by default.
+No external checker is needed for admitted obligations. To retain the pinned
+Lean proof gate during build and test, select it explicitly:
 
 ```sh
-MESH_VERIFY_BUILD_BACKEND=native meshc build .
-MESH_VERIFY_BUILD_BACKEND=native meshc test .
+MESH_VERIFY_BUILD_BACKEND=reference meshc build .
+MESH_VERIFY_BUILD_BACKEND=reference meshc test .
 ```
 
-Unset it or set it to `reference` to restore the default. This gate requires
-ordinary native proof acceptance, not an independent verdict. Failed
-embedded checks stop compilation; neither gate verifies standalone
-`.law` files automatically. Run `meshc verify` separately for those laws.
+Unset it to restore the installed compiler's default. On older versions
+with the native preview, use `--backend native` for verification and
+`MESH_VERIFY_BUILD_BACKEND=native` for build and test.
+The native gate requires ordinary proof acceptance, not an independent
+verdict. Failed embedded checks stop compilation; neither gate verifies
+standalone `.law` files automatically. Run `meshc verify` separately for
+those laws.
+
 For staged tests, the gate checks displaced original-entry proofs before
 substitution and retains the original checked executable bindings of
 captured imports. It checks the combined original/staged declaration
@@ -45,18 +48,20 @@ environment and proof evidence again. Captured aliases are restricted to
 imports admitted from the original program; arbitrary staged-only aliases
 are not inferred from displaced executable names.
 
-| Verification form | Native preview scope | Reference path (unchanged) |
+| Verification form | Native scope | Reference path (unchanged) |
 | --- | --- | --- |
 | Automatic result laws | Supported pure, terminating Bool and signed 64-bit Int models | Pinned Z3 4.15.7 |
 | Authored scalar result-law proofs | Supported nonrecursive scalar definitions with `refl` and Bool `cases` | Pinned Lean 4.36.0 |
 | Authored concrete list result-law proofs | Supported concrete list definitions, structural recursion and restricted proof forms, including list induction | Pinned Lean 4.36.0 |
 | Named theorems | Admitted first-order and dependent logic, including theorem reuse, supported checked imports, generic `Tree`, indexed vectors, Nat cases and induction, and the compiled insertion sort fixture | Pinned Lean 4.36.0, including proof forms outside native admission |
-| Embedded build/test proof gate | Opt-in native check of supported embedded theorems via `MESH_VERIFY_BUILD_BACKEND=native` | Pinned Lean 4.36.0 (default) |
+| Embedded build/test proof gate | Native check of admitted embedded theorems | Pinned Lean 4.36.0 via `MESH_VERIFY_BUILD_BACKEND=reference` |
 
 Native `Int` means machine arithmetic, not unbounded mathematical integers;
 proof-side `Nat` is distinct. The admitted subset is intentionally limited.
-An unsupported operation, rejected proof, exceeded resource budget or checker
-failure is `unverified`. An automatic scalar disagreement is `falsified` with
+The independent list checker is more restrictive than the primary checker
+for recursion through aliased or deeper tails and recursion outside a direct
+outer match. An unsupported operation, rejected proof, exceeded resource
+budget or checker failure is `unverified`. An automatic scalar disagreement is `falsified` with
 concrete inputs and both results. Neither native nor reference verification
 certifies effects, arbitrary recursion, foreign calls or all behavior of
 the compiled executable. Continue to test native execution.
@@ -74,7 +79,7 @@ no external proof checker. `--verdict` requires additional assurance:
 | Ordinary native verification (automatic or authored) | Primary native evidence checker accepted the modeled obligation (`native_checked`). |
 | Native verification with `--verdict` | Both the primary and the corresponding independently implemented second native checker must accept the same current obligation and evidence (`native_second_checker`) for automatic scalar laws, authored scalar/first-order and concrete list proofs, and named first-order and dependent theorems. No external reference tools are required. |
 | Native artifact replay with `--verdict` | Both native checkers must accept the artifact's evidence (`native_second_checker`), for automatic scalar, authored scalar/first-order, concrete list and dependent proof artifacts. No reference checker is invoked for replay. |
-| Reference verification with `--verdict` (default or explicit `--backend reference`) | Authored proofs still require pinned Lean 4.36.0 and independent rechecking of the exports by ConLeche, including `leanexport` and `con-leche`; automatic scalar laws continue to use pinned Z3 4.15.7. |
+| Reference verification with `--verdict` (explicit `--backend reference`) | Authored proofs still require pinned Lean 4.36.0 and independent rechecking of the exports by ConLeche, including `leanexport` and `con-leche`; automatic scalar laws continue to use pinned Z3 4.15.7. |
 
 The second check is mandatory even without `--emit-proof`. If either
 checker rejects the evidence or cannot complete, the obligation remains
@@ -101,18 +106,18 @@ run ordinary native verification to export checked evidence without external
 checkers:
 
 ```sh
-meshc verify . --backend native --emit-proof .proof-artifacts --json
+meshc verify . --emit-proof .proof-artifacts --json
 ```
 
 Add `--verdict` to verification when the additional checks described above
 are required:
 
 ```sh
-meshc verify . --backend native --verdict --emit-proof .proof-artifacts --json
+meshc verify . --verdict --emit-proof .proof-artifacts --json
 ```
 
-This explicitly selected native verdict runs offline for
-all admitted automatic and authored obligations, including projects that
+The native verdict runs offline for all admitted automatic and authored
+obligations, including projects that
 mix these forms. It does not require Lean, Z3, `leanexport` or `con-leche`.
 Use separate fresh output directories when comparing runs.
 
@@ -174,7 +179,10 @@ This is a source-checkout build instruction, not a promise that the standalone
 binary ships in the installer. The standalone tool does not perform project
 binding or preservation. Native replay is distinct from the legacy reference
 exports (`.lean` and `.ndjson`), which retain their existing toolchain and
-ConLeche replay instructions.
+ConLeche replay instructions. To emit new reference proof exports, run
+`meshc verify . --backend reference --verdict --emit-proof .reference-proof-artifacts`
+with the pinned reference tools; replay those exports with
+`con-leche --verified <artifact.ndjson>`.
 
 ### Artifact compatibility
 
@@ -194,8 +202,9 @@ them from a checked project with compatible tools. The requirement inventory
 remains version 1; preserving a requirement does not preserve a proof
 artifact's validity. Existing reference `.lean` and `.ndjson` exports and
 pinned toolchain replay remain supported independently of the native format.
-The preview does not promise stable future native formats or cross-platform
-compatibility until the corresponding gates pass.
+Do not assume future native format compatibility. Cross-platform exchange
+claims apply only to the exact qualified revisions and targets recorded in
+the qualification ledger.
 
 ## Maintainer verification gates
 

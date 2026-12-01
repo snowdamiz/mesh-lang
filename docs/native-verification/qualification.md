@@ -3,9 +3,9 @@
 This ledger distinguishes an implemented native preview, observed parity,
 independent and formal assurance, and a production/default rollout. A
 successful proof check concerns the admitted typed model, not arbitrary
-native execution. The reference path remains available and is the default
-until the applicable acceptance gates in the [plan](../native-verification-plan.md)
-are satisfied.
+native execution. The preview retained the reference default until its
+applicable acceptance gates in the [plan](../native-verification-plan.md)
+passed. The native-by-default candidate retains explicit reference selection.
 
 ## Baseline and first integrated candidate
 
@@ -182,6 +182,70 @@ copies the build script together with its required module. The local fixture
 checks pass; the local Git lacks reftable support, which remains covered by
 the hosted fixture. The full authoritative gate will be rerun on the
 integrated preview, without relaxing its tests.
+
+## Preview rollout gate passed
+
+The final integrated preview at `312b862468757914b91da54b37149cfcd8b90deb`
+passed the complete [authoritative workflow](https://github.com/snowdamiz/mesh-lang/actions/runs/46556568048)
+on 2026-12-01. All applicable jobs passed, including all three native-core
+platforms, the checker-free native CLI, pinned formal and reference
+assurance, explicit compiler audit and trusted-policy preservation, broad
+workspace and runtime tests, and all six PostgreSQL compatibility jobs.
+The docs-examples lane was skipped by its existing change-area condition.
+The matching [cross-platform](https://github.com/snowdamiz/mesh-lang/actions/runs/46556568029)
+and [performance smoke](https://github.com/snowdamiz/mesh-lang/actions/runs/46556568033)
+workflows also passed. The earlier revised run's standalone reference
+audit and trusted-policy job (job 142323783041) passed before that obsolete
+run was canceled.
+
+The native implementation was unchanged from the optimized preview in the
+subsequent workflow and source-version fixture changes. That preview's
+six-target installer-only workflow and seven-fixture artifact exchange
+had already passed. With these gates satisfied, the default command,
+embedded build/test selection, user guides, and checker-free CI split
+are enabled in the next candidate. Its own exact-revision qualification
+is required before claiming the final rollout gates have passed. A
+temporary preflight of the migration passed 62 native CLI tests, the
+diagnostic catalog artifact test and twelve installer harness tests.
+The explicit reference backend remains available and never acts as an
+automatic fallback.
+
+### Binary size and toolchain impact (measured preview)
+
+The pinned baseline and the optimized preview parity receipts report the
+actual executable byte lengths and SHA-256 identities, using the same
+Linux x86-64 debug build profile with debug information disabled. The
+baseline `79e4c6e8985d` was 243,947,904 bytes (232.65 MiB); preview
+`ad0eb93e8ba2` was 258,281,912 bytes (246.32 MiB), an increase of
+14,334,008 bytes (+5.88%). This is an integrated-revision comparison, not an
+isolated estimate of the verifier alone or a release-build size estimate.
+The standalone native `mesh-proof-replay` from that preview build was
+6,085,120 bytes; `ldd` listed only the Linux ELF loader, libc and libgcc.
+The native core's direct normal/build crate dependencies are `serde`,
+`serde_json` and `sha2`. Neither `mesh-rt` nor `mesh-test-rt` includes
+`mesh-verify-core` in its normal/build dependency tree.
+
+The exact preview [installer workflow](https://github.com/snowdamiz/mesh-lang/actions/runs/46544986397)
+reported the following GitHub Actions artifact sizes for the uploaded
+compiler distribution archives (including archive packaging overhead):
+
+| Target | Uploaded compiler artifact bytes |
+| --- | ---: |
+| Linux GNU x86-64 | 96,578,450 |
+| Linux GNU aarch64 | 101,026,519 |
+| Linux musl x86-64 | 115,603,392 |
+| macOS x86-64 | 88,769,556 |
+| macOS aarch64 | 80,535,957 |
+| Windows x86-64 | 83,766,938 |
+
+The locally unpacked pinned Z3 and Lean reference distributions occupied
+158,056,894 and 3,216,410,922 apparent bytes respectively (`du -sb`,
+including Lean's replay tools). Both are unnecessary end-user dependencies
+for admitted native verification. They remain explicit development-time
+oracles; this does not assert that every system's package footprint is the
+same. Normal compiled executables still link the language runtime rather
+than the verification core. Final default-release archive sizes will be
+recorded from its distinct exact-revision installer-only run.
 
 ## Assurance boundary
 

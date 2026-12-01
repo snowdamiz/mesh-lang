@@ -1,4 +1,4 @@
-//! Compiler-facing adapter for the experimental native scalar verifier.
+//! Compiler-facing adapter for the native verifier and independent replay.
 //! Search never grants acceptance: the core checks positive certificates
 //! and independently evaluates concrete disagreement witnesses.
 

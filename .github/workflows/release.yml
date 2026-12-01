@@ -737,7 +737,7 @@ jobs:
   # Exercise the exact musl meshc archive under Alpine, separately from the
   # five installer gates. This is not a musl installer or runtime-link proof.
   verify-musl-native-binary:
-    name: Verify musl native preview (compiler archive only)
+    name: Verify musl native verification (compiler archive only)
     needs: assemble-release-manifest
     runs-on: ubuntu-24.04
     timeout-minutes: 15
