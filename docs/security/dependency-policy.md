@@ -143,9 +143,11 @@ and its standard `RSA_sign` operation with SHA-256. The preexisting
 `ring 0.17.14` supplies SHA-256 and RS256 verification, including the
 verification of a freshly produced signature before release. AWS-LC is
 already linked on Linux and macOS and remains absent from mobile and
-Windows builds; signing there returns `UnsupportedTarget`, without a
-fallback implementation. Verification uses ring on all targets. No
-provider version, feature or existing algorithm changes.
+Windows builds; signing checks message length and then validates the borrowed
+resource. On those targets it then returns `UnsupportedTarget` before
+checking private PEM length or format, even for private PEM inputs over
+8 KiB. There is no fallback implementation. Verification uses ring on
+all targets. No provider version, feature or existing algorithm changes.
 
 **Additional encoding dependencies.** The historical key format handling
 uses these exact direct pins, with defaults disabled:
@@ -164,9 +166,11 @@ zeroizing copy; decoded private DER is placed into a zeroizing fixed
 buffer even on parse failure. AWS-LC private key objects are scoped with
 RAII, using the same cleansed native free behavior as the existing BR1
 provider. No provider diagnostics or private material are returned. PEM
-size is capped at 8 KiB, modulus at 2,048–4,096 actual bits, and public
-exponents at 33 bits. Messages are capped at 64 KiB. Verification and
-public parsing need not be constant time with respect to public data.
+size is capped at 8 KiB for supported operations (signing on Linux and
+macOS, verification on all targets), modulus at 2,048–4,096 actual bits,
+and public exponents at 33 bits. Messages are capped at 64 KiB on all
+targets. Verification and public parsing need not be constant time with
+respect to public data.
 The provider performs private signing with RSA blinding enabled; Mesh
 does not implement private arithmetic.
 

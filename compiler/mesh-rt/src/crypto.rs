@@ -428,6 +428,9 @@ pub extern "C" fn mesh_crypto_hmac_sha256_tag(
 }
 
 /// Sign an ordinary binary message with a borrowed, actor-owned RSA PEM key.
+/// Check the message length and resource before dispatching to the provider.
+/// On unsupported targets, the provider refuses before checking PEM length
+/// or format.
 fn rs256_sign_for_process(
     process: &Process,
     key: *const MeshSecretHandle,
@@ -3709,8 +3712,9 @@ mod tests {
         );
         crate::secret::as_test_actor(|owner| {
             let baseline = crate::secret::owned_secret_count_for_test(owner);
+            let server = cfg!(any(target_os = "linux", target_os = "macos"));
             let key = secret(b"not a PEM document");
-            let expected = if cfg!(any(target_os = "linux", target_os = "macos")) {
+            let expected = if server {
                 CryptoErrorTag::InvalidKey
             } else {
                 CryptoErrorTag::UnsupportedTarget
@@ -3721,27 +3725,53 @@ mod tests {
                 crate::secret::owned_secret_count_for_test(owner),
                 baseline + 1
             );
-            assert_eq!(
-                tag_of(mesh_crypto_rs256_sign(
-                    key,
-                    bytes(&vec![0; MAX_INPUT_BYTES + 1])
-                )),
-                CryptoErrorTag::InvalidLength as u8
+            let long_message = bytes(&vec![0; MAX_INPUT_BYTES + 1]);
+            let message_length_error = (
+                CryptoErrorTag::InvalidLength as u8,
+                MAX_INPUT_BYTES as i64,
+                MAX_INPUT_BYTES as i64 + 1,
             );
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            {
-                let long_key = secret(&vec![0; rs256::MAX_PEM_BYTES + 1]);
-                assert_eq!(
-                    refused(mesh_crypto_rs256_sign(long_key, message)),
+            assert_eq!(
+                refused(mesh_crypto_rs256_sign(key, long_message)),
+                message_length_error
+            );
+            // These are ordinary non-key bytes at and just over the PEM
+            // bound. The target gate takes precedence over either private
+            // PEM error, but not over the public message bound.
+            for length in [rs256::MAX_PEM_BYTES, rs256::MAX_PEM_BYTES + 1] {
+                let synthetic_key = secret(&vec![b'x'; length]);
+                let expected = if !server {
+                    (CryptoErrorTag::UnsupportedTarget as u8, 0, 0)
+                } else if length > rs256::MAX_PEM_BYTES {
                     (
                         CryptoErrorTag::InvalidLength as u8,
                         rs256::MAX_PEM_BYTES as i64,
-                        rs256::MAX_PEM_BYTES as i64 + 1
+                        length as i64,
                     )
+                } else {
+                    (CryptoErrorTag::InvalidKey as u8, 0, 0)
+                };
+                for _ in 0..2 {
+                    assert_eq!(
+                        refused(mesh_crypto_rs256_sign(synthetic_key, message)),
+                        expected
+                    );
+                }
+                assert_eq!(
+                    refused(mesh_crypto_rs256_sign(synthetic_key, long_message)),
+                    message_length_error
                 );
-                crate::secret::mesh_resource_destroy(long_key);
+                assert_eq!(
+                    crate::secret::owned_secret_count_for_test(owner),
+                    baseline + 2
+                );
+                crate::secret::mesh_resource_destroy(synthetic_key);
             }
             let wrong_kind = created(mesh_crypto_aead_key(secret(&[1; 32])));
+            assert_eq!(
+                refused(mesh_crypto_rs256_sign(wrong_kind, long_message)),
+                message_length_error
+            );
             assert_eq!(
                 tag_of(mesh_crypto_rs256_sign(wrong_kind, message)),
                 CryptoErrorTag::InvalidKey as u8
