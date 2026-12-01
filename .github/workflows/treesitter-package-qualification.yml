@@ -190,6 +190,7 @@ jobs:
           python3 "$package/scripts/collect-notices.py" "$receipt/fuzz-metadata.json" "$receipt/fuzz-notices"
           git diff --exit-code -- "$package/Cargo.lock" "$package/fuzz/Cargo.lock"
       - name: Audit both committed lockfiles without exceptions
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -200,10 +201,18 @@ jobs:
           tar -xzf "$tmp/audit.tgz" -C "$tmp"
           scanner=$(find "$tmp" -type f -name cargo-audit)
           test -x "$scanner"
-          package=packages/mesh-treesitter
+          package="$GITHUB_WORKSPACE/packages/mesh-treesitter"
           receipt="$RUNNER_TEMP/treesitter-dependencies"
-          "$scanner" audit --file "$package/Cargo.lock" --deny yanked | tee "$receipt/package-audit.txt"
-          "$scanner" audit --file "$package/fuzz/Cargo.lock" --deny yanked | tee "$receipt/fuzz-audit.txt"
+          mkdir -p "$receipt" "$tmp/.cargo"
+          # cargo-audit v0.23.0 checks ./.cargo/audit.toml before
+          # user Cargo configuration. This explicit empty policy is local
+          # to these two optional graphs; leave the workspace policy intact.
+          printf '[advisories]\nignore = []\n' > "$tmp/.cargo/audit.toml"
+          cd "$tmp"
+          status=0
+          "$scanner" audit --file "$package/Cargo.lock" --deny warnings | tee "$receipt/package-audit.txt" || status=1
+          "$scanner" audit --file "$package/fuzz/Cargo.lock" --deny warnings | tee "$receipt/fuzz-audit.txt" || status=1
+          exit "$status"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

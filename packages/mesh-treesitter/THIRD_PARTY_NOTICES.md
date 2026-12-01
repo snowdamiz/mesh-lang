@@ -33,3 +33,16 @@ The hosted qualification commands in README.md produce locked dependency
 inventories for both graphs. The maintainer must complete the inventory
 and retain the actual license files before release. No third-party license
 text is invented here in place of the authoritative releases.
+
+### Exact TypeScript grammar source notice
+
+The published `tree-sitter-typescript 0.23.2` crate declares MIT but its
+archive does not include the license file. The checked-in supplemental
+notice in `notices/tree-sitter-typescript-0.23.2/` is verbatim upstream
+`LICENSE` at source commit
+[`f975a621f4e7f532fe322e13c4f79495e0a7b2e7`](https://github.com/tree-sitter/tree-sitter-typescript/blob/f975a621f4e7f532fe322e13c4f79495e0a7b2e7/LICENSE),
+matching the published crate’s `.cargo_vcs_info.json` and both committed
+lockfile checksums. The collector verifies the release identity and
+exact supplemental bytes before copying this notice. Other missing
+notices still fail; this is not an advisory or license-policy exception.
+Manual license review remains required.
