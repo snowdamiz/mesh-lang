@@ -41,7 +41,10 @@ fn write_main(root: &Path, source: &str) {
 
 fn cli(root: &Path, action: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_meshc"));
-    command.arg(action).arg(root);
+    command
+        .arg(action)
+        .arg(root)
+        .env("MESH_VERIFY_BUILD_BACKEND", "reference");
     command.env_remove("MESH_VERIFY_TIMEOUT_MS");
     command
 }

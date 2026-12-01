@@ -37,6 +37,11 @@ fn configure(root: &Path, roots: &[&str]) {
 fn on_cli(action: &str, root: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_meshc"));
     command.arg(action).arg(root);
+    if action == "verify" {
+        command.args(["--backend", "reference"]);
+    } else {
+        command.env("MESH_VERIFY_BUILD_BACKEND", "reference");
+    }
     command.env_remove("MESH_VERIFY_TIMEOUT_MS");
     command
 }
@@ -2251,6 +2256,7 @@ fn proof_and_logic_block_errors_have_their_own_codes_in_meshc_check() {
     let meshc = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_meshc"))
             .args(args)
+            .env("MESH_VERIFY_BUILD_BACKEND", "reference")
             .current_dir(root)
             .output()
             .unwrap()

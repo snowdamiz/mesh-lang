@@ -144,12 +144,17 @@ const CASES: &[Case] = &[
     },
 ];
 
-fn compiler(action: &str, project: &Path) -> Command {
+fn compiler(action: &str, project: &Path, backend: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_meshc"));
     command
         .arg(action)
         .arg(project)
         .env_remove("MESH_VERIFY_TIMEOUT_MS");
+    if action == "verify" {
+        command.args(["--backend", backend]);
+    } else {
+        command.env("MESH_VERIFY_BUILD_BACKEND", backend);
+    }
     command
 }
 
@@ -259,8 +264,8 @@ fn run_scalar_audit(backend: &str) {
     }
     write(root, "policy.mpl", &policy);
     let verify = || {
-        let mut command = compiler("verify", root);
-        command.args(["--backend", backend, "--json"]);
+        let mut command = compiler("verify", root, backend);
+        command.arg("--json");
         if backend == "native" {
             command
                 .env("MESH_VERIFY_Z3", root.join("missing-z3"))
@@ -346,7 +351,7 @@ fn run_scalar_audit(backend: &str) {
     } else {
         "runner"
     });
-    let built = compiler("build", root)
+    let built = compiler("build", root, backend)
         .arg("--output")
         .arg(&binary)
         .output()
@@ -406,7 +411,7 @@ end
     } else {
         "runner"
     });
-    let build = compiler("build", root)
+    let build = compiler("build", root, "reference")
         .arg("--output")
         .arg(&bin)
         .output()
@@ -428,7 +433,10 @@ end
     );
     if pinned_solver_available() {
         let report = checked_report(
-            compiler("verify", root).arg("--json").output().unwrap(),
+            compiler("verify", root, "reference")
+                .arg("--json")
+                .output()
+                .unwrap(),
             true,
         );
         assert_eq!(law(&report, "identity")["status"], "verified");
