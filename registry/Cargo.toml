@@ -38,6 +38,7 @@ time = "0.3"
 name = "mesh-registry"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 
 [[bin]]
 name = "mesh-registry"
