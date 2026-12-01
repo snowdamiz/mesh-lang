@@ -352,7 +352,7 @@ jobs:
           cargo test --locked --no-fail-fast -p meshc --test e2e_native_verification \
             --test e2e_native_verification_upstream \
             --test e2e_native_historical_models --test e2e_native_historical_binding \
-            --test e2e_native_historical_evidence -- --test-threads=2
+            --test e2e_native_historical_evidence --test e2e_native_historical_diagnostics -- --test-threads=2
 
   # Development-time oracles and formal judgments remain authoritative
   # independently of the checker-free CLI and core jobs. Neither needs LLVM.

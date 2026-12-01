@@ -17,6 +17,75 @@ use std::{cell::Cell, collections::BTreeMap};
 
 type Result<T> = std::result::Result<T, String>;
 
+/// Render a small, balanced prefix of a core syntax tree, without recursive
+/// Debug formatting or recursion on the call stack. Describe only immediate
+/// children (at most three) and use short, bounded labels. This is a diagnostic,
+/// not a source pretty-printer or an additional kernel judgment.
+pub(super) fn bounded_goal_shape<T>(root: T, describe: impl Fn(T) -> (String, Vec<T>)) -> String {
+    const MAX_NODES: usize = 24;
+    const MAX_DEPTH: usize = 5;
+    enum Part<T> {
+        Node(T, usize),
+        Text(&'static str),
+    }
+    let mut remaining = MAX_NODES;
+    let mut pending = vec![Part::Node(root, 0)];
+    let mut output = String::new();
+    while let Some(part) = pending.pop() {
+        match part {
+            Part::Text(text) => output.push_str(text),
+            Part::Node(_, depth) if remaining == 0 || depth == MAX_DEPTH => {
+                output.push('…');
+            }
+            Part::Node(node, depth) => {
+                remaining -= 1;
+                let (label, children) = describe(node);
+                output.push_str(&label);
+                if !children.is_empty() {
+                    output.push('(');
+                    pending.push(Part::Text(")"));
+                    for (index, child) in children.into_iter().enumerate().rev() {
+                        pending.push(Part::Node(child, depth + 1));
+                        if index != 0 {
+                            pending.push(Part::Text(", "));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    output
+}
+
+fn goal_shape(goal: &P) -> String {
+    enum Shape<'a> {
+        Prop(&'a P),
+        Term(&'a T),
+    }
+    use Shape::{Prop, Term};
+    bounded_goal_shape(Prop(goal), |shape| {
+        let (label, children) = match shape {
+            Prop(P::True) => ("True".into(), vec![]),
+            Prop(P::False) => ("False".into(), vec![]),
+            Prop(P::Equal(a, b)) => ("Equal".into(), vec![Term(a), Term(b)]),
+            Prop(P::Forall(sort, body)) => (format!("Forall[{sort:?}]"), vec![Prop(body)]),
+            Prop(P::Exists(sort, body)) => (format!("Exists[{sort:?}]"), vec![Prop(body)]),
+            Prop(P::Implies(a, b)) => ("Implies".into(), vec![Prop(a), Prop(b)]),
+            Prop(P::And(a, b)) => ("And".into(), vec![Prop(a), Prop(b)]),
+            Prop(P::Or(a, b)) => ("Or".into(), vec![Prop(a), Prop(b)]),
+            Term(T::Bool(value)) => (format!("Bool({value})"), vec![]),
+            Term(T::Int(value)) => (format!("Int({value})"), vec![]),
+            Term(T::Nat(value)) => (format!("Nat({value})"), vec![]),
+            Term(T::Var(level)) => (format!("Var({level})"), vec![]),
+            Term(T::Definition(id)) => (format!("Definition#{}", id.ordinal), vec![]),
+            Term(T::If(c, a, b)) => ("If".into(), vec![Term(c), Term(a), Term(b)]),
+            Term(T::Unary(op, a)) => (format!("{op:?}"), vec![Term(a)]),
+            Term(T::Binary(op, a, b)) => (format!("{op:?}"), vec![Term(a), Term(b)]),
+        };
+        (label, children)
+    })
+}
+
 fn failure(code: Code, loc: &Location, reason: impl std::fmt::Display) -> ProofFailure {
     ProofFailure {
         code,
@@ -580,7 +649,12 @@ impl Elaborator {
         self.visit(depth)?;
         Ok(match proof {
             Proof::Refl => E::Refl,
-            Proof::Goal => return Err(format!("open Mesh proof goal: {goal:?}")),
+            Proof::Goal => {
+                return Err(format!(
+                    "open Mesh proof goal: ⊢ {} (core syntax)",
+                    goal_shape(goal)
+                ))
+            }
             Proof::Exact(term) => self.exact(term, context, depth + 1)?.1,
             Proof::Intro(name, rest) => match goal {
                 P::Forall(sort, body) => {
@@ -954,6 +1028,19 @@ mod tests {
         program
             .native_evidence()
             .unwrap_or_else(|error| panic!("expected checked evidence: {}", error.reason))
+    }
+
+    #[test]
+    fn first_order_goal_shape_truncates_large_targets() {
+        let mut goal = P::Equal(T::Nat(u64::MAX), T::Nat(u64::MAX));
+        for _ in 0..8 {
+            goal = P::And(Box::new(goal.clone()), Box::new(goal));
+        }
+        let shape = goal_shape(&goal);
+        assert!(shape.starts_with("And(And("), "{shape}");
+        assert!(shape.contains('…'), "{shape}");
+        assert!(shape.len() < 1024, "{shape}");
+        assert_eq!(shape.matches('(').count(), shape.matches(')').count());
     }
 
     #[test]

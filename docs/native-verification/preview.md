@@ -2,9 +2,9 @@
 
 **Status:** opt-in development preview, not a default switch or release
 qualification. This guide describes the integrated native candidate, not a
-test receipt. The offline fresh native `--verdict` contract described here
-is pending focused qualification, including end-to-end checks of the
-dependent second checker. The existing reference backend remains the
+test receipt. The offline fresh native `--verdict` contract has focused local integration
+and independent-checker coverage. The [qualification ledger](qualification.md)
+records exact revisions, remaining acceptance gates and performance evidence. The existing reference backend remains the
 production default. See the
 [implementation plan](../native-verification-plan.md) and the
 [replay and release design](replay-release-design.md) for the outstanding gates,
@@ -92,8 +92,7 @@ infrastructure. In particular, the scalar checkers share the typed model,
 circuit construction and certificate representation. Dual acceptance does
 not independently establish faithful compiler extraction or circuit
 correctness, general equivalence to the reference checkers, or correctness
-of native execution. The offline fresh verdict remains pending focused
-qualification.
+of native execution. This is not a claim of release-platform qualification.
 
 ## Export and replay native evidence
 
@@ -112,7 +111,7 @@ are required:
 meshc verify . --backend native --verdict --emit-proof .proof-artifacts --json
 ```
 
-This explicitly selected native verdict is intended to run offline for
+This explicitly selected native verdict runs offline for
 all admitted automatic and authored obligations, including projects that
 mix these forms. It does not require Lean, Z3, `leanexport` or `con-leche`.
 Use separate fresh output directories when comparing runs.
@@ -202,14 +201,16 @@ compatibility until the corresponding gates pass.
 
 The authoritative workflow retains the existing production reference checks,
 including `meshc`'s law/proof tests and ignored pinned Z3 tests. It adds a
-native-core test lane without external-checker installation and focused native
-integration, differential and formal-judgment checks. From the checkout, with
+native-core and native CLI lanes without external-checker installation, and
+a separate pinned differential and formal-judgment lane. From the checkout, with
 the existing compiler build prerequisites available for the CLI tests, the
 corresponding commands are:
 
 ```sh
 cargo test --locked -p mesh-verify-core
-cargo test --locked -p meshc --test e2e_native_verification --test e2e_native_verification_upstream -- --test-threads=2
+cargo test --locked -p meshc --test e2e_native_verification --test e2e_native_verification_upstream \
+  --test e2e_native_historical_models --test e2e_native_historical_binding \
+  --test e2e_native_historical_evidence --test e2e_native_historical_diagnostics -- --test-threads=2
 ```
 
 Run the explicit numerical reference test with pinned Z3 4.15.7 selected by

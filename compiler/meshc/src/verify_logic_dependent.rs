@@ -98,6 +98,51 @@ impl std::fmt::Display for ElaborationError {
         f.write_str(&self.reason)
     }
 }
+
+fn goal_shape(goal: &Expr) -> String {
+    // Expr's Debug intentionally shows only size/depth metadata. Inspect
+    // individual node tags instead, using the same bounded prefix as the
+    // first-order adapter. Never inspect certificate records or expand an
+    // eliminator's potentially large branch list.
+    super::native::bounded_goal_shape(goal, |value| match value.node() {
+        Node::Sort(level) => (format!("Sort({level})"), vec![]),
+        Node::Local(index) => (format!("Local({index})"), vec![]),
+        Node::Global(id) => {
+            let label = match *id {
+                bi::TRUE => "Builtin.True".into(),
+                bi::FALSE => "Builtin.False".into(),
+                bi::AND => "Builtin.And".into(),
+                bi::OR => "Builtin.Or".into(),
+                bi::NOT => "Builtin.Not".into(),
+                bi::EXISTS => "Builtin.Exists".into(),
+                _ => format!(
+                    "Global#{}@{:02x}{:02x}{:02x}{:02x}…",
+                    id.ordinal, id.owner[0], id.owner[1], id.owner[2], id.owner[3]
+                ),
+            };
+            (label, vec![])
+        }
+        Node::Pi(a, b) => ("Pi".into(), vec![a, b]),
+        Node::Lam(a, b) => ("Lam".into(), vec![a, b]),
+        Node::App(a, b) => ("App".into(), vec![a, b]),
+        Node::Let(a, b, c) => ("Let".into(), vec![a, b, c]),
+        Node::Bool => ("Bool".into(), vec![]),
+        Node::Int => ("Int".into(), vec![]),
+        Node::Nat => ("Nat".into(), vec![]),
+        Node::BoolLit(value) => (format!("BoolLit({value})"), vec![]),
+        Node::IntLit(bits) => (format!("IntLit({})", *bits as i64), vec![]),
+        Node::NatLit(value) => (format!("NatLit({value})"), vec![]),
+        Node::Prim(op, args) => (format!("{op:?}"), args.iter().collect()),
+        Node::Eq(ty, a, b) => ("Eq".into(), vec![ty, a, b]),
+        Node::Refl(ty, value) => ("Refl".into(), vec![ty, value]),
+        Node::ScalarProof { .. } => ("ScalarProof(…)".into(), vec![]),
+        Node::BoolEliminate { .. } => ("BoolEliminate(…)".into(), vec![]),
+        Node::NatEliminate { .. } => ("NatEliminate(…)".into(), vec![]),
+        Node::Eliminate { .. } => ("Eliminate(…)".into(), vec![]),
+        Node::Transport(..) => ("Transport(…)".into(), vec![]),
+    })
+}
+
 /// Exact kernel-checked declaration batch, with the source theorem associations.
 pub(super) type DependentEvidence = (CheckedDeclarations, BTreeMap<String, GlobalId>);
 
@@ -2494,7 +2539,11 @@ impl Elaborator<'_> {
                     this.proof(branch, proof, goal)
                 })?
             }
-            Proof::Goal => return Err("open Mesh proof goal".into()),
+            Proof::Goal => {
+                return Err(
+                    format!("open Mesh proof goal: ⊢ {} (core syntax)", goal_shape(goal)).into(),
+                )
+            }
         };
         self.check(ctx, &evidence, goal)?;
         Ok(evidence)
@@ -3275,6 +3324,21 @@ mod tests {
     fn accepts(source: &str) {
         let (declarations, theorems) = run(source).unwrap_or_else(|e| panic!("{e}\n{source}"));
         replay(declarations, theorems);
+    }
+
+    #[test]
+    fn dependent_goal_shape_does_not_expand_shared_subtrees() {
+        let mut goal = Expr::new(Node::NatLit(u64::MAX)).unwrap();
+        // Raw goal syntax for this diagnostic-only test: exponentially many
+        // expanded occurrences, but only a handful of allocated core nodes.
+        for _ in 0..16 {
+            goal = Expr::new(Node::App(goal.clone(), goal)).unwrap();
+        }
+        let shape = goal_shape(&goal);
+        assert!(shape.starts_with("App(App("), "{shape}");
+        assert!(shape.contains('…'), "{shape}");
+        assert!(shape.len() < 1024, "{shape}");
+        assert_eq!(shape.matches('(').count(), shape.matches(')').count());
     }
 
     fn replay(declarations: CheckedDeclarations, theorems: BTreeMap<String, GlobalId>) {

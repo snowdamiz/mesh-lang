@@ -3,7 +3,8 @@
 **Status:** opt-in native implementation under qualification. The reference
 backend remains the production default until the applicable acceptance gates
 pass. See the [native preview](native-verification/preview.md) and the
-[recorded baseline](native-verification/baseline-measurement.md). No release or
+[recorded baseline](native-verification/baseline-measurement.md) and the
+[qualification ledger](native-verification/qualification.md). No release or
 formal verification of the Rust implementation is claimed.
 
 ## 1. Objective
@@ -283,6 +284,10 @@ as formally verified before that correspondence exists.
 
 ## 5. Migration milestones and acceptance gates
 
+Checked items below identify implemented deliverables, not an assertion that
+every corresponding gate passes on a shipping revision. The qualification
+ledger records observed results, including unresolved gates.
+
 Each milestone is a separate reviewable change. Existing external backends
 remain available as reference or production verification until their
 replacement passes its gate. Avoid a single large PR or a default flip
@@ -313,11 +318,11 @@ M0's recorded fixture identities or performance budgets.
 
 ### M1 — Separate model and backends
 
-- [ ] Introduce typed verification model and backend interface.
-- [ ] Extract scalar and explicit-proof renderers as reference adapters.
-- [ ] Map all admitted definitions and diagnostics to the shared model.
-- [ ] Establish canonical serialization and model identity tests.
-- [ ] Keep current production checker paths and CLI behavior unchanged.
+- [x] Introduce typed verification model and backend interface.
+- [x] Extract scalar and explicit-proof renderers as reference adapters.
+- [x] Map all admitted definitions and diagnostics to the shared model.
+- [x] Establish canonical serialization and model identity tests.
+- [x] Keep current production checker paths and CLI behavior unchanged.
 
 **Gate:** old and refactored reference paths agree on the full existing
 corpus, requirement inventories and diagnostics. Check generated model
@@ -325,13 +330,13 @@ semantics against native execution for supported concrete inputs.
 
 ### M2 — Native proof kernel foundation
 
-- [ ] Land the small typed core with a written specification, reviewable
+- [x] Land the small typed core with a written specification, reviewable
   invariants, limits and focused tests.
-- [ ] Support basic equality, closed propositions, assumptions and theorem
+- [x] Support basic equality, closed propositions, assumptions and theorem
   applications; elaborate existing simple Mesh proofs into those terms.
-- [ ] Build dependency-ordered checked declaration environments and report
+- [x] Build dependency-ordered checked declaration environments and report
   source-located diagnostics.
-- [ ] Exercise the native path side by side with Lean; do not change default
+- [x] Exercise the native path side by side with Lean; do not change default
   acceptance yet.
 
 **Gate:** accepted simple theorems and expected rejections agree with the
@@ -340,13 +345,13 @@ behavior. Any disagreement is investigated and retained as a regression.
 
 ### M3 — Parity for recursive, generic and dependent proofs
 
-- [ ] Extend the reviewed core and elaborator to admitted inductive data,
+- [x] Extend the reviewed core and elaborator to admitted inductive data,
   structural recursion, generic imports, dependent indices, cases,
   induction and proof evidence.
-- [ ] Migrate result-law proofs and named/embedded theorems through the
+- [x] Migrate result-law proofs and named/embedded theorems through the
   shared model; preserve all existing declaration binding and source
   diagnostic behavior.
-- [ ] Verify compiled list processing, parametric vectors, records,
+- [x] Verify compiled list processing, parametric vectors, records,
   indexed native data and the integer sort fixture.
 
 **Gate:** native and reference backends agree across the existing proof
@@ -356,13 +361,13 @@ assumptions.
 
 ### M4 — Native scalar decision engine
 
-- [ ] Establish a faithful native scalar model and independent evaluation
+- [x] Establish a faithful native scalar model and independent evaluation
   of values at the supported machine width.
-- [ ] Select and evaluate a bounded decision engine with replayable
+- [x] Select and evaluate a bounded decision engine with replayable
   certificates; validate all positive results through the evidence checker.
-- [ ] Retain existing counterexample diagnostics and confirm reported inputs
+- [x] Retain existing counterexample diagnostics and confirm reported inputs
   against the admitted implementation and expectation.
-- [ ] Compare with Z3 on the full current law corpus and deterministically
+- [x] Compare with Z3 on the full current law corpus and deterministically
   generated supported expressions and boundary cases.
 
 **Gate:** no unexplained differences in accepted/rejected obligations or
@@ -372,12 +377,12 @@ Neither a timeout nor a sampled pass counts as evidence.
 
 ### M5 — Native replay and assurance
 
-- [ ] Implement versioned export and replay, including requirement and
+- [x] Implement versioned export and replay, including requirement and
   definition identity validation.
-- [ ] Retain reference export for independent comparison and optional
+- [x] Retain reference export for independent comparison and optional
   maintainer review. Specify precisely what `--verdict` means for the
   native backend.
-- [ ] Complete independent review and formal specification; publish
+- [x] Complete independent review and formal specification; publish
   evidence supporting the kernel's stated guarantees.
 - [ ] Verify reproducibility on clean checkouts and supported platforms.
 
@@ -389,14 +394,14 @@ do not claim the final self-contained goal is complete.
 
 ### M6 — Opt-in preview and default rollout
 
-- [ ] Introduce an explicitly selected experimental native backend if needed
+- [x] Introduce an explicitly selected experimental native backend if needed
   while parity work is in progress. Keep legacy acceptance semantics and
   public flags stable until the native path is qualified.
 - [ ] Publish side-by-side results and solicit real users' proof and law
   workloads; record acceptance, counterexamples, latency and resource use.
 - [ ] Switch normal `meshc verify`, embedded build/test checks and native
   replay to the new checker only after all applicable gates pass.
-- [ ] Retain a clearly labeled optional reference-backend escape hatch for
+- [x] Retain a clearly labeled optional reference-backend escape hatch for
   a documented transition period. Do not silently fall back or report
   a reference result as a native result.
 - [ ] Remove mandatory external process invocation and checker version
@@ -415,7 +420,7 @@ remain independent of verifier libraries.
   impact.
 - [ ] Split normal workspace verification from optional pinned reference
   and formal-assurance CI lanes. Keep the reference lanes exercised.
-- [ ] Publish API/model format versions, checker version and compatibility
+- [x] Publish API/model format versions, checker version and compatibility
   policy. Address old artifact replay and external-checker environment
   variables transparently; provide a deprecation window if removed.
 - [ ] Update docs, offline guides, skills, examples, diagnostics catalog,
