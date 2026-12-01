@@ -1,0 +1,27 @@
+[package]
+name = "mesh-treesitter"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Bounded Tree-sitter syntax facts for Mesh native ABI 1"
+publish = false
+
+# Build independently of the compiler/runtime workspace, like other optional
+# native packages. The host links this static archive through mesh.toml.
+[workspace]
+
+[lib]
+path = "native/lib.rs"
+crate-type = ["staticlib", "rlib"]
+
+[features]
+default = ["mesh-abi"]
+mesh-abi = []
+
+[dependencies]
+tree-sitter = "=0.26.13"
+tree-sitter-javascript = "=0.25.0"
+tree-sitter-typescript = "=0.23.2"
+tree-sitter-swift = "=0.7.3"
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.149"
