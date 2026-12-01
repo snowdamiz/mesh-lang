@@ -63,6 +63,26 @@ Use `npm --prefix website run dev` and `npm --prefix packages-website run dev`
 to preview them on ports 5173 and 5174. Override their cross-site links with
 `VITE_PACKAGES_URL` and `VITE_SITE_URL`, respectively.
 
+### GitHub Actions
+
+Pull requests and pushes to `main` run the authoritative verification,
+cross-platform compatibility, and performance smoke checks for the affected
+parts of the repository. New pull request commits cancel older runs of those
+workflows. A newer push does not cancel a running main-branch workflow.
+The authoritative workflow runs workspace and compiler integration tests in
+parallel. Its two PostgreSQL jobs each cover versions 17.11, 18.7, and 19.0,
+on Linux and macOS respectively, with separate proof artifacts per version.
+
+The [release asset workflow](.github/workflows/release.yml) builds and tests
+the installers when their inputs change on `main`, weekly, and on release
+tags. To check the installers before merging a change, run the workflow
+against your branch with `installer_verification_only` enabled. Tagged
+releases still require the full release proof.
+
+The public repository uses standard GitHub-hosted runners. Shared compiler
+and LLVM caches are populated by main-branch CI. Pull requests restore those
+caches without saving separate copies for each PR.
+
 ## Pull request guidelines
 
 Explain what changes for a user, link the related issue if there is one, and
