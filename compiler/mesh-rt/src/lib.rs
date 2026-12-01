@@ -79,6 +79,7 @@ pub mod monotonic;
 pub mod option;
 pub mod panic;
 pub mod process_signal;
+pub mod protobuf;
 pub mod random;
 pub mod regex;
 pub mod secret;

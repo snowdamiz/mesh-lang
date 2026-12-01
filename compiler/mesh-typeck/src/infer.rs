@@ -1101,6 +1101,14 @@ fn build_stdlib_modules(test_builtins: bool) -> StdlibModules {
     }
     modules.insert("Bytes".to_string(), bytes_mod);
 
+    modules.insert(
+        "Protobuf".to_string(),
+        builtins::protobuf_functions()
+            .into_iter()
+            .map(|(name, signature)| (name.to_string(), signature))
+            .collect(),
+    );
+
     let mut host_mod = HashMap::new();
     for name in [
         "secure_store_put",

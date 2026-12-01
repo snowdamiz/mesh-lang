@@ -290,6 +290,10 @@ jobs:
             --test catalog_examples --test e2e_lsp --test e2e_fmt --test e2e_plaintext --test e2e_migrate \
             --test e2e_supervisors
 
+      - name: Prove protobuf wire primitives through compiled Mesh
+        if: matrix.shard == 'e2e-proof'
+        run: cargo test --locked -p meshc --test e2e_stdlib e2e_protobuf
+
       - name: Prove durable jobs on PostgreSQL
         if: matrix.shard == 'e2e-proof'
         timeout-minutes: 15
