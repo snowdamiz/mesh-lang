@@ -293,8 +293,10 @@ impl TypeRegistry {
         }
     }
 
-    fn propagate_resource_containment(&mut self) {
-        self.propagate_plaintext_containment();
+    /// Close affine resource containment over the registered nominal layouts.
+    /// Call after assembling the definitions and resource classifications of
+    /// the registry, both during type checking and in the MIR layout registry.
+    pub fn propagate_resource_containment(&mut self) {
         loop {
             let mut newly_affine: Vec<String> = self
                 .struct_defs
@@ -5053,6 +5055,7 @@ pub fn infer_with_imports(parse: &Parse, import_ctx: &ImportContext) -> TypeckRe
         let info = sum_type_def_info(&mut ctx, &sum_def, &type_registry);
         type_registry.register_sum_type(info);
     }
+    type_registry.propagate_plaintext_containment();
     type_registry.propagate_resource_containment();
     trait_registry.set_plaintext_types(type_registry.plaintext_types.clone());
 
@@ -5379,6 +5382,7 @@ pub fn infer_with_imports(parse: &Parse, import_ctx: &ImportContext) -> TypeckRe
         }
     }
 
+    type_registry.propagate_plaintext_containment();
     type_registry.propagate_resource_containment();
     let ownership = crate::ownership::check(
         parse,
@@ -7848,6 +7852,7 @@ fn register_sum_type_def(
     let variants = sum_info.variants.clone();
     type_registry.register_sum_type(sum_info);
     trait_registry.register_nominal(&name);
+    type_registry.propagate_plaintext_containment();
     type_registry.propagate_resource_containment();
     let is_affine_resource = type_registry.is_resource_name(&name);
     let holds_plaintext = type_registry.plaintext_types.contains(&name);

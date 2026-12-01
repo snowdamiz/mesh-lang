@@ -502,6 +502,17 @@ pub fn collect_exports(parse: &mesh_parser::Parse, typeck: &TypeckResult) -> Exp
             exports.private_names.insert(name);
             continue;
         }
+        // Both nominal aggregate kinds carry their checked containment facts
+        // across an import boundary, even when their payload types are private
+        // or not directly imported by the next module.
+        if matches!(&item, Item::StructDef(_) | Item::SumTypeDef(_)) {
+            if registry.is_resource_name(&name) {
+                exports.resource_types.insert(name.clone());
+            }
+            if registry.plaintext_types.contains(&name) {
+                exports.plaintext_types.insert(name.clone());
+            }
+        }
         let ty = typeck.types.get(&item.syntax().text_range());
         match item {
             Item::FnDef(fn_def) => {
@@ -535,19 +546,10 @@ pub fn collect_exports(parse: &mesh_parser::Parse, typeck: &TypeckResult) -> Exp
                 exports.function_ownership.insert(export_name, ownership);
             }
             Item::StructDef(_) => {
-                if registry.is_resource_name(&name) {
-                    exports.resource_types.insert(name.clone());
-                }
-                if registry.plaintext_types.contains(&name) {
-                    exports.plaintext_types.insert(name.clone());
-                }
                 let def = registry.struct_defs.get(&name).cloned();
                 exports.struct_defs.extend(def.map(|def| (name, def)));
             }
             Item::SumTypeDef(_) => {
-                if registry.plaintext_types.contains(&name) {
-                    exports.plaintext_types.insert(name.clone());
-                }
                 let def = registry.sum_type_defs.get(&name).cloned();
                 exports.sum_type_defs.extend(def.map(|def| (name, def)));
             }

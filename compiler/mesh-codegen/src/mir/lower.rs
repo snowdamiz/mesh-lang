@@ -16830,6 +16830,9 @@ fn nominal_layout_registry(
             }
         }
     }
+    // Definitions and resource classifications can arrive from different
+    // declaring modules. Close containment only after all of them are present.
+    registry.propagate_resource_containment();
     registry
 }
 
@@ -17743,6 +17746,176 @@ end
         assert_eq!(
             resolve_type(&Ty::Con(TyCon::new("PgConn")), &layout),
             MirType::Int
+        );
+    }
+
+    #[test]
+    fn nested_resource_containment_is_canonical_across_modules() {
+        use mesh_typeck::ExportedSymbols;
+
+        let check = |name: &str, source: &str, dependency: Option<(&str, &ExportedSymbols)>| {
+            let parse = mesh_parser::parse(source);
+            assert!(parse.ok(), "{:?}", parse.errors());
+            let mut imports = ImportContext::empty();
+            imports.current_module = Some(name.into());
+            if let Some((module, exports)) = dependency {
+                imports
+                    .module_exports
+                    .insert(module.into(), ModuleExports::new(module.into(), exports));
+                imports.all_trait_defs = exports.trait_defs.clone();
+                imports.all_trait_impls = exports.trait_impls.clone();
+            }
+            let checked = mesh_typeck::check_with_imports(&parse, &imports);
+            assert!(checked.errors.is_empty(), "{:?}", checked.errors);
+            let exports = mesh_typeck::collect_exports(&parse, &checked);
+            (parse, checked, exports)
+        };
+
+        let (leaf, leaf_checked, leaf_exports) = check(
+            "Receipts",
+            r#"resource ReceiptPermit
+
+pub type ReceiptEntry do
+  ReceiptEmpty
+  ReceiptReady(ReceiptPermit)
+end
+"#,
+            None,
+        );
+        let (middle, middle_checked, middle_exports) = check(
+            "Batches",
+            r#"from Receipts import ReceiptEntry
+
+pub type ReceiptBatch do
+  BatchEmpty
+  BatchReady(ReceiptEntry)
+end
+"#,
+            Some(("Receipts", &leaf_exports)),
+        );
+        let (outer, outer_checked, outer_exports) = check(
+            "Shipments",
+            r#"from Batches import ReceiptBatch
+
+pub type ShipmentState do
+  ShipmentEmpty
+  ShipmentReady(ReceiptBatch)
+end
+
+pub struct ShipmentRecord do
+  state :: ShipmentState
+end
+
+pub struct OrdinaryShipment do
+  count :: Int
+end
+"#,
+            Some(("Batches", &middle_exports)),
+        );
+
+        // Affinity must already be known in each declaring module, before
+        // traits are derived and before the next module is checked.
+        for (checked, exports, names) in [
+            (&leaf_checked, &leaf_exports, &["ReceiptEntry"][..]),
+            (&middle_checked, &middle_exports, &["ReceiptBatch"][..]),
+            (
+                &outer_checked,
+                &outer_exports,
+                &["ShipmentState", "ShipmentRecord"][..],
+            ),
+        ] {
+            for &name in names {
+                assert!(checked.type_registry.is_resource_name(name), "{name}");
+                assert!(exports.resource_types.contains(name), "{name}");
+                assert!(
+                    exports
+                        .trait_impls
+                        .iter()
+                        .all(|implementation| implementation.impl_type_name != name),
+                    "{name} must not receive default value traits"
+                );
+            }
+        }
+        assert!(middle_checked
+            .type_registry
+            .is_resource_name("ReceiptEntry"));
+        assert!(outer_checked.type_registry.is_resource_name("ReceiptBatch"));
+        assert!(!leaf_exports.resource_types.contains("ReceiptPermit"));
+
+        // Direct imports supply classification without making the transitive
+        // declarations (or private resource names) visible to source.
+        for name in ["ReceiptPermit", "ReceiptEntry"] {
+            let visible = &outer_checked.type_registry;
+            assert!(!visible.struct_defs.contains_key(name), "{name}");
+            assert!(!visible.sum_type_defs.contains_key(name), "{name}");
+            assert!(!visible.is_resource_name(name), "{name}");
+        }
+
+        let layout = nominal_layout_registry(
+            &outer_checked,
+            &[(&leaf, &leaf_checked), (&middle, &middle_checked)],
+        );
+        for (name, expected) in [
+            ("ReceiptPermit", MirType::Ptr),
+            ("ReceiptEntry", MirType::SumType("ReceiptEntry".into())),
+            ("ReceiptBatch", MirType::SumType("ReceiptBatch".into())),
+            ("ShipmentState", MirType::SumType("ShipmentState".into())),
+            ("ShipmentRecord", MirType::Struct("ShipmentRecord".into())),
+        ] {
+            assert!(layout.is_resource_name(name), "{name}");
+            assert_eq!(resolve_type(&Ty::Con(TyCon::new(name)), &layout), expected);
+        }
+        assert!(!outer_checked
+            .type_registry
+            .is_resource_name("OrdinaryShipment"));
+        assert!(!outer_exports.resource_types.contains("OrdinaryShipment"));
+        assert!(!layout.is_resource_name("OrdinaryShipment"));
+        // Layout assembly must not change unrelated classifications.
+        assert_eq!(
+            layout.plaintext_types,
+            outer_checked.type_registry.plaintext_types
+        );
+        let mir = crate::lower_module_to_mir_raw(
+            &outer,
+            &outer_checked,
+            "Shipments",
+            &HashSet::new(),
+            &HashMap::new(),
+            &[(&leaf, &leaf_checked), (&middle, &middle_checked)],
+        )
+        .unwrap();
+        // The expanded layout is used for the nested payload, without
+        // changing which sum definitions this module emits.
+        assert!(!mir.sum_types.iter().any(|def| def.name == "ReceiptEntry"));
+        let batch = mir
+            .sum_types
+            .iter()
+            .find(|def| def.name == "ReceiptBatch")
+            .unwrap();
+        assert_eq!(
+            batch.variants[1].fields,
+            [MirType::SumType("ReceiptEntry".into())]
+        );
+        let shipment = mir
+            .sum_types
+            .iter()
+            .find(|def| def.name == "ShipmentState")
+            .unwrap();
+        assert_eq!(
+            shipment.variants[1].fields,
+            [MirType::SumType("ReceiptBatch".into())]
+        );
+        let record = mir
+            .structs
+            .iter()
+            .find(|def| def.name == "ShipmentRecord")
+            .unwrap();
+        assert_eq!(
+            record.fields,
+            [(
+                "state".to_string(),
+                MirType::SumType("ShipmentState".into())
+            )]
         );
     }
 
