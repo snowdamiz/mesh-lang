@@ -1,6 +1,6 @@
 # Mesh supervisors
 
-A `supervisor` declares a static set of linked children and the policy for restarting them. `spawn(SupervisorName)` starts the supervisor. Child IDs must be unique within it. [Supervision](https://meshlang.dev/docs/concurrency/#supervision)
+A `supervisor` declares a static set of linked children and the policy for restarting them. Start a supervisor with plain `spawn(SupervisorName)` (`spawn grouped(SupervisorName)` is unsupported). Child IDs must be unique within it. [Supervision](https://meshlang.dev/docs/concurrency/#supervision)
 
 ```mesh
 actor worker(name :: String) do
@@ -37,11 +37,11 @@ end
 
 | Field | Behavior |
 | --- | --- |
-| `start` | A zero-argument closure ending in `spawn(named_actor, args...)`. The supervisor starts the child process and runs the actor there. The closure evaluates its arguments on each start. |
+| `start` | A zero-argument closure ending in ordinary `spawn(named_actor, args...)`. The supervisor starts the child process, runs the actor there, and evaluates the arguments on each start. |
 | `restart` | `permanent` restarts on any exit. `transient` restarts on abnormal exits and leaves a normal or shutdown exit alone. `temporary` removes the child when that child exits. The default is `permanent`. |
-| `shutdown` | A positive timeout in milliseconds for graceful shutdown before a forced kill, or `brutal_kill` to skip the grace period. The default is 5,000 ms. |
+| `shutdown` | A positive timeout in milliseconds or `brutal_kill` (default 5,000 ms). In the current runtime, shutdown sends `ExitReason::Shutdown`, which terminates ordinary Mesh actor children immediately because Mesh has no source-level exit-trapping API. |
 
-Use ordinary `spawn` inside a child specification. `spawn grouped` is rejected there. The `start` closure must return a PID, and a non-spawning body such as `fn -> 42 end` is a compile error. [Child specifications](https://meshlang.dev/docs/concurrency/#child-specifications)
+A `start` closure must end in ordinary `spawn(...)` returning a PID; `spawn grouped`, `Service.start(...)`, and non-spawning bodies such as `fn -> 42 end` are compile errors. [Child specifications](https://meshlang.dev/docs/concurrency/#child-specifications)
 
 Use an actor declaration as the child target. In the current runtime, a nested `spawn(ChildSup)` starts a separate supervisor and the parent tracks the short-lived child entry. The current child entry also skips registration of the actor's `terminate` callback.
 

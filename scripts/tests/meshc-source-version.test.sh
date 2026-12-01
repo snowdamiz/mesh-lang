@@ -10,7 +10,8 @@ init_checkout() {
   shift
   mkdir -p "$checkout/compiler/meshc/src" "$checkout/tools/skill"
   git init -q -b main "$@" "$checkout"
-  cp "$root/compiler/meshc/build.rs" "$checkout/compiler/meshc/"
+  cp "$root/compiler/meshc/build.rs" "$root/compiler/meshc/skill_validation.rs" \
+    "$checkout/compiler/meshc/"
   cp -R "$root/tools/skill/mesh" "$checkout/tools/skill/"
   cat >"$checkout/compiler/meshc/Cargo.toml" <<'EOF'
 [package]

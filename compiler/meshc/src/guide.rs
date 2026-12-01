@@ -1,6 +1,10 @@
 use mesh_diagnostics::{closest, Code, Diagnostic};
 use sha2::{Digest, Sha256};
 
+#[cfg(test)]
+#[path = "../skill_validation.rs"]
+mod skill_validation;
+
 include!(concat!(env!("OUT_DIR"), "/guide_files.rs"));
 
 pub(crate) fn files() -> impl Iterator<Item = (&'static str, &'static [u8])> {
@@ -79,7 +83,7 @@ fn unknown_topic(topic: &str) -> Diagnostic {
 mod tests {
     use mesh_diagnostics::{docs, Code};
 
-    use super::files;
+    use super::{files, skill_validation};
 
     #[test]
     fn embedded_skill_matches_catalog() {
@@ -102,5 +106,103 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn skill_validation_handles_valid_markdown_forms() {
+        let known = vec![
+            "SKILL.md".to_owned(),
+            "references/syntax.md".to_owned(),
+            "references/types.md".to_owned(),
+        ];
+        let md = concat!(
+            "# Title\n\n",
+            "Prose with ](missing.md) and inline `x](not-a-link)` and `` `a](bad)` `` and \\[x\\](escaped).\n\n",
+            "<!-- [hidden](types.md) -->\n\n",
+            "    [indented-code](missing.md)\n\n",
+            "~~~mesh\n[nope](missing.md)\n~~~\n\n",
+            "See [multi\nline](types.md#core \"title with ) paren\") and [index][idx].\n\n",
+            "[idx]:\n  ../SKILL.md\n"
+        );
+        let targets = skill_validation::validate_markdown_links("references/syntax.md", md, &known);
+        assert!(targets.contains("references/types.md"));
+        assert!(targets.contains("SKILL.md"));
+    }
+
+    #[test]
+    fn skill_validation_ignores_comments_and_indented_code_for_topic_coverage() {
+        let known = vec!["SKILL.md".to_owned(), "references/syntax.md".to_owned()];
+        let index = concat!(
+            "---\nname: mesh\ndescription: [syntax](references/syntax.md)\n---\n\n",
+            "<!-- [syntax](references/syntax.md) -->\n\n",
+            "    [syntax](references/syntax.md)\n\n",
+            "# Mesh\n"
+        );
+        let body = skill_validation::parse_frontmatter(index);
+        let targets = skill_validation::validate_markdown_links("SKILL.md", body, &known);
+        assert!(!targets.contains("references/syntax.md"));
+    }
+
+    #[test]
+    #[should_panic(expected = "broken link")]
+    fn skill_validation_rejects_broken_link_after_quoted_paren_title() {
+        let known = vec![
+            "SKILL.md".to_owned(),
+            "references/syntax.md".to_owned(),
+            "references/types.md".to_owned(),
+        ];
+        let md = "See [ok](types.md \"has ) paren\") and [bad](missing.md).\n";
+        skill_validation::validate_markdown_links("references/syntax.md", md, &known);
+    }
+
+    #[test]
+    #[should_panic(expected = "broken link")]
+    fn skill_validation_rejects_broken_multiline_reference_definition() {
+        let known = vec!["SKILL.md".to_owned(), "references/syntax.md".to_owned()];
+        let md = "See [bad][ref].\n\n[ref]:\n  missing.md\n";
+        skill_validation::validate_markdown_links("references/syntax.md", md, &known);
+    }
+
+    #[test]
+    #[should_panic(expected = "broken link")]
+    fn skill_validation_rejects_non_references_broken_link_in_index() {
+        let known = vec!["SKILL.md".to_owned(), "references/syntax.md".to_owned()];
+        let body = "# Mesh\n\nSee [bad](other.md).\n";
+        skill_validation::validate_markdown_links("SKILL.md", body, &known);
+    }
+
+    #[test]
+    #[should_panic(expected = "non-empty description")]
+    fn skill_validation_rejects_quoted_empty_description() {
+        let index = "---\nname: mesh\ndescription: \"\"\n---\n\n# Mesh\n";
+        skill_validation::parse_frontmatter(index);
+    }
+
+    #[test]
+    #[should_panic(expected = "non-empty description")]
+    fn skill_validation_rejects_yaml_null_description() {
+        let index = "---\nname: mesh\ndescription: null\n---\n\n# Mesh\n";
+        skill_validation::parse_frontmatter(index);
+    }
+
+    #[test]
+    #[should_panic(expected = "non-empty description")]
+    fn skill_validation_rejects_comment_only_description() {
+        let index = "---\nname: mesh\ndescription: # comment\n---\n\n# Mesh\n";
+        skill_validation::parse_frontmatter(index);
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate frontmatter key")]
+    fn skill_validation_rejects_duplicate_name_key() {
+        let index = "---\nname: mesh\nname: other\ndescription: valid\n---\n\n# Mesh\n";
+        skill_validation::parse_frontmatter(index);
+    }
+
+    #[test]
+    #[should_panic(expected = "must close")]
+    fn skill_validation_rejects_horizontal_rule_after_blank_line() {
+        let index = "---\nname: mesh\ndescription: valid\n\n# Mesh\n\n---\n";
+        skill_validation::parse_frontmatter(index);
     }
 }

@@ -31,9 +31,9 @@ Use `Bytes` for binary data and byte offsets. See [String functions](https://mes
 
 ## JSON
 
-`json { key: value }` builds a structured `Json` object and escapes string values. Keys are bare identifiers. For arbitrary keys, use `Json.parse` on JSON text, or `Json.encode` on a `Map<String, V>`. Nested `Json` embeds as JSON. Lists and tuples encode as arrays, `None` and `nil` encode as `null`, and `Some(value)` encodes its payload. Structs and sum types can [derive JSON support](traits.md).
+`json { key: value }` builds a structured `Json` object and escapes string values. Keys are bare identifiers. For arbitrary keys, use `Json.parse` on JSON text, or `Json.encode` on a `Map<String, V>` (`JSON.encode` accepts only `Json`, so prefer `Json.encode`). Nested `Json` embeds as JSON. Lists and tuples encode as arrays, `None` and `nil` encode as `null`, and `Some(value)` encodes its payload. Structs and sum types can [derive JSON support](traits.md).
 
-Both a literal and the result inside `Ok` from `Json.parse(text)` support checked accessors such as `Json.object_get`, `Json.array_get`, and `Json.as_string`. They return `Result<..., String>`. A `Json` can be interpolated or passed where an API expects a `String`. Use `Json.encode(value)` for a string return value or a `List<String>` element.
+Both a literal and the result inside `Ok` from `Json.parse(text)` support checked accessors `Json.object_get`, `Json.array_get`, `Json.array_length`, `Json.is_null`, `Json.as_string`, `Json.as_int`, `Json.as_float`, and `Json.as_bool` (returning `Result<..., String>` except `Json.is_null -> Bool`). String-input helpers `Json.get(text, key) -> String`, `Json.get_nested(text, k1, k2) -> String`, and `Json.is_string(text, key) -> Bool` inspect raw JSON text directly. A `Json` can be interpolated or passed where an API expects a `String`. Use `Json.encode(value)` for a string return value or a `List<String>` element.
 
 ```mesh
 fn label(value :: Json) -> String!String do
@@ -84,4 +84,4 @@ See [regular expression APIs](https://meshlang.dev/docs/stdlib/#regular-expressi
 
 ## Environment values
 
-`Env.get(name, default)` returns a string and uses the default when the variable is absent or contains invalid Unicode. A set but empty variable yields `""`. `Env.get_int(name, default)` uses the default when the variable is absent or fails to parse as an `Int`, including empty input. `Env.args()` returns command-line arguments. See [input, environment, and files](https://meshlang.dev/docs/stdlib/#input-environment-and-files).
+`Env.get(name, default)` returns a string and uses the default when the variable is absent or contains invalid Unicode. A set but empty variable yields `""`. `Env.get_int(name, default)` uses the default when the variable is absent or fails to parse as an `Int`, including empty input. `Env.get_secret_hex(name)` returns `Result<SecretBytes, CryptoError>`. `Env.args()` returns command-line arguments. See [input, environment, and files](https://meshlang.dev/docs/stdlib/#input-environment-and-files).

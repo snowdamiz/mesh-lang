@@ -327,9 +327,11 @@ function Invoke-SkillConfiguration {
             # An attached console can still be running PowerShell -NonInteractive.
         }
         if ($answer -in @('y', 'yes')) {
+            $global:LASTEXITCODE = $null
             & $meshc skills setup
-            if (-not $?) {
-                Fail-Installer "error: Mesh skill setup failed (exit $LASTEXITCODE)."
+            $status = $global:LASTEXITCODE
+            if ($status -ne 0) {
+                Fail-Installer "error: Mesh skill setup failed (exit $status)."
             }
             return
         }

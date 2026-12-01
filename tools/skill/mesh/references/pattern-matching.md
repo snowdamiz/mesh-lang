@@ -1,6 +1,6 @@
 # Mesh pattern matching
 
-`case` and `match` evaluate the first arm whose pattern matches and whose optional `when` guard is true. Arms share a result type. The compiler rejects incomplete coverage (E0012) and warns about redundant arms. Guards can use pattern bindings, but guarded arms do not establish coverage.
+`case` and `match` evaluate the first arm whose pattern matches and whose optional `when` guard is true. Arms share a result type. Incomplete `case` and `receive` coverage is a compile error (E0012), while redundant arms emit a warning. Guards can use pattern bindings, but guarded arms do not establish coverage.
 
 ## Pattern forms
 
@@ -9,7 +9,7 @@
 | `_`, `name` | Match any value. A lowercase name binds it, and `_` discards it. |
 | `0`, `-1`, `3.5`, `"ok"`, `:ok`, `true`, `nil` | Match a literal value. Heredoc strings can also be literal patterns. |
 | `(left, right)` | Match tuple elements. |
-| `Point { x: 0, y }`, `Geo.Point { x }` | Match struct fields. `field: pattern` tests or destructures a field, a bare field name binds it, and omitted fields are unrestricted. |
+| `Point { x: 0, y }`, `Geo.Point { x }` | Match struct fields. `field: pattern` tests or destructures a field, a bare field name binds it, and omitted fields match anything. Do not write `..` (it is a parse error). |
 | `None`, `Some(Ok(x))`, `Result.Err(e)` | Match variants with or without payloads. Constructors may be nested or qualified. |
 | `[]`, `[a, b]`, `head :: tail` | Match a list of exactly the written length, or split a non-empty list into head and tail. `[]` and `head :: tail` cover all lists. |
 | `Ok(n) \| Err(n)` | Match either alternative. Both sides must bind the same names at compatible types. |
@@ -40,4 +40,4 @@ end
 
 An arm can use one expression after `->`, a `-> do ... end` block, or an indented body on the next line. A `return` in the body exits the enclosing function. An arm with just a pattern can rebuild a complete matched value. `Ok(value)` on its own means `Ok(value) -> Ok(value)`, useful when another arm changes the error type. Forms such as `_` or a bare payload-bearing `Ok` require an explicit body.
 
-`let` and `for` accept patterns that match every value of the input type, including tuple and struct destructuring with names and wildcards. Examples include `let (name, _) = pair` and `let Point { x, y } = point`. Use `case` for patterns that can fail. Function clauses, multi-clause closures, and actor `receive` arms also support patterns and guards. See [syntax](syntax.md), [actors](actors.md), and the [pattern matching guide](https://meshlang.dev/docs/language-basics/#pattern-matching).
+`let` and `for` accept only lowercase names, `_`, tuples, and structs (plus `{k, v}` in `for` over maps). Examples include `let (name, _) = pair` and `let Point { x, y } = point`. Constructor patterns (even single-variant sum types) and `as` patterns are rejected in `let` and `for`; use `case` instead. Function clauses, multi-clause closures (`fn pat -> expr | pat2 -> expr2 end`), and actor `receive` arms also support patterns and guards. Unlike `case` and `receive`, incomplete function clauses and multi-clause closures emit warning W0003 and panic at runtime if unmatched. See [syntax](syntax.md), [actors](actors.md), and the [pattern matching guide](https://meshlang.dev/docs/language-basics/#pattern-matching).

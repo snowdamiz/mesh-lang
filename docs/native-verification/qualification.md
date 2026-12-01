@@ -169,6 +169,20 @@ rollout gate is satisfied. No tests or preservation requirements are removed.
 The revised opt-in preview must pass the authoritative workflow before the
 production default is changed.
 
+The [revised run](https://github.com/snowdamiz/mesh-lang/actions/runs/46553813222)
+for `e95cbe14b` passed the native CLI and core runtime tests (1,637 runtime
+library tests and three embedding/memory tests). Its broad job then failed
+before the source-version fixture executed: the GitHub pull-request merge
+checkout included the upstream skill-validation module added by PR #59,
+but the fixture copied `build.rs` alone, so the fixture build could not
+resolve `skill_validation.rs`. This is an independent upstream test-fixture
+integration error, not a failed native verification. The new upstream main
+revision `cbbc1baf3` has been integrated, and the source-version fixture now
+copies the build script together with its required module. The local fixture
+checks pass; the local Git lacks reftable support, which remains covered by
+the hosted fixture. The full authoritative gate will be rerun on the
+integrated preview, without relaxing its tests.
+
 ## Assurance boundary
 
 The reviewed native evidence checkers, formal specifications and reference
