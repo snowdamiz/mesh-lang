@@ -66,6 +66,19 @@ Raw receipt SHA-256 (uncompressed):
 - twenty-repeat: `1b39a6dfdb1eec88dbcad37eca02f9b7bb9b75c442c987b22a86925dfc1014ad`.
 
 
+The exact integrated native-default compiler at
+`3b6d586fdbae7aa12c4269daae9fcb0ba78b6ae9` also passed **all 32 workload
+expectations and all 294 applicable budgets** after the default switch.
+The [native-default twenty-repeat receipt](candidate-parity-default-20.json.gz)
+records 1,344 invocations, matching source and tool identities, and the
+same frozen baseline and budgets. Ordinary native sort verification/export
+measured 714.972 ms first, 714.876 ms repeat median, 890.351 ms p95,
+and 90,332 KiB peak RSS. The independent verdict variant had a
+1,054.994 ms median and a 1,391.810 ms p95. Raw receipt SHA-256 is
+`d6219604d398e97d6e68d7fed4c084cc6cdc4eeb426edbd73fb338ff3b668140`.
+The benchmark still uses explicit backend flags; installed-default
+qualification is performed separately. See the [qualification ledger](qualification.md).
+
 This accompanies M1–M6 of the [migration plan](../native-verification-plan.md).
 It measures the exact 32 direct CLI workloads from M0, not the entire
 law/proof suite. It imports the fixture generator, Linux wait4 measurement

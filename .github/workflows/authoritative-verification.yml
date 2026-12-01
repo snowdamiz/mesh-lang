@@ -265,7 +265,16 @@ jobs:
       - *require-checker-free
 
       - name: Test native verification harness contracts
+        shell: bash
         run: |
+          set -euo pipefail
+          # The harness reads the exact frozen M0 fixtures with git show.
+          # An Actions shallow checkout otherwise has no historical tree.
+          baseline=79e4c6e8985deb680aff63eb2e2b3d1288d77df9
+          if ! git cat-file -e "$baseline:compiler/meshc/tests/fixtures/laws/policy.mpl" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$baseline"
+          fi
+          git cat-file -e "$baseline:compiler/meshc/tests/fixtures/laws/policy.mpl"
           python3 -B scripts/tests/test_native_verification_install_smoke.py
           python3 -B scripts/tests/test_native_verification_baseline.py
           python3 -B scripts/tests/test_native_verification_parity.py

@@ -260,6 +260,64 @@ same. Normal compiled executables still link the language runtime rather
 than the verification core. Final default-release archive sizes will be
 recorded from its distinct exact-revision installer-only run.
 
+## Native-default local qualification
+
+A fresh exact clean build on `3b6d586fdbae7aa12c4269daae9fcb0ba78b6ae9`
+was measured with the recorded Linux debug profile and pinned reference
+tools. The [20-repeat native-default parity receipt](candidate-parity-default-20.json.gz)
+passed all 32 workload expectations and all 294 applicable budget checks
+(1,344 invocations), with stable fixture identities and source and tool
+hashes. The native side explicitly used nonexistent checker paths,
+including independent verdict. No thresholds were changed.
+
+| Native sort verification and export | Observed | Recorded budget |
+| --- | ---: | ---: |
+| First wall time (ms) | 714.972 | 887 |
+| Repeat median (ms) | 714.876 | 913 |
+| Repeat p95 (ms) | 890.351 | 1455 |
+| Peak RSS (KiB) | 90332 | 980416 |
+
+Independent sort checking/export measured 1054.994 ms repeat median and
+1391.810 ms p95. The measured compiler binary was 258,302,944 bytes
+(SHA-256 `6c8841850ae7839d842840cb5909ba91dd0f7bbfc3560e5aa4381f7ffb8b9c3e`).
+The raw receipt SHA-256 is
+`d6219604d398e97d6e68d7fed4c084cc6cdc4eeb426edbd73fb338ff3b668140`.
+The measurement used explicit native and reference selection to retain
+the frozen M0 workload contract; default selection itself is exercised
+by the CLI and installed smoke suites.
+
+Before the exact clean parity run, the final integrated default compiler
+passed 233 core unit tests, one fixed-scalar integration and one
+compile-fail doctest; 239 compiler unit tests (four intentionally ignored),
+62 checker-free native CLI cases, 85 explicit reference and entry/package
+integration cases, four explicit pinned Z3 tests, all four abstract Lean
+checks, diagnostic catalog generation tests, and all 28 Python harness
+tests. The source-version fixture passed its six runnable cases (local
+Git lacks reftable support). The updated synthetic Unix installer-mode
+test passed. Full site-build output and Windows installer behavior
+remain hosted gates, not local pass claims.
+
+The clean exact candidate also passed the newly unflagged staged Linux
+smoke using its built compiler and runtime libraries in a private install
+home. Both default and explicit native choices passed the positive and
+negative cases, and explicit reference selection with absent tools was
+properly rejected. The installed runtime linkage, sort output, embedded
+build/test and independent project-bound and detached replay checks
+passed. All seven artifacts were byte-identical to the preview table and
+were independently replayed by the standalone verifier. This staged
+local smoke did not assert network isolation; hosted GNU/Linux and musl
+release gates enforce it.
+
+The initial final-default [authoritative run](https://github.com/snowdamiz/mesh-lang/actions/runs/46565478706)
+exposed that the new recurring frozen-M0 Python test step was running on
+a shallow Actions checkout without the pinned tree. The checker-free
+environment and installer harness tests passed, but the historical
+fixture retrieval failed. The CI step now fetches the exact pinned
+baseline revision if its tree is absent, without changing any frozen
+fixture, test, expectation or performance budget. This is a CI setup fix,
+not an altered verifier. The two historical harness suites pass locally;
+fresh hosted qualification is required on the corrected tree.
+
 ## Assurance boundary
 
 The reviewed native evidence checkers, formal specifications and reference
