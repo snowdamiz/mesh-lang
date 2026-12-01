@@ -50,6 +50,14 @@ sh -c 'script=$(curl -fsSL https://meshlang.dev/install.sh) && test -n "$script"
 & ([scriptblock]::Create((irm -UseBasicParsing -ErrorAction Stop https://meshlang.dev/install.ps1))) -Agent
 ```
 
+With either guided or agent installation, compiler versions that default to
+native verification need neither Z3 nor Lean for ordinary checks of admitted
+laws and proofs with `meshc verify` or embedded proofs with `meshc build` and
+`meshc test`. These proof checks work offline after installation. Older compiler
+versions retain their documented behavior. The external reference backend
+remains an explicit, optional choice on native-by-default versions; see
+[Laws and Proofs](/docs/laws-and-proofs/).
+
 ### Verify the install
 
 Verify both binaries:

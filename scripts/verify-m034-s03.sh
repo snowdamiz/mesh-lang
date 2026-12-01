@@ -566,7 +566,7 @@ if [[ "${M034_S03_NATIVE_NETNS:-0}" == 1 ]]; then
   native_smoke=(sudo -n unshare --net -- setpriv --reuid "$(id -u)" --regid "$(id -g)" --init-groups
     env "PATH=$PATH" "$(command -v python3)" "${native_smoke[@]:1}" --network-isolated)
 fi
-run_command native 16-native-preview "installed meshc default native verification" "${native_smoke[@]}"
+run_command native 16-native-default "installed meshc default native verification" "${native_smoke[@]}"
 cat "$LAST_STDOUT_PATH"
 
 if [[ -z "$PREBUILT_RELEASE_DIR" ]]; then

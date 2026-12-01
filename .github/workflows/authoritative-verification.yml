@@ -247,7 +247,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.compiler == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 75
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -264,8 +264,11 @@ jobs:
 
       - *require-checker-free
 
-      - name: Test installed verification smoke harness contracts
-        run: python3 -B scripts/tests/test_native_verification_install_smoke.py
+      - name: Test native verification harness contracts
+        run: |
+          python3 -B scripts/tests/test_native_verification_install_smoke.py
+          python3 -B scripts/tests/test_native_verification_baseline.py
+          python3 -B scripts/tests/test_native_verification_parity.py
 
       - name: Build runtime static libraries
         # The CLI links these from target/debug, not the dependency
@@ -279,6 +282,12 @@ jobs:
             --test e2e_native_historical_models --test e2e_native_historical_binding \
             --test e2e_native_historical_evidence --test e2e_native_historical_diagnostics -- --test-threads=2
 
+      - name: Test compiler units and the native scalar audit without checkers
+        run: |
+          cargo test --locked -p meshc --bin meshc
+          cargo test --locked -p meshc --test e2e_scalar_audit \
+            native_scalar_laws_and_every_reported_witness_agree_with_compiled_results -- --exact
+
   # Keep explicit compiler reference audits and trusted-base policy
   # preservation on pinned tools, independent of the ordinary workspace.
   reference-compiler-audits:
@@ -286,7 +295,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.compiler == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 100
+    timeout-minutes: 120
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -329,7 +338,10 @@ jobs:
           test -x "$lean_bin/con-leche"
           echo "MESH_VERIFY_LEAN=$lean_bin/lean" >> "$GITHUB_ENV"
 
-      - name: Preserve trusted policy laws
+      # Build the trusted baseline before restoring the candidate target cache.
+      # Only the small, compiler-produced inventories survive this step, so
+      # the two compiler build trees never need to fit on the runner together.
+      - name: Inventory trusted policy laws and retain base reference preservation
         if: github.event_name == 'pull_request'
         shell: bash
         timeout-minutes: 40
@@ -341,19 +353,17 @@ jobs:
             git fetch --no-tags --depth=1 origin "$BASE_SHA"
           fi
           git cat-file -e "$BASE_SHA^{commit}"
-          changed=()
-          for policy in compiler/meshc/tests/fixtures/laws compiler/meshc/tests/fixtures/proofs/sort; do
-            if ! git diff --quiet "$BASE_SHA" HEAD -- "$policy" &&
-                [[ "$(git cat-file -t "$BASE_SHA:$policy" 2>/dev/null)" == tree ]]; then
-              test "$(git cat-file -t "HEAD:$policy")" = tree
-              changed+=("$policy")
-            fi
+          policies=(compiler/meshc/tests/fixtures/laws compiler/meshc/tests/fixtures/proofs/sort)
+          for policy in "${policies[@]}"; do
+            test "$(git cat-file -t "$BASE_SHA:$policy")" = tree
+            test "$(git cat-file -t "HEAD:$policy")" = tree
           done
-          [[ "${#changed[@]}" -gt 0 ]] || exit 0
 
           trusted_dir=$(mktemp -d "$RUNNER_TEMP/mesh-policy-laws.XXXXXXXX")
           trap 'rm -rf -- "$trusted_dir"' EXIT
           mkdir "$trusted_dir/base"
+          inventories="$RUNNER_TEMP/mesh-trusted-policy-inventories"
+          mkdir "$inventories"
           git archive "$BASE_SHA" | tar -xf - -C "$trusted_dir/base"
           (
             cd "$trusted_dir/base"
@@ -369,19 +379,48 @@ jobs:
           if grep -q -- '--backend' <<<"$help"; then
             backend+=(--backend reference)
           fi
-          for policy in "${changed[@]}"; do
-            "$verifier" verify "$trusted_dir/base/$policy" "${backend[@]}" --list --json > "$trusted_dir/base-laws.json"
+          for policy in "${policies[@]}"; do
+            inventory="$inventories/${policy##*/}.json"
+            "$verifier" verify "$trusted_dir/base/$policy" "${backend[@]}" --list --json > "$inventory"
             verdict=()
             if [[ "$policy" == */proofs/sort ]]; then
               verdict+=(--verdict)
             fi
-            "$verifier" verify "$policy" "${backend[@]}" --preserve "$trusted_dir/base-laws.json" "${verdict[@]}"
+            # Retain the trusted-base reference check for changed policy trees.
+            if ! git diff --quiet "$BASE_SHA" HEAD -- "$policy"; then
+              "$verifier" verify "$policy" "${backend[@]}" --preserve "$inventory" "${verdict[@]}"
+            fi
           done
 
       - name: Cargo cache
         uses: Swatinem/rust-cache@v2
         with:
           key: authoritative-reference-compiler-audits-x86_64-unknown-linux-gnu
+
+      - name: Build the candidate compiler for trusted policy preservation
+        if: github.event_name == 'pull_request'
+        timeout-minutes: 30
+        run: cargo build --locked -p meshc --bin meshc
+
+      - name: Preserve trusted policy inventories with the candidate default
+        if: github.event_name == 'pull_request'
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          # Check even compiler-only changes. Pinned external tools remain
+          # available to the explicit reference lane, not to this command.
+          unset MESH_VERIFY_Z3 MESH_VERIFY_LEAN MESH_VERIFY_BUILD_BACKEND
+          for checker in z3 lean leanexport con-leche; do
+            if command -v "$checker"; then
+              echo "Unexpected external checker on PATH: $checker" >&2
+              exit 1
+            fi
+          done
+          inventories="$RUNNER_TEMP/mesh-trusted-policy-inventories"
+          candidate="$GITHUB_WORKSPACE/target/debug/meshc"
+          "$candidate" verify compiler/meshc/tests/fixtures/laws --preserve "$inventories/laws.json"
+          "$candidate" verify compiler/meshc/tests/fixtures/proofs/sort --preserve "$inventories/sort.json" --verdict
 
       - name: Build runtime static libraries and compile reference audit tests
         timeout-minutes: 45

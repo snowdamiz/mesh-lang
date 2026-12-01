@@ -1104,7 +1104,7 @@ try {
     }
     $nativeSmoke = Join-Path $PSScriptRoot 'native-verification-install-smoke.py'
     $python = Get-PythonCommand
-    Invoke-LoggedCommand -Phase 'native' -Label '09-native-preview' -Display 'installed meshc.exe default native verification' -Command {
+    Invoke-LoggedCommand -Phase 'native' -Label '09-native-default' -Display 'installed meshc.exe default native verification' -Command {
         $nativeArgs = @('--meshc', $installedMeshc, '--home', $goodHome)
         if ($env:M034_S03_NATIVE_ARTIFACT_OUTPUT_DIR) {
             $nativeArgs += @('--artifact-output-dir', $env:M034_S03_NATIVE_ARTIFACT_OUTPUT_DIR)
