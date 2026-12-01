@@ -429,6 +429,8 @@ run_command contract 02-ps1-diff "diff -u tools/install/install.ps1 website/docs
 run_command contract 03-shell-hooks "grep -nE 'MESH_INSTALL_RELEASE_API_URL|MESH_INSTALL_RELEASE_BASE_URL|MESH_INSTALL_STRICT_PROOF' website/docs/public/install.sh" grep -nE 'MESH_INSTALL_RELEASE_API_URL|MESH_INSTALL_RELEASE_BASE_URL|MESH_INSTALL_STRICT_PROOF' website/docs/public/install.sh
 run_command contract 04-ps1-contract "grep -nE 'hyperpush-org/mesh-lang|meshpkg' website/docs/public/install.ps1" grep -nE 'hyperpush-org/mesh-lang|meshpkg' website/docs/public/install.ps1
 
+run_command contract 05-installer-modes "python3 scripts/tests/installer-modes.test.py" python3 scripts/tests/installer-modes.test.py
+
 if [[ -n "$PREBUILT_RELEASE_DIR" ]]; then
   setup_prebuilt_release_assets "$PREBUILT_RELEASE_DIR"
 else

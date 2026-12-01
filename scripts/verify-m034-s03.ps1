@@ -513,30 +513,47 @@ function Test-InteractiveSkills {
     Copy-Item -LiteralPath $InstallScript -Destination (Join-Path $GoodRoot 'install.txt')
     Push-Location -LiteralPath $Project
     try {
-        foreach ($choice in @('decline', 'accept')) {
-            $env:USERPROFILE = Join-Path $HomeRoot $choice
+        foreach ($choice in @('cancel', 'decline', 'accept', 'agent')) {
+            $env:USERPROFILE = Join-Path $HomeRoot "interactive-$choice"
             New-Item -ItemType Directory -Path $env:USERPROFILE -Force | Out-Null
             $transcript = Join-Path $RunDir "12-interactive-$choice.log"
             $env:M034_S03_TRANSCRIPT = $transcript
-            if ($choice -eq 'decline') {
-                Write-Host 'At the installer prompt, enter n.'
-            } else {
-                Write-Host 'Enter y at the installer prompt, 1 for Codex, 1 for Account, and y to confirm.'
+            $env:M034_S03_INSTALL_MODE = $choice
+            switch ($choice) {
+                'cancel' { Write-Host 'At the installer menu, enter 0.' }
+                'decline' { Write-Host 'Choose defaults (1), then confirm (1).' }
+                'accept' { Write-Host 'Choose customization (2), latest, skip PATH (2), open skills (2), confirm (1), then choose Codex account setup.' }
+                'agent' { Write-Host 'The agent installation must not prompt.' }
             }
             powershell.exe -NoProfile -ExecutionPolicy Bypass -Command '
                 $ErrorActionPreference = [System.Management.Automation.ActionPreference]::Stop
                 $ProgressPreference = [System.Management.Automation.ActionPreference]::SilentlyContinue
                 Start-Transcript -LiteralPath $env:M034_S03_TRANSCRIPT | Out-Null
-                try { irm $env:M034_S03_INSTALLER_URL | iex }
-                finally { Stop-Transcript | Out-Null }
+                Remove-Item Env:CI -ErrorAction SilentlyContinue
+                try {
+                    if ($env:M034_S03_INSTALL_MODE -eq "agent") {
+                        & ([scriptblock]::Create((irm $env:M034_S03_INSTALLER_URL))) -Agent -NoModifyPath
+                    } else {
+                        irm $env:M034_S03_INSTALLER_URL | iex
+                    }
+                    if ($LASTEXITCODE -ne 0) { throw "Installer returned a nonzero exit status." }
+                    Write-Host "Installer caller still running."
+                } finally { Stop-Transcript | Out-Null }
             '
-            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.mesh/version'))) {
+            $versionExists = Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.mesh/version')
+            if ($LASTEXITCODE -ne 0 -or ($versionExists -ne ($choice -ne 'cancel'))) {
                 Fail-Phase 'skills' "interactive $choice installation failed" $transcript
             }
-            # Windows PowerShell does not record Read-Host prompts in the transcript.
-            # The console driver checks each prompt before sending its response.
+            Assert-LogContains -Phase 'skills' -Needle 'Installer caller still running.' -LogPath $transcript
             Assert-NoSkillWrites -Root $Project -LogPath $transcript
-            if ($choice -eq 'decline') {
+            if ($choice -eq 'cancel') {
+                Assert-LogContains -Phase 'skills' -Needle 'cancelled. No changes made.' -LogPath $transcript
+                Assert-NoSkillWrites -Root $env:USERPROFILE -LogPath $transcript
+            } elseif ($choice -eq 'agent') {
+                Assert-LogContains -Phase 'skills' -Needle 'result: success' -LogPath $transcript
+                Assert-LogContains -Phase 'skills' -Needle 'meshc skills setup --yes --target <agent>' -LogPath $transcript
+                Assert-NoSkillWrites -Root $env:USERPROFILE -LogPath $transcript
+            } elseif ($choice -eq 'decline') {
                 Assert-LogContains -Phase 'skills' -Needle "Optional: run 'meshc skills setup'" -LogPath $transcript
                 Assert-NoSkillWrites -Root $env:USERPROFILE -LogPath $transcript
             } else {
@@ -550,7 +567,7 @@ function Test-InteractiveSkills {
             }
         }
     } finally {
-        Remove-Item Env:M034_S03_INSTALLER_URL, Env:M034_S03_TRANSCRIPT -ErrorAction SilentlyContinue
+        Remove-Item Env:M034_S03_INSTALLER_URL, Env:M034_S03_TRANSCRIPT, Env:M034_S03_INSTALL_MODE -ErrorAction SilentlyContinue
         Pop-Location
     }
 }
@@ -935,8 +952,9 @@ try {
 
     $goodHome = Join-Path $HomeRoot 'good'
     $noConsoleHome = Join-Path $HomeRoot 'no-console'
+    $agentHome = Join-Path $HomeRoot 'agent'
     $skillsProject = Join-Path $WorkRoot 'skills-project'
-    New-Item -ItemType Directory -Path $goodHome, $noConsoleHome, $skillsProject -Force | Out-Null
+    New-Item -ItemType Directory -Path $goodHome, $noConsoleHome, $agentHome, $skillsProject -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $FixtureDir 'mesh.toml') -Destination $skillsProject
 
     Push-Location -LiteralPath $skillsProject
@@ -953,10 +971,23 @@ try {
         Assert-NoSkillWrites -Root $skillsProject -LogPath $LastLogPath
         if ($RequireSkills) {
             Assert-LogContains -Phase 'install' -Needle "Optional: run 'meshc skills setup'" -LogPath $LastLogPath
-            if (Select-String -LiteralPath $LastLogPath -SimpleMatch 'Set up the Mesh skill for your coding tools?' -Quiet) {
+            if (Select-String -LiteralPath $LastLogPath -SimpleMatch 'Toolchain installer' -Quiet) {
                 Fail-Phase 'install' 'installation prompted with redirected stdin' $LastLogPath
             }
         }
+
+        $env:USERPROFILE = $agentHome
+        $beforeAgentPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+        Invoke-LoggedCommand -Phase 'install' -Label '13-install-agent' -Display 'Install with -Agent -NoModifyPath' -Command {
+            pwsh -NoProfile -NonInteractive -File $script:InstallScript -Agent -NoModifyPath
+        }
+        if ((Get-Content (Join-Path $agentHome '.mesh/version') -Raw).Trim() -cne $Version -or
+            [Environment]::GetEnvironmentVariable('Path', 'User') -cne $beforeAgentPath) {
+            Fail-Phase 'install' 'agent installation did not preserve user PATH or write the candidate version' $LastLogPath
+        }
+        Assert-LogContains -Phase 'install' -Needle 'result: success' -LogPath $LastLogPath
+        Assert-NoSkillWrites -Root $agentHome -LogPath $LastLogPath
+        Assert-NoSkillWrites -Root $skillsProject -LogPath $LastLogPath
 
         $env:USERPROFILE = $goodHome
         Invoke-LoggedCommand -Phase 'install' -Label '04-install-good' -Display 'pwsh -File website/docs/public/install.ps1 -Yes' -Command {
