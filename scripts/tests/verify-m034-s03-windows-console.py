@@ -6,21 +6,34 @@ import time
 
 from winpty import Backend, PtyProcess
 
+UP, DOWN, ENTER = "\x1b[A", "\x1b[B", "\r"
+
+
+def compact(text):
+    # The pseudoconsole may redraw runs of spaces as cursor movement.
+    return re.sub(r"\s+", "", text)
+
+
+def active(title):
+    """Match a guided prompt while it waits for keys, not its answered copy."""
+    return tuple(compact(mark + title) for mark in ("*", "◆"))
+
 
 def main():
     answers = iter([
-        ("Select [1]:", "0"),
-        ("Select [1]:", "1"),
-        ("Confirm [2]:", "1"),
-        ("Select [1]:", "bad"),
-        ("Select [1]:", "2"),
-        ("Version (latest or a pinned version)", "latest"),
-        ("PATH [1]:", "2"),
-        ("Skills [1]:", "2"),
-        ("Confirm [2]:", "1"),
-        ("Tools (Enter to cancel):", "1"),
-        ("Scope (Enter to cancel):", "1"),
-        ("Install the Mesh skill? [y/N]", "y"),
+        # cancel: the menu wraps from its first option to Cancel.
+        (active("Install Mesh v"), UP + ENTER),
+        # decline: install with the defaults.
+        (active("Install Mesh v"), ENTER),
+        # accept: latest version, no PATH change, then the skill setup prompts.
+        (active("Install Mesh v"), DOWN + ENTER),
+        (active("Version"), "latest" + ENTER),
+        (active("Add Mesh to your user PATH?"), DOWN + ENTER),
+        (active("Set up the Mesh skill"), DOWN + ENTER),
+        (active("Install Mesh v"), ENTER),
+        ((compact("Tools (Enter to cancel):"),), "1" + ENTER),
+        ((compact("Scope (Enter to cancel):"),), "1" + ENTER),
+        ((compact("Install the Mesh skill? [y/N]"),), "y" + ENTER),
     ])
     terminal = PtyProcess.spawn(
         ["pwsh", "-NoLogo", "-NoProfile", "-File", "scripts/verify-m034-s03.ps1", "-InteractiveSkills"],
@@ -45,11 +58,12 @@ def main():
             print(chunk, end="", flush=True)
             if pending is None:
                 continue
-            buffer = escape.sub("", buffer + chunk)[-4096:]
-            prompt, answer = pending
-            if prompt in buffer:
-                terminal.write(answer + "\r")
-                buffer = buffer.split(prompt, 1)[1]
+            buffer = compact(escape.sub("", buffer + chunk))[-4096:]
+            prompts, keys = pending
+            found = [prompt for prompt in prompts if prompt in buffer]
+            if found:
+                terminal.write(keys)
+                buffer = buffer.split(found[0], 1)[1]
                 pending = next(answers, None)
         else:
             raise TimeoutError(f"Windows installer proof timed out waiting for {pending!r}")
