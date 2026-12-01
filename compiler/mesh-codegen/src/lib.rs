@@ -1053,6 +1053,126 @@ end
     }
 
     #[test]
+    fn transitive_generic_sum_cleanup_uses_the_base_storage_layout() {
+        use crate::mir::MirResourceDestructor;
+        use mesh_typeck::{ImportContext, ModuleExports};
+
+        let imports =
+            |module: &str, parse: &mesh_parser::Parse, checked: &mesh_typeck::TypeckResult| {
+                let exports = mesh_typeck::collect_exports(parse, checked);
+                let mut ctx = ImportContext::empty();
+                ctx.module_exports
+                    .insert(module.into(), ModuleExports::new(module.into(), &exports));
+                ctx.all_trait_defs = exports.trait_defs;
+                ctx.all_trait_impls = exports.trait_impls;
+                ctx
+            };
+
+        let slots =
+            mesh_parser::parse("pub type HiddenSlot<T> do\n  Vacant\n  Stored(Int, T)\nend");
+        assert!(slots.ok(), "{:?}", slots.errors());
+        let slots_checked = mesh_typeck::check(&slots);
+        assert!(
+            slots_checked.errors.is_empty(),
+            "{:?}",
+            slots_checked.errors
+        );
+
+        let bridge = mesh_parser::parse(
+            r#"from Slots import HiddenSlot
+pub fn pack(connection :: PgConn) -> (HiddenSlot<PgConn>, Int) do
+  (Stored(7, connection), 9)
+end
+"#,
+        );
+        assert!(bridge.ok(), "{:?}", bridge.errors());
+        let bridge_checked =
+            mesh_typeck::check_with_imports(&bridge, &imports("Slots", &slots, &slots_checked));
+        assert!(
+            bridge_checked.errors.is_empty(),
+            "{:?}",
+            bridge_checked.errors
+        );
+
+        let main = mesh_parser::parse(
+            r#"from Bridge import pack
+fn discard(connection :: PgConn, early :: Bool) -> Int do
+  let pending = pack(connection)
+  if early do return 1 else nil end
+  2
+end
+"#,
+        );
+        assert!(main.ok(), "{:?}", main.errors());
+        let main_checked =
+            mesh_typeck::check_with_imports(&main, &imports("Bridge", &bridge, &bridge_checked));
+        assert!(main_checked.errors.is_empty(), "{:?}", main_checked.errors);
+        assert!(!main_checked
+            .type_registry
+            .sum_type_defs
+            .contains_key("HiddenSlot"));
+
+        let mir = lower_module_to_mir_raw(
+            &main,
+            &main_checked,
+            "Main",
+            &HashSet::new(),
+            &HashMap::new(),
+            &[(&slots, &slots_checked), (&bridge, &bridge_checked)],
+        )
+        .unwrap();
+        assert!(!mir.sum_types.iter().any(|def| def.name == "HiddenSlot"));
+
+        let discard = mir
+            .functions
+            .iter()
+            .find(|function| function.name == "Main__discard")
+            .unwrap();
+        let drops: Vec<_> = discard
+            .body
+            .descendants()
+            .into_iter()
+            .filter_map(|expr| match expr {
+                MirExpr::ResourceDrop {
+                    value, destructor, ..
+                } if value.var_name() == Some("pending") => Some(destructor),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            drops.len(),
+            2,
+            "normal and early cleanup: {:?}",
+            discard.body
+        );
+        for plan in drops {
+            let MirResourceDestructor::Aggregate(fields) = plan else {
+                panic!("expected tuple cleanup, got {plan:?}");
+            };
+            assert_eq!(fields.len(), 1);
+            assert_eq!(fields[0].index, 0);
+            assert_eq!(fields[0].ty, MirType::SumType("HiddenSlot_PgConn".into()));
+            let MirResourceDestructor::SumVariants(variants) = &fields[0].destructor else {
+                panic!("expected sum cleanup, got {plan:?}");
+            };
+            // T's canonical storage is boxed even when T is the integer
+            // PostgreSQL handle. The destructor still closes that handle.
+            assert!(
+                matches!(
+                    variants.as_slice(),
+                    [variant] if variant.tag == 1
+                        && variant.field_types == [MirType::Int, MirType::Ptr]
+                        && matches!(variant.resource_fields.as_slice(), [field]
+                            if field.index == 1
+                                && field.ty == MirType::Int
+                                && matches!(field.destructor, MirResourceDestructor::PgConnection))
+                ),
+                "{plan:?}"
+            );
+        }
+    }
+
+    #[test]
     fn merge_mir_modules_prefers_dependency_layouts_over_importer_copies() {
         use crate::mir::{MirStructDef, MirSumTypeDef, MirVariantDef};
 

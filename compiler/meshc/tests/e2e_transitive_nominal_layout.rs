@@ -200,6 +200,70 @@ end
     );
 }
 
+// The consumer cannot name HiddenSlot or its constructors, but its inferred
+// tuple contains a HiddenSlot<SecretBytes>. Churn more than the runtime's
+// per-actor live-secret limit on each exit path to observe actual cleanup,
+// rather than merely successful compilation or the absence of a crash.
+#[test]
+fn transitive_generic_sum_resource_cleanup_on_normal_and_early_return() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("consumer");
+    write(
+        &root,
+        "slots.mpl",
+        r#"pub type HiddenSlot<T> do
+  Vacant
+  Stored(Int, T)
+end
+"#,
+    );
+    write(
+        &root,
+        "bridge.mpl",
+        r#"from Slots import HiddenSlot
+
+pub fn pack(secret :: SecretBytes) -> (HiddenSlot<SecretBytes>, Int) do
+  (Stored(7, secret), 9)
+end
+"#,
+    );
+    write(
+        &root,
+        "main.mpl",
+        r#"from Bridge import pack
+
+fn discard(early :: Bool) -> Int ! CryptoError do
+  let secret = Secret.random(1)?
+  let pending = pack(secret)
+  if early do return Ok(1) else nil end
+  Ok(2)
+end
+
+fn churn(early :: Bool, expected :: Int) -> Bool do
+  for i in 0..4200 do
+    case discard(early) do
+      Ok(value) -> if value != expected do return false else nil end
+      Err(_) -> return false
+    end
+  end
+  true
+end
+
+fn main() do
+  println("normal:${churn(false, 2)}")
+  println("early:${churn(true, 1)}")
+end
+"#,
+    );
+    passed(&meshc("build", &root));
+    let run = Command::new(root.join("consumer")).output().unwrap();
+    passed(&run);
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "normal:true\nearly:true\n"
+    );
+}
+
 #[test]
 fn transitive_enum_payload_in_path_dependency_test() {
     let temp = tempfile::tempdir().unwrap();

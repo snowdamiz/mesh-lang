@@ -1052,17 +1052,13 @@ impl<'a> Lowerer<'a> {
         // Generic sum payloads use the base MIR definition's storage layout.
         // In particular, Result<T, E> stores T/E behind a pointer even when the
         // concrete semantic type is an unboxed integer handle such as PgConn.
-        let storage_variants = &self
-            .sum_types
-            .iter()
-            .find(|sum| sum.name == name)
-            .expect("every sum type is registered before lowering")
-            .variants;
+        // The definition can be transitive and not emitted by this module.
+        let storage = self.sum_storage_layout(name);
         let variants = definition
             .variants
             .iter()
-            .enumerate()
-            .filter_map(|(tag, variant)| {
+            .zip(storage.variants)
+            .filter_map(|(variant, storage_variant)| {
                 let concrete_fields = variant
                     .fields
                     .iter()
@@ -1073,7 +1069,6 @@ impl<'a> Lowerer<'a> {
                         }
                     })
                     .collect::<Vec<_>>();
-                let field_types = storage_variants[tag].fields.clone();
                 let resource_fields = concrete_fields
                     .iter()
                     .enumerate()
@@ -1087,8 +1082,8 @@ impl<'a> Lowerer<'a> {
                     })
                     .collect::<Vec<_>>();
                 (!resource_fields.is_empty()).then_some(MirResourceVariant {
-                    tag: tag as u8,
-                    field_types,
+                    tag: storage_variant.tag,
+                    field_types: storage_variant.fields,
                     resource_fields,
                 })
             })
@@ -11593,6 +11588,57 @@ impl<'a> Lowerer<'a> {
                     .is_some_and(|set| set.contains(owner)))
     }
 
+    /// The base storage layout of a sum type, whether or not this module
+    /// emits it. Generic payloads and recursive payloads use the same boxed
+    /// representation in emitted definitions and resource destruction plans.
+    fn sum_storage_layout(&self, name: &str) -> MirSumTypeDef {
+        let info = &self.registry.sum_type_defs[name];
+        let generic_params: Vec<_> = info.runtime_generic_params().collect();
+        let variants = info
+            .variants
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let fields = v
+                    .fields
+                    .iter()
+                    .map(|f| {
+                        let ty = match f {
+                            mesh_typeck::VariantFieldInfo::Positional(ty) => ty,
+                            mesh_typeck::VariantFieldInfo::Named(_, ty) => ty,
+                        };
+                        // Type parameters (T, E) use boxed payload storage,
+                        // irrespective of the concrete type at a use site.
+                        if let Ty::Con(con) = ty {
+                            if generic_params.contains(&&con.name) {
+                                return MirType::Ptr;
+                            }
+                        }
+                        match resolve_type(ty, self.registry) {
+                            // A recursive payload is boxed like a generic one;
+                            // a tuple is a pointer already.
+                            MirType::SumType(inner) if self.boxed_payload(name, &inner) => {
+                                MirType::Ptr
+                            }
+                            MirType::Tuple(_) => MirType::Ptr,
+                            other => other,
+                        }
+                    })
+                    .collect();
+                MirVariantDef {
+                    name: v.name.clone(),
+                    fields,
+                    tag: i as u8,
+                }
+            })
+            .collect();
+
+        MirSumTypeDef {
+            name: name.to_string(),
+            variants,
+        }
+    }
+
     /// The MIR type a value of `ty` has once bound by a pattern or held in
     /// a variable: tuples are heap pointers.
     fn binding_type(&self, ty: &Ty) -> MirType {
@@ -16839,55 +16885,9 @@ pub fn lower_module_with_diagnostics<'a>(
     // their own modules emit them. In particular, a payload referencing a
     // transitive sum type must resolve to the same representation as in the
     // declaring module, even if its name is not visible here.
-    // Generic type params (T, E) are resolved to Ptr since all Mesh values
-    // are heap-allocated pointers at the LLVM level.
-    for (name, info) in &typeck.type_registry.sum_type_defs {
-        let generic_params: Vec<_> = info.runtime_generic_params().collect();
-        let variants = info
-            .variants
-            .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                let fields = v
-                    .fields
-                    .iter()
-                    .map(|f| {
-                        let ty = match f {
-                            mesh_typeck::VariantFieldInfo::Positional(ty) => ty,
-                            mesh_typeck::VariantFieldInfo::Named(_, ty) => ty,
-                        };
-                        // Check if this is a generic type parameter.
-                        // Generic params like T, E resolve to MirType::Struct("T")
-                        // because they're not known types. Replace with Ptr since
-                        // all variant payloads are pointer-sized at LLVM level.
-                        if let Ty::Con(con) = ty {
-                            if generic_params.contains(&&con.name) {
-                                return MirType::Ptr;
-                            }
-                        }
-                        match resolve_type(ty, &layout_registry) {
-                            // A recursive payload is boxed like a generic one;
-                            // a tuple is a pointer already.
-                            MirType::SumType(inner) if lowerer.boxed_payload(name, &inner) => {
-                                MirType::Ptr
-                            }
-                            MirType::Tuple(_) => MirType::Ptr,
-                            other => other,
-                        }
-                    })
-                    .collect();
-                MirVariantDef {
-                    name: v.name.clone(),
-                    fields,
-                    tag: i as u8,
-                }
-            })
-            .collect();
-
-        lowerer.sum_types.push(MirSumTypeDef {
-            name: name.clone(),
-            variants,
-        });
+    for name in typeck.type_registry.sum_type_defs.keys() {
+        let layout = lowerer.sum_storage_layout(name);
+        lowerer.sum_types.push(layout);
     }
 
     // `Ordering` is a built-in sum type with no source definition to derive
