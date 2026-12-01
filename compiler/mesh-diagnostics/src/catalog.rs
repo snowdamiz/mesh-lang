@@ -879,8 +879,8 @@ catalog! {
         repair: "Annotate the method's return type in the `impl` or the interface, as `fn name(self) -> Type`.",
         topic: "traits",
         example: (
-            "interface Maker do\n  fn make(self)\nend\n\nstruct Item do\n  n :: Int\nend\n\nimpl Maker for Item do\n  fn make(self) = self.make()\nend\n\nfn main() = Item { n: 0 }.make()\n",
-            "interface Maker do\n  fn make(self) -> Int\nend\n\nstruct Item do\n  n :: Int\nend\n\nimpl Maker for Item do\n  fn make(self) -> Int = self.n\nend\n\nfn main() = Item { n: 0 }.make()\n",
+            "interface Maker do\n  fn make(self)\nend\n\nstruct Item do\n  n :: Int\nend\n\nimpl Maker for Item do\n  fn make(self) = []\nend\n\nfn main() = Item { n: 0 }.make()\n",
+            "interface Maker do\n  fn make(self) -> List<Int>\nend\n\nstruct Item do\n  n :: Int\nend\n\nimpl Maker for Item do\n  fn make(self) -> List<Int> = []\nend\n\nfn main() = Item { n: 0 }.make()\n",
         ),
     },
     SpawnComputed = E0089 "spawn-computed" Error {
