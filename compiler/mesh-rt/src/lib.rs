@@ -57,6 +57,7 @@ pub mod actor;
 pub mod bytes;
 mod callback;
 pub mod channel;
+pub mod codec;
 pub mod collections;
 pub mod crypto;
 pub mod datetime; // Phase 136
@@ -79,6 +80,7 @@ pub mod monotonic;
 pub mod option;
 pub mod panic;
 pub mod process_signal;
+pub mod protobuf;
 pub mod random;
 pub mod regex;
 pub mod secret;
@@ -296,7 +298,7 @@ pub use http::{
     mesh_http_idempotency_key, mesh_http_request_body, mesh_http_request_header,
     mesh_http_request_id, mesh_http_request_method, mesh_http_request_path,
     mesh_http_request_query, mesh_http_response_new, mesh_http_route, mesh_http_router,
-    mesh_http_serve,
+    mesh_http_serve, mesh_http_serve_on, mesh_http_serve_tls_on,
 };
 pub use io::{mesh_io_eprintln, mesh_io_read_line};
 pub use iter::{

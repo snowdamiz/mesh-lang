@@ -36,3 +36,41 @@ fn push_token_fixture_builtin_has_selector_and_token_bytes_signature_in_test_mod
     let string_result = check_with_imports(&string, &test_imports);
     assert!(!string_result.errors.is_empty());
 }
+
+#[test]
+fn explicit_http_listener_builtins_have_address_and_port_parameters() {
+    let imports = ImportContext::default();
+    for source in [
+        r#"fn main() do
+  HTTP.serve_on(HTTP.router(), "127.0.0.1", 8080)
+end"#,
+        r#"fn main() do
+  HTTP.router() |> HTTP.serve_on("::1", 0)
+end"#,
+        r#"fn main() do
+  HTTP.serve_tls_on(HTTP.router(), "127.0.0.1", 8443, "cert.pem", "key.pem")
+end"#,
+        r#"from HTTP import serve_on
+
+fn main() do
+  serve_on(HTTP.router(), "127.0.0.1", 8080)
+end"#,
+    ] {
+        let parsed = parse(source);
+        assert!(parsed.errors().is_empty(), "{:?}", parsed.errors());
+        let result = check_with_imports(&parsed, &imports);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+    }
+
+    for call in [
+        "HTTP.serve_on(HTTP.router(), 8080, \"127.0.0.1\")",
+        "HTTP.serve_on(HTTP.router(), \"127.0.0.1\")",
+        "HTTP.serve_tls_on(HTTP.router(), \"127.0.0.1\", 8443, \"cert.pem\")",
+        "HTTP.serve_tls_on(HTTP.router(), 127, 8443, \"cert.pem\", \"key.pem\")",
+    ] {
+        let parsed = parse(&format!("fn main() do\n  {call}\nend"));
+        assert!(parsed.errors().is_empty(), "{:?}", parsed.errors());
+        let result = check_with_imports(&parsed, &imports);
+        assert!(!result.errors.is_empty(), "{call} must not type-check");
+    }
+}

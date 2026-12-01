@@ -8,25 +8,28 @@ tower-http = { version = "0.6", features = ["cors", "trace", "compression-gzip"]
 # `tls-rustls` is required, not optional: Neon refuses a plaintext connection,
 # and without a TLS feature sqlx fails the handshake with "TLS upgrade required
 # by connect options but SQLx was built without TLS support enabled".
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "migrate", "macros"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "migrate", "macros"] }
 # Without the SDK's legacy `rustls` feature: default-https-client already
 # provides TLS, and the legacy client drags in rustls 0.21 and a webpki with
-# open advisories.
-aws-sdk-s3 = { version = "1", default-features = false, features = ["sigv4a", "default-https-client", "rt-tokio"] }
-aws-credential-types = "1"
+# open advisories. R2 and the local MinIO endpoint use regional SigV4;
+# neither needs the SDK's SigV4a multi-region feature.
+aws-sdk-s3 = { version = "1.163.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-credential-types = "1.3.1"
 oauth2 = "5"
-tower-sessions = { version = "0.14", features = ["signed"] }
-tower-sessions-sqlx-store = { version = "0.15", features = ["postgres"] }
+# Keep the store, session core, and SQLx on compatible release lines. The
+# registry uses Postgres sessions, so the in-memory store is unnecessary.
+tower-sessions = { version = "0.15.0", default-features = false, features = ["axum-core", "signed"] }
+tower-sessions-sqlx-store = { version = "0.16.0", features = ["postgres"] }
 argon2 = "0.5"
 uuid = { version = "1", features = ["v4"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-chrono = { version = "0.4", features = ["serde"] }
+chrono = { version = "0.4.45", features = ["serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 dotenvy = "0.15"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1.54.1", features = ["full"] }
 tokio-util = "0.7"
 flate2 = "1"
 tar = "0.4"
@@ -38,6 +41,7 @@ time = "0.3"
 name = "mesh-registry"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 
 [[bin]]
 name = "mesh-registry"

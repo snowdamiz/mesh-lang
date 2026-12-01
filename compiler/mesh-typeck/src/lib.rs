@@ -49,8 +49,8 @@ use crate::ty::{Scheme, Ty};
 // Re-export type registry types for downstream crate consumption (codegen).
 pub use crate::infer::{
     default_schema_table, register_variant_constructors, FnConstraints, IndexedSumTypeInfo,
-    IndexedVariantInfo, SchemaInfo, StructDefInfo, SumTypeDefInfo, TypeAliasInfo, TypeRegistry,
-    VariantFieldInfo, VariantInfo,
+    IndexedVariantInfo, NominalContainment, SchemaInfo, StructDefInfo, SumTypeDefInfo,
+    TypeAliasInfo, TypeRegistry, VariantFieldInfo, VariantInfo,
 };
 // Re-export trait registry for downstream trait resolution (codegen dispatch).
 pub use crate::traits::TraitRegistry;
@@ -146,8 +146,11 @@ pub struct ModuleExports {
     /// Type aliases exported by this module (pub type only).
     pub type_aliases: FxHashMap<String, TypeAliasInfo>,
 
-    /// Affine resource type names exported by this module.
+    /// Source-visible affine resource type names exported by this module.
     pub resource_types: FxHashSet<String>,
+
+    /// Semantic layout and resource facts, not additional source exports.
+    pub nominal_containment: NominalContainment,
 
     /// Exported structs and sum types that hold plaintext.
     pub plaintext_types: FxHashSet<String>,
@@ -179,6 +182,7 @@ impl ModuleExports {
             private_names: exports.private_names.clone(),
             type_aliases: exports.type_aliases.clone(),
             resource_types: exports.resource_types.clone(),
+            nominal_containment: exports.nominal_containment.clone(),
             plaintext_types: exports.plaintext_types.clone(),
             pure_functions: exports.pure_functions.clone(),
             function_ownership: exports.function_ownership.clone(),
@@ -259,8 +263,10 @@ pub struct ExportedSymbols {
     pub private_names: FxHashSet<String>,
     /// Type alias definitions exported by this module (pub type only).
     pub type_aliases: FxHashMap<String, TypeAliasInfo>,
-    /// Affine resource type names exported by this module.
+    /// Source-visible affine resource type names exported by this module.
     pub resource_types: FxHashSet<String>,
+    /// Semantic layout and resource facts, not additional source exports.
+    pub nominal_containment: NominalContainment,
     /// Exported structs and sum types that hold plaintext.
     pub plaintext_types: FxHashSet<String>,
     /// Exported functions with no exits, which `Plaintext.map` may apply.
@@ -467,7 +473,10 @@ pub fn collect_exports(parse: &mesh_parser::Parse, typeck: &TypeckResult) -> Exp
     use mesh_parser::ast::item::Item;
 
     let tree = parse.tree();
-    let mut exports = ExportedSymbols::default();
+    let mut exports = ExportedSymbols {
+        nominal_containment: typeck.type_registry.nominal_containment(),
+        ..ExportedSymbols::default()
+    };
     exports.functions.extend(
         typeck
             .proof_values
@@ -502,6 +511,17 @@ pub fn collect_exports(parse: &mesh_parser::Parse, typeck: &TypeckResult) -> Exp
             exports.private_names.insert(name);
             continue;
         }
+        // Both nominal aggregate kinds carry their checked containment facts
+        // across an import boundary, even when their payload types are private
+        // or not directly imported by the next module.
+        if matches!(&item, Item::StructDef(_) | Item::SumTypeDef(_)) {
+            if registry.is_resource_name(&name) {
+                exports.resource_types.insert(name.clone());
+            }
+            if registry.plaintext_types.contains(&name) {
+                exports.plaintext_types.insert(name.clone());
+            }
+        }
         let ty = typeck.types.get(&item.syntax().text_range());
         match item {
             Item::FnDef(fn_def) => {
@@ -535,19 +555,10 @@ pub fn collect_exports(parse: &mesh_parser::Parse, typeck: &TypeckResult) -> Exp
                 exports.function_ownership.insert(export_name, ownership);
             }
             Item::StructDef(_) => {
-                if registry.is_resource_name(&name) {
-                    exports.resource_types.insert(name.clone());
-                }
-                if registry.plaintext_types.contains(&name) {
-                    exports.plaintext_types.insert(name.clone());
-                }
                 let def = registry.struct_defs.get(&name).cloned();
                 exports.struct_defs.extend(def.map(|def| (name, def)));
             }
             Item::SumTypeDef(_) => {
-                if registry.plaintext_types.contains(&name) {
-                    exports.plaintext_types.insert(name.clone());
-                }
                 let def = registry.sum_type_defs.get(&name).cloned();
                 exports.sum_type_defs.extend(def.map(|def| (name, def)));
             }

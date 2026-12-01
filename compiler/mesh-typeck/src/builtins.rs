@@ -43,6 +43,69 @@ fn register_wide_integer(env: &mut TypeEnv, prefix: &str, ty: Ty) {
     );
 }
 
+/// Signatures shared by qualified, imported and bare protobuf functions.
+pub(crate) fn protobuf_functions() -> Vec<(&'static str, Scheme)> {
+    let mut functions = Vec::new();
+    let mut add = |names: &[&'static str], params: Vec<Ty>, result: Ty| {
+        for &name in names {
+            functions.push((
+                name,
+                Scheme::mono(Ty::fun(
+                    params.clone(),
+                    Ty::result(result.clone(), Ty::string()),
+                )),
+            ));
+        }
+    };
+    add(
+        &["next_field"],
+        vec![Ty::bytes(), Ty::int(), Ty::int(), Ty::int()],
+        Ty::Tuple(vec![Ty::int(); 4]),
+    );
+    add(
+        &["validate"],
+        vec![Ty::bytes(), Ty::int(), Ty::int(), Ty::int(), Ty::int()],
+        Ty::int(),
+    );
+    add(
+        &["varint_end", "read_int64", "read_sint64"],
+        vec![Ty::bytes(), Ty::int(), Ty::int()],
+        Ty::int(),
+    );
+    add(
+        &["read_varint", "read_fixed32", "read_fixed64"],
+        vec![Ty::bytes(), Ty::int(), Ty::int()],
+        Ty::u64(),
+    );
+    add(
+        &["read_float", "read_double"],
+        vec![Ty::bytes(), Ty::int(), Ty::int()],
+        Ty::float(),
+    );
+    add(&["encode_varint_value"], vec![Ty::u64()], Ty::bytes());
+    add(
+        &["encode_varint", "encode_fixed32", "encode_fixed64"],
+        vec![Ty::int(), Ty::u64(), Ty::int()],
+        Ty::bytes(),
+    );
+    add(
+        &["encode_int64", "encode_sint64"],
+        vec![Ty::int(), Ty::int(), Ty::int()],
+        Ty::bytes(),
+    );
+    add(
+        &["encode_float", "encode_double"],
+        vec![Ty::int(), Ty::float(), Ty::int()],
+        Ty::bytes(),
+    );
+    add(
+        &["encode_bytes"],
+        vec![Ty::int(), Ty::bytes(), Ty::int()],
+        Ty::bytes(),
+    );
+    functions
+}
+
 pub(crate) fn crypto_functions() -> Vec<(&'static str, Scheme)> {
     let crypto_result = |value| Ty::result(value, Ty::crypto_error());
 
@@ -467,6 +530,7 @@ pub fn register_builtins(
     env.insert("String".into(), Scheme::mono(Ty::string()));
     env.insert("Bytes".into(), Scheme::mono(Ty::bytes()));
     env.insert("BytesBuilder".into(), Scheme::mono(Ty::bytes_builder()));
+    env.insert("CodecDecoder".into(), Scheme::mono(Ty::codec_decoder()));
     env.insert("DbValue".into(), Scheme::mono(Ty::db_value()));
     env.insert("U64".into(), Scheme::mono(Ty::u64()));
     env.insert("U128".into(), Scheme::mono(Ty::u128()));
@@ -943,6 +1007,44 @@ pub fn register_builtins(
             Scheme::mono(Ty::fun(vec![Ty::u64()], checked_bytes_result())),
         );
     }
+    let codec_result = |value| Ty::result(value, Ty::string());
+    for prefix in ["gzip", "zstd"] {
+        env.insert(
+            format!("{prefix}_encode"),
+            Scheme::mono(Ty::fun(vec![Ty::bytes()], codec_result(Ty::bytes()))),
+        );
+        env.insert(
+            format!("{prefix}_decode"),
+            Scheme::mono(Ty::fun(
+                vec![Ty::bytes(), Ty::int()],
+                codec_result(Ty::bytes()),
+            )),
+        );
+        env.insert(
+            format!("{prefix}_decoder"),
+            Scheme::mono(Ty::fun(vec![Ty::int()], codec_result(Ty::codec_decoder()))),
+        );
+    }
+    env.insert(
+        "codec_decoder_push".into(),
+        Scheme::mono(Ty::fun(
+            vec![Ty::codec_decoder(), Ty::bytes()],
+            codec_result(Ty::bytes()),
+        )),
+    );
+    env.insert(
+        "codec_decoder_finish".into(),
+        Scheme::mono(Ty::fun(
+            vec![Ty::codec_decoder()],
+            codec_result(Ty::Tuple(vec![])),
+        )),
+    );
+
+    // ── Standard library: bounded protobuf wire values ──────────────────
+    for (name, scheme) in protobuf_functions() {
+        env.insert(format!("protobuf_{name}"), scheme);
+    }
+
     let bytes_builder = Ty::bytes_builder();
     let builder_result = |value| Ty::result(value, Ty::binary_error());
     env.insert(
@@ -2162,11 +2264,33 @@ pub fn register_builtins(
             Ty::Tuple(vec![]),
         )),
     );
+    // HTTP.serve_on(Router, String, Int) -> ()
+    env.insert(
+        "http_serve_on".into(),
+        Scheme::mono(Ty::fun(
+            vec![router_t.clone(), Ty::string(), Ty::int()],
+            Ty::Tuple(vec![]),
+        )),
+    );
     // HTTP.serve_tls(Router, Int, String, String) -> () (Phase 56)
     env.insert(
         "http_serve_tls".into(),
         Scheme::mono(Ty::fun(
             vec![router_t.clone(), Ty::int(), Ty::string(), Ty::string()],
+            Ty::Tuple(vec![]),
+        )),
+    );
+    // HTTP.serve_tls_on(Router, String, Int, String, String) -> ()
+    env.insert(
+        "http_serve_tls_on".into(),
+        Scheme::mono(Ty::fun(
+            vec![
+                router_t.clone(),
+                Ty::string(),
+                Ty::int(),
+                Ty::string(),
+                Ty::string(),
+            ],
             Ty::Tuple(vec![]),
         )),
     );
@@ -3967,6 +4091,8 @@ mod tests {
         assert!(env.lookup("http_router").is_some());
         assert!(env.lookup("http_route").is_some());
         assert!(env.lookup("http_serve").is_some());
+        assert!(env.lookup("http_serve_on").is_some());
+        assert!(env.lookup("http_serve_tls_on").is_some());
         assert!(env.lookup("http_response").is_some());
 
         // Request accessors

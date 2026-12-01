@@ -270,6 +270,32 @@ pub(crate) fn check(
         signatures.insert(format!("StorageKey.{name}"), signature.clone());
         signatures.insert(format!("storage_key_{name}"), signature);
     }
+    for (operation, modes, formal_types) in [
+        (
+            "push",
+            vec![ParamOwnership::Borrow, ParamOwnership::Move],
+            vec![Some(Ty::codec_decoder()), Some(Ty::bytes())],
+        ),
+        (
+            "finish",
+            vec![ParamOwnership::Consume],
+            vec![Some(Ty::codec_decoder())],
+        ),
+    ] {
+        let signature = FunctionSignature {
+            modes,
+            formal_types,
+        };
+        signatures.insert(format!("CodecDecoder.{operation}"), signature.clone());
+        signatures.insert(format!("codec_decoder_{operation}"), signature.clone());
+        if stdlib_imports
+            .get(operation)
+            .is_some_and(|module| module == "CodecDecoder")
+        {
+            signatures.insert(format!("codecdecoder_{operation}"), signature.clone());
+            signatures.entry(operation.to_string()).or_insert(signature);
+        }
+    }
     let bytes_builder = Ty::bytes_builder();
     for name in [
         "bytes_builder_write_u8",
@@ -1988,8 +2014,7 @@ fn is_unsupported_resource_wrapper(registry: &TypeRegistry, ty: &Ty) -> bool {
             "List" | "Map" | "Set" | "Pid" | "Option" | "Result"
         )
         && !registry.is_resource_name(constructor)
-        && !registry.struct_defs.contains_key(constructor)
-        && !registry.sum_type_defs.contains_key(constructor)
+        && !registry.has_nominal_layout(constructor)
 }
 
 fn unsupported_wrapper_reason(ty: &Ty) -> String {
