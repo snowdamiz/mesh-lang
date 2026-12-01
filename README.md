@@ -14,6 +14,8 @@ The language and runtime are under active development.
 ## Try Mesh
 
 [Install Mesh](https://meshlang.dev/docs/getting-started/), then create a project.
+Coding agents and CI can use the [unattended installer](https://meshlang.dev/docs/getting-started/#install-for-agents-and-ci)
+and the [agent documentation index](https://meshlang.dev/llms.txt).
 
 ```sh
 meshc init hello

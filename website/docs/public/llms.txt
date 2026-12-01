@@ -32,7 +32,7 @@ From your project directory, optionally install the Mesh skill for your coding t
 meshc skills setup --yes --target codex
 ```
 
-Read the installed compiler’s syntax guide, even without skill setup:
+Read the installed compiler's syntax guide, even without skill setup:
 
 ```bash
 meshc guide syntax

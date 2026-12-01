@@ -9,9 +9,9 @@ Install Mesh and build a program that prints `Hello, World!`.
 
 ## Installation
 
-Install both `meshc` and `meshpkg`. Run the guided installer to choose options
-before installing. If the installer has no usable interactive terminal, it
-installs with default options.
+Use the documented installer scripts to install both `meshc` and `meshpkg`.
+Run the guided installer to choose options before installing. If the installer
+has no usable interactive terminal, it installs with default options.
 
 **macOS and Linux** (x86_64 or arm64, GNU libc on Linux)
 
