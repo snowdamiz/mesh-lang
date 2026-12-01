@@ -277,6 +277,12 @@ end
   assert_expression(authoritative.fetch(job_name).fetch("if"), "#{not_schedule} && #{compiler} && (#{full_compiler})",
                     "#{job_name} must run for affected compiler changes, skipping only pure tooling PRs and Jobs nightlies")
 end
+native_core = authoritative.fetch("native-verification-core")
+assert_policy(native_core.fetch("strategy").fetch("matrix").fetch("os") == %w[ubuntu-latest macos-15 windows-latest],
+              "native verifier tests must cover Linux, the supported macOS ARM64 release runner, and Windows")
+assert_expression(native_core.fetch("runs-on"), "matrix.os", "native verifier must run on every platform in its matrix")
+assert_policy(native_core.fetch("steps").any? { |step| step["run"].to_s.include?("cargo test --locked -p mesh-verify-core") },
+              "native verifier core tests must run on every selected platform")
 reference = authoritative.fetch("reference-compiler-audits").fetch("steps")
 ["Install pinned law verifier solver", "Install pinned Mesh proof checker"].each do |name|
   assert_policy(reference.any? { |step| step["name"] == name },
