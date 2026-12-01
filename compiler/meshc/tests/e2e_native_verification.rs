@@ -682,6 +682,31 @@ fn native_compiled_indexed_vectors_use_checked_indices() {
 }
 
 #[test]
+fn native_named_open_goals_remain_unverified_in_both_calculi() {
+    for source in [
+        REFLEXIVITY,
+        "logic\ntheorem reflexive(T :: Type, x :: T) do x == x end\nproof reflexive do refl end\n",
+    ] {
+        let dir = project();
+        let root = dir.path();
+        let path = "laws/reflexive.law";
+        write(root, path, source);
+        checked(only_law(&report(&run(&mut verify(root)), true)));
+
+        write(root, path, &source.replace("do refl end", "do goal end"));
+        let output = run(&mut verify(root));
+        let result = report(&output, false);
+        let law = only_law(&result);
+        unverified(law, "open Mesh proof goal: ⊢");
+        assert_eq!(law["access"], "theorem");
+        assert_eq!(law["proof_location"]["path"], path);
+        assert_eq!(law["unsupported_at"], law["proof_location"]);
+        diagnostic(&output, "V0002");
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("V0003"));
+    }
+}
+
+#[test]
 fn native_named_theorem_offline_verdict_and_reference_requirement() {
     let dir = project();
     let root = dir.path();
@@ -992,6 +1017,472 @@ fn native_named_batch_artifact_replays_exact_full_theorem_coverage() {
     }
 }
 
+const CONTEXT_AUTHORED: &str = include_str!("fixtures/context/context_authored.mpl");
+const CONTEXT_ADJUST: &str = include_str!("fixtures/context/context_authored_adjust.law");
+const CONTEXT_CHOOSE: &str = include_str!("fixtures/context/context_authored_choose.law");
+const CONTEXT_LAW: &str = "laws/context_authored.law";
+
+fn contextual_project(law: &str) -> tempfile::TempDir {
+    let dir = project();
+    write(dir.path(), "context_authored.mpl", CONTEXT_AUTHORED);
+    write(dir.path(), CONTEXT_LAW, law);
+    dir
+}
+
+fn check_contextual_dependent_artifact(
+    root: &Path,
+    path: &Path,
+    access: &str,
+) -> DependentArtifact {
+    use mesh_verify_core::dependent::{Declaration as D, Expr, GlobalId, Node};
+
+    let bytes = fs::read(path).unwrap();
+    assert_eq!(
+        path.file_name().unwrap().to_str().unwrap(),
+        format!("Proof_{:x}.mesh-proof.json", Sha256::digest(&bytes))
+    );
+    let artifact = DependentArtifact::decode(&bytes).unwrap();
+    assert_eq!(artifact.encode().unwrap(), bytes);
+    assert!(artifact.source_model_digest.is_some());
+    let [request] = artifact.requirements.as_slice() else {
+        panic!("expected one contextual result requirement");
+    };
+    let inventory = report(&run(verify(root).arg("--list")), true);
+    let law = only_law(&inventory);
+    let target = &law["target"];
+    assert_eq!(
+        serde_json::to_value(&request.requirement).unwrap(),
+        json!({
+            "package": target["package"], "module": target["module"], "function": target["function"],
+            "arity": target["arity"], "signature": target["signature"], "access": access,
+            "requirement_digest": law["requirement_digest"],
+        })
+    );
+
+    // These two fixtures have no admitted helper definitions. Confirm that
+    // the theorem is over both exact root applications and the full arity,
+    // rather than an equality of a single root with itself.
+    let [.., D::Definition { id: actual, .. }, D::Definition { id: expected, .. }, D::Theorem {
+        id, proposition, ..
+    }] = artifact.declarations.as_slice()
+    else {
+        panic!("expected two executable definitions then an authored theorem");
+    };
+    assert_ne!(actual, expected);
+    assert_eq!(*id, request.theorem);
+    let mut eq = proposition;
+    let arity = request.requirement.arity;
+    for _ in 0..arity {
+        let Node::Pi(_, body) = eq.node() else {
+            panic!("missing theorem parameter");
+        };
+        eq = body;
+    }
+    let Node::Eq(_, left, right) = eq.node() else {
+        panic!("expected result equality");
+    };
+    fn application(mut expression: &Expr, arity: usize) -> GlobalId {
+        for index in 0..arity {
+            let Node::App(head, arg) = expression.node() else {
+                panic!("missing root argument");
+            };
+            assert!(matches!(arg.node(), Node::Local(i) if *i as usize == index));
+            expression = head;
+        }
+        let Node::Global(id) = expression.node() else {
+            panic!("not a root application");
+        };
+        *id
+    }
+    assert_eq!(application(left, arity), *actual);
+    assert_eq!(application(right, arity), *expected);
+    artifact
+}
+
+#[test]
+fn native_contextual_authored_results_have_checked_bound_evidence() {
+    // Both a public transition and a private Bool-case result route through
+    // the native dependent checker even with Lean and Z3 explicitly absent.
+    artifacts::ensure_mesh_rt_staticlib();
+    for (law, access) in [(CONTEXT_ADJUST, "public"), (CONTEXT_CHOOSE, "private")] {
+        let dir = contextual_project(law);
+        let root = dir.path();
+        let test = "tests/context_authored.test.mpl";
+        write(
+            root,
+            test,
+            include_str!("fixtures/context/context_authored.test.mpl"),
+        );
+        let tested = run(cli(root).arg("test").arg(root.join(test)));
+        assert!(
+            tested.status.success(),
+            "{}",
+            artifacts::command_output_text(&tested)
+        );
+        let stdout = String::from_utf8_lossy(&tested.stdout);
+        assert!(stdout.contains("compiled authored contextual products and each sum tag"));
+        assert!(stdout.contains("compiled private contextual Bool cases"));
+
+        // A missing reference checker cannot silently switch to native.
+        let absent = root.join(".missing-reference");
+        let missing = run(verify_default(root)
+            .args(["--backend", "reference", "--verdict", "--emit-proof"])
+            .arg(&absent));
+        diagnostic(&missing, "V0202");
+        let missing_report = report(&missing, false);
+        assert_eq!(only_law(&missing_report)["status"], "unverified");
+        assert!(!absent.exists());
+
+        let directory = root.join(".artifacts");
+        let path = emit_checked(root, &directory, 1);
+        let artifact = check_contextual_dependent_artifact(root, &path, access);
+        assert_eq!(emit_checked(root, &directory, 1), path);
+        assert_fresh_native_verdict(root, &path, 1);
+        assert_native_replay_independent(root, &path);
+        for (project, expected_match) in [(None, "not_checked"), (Some(root), "matched")] {
+            let mut command = replay(root, &path);
+            if let Some(project) = project {
+                command.arg("--project").arg(project);
+            }
+            let result = report(&run(&mut command), true);
+            replay_status(&result, expected_match, "verified");
+            assert_eq!(
+                result["requirements"],
+                serde_json::to_value(&artifact.requirements).unwrap()
+            );
+            assert_eq!(result["obligation_digest"], artifact.obligation_digest);
+        }
+    }
+}
+
+#[test]
+fn native_contextual_nested_cases_and_export_no_clobber() {
+    let dir = project();
+    let root = dir.path();
+    write(
+        root,
+        "context_nested.mpl",
+        include_str!("fixtures/context/context_nested.mpl"),
+    );
+    let source = "laws/context_nested.law";
+    let law = include_str!("fixtures/context/context_nested.law");
+    write(root, source, law);
+    let test = "tests/context_nested.test.mpl";
+    write(
+        root,
+        test,
+        include_str!("fixtures/context/context_nested.test.mpl"),
+    );
+    artifacts::ensure_mesh_rt_staticlib();
+    let tested = run(cli(root).arg("test").arg(root.join(test)));
+    assert!(
+        tested.status.success(),
+        "{}",
+        artifacts::command_output_text(&tested)
+    );
+    assert!(
+        String::from_utf8_lossy(&tested.stdout).contains("compiled nested contextual Bool cases")
+    );
+
+    let directory = root.join(".nested-artifacts");
+    let path = emit_checked(root, &directory, 1);
+    check_contextual_dependent_artifact(root, &path, "public");
+    assert_eq!(emit_checked(root, &directory, 1), path);
+    assert_fresh_native_verdict(root, &path, 1);
+    assert_native_replay_independent(root, &path);
+
+    // A repeated split is outside the authored cases subset.
+    write(root, source, &law.replacen("cases left", "cases right", 1));
+    report(&run(verify(root).arg("--list")), true);
+    for verdict in [false, true] {
+        let evidence = root.join(format!(".repeated-{verdict}"));
+        let mut command = verify(root);
+        command.arg("--emit-proof").arg(&evidence);
+        if verdict {
+            command.arg("--verdict");
+        }
+        let output = run(&mut command);
+        unverified(
+            only_law(&report(&output, false)),
+            "cases requires an available Bool parameter",
+        );
+        diagnostic(&output, "V0002");
+        assert!(!evidence.exists());
+    }
+
+    // A checked export must leave an occupied output path untouched.
+    write(root, source, law);
+    let occupied = b"existing local file\n".to_vec();
+    fs::write(&path, &occupied).unwrap();
+    for verdict in [false, true] {
+        let mut command = verify(root);
+        command.arg("--emit-proof").arg(&directory);
+        if verdict {
+            command.arg("--verdict");
+        }
+        let output = run(&mut command);
+        unverified(only_law(&report(&output, false)), "proof artifact differs");
+        assert_eq!(fs::read(&path).unwrap(), occupied);
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn native_contextual_authored_wrong_results_and_unsupported_models_refuse() {
+    let dir = contextual_project(CONTEXT_ADJUST);
+    let root = dir.path();
+    for (name, from, to) in [
+        ("field", "ready: r.ready", "ready: !r.ready"),
+        ("payload", "Count(original)", "Count(original + 1)"),
+        ("tag", "}, Waiting, values)", "}, Count(r.amount), values)"),
+        ("tuple", "(original, r.ready)", "(original + 1, r.ready)"),
+    ] {
+        assert!(CONTEXT_ADJUST.contains(from));
+        write(root, CONTEXT_LAW, &CONTEXT_ADJUST.replacen(from, to, 1));
+        report(&run(verify(root).arg("--list")), true);
+        for independent in [false, true] {
+            let evidence = root.join(format!(".wrong-{name}-{independent}"));
+            let mut command = verify(root);
+            command.arg("--emit-proof").arg(&evidence);
+            if independent {
+                command.arg("--verdict");
+            }
+            let output = run(&mut command);
+            proof_rejected(
+                &output,
+                "native contextual result proof did not check",
+                CONTEXT_LAW,
+            );
+            assert!(!evidence.exists());
+        }
+    }
+
+    let bad_refl = CONTEXT_CHOOSE.replace(
+        "cases enabled do
+    false -> refl
+    true -> refl
+  end",
+        "refl",
+    );
+    let bad_branch = CONTEXT_CHOOSE.replace("Flag(active)", "Flag(!active)");
+    for (i, law) in [bad_refl, bad_branch].iter().enumerate() {
+        write(root, CONTEXT_LAW, law);
+        report(&run(verify(root).arg("--list")), true);
+        let evidence = root.join(format!(".wrong-choose-{i}"));
+        let rejected = run(verify(root)
+            .args(["--verdict", "--emit-proof"])
+            .arg(&evidence));
+        proof_rejected(
+            &rejected,
+            "native contextual result proof did not check",
+            CONTEXT_LAW,
+        );
+        assert!(!evidence.exists());
+    }
+
+    let missing = CONTEXT_CHOOSE.split("proof choose").next().unwrap();
+    let unsupported = format!(
+        "{missing}proof choose do exact enabled end
+"
+    );
+    let non_bool = CONTEXT_CHOOSE.replace("cases enabled", "cases values");
+    let list_intermediate = CONTEXT_CHOOSE.replace(
+        "    Flag(active)",
+        "    let discarded = [1, 2]\n    Flag(active)",
+    );
+    for (i, (law, reason)) in [
+        (missing, "an authored proof is required"),
+        (unsupported.as_str(), "only authored refl and Bool cases"),
+        (
+            non_bool.as_str(),
+            "cases requires an available Bool parameter",
+        ),
+        (
+            list_intermediate.as_str(),
+            "term outside the total concrete model subset",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        write(root, CONTEXT_LAW, law);
+        report(&run(verify(root).arg("--list")), true);
+        let evidence = root.join(format!(".unsupported-{i}"));
+        let output = run(verify(root)
+            .args(["--verdict", "--emit-proof"])
+            .arg(&evidence));
+        unverified(only_law(&report(&output, false)), reason);
+        diagnostic(&output, "V0002");
+        assert!(!evidence.exists());
+    }
+
+    write(root, CONTEXT_LAW, CONTEXT_CHOOSE);
+    let implementation = CONTEXT_AUTHORED.replace("    Count(n)\n", "    Count(payload(n))\n");
+    write(
+        root,
+        "context_authored.mpl",
+        &format!("{implementation}\nfn payload(n :: Int) -> Int = n\n"),
+    );
+    let evidence = root.join(".helper-good");
+    let good = emit_checked(root, &evidence, 1);
+    assert_native_replay_independent(root, &good);
+    write(
+        root,
+        "context_authored.mpl",
+        &format!(
+            "{implementation}\nfn payload(n :: Int) -> Int do\n  let discarded = [n]\n  n\nend\n"
+        ),
+    );
+    let evidence = root.join(".helper-list");
+    let output = run(verify(root)
+        .args(["--verdict", "--emit-proof"])
+        .arg(&evidence));
+    unverified(
+        only_law(&report(&output, false)),
+        "term outside the total concrete model subset",
+    );
+    diagnostic(&output, "V0002");
+    assert!(!evidence.exists());
+}
+
+#[test]
+fn native_contextual_project_replay_rechecks_current_requirement_model_and_proof() {
+    let dir = contextual_project(CONTEXT_CHOOSE);
+    let root = dir.path();
+    let path = emit_checked(root, &root.join(".saved"), 1);
+    let matched = || run(replay(root, &path).arg("--project").arg(root));
+    replay_status(&report(&matched(), true), "matched", "verified");
+
+    // Equivalent revised requirement, still proved by the current case
+    // script. The saved proof must not authorize a different requirement.
+    let changed_law = CONTEXT_CHOOSE.replace(
+        "if !enabled do
+    Flag(active)
+  else
+    Count(n)",
+        "if enabled do
+    Count(n)
+  else
+    Flag(active)",
+    );
+    write(root, CONTEXT_LAW, &changed_law);
+    checked(only_law(&report(&run(&mut verify(root)), true)));
+    let stale = matched();
+    replay_status(&report(&stale, false), "not_matched", "unverified");
+    diagnostic(&stale, "V0302");
+    write(root, CONTEXT_LAW, CONTEXT_CHOOSE);
+
+    // Equivalent revised implementation and a changed selected family
+    // layout each yield a fresh checked model, not the saved one.
+    let changed_body = CONTEXT_AUTHORED.replace(
+        "if ready do
+    Count(n)
+  else
+    Flag(active)",
+        "if !ready do
+    Flag(active)
+  else
+    Count(n)",
+    );
+    let changed_layout = CONTEXT_AUTHORED.replace(
+        "  Waiting
+",
+        "  Waiting
+  Paused
+",
+    );
+    // Adding a constructor also requires the independently compiled adjust
+    // function's match to stay exhaustive (choose does not use this branch).
+    let changed_layout = changed_layout.replace(
+        "    Flag(active) -> (Reading {",
+        "    Paused -> (reading, Paused, pair)
+    Flag(active) -> (Reading {",
+    );
+    for implementation in [changed_body, changed_layout] {
+        assert_ne!(implementation, CONTEXT_AUTHORED);
+        write(root, "context_authored.mpl", &implementation);
+        checked(only_law(&report(&run(&mut verify(root)), true)));
+        let stale = matched();
+        replay_status(&report(&stale, false), "not_matched", "unverified");
+        diagnostic(&stale, "V0302");
+    }
+    write(root, "context_authored.mpl", CONTEXT_AUTHORED);
+
+    // A bad current authored proof of the *same* true requirement is not
+    // replaced by the previously checked artifact.
+    write(
+        root,
+        CONTEXT_LAW,
+        &CONTEXT_CHOOSE.replace(
+            "cases enabled do
+    false -> refl
+    true -> refl
+  end",
+            "refl",
+        ),
+    );
+    let rejected = matched();
+    replay_status(&report(&rejected, false), "not_matched", "unverified");
+    diagnostic(&rejected, "V0301");
+    write(
+        root,
+        CONTEXT_LAW,
+        CONTEXT_CHOOSE.split("proof choose").next().unwrap(),
+    );
+    let missing = matched();
+    replay_status(&report(&missing, false), "not_matched", "unverified");
+    diagnostic(&missing, "V0002");
+    // The old proof is still evidence for its own detached model only.
+    replay_status(
+        &report(&run(&mut replay(root, &path)), true),
+        "not_checked",
+        "verified",
+    );
+    write(root, CONTEXT_LAW, CONTEXT_CHOOSE);
+    replay_status(&report(&matched(), true), "matched", "verified");
+}
+
+#[test]
+fn native_contextual_result_and_legacy_result_replay_are_distinct_routes() {
+    let dir = project();
+    let root = dir.path();
+    // A scalar signature can explicitly select a public family. This
+    // ordinary source change retains the target key but changes context.
+    write(
+        root,
+        "policy.mpl",
+        "pub struct Marker do
+  value :: Int
+end
+pub fn bump(n :: Int) -> Int = n + 1
+",
+    );
+    let legacy = "from Policy import bump
+law bump(n :: Int) -> Int do n + 1 end
+proof bump do refl end
+";
+    let contextual = format!(
+        "context from Policy import Marker
+{legacy}"
+    );
+    let law = "laws/bump.law";
+    write(root, law, legacy);
+    let scalar = emit_checked(root, &root.join(".legacy"), 1);
+    read_proof_artifact(&scalar);
+    write(root, law, &contextual);
+    let dependent = emit_checked(root, &root.join(".contextual"), 1);
+    check_contextual_dependent_artifact(root, &dependent, "public");
+    let mismatch = run(replay(root, &scalar).arg("--project").arg(root));
+    replay_status(&report(&mismatch, false), "not_matched", "unverified");
+    diagnostic(&mismatch, "V0002");
+    write(root, law, legacy);
+    let mismatch = run(replay(root, &dependent).arg("--project").arg(root));
+    replay_status(&report(&mismatch, false), "not_matched", "unverified");
+    diagnostic(&mismatch, "V0302");
+    assert!(String::from_utf8_lossy(&mismatch.stderr)
+        .contains("dependent result evidence requires a current contextual authored result law"));
+}
+
 #[test]
 fn native_dependent_mathematical_proofs_and_replay() {
     let dir = project();
@@ -1293,13 +1784,13 @@ fn default_native_embedded_proof_gate_builds_checked_evidence_and_rejects_open_p
         .arg(&rejected_path)
         .arg("--json");
     let rejected = run(&mut build);
-    diagnostic(&rejected, "V0003");
+    diagnostic(&rejected, "V0002");
     assert!(!rejected_path.exists());
     let mut test = cli(root);
     test.arg("test")
         .arg(root.join("tests/evidence.test.mpl"))
         .arg("--json");
-    diagnostic(&run(&mut test), "V0003");
+    diagnostic(&run(&mut test), "V0002");
 }
 
 #[test]

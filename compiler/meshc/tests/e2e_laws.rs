@@ -191,6 +191,750 @@ fn rejects_invalid_inventory_and_signatures() {
     }
 }
 
+// Ordinary compiled Mesh declarations with the nominal/tuple signature used
+// by a quota state transition. Keep the example's policy deliberately small:
+// the test is about declaration binding and type checking, not quota math.
+const CONTEXT_POLICY: &str = r#"pub struct ProjectLimits do
+  bytes_per_second :: Int
+  burst_bytes :: Int
+  daily_bytes :: Int
+end
+
+pub struct ProjectState do
+  credit :: Int
+  monotonic_ns :: Int
+  utc_day :: Int
+  used_bytes :: Int
+end
+
+pub struct QuotaTime do
+  unix_ms :: Int
+  monotonic_ns :: Int
+end
+
+pub type QuotaDecision do
+  Admitted
+  RateLimited(retry_after_seconds :: Int)
+  DailyQuotaExceeded(retry_after_seconds :: Int)
+end deriving(Eq, Debug)
+
+struct Hidden do
+  value :: Int
+end
+
+pub struct ExtraText do
+  value :: String
+end
+
+pub fn helper() -> Int do 1 end
+fn hidden() -> Int do 1 end
+
+pub fn assess(limits :: ProjectLimits, state :: ProjectState, now :: QuotaTime, bytes :: Int) -> (ProjectState, QuotaDecision) do
+  if bytes > limits.burst_bytes do
+    (state, RateLimited(1))
+  else
+    (ProjectState {
+      credit: state.credit,
+      monotonic_ns: now.monotonic_ns,
+      utc_day: now.unix_ms / 86400000,
+      used_bytes: state.used_bytes + bytes
+    }, Admitted)
+  end
+end
+"#;
+
+const CONTEXT_IMPORTS: &str = r#"context from IngestQuota import ProjectLimits
+context from IngestQuota import ProjectState
+context from IngestQuota import QuotaTime
+context from IngestQuota import QuotaDecision
+from IngestQuota import assess
+"#;
+const CONTEXT_BODY: &str = r#"
+law assess(limits :: ProjectLimits, state :: ProjectState, now :: QuotaTime, bytes :: Int) -> (ProjectState, QuotaDecision) do
+  if bytes <= limits.burst_bytes do
+    let (day, stamp) = (now.unix_ms / 86400000, now.monotonic_ns)
+    return (ProjectState {
+      credit: state.credit,
+      monotonic_ns: stamp,
+      utc_day: day,
+      used_bytes: state.used_bytes + bytes
+    }, Admitted)
+  end
+  (state, RateLimited(1))
+end
+"#;
+
+fn context_fixture(root: &Path) -> String {
+    write(root, "ingest_quota.mpl", CONTEXT_POLICY);
+    let law = format!("{CONTEXT_IMPORTS}{CONTEXT_BODY}");
+    write(root, "laws/transition.law", &law);
+    law
+}
+
+#[test]
+fn contextual_laws_bind_checked_nominals_and_typecheck_without_claiming_proof() {
+    let dir = project();
+    let root = dir.path();
+    let source = context_fixture(root);
+    let inventory = read_json(&list(root), true);
+    let bound = &inventory["laws"][0];
+    assert_eq!(
+        bound["target"],
+        json!({
+            "package": "law-fixture", "module": "IngestQuota", "function": "assess",
+            "arity": 4, "signature": "(ProjectLimits, ProjectState, QuotaTime, Int) -> (ProjectState, QuotaDecision)",
+        })
+    );
+    assert_eq!(bound["access"], "public");
+    assert_eq!(bound["declaration"]["path"], "ingest_quota.mpl");
+    assert_eq!(
+        bound["location"]["start"],
+        source.find("law assess").unwrap()
+    );
+    assert!(bound.get("status").is_none());
+
+    // Type checking is not proof lowering. Both backends must refuse even
+    // when an authored proof is present, without emitting verified evidence.
+    for proof in ["", "proof assess do refl end\n"] {
+        write(root, "laws/transition.law", &format!("{source}{proof}"));
+        for backend in ["native", "reference"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_meshc"))
+                .arg("verify")
+                .arg(root)
+                .args(["--backend", backend, "--json", "--emit-proof"])
+                .arg(root.join("proofs"))
+                .output()
+                .unwrap();
+            let report = read_json(&output, false);
+            let law = &report["laws"][0];
+            assert_eq!(law["status"], "unverified");
+            // This prior fixture contains division (and an expected early
+            // return). Neither is added to the model by contextual admission.
+            assert!(
+                law["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("contextual nominal proof-model admission refused"),
+                "{law}"
+            );
+            assert!(
+                law["unsupported_at"]["path"] == "laws/transition.law"
+                    || law["unsupported_at"]["path"] == "ingest_quota.mpl"
+            );
+            assert_eq!(diagnostics(&output)[0]["code"], "V0002");
+            assert!(law.get("assurance").is_none());
+            let evidence = root.join("proofs");
+            assert!(!evidence.exists() || fs::read_dir(evidence).unwrap().next().is_none());
+        }
+    }
+
+    // Separately execute the real Mesh function, with all four nominal types
+    // imported in ordinary Mesh source, not hand-built typed MIR fixtures.
+    artifacts::ensure_mesh_rt_staticlib();
+    let test = "tests/transition.test.mpl";
+    write(
+        root,
+        test,
+        r#"from IngestQuota import ProjectLimits, ProjectState, QuotaTime, QuotaDecision, assess
+
+test("compiled nominal state transition") do
+  let limits = ProjectLimits { bytes_per_second: 5, burst_bytes: 10, daily_bytes: 100 }
+  let state = ProjectState { credit: 10, monotonic_ns: 1, utc_day: 0, used_bytes: 2 }
+  let now = QuotaTime { unix_ms: 86400000, monotonic_ns: 3 }
+  let (next, decision) = assess(limits, state, now, 4)
+  assert_eq(next.used_bytes, 6)
+  assert_eq(next.monotonic_ns, 3)
+  assert_eq(next.utc_day, 1)
+  assert_eq(decision, Admitted)
+  let (unchanged, denial) = assess(limits, state, now, 11)
+  assert_eq(unchanged.used_bytes, 2)
+  assert_eq(denial, RateLimited(1))
+end
+"#,
+    );
+    let tested = on_cli("test", &root.join(test)).output().unwrap();
+    assert!(
+        tested.status.success(),
+        "{}",
+        artifacts::command_output_text(&tested)
+    );
+    assert!(String::from_utf8_lossy(&tested.stdout).contains("compiled nominal state transition"));
+}
+
+#[test]
+fn contextual_mir_admission_never_accepts_proof_or_emits_evidence() {
+    let dir = project();
+    let root = dir.path();
+    let implementation = include_str!("fixtures/context/context_admission.mpl");
+    let requirement = include_str!("fixtures/context/context_admission.law");
+    write(root, "context_admission.mpl", implementation);
+    write(root, "laws/context_admission.law", requirement);
+    let inventory = read_json(&list(root), true);
+    assert_eq!(inventory["laws"][0]["target"]["module"], "ContextAdmission");
+    assert_eq!(
+        inventory["laws"][0]["target"]["signature"],
+        "(Reading, Choice, (Int, Bool)) -> (Reading, Choice, (Int, Bool))"
+    );
+
+    // The admission-succeeded diagnostic is positive extraction evidence
+    // only. Missing proof and a script explicitly outside the authored
+    // refl/Bool cases subset must still report V0002 in both verdict modes.
+    // Keep the original independently ordered expectation and all compiled
+    // branch/layout checks; it is not a reflexivity example.
+    for proof in ["", "proof adjust do exact reading end\n"] {
+        write(
+            root,
+            "laws/context_admission.law",
+            &format!("{requirement}{proof}"),
+        );
+        for backend in ["native", "reference"] {
+            let evidence = root.join("proofs");
+            let output = Command::new(env!("CARGO_BIN_EXE_meshc"))
+                .arg("verify")
+                .arg(root)
+                .args(["--backend", backend, "--json", "--verdict", "--emit-proof"])
+                .arg(&evidence)
+                .output()
+                .unwrap();
+            let report = read_json(&output, false);
+            let law = &report["laws"][0];
+            assert_eq!(law["status"], "unverified");
+            assert_eq!(
+                law["requirement_digest"],
+                inventory["laws"][0]["requirement_digest"]
+            );
+            assert!(
+                law["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("contextual nominal proof-model admission succeeded"),
+                "{law}"
+            );
+            assert_eq!(diagnostics(&output)[0]["code"], "V0002");
+            assert_eq!(law["unsupported_at"]["path"], "laws/context_admission.law");
+            assert!(law.get("assurance").is_none());
+            assert!(!evidence.exists() || fs::read_dir(evidence).unwrap().next().is_none());
+        }
+    }
+
+    // Execute the ordinary compiled function on every constructor branch.
+    // This is deliberately not a generated MIR fixture or a proof.
+    artifacts::ensure_mesh_rt_staticlib();
+    let test = "tests/context_admission.test.mpl";
+    write(
+        root,
+        test,
+        include_str!("fixtures/context/context_admission.test.mpl"),
+    );
+    let tested = on_cli("test", &root.join(test)).output().unwrap();
+    assert!(
+        tested.status.success(),
+        "{}",
+        artifacts::command_output_text(&tested)
+    );
+    assert!(String::from_utf8_lossy(&tested.stdout)
+        .contains("compiled contextual products and each sum tag"));
+}
+
+#[test]
+fn contextual_authored_reference_proofs_and_compiled_results() {
+    // The authoritative reference lane provides the pinned Lean and
+    // ConLeche. Do not silently substitute native evidence.
+    if std::env::var_os("MESH_VERIFY_LEAN").is_none() {
+        return;
+    }
+    let dir = project();
+    let root = dir.path();
+    write(
+        root,
+        "context_authored.mpl",
+        include_str!("fixtures/context/context_authored.mpl"),
+    );
+    let test = "tests/context_authored.test.mpl";
+    write(
+        root,
+        test,
+        include_str!("fixtures/context/context_authored.test.mpl"),
+    );
+    artifacts::ensure_mesh_rt_staticlib();
+    let tested = on_cli("test", &root.join(test)).output().unwrap();
+    assert!(
+        tested.status.success(),
+        "{}",
+        artifacts::command_output_text(&tested)
+    );
+    let stdout = String::from_utf8_lossy(&tested.stdout);
+    assert!(stdout.contains("compiled authored contextual products and each sum tag"));
+    assert!(stdout.contains("compiled private contextual Bool cases"));
+
+    let source = "laws/context_authored.law";
+    let adjust = include_str!("fixtures/context/context_authored_adjust.law");
+    let choose = include_str!("fixtures/context/context_authored_choose.law");
+    let verify = |evidence: &Path, verdict: bool| {
+        let mut command = on_cli("verify", root);
+        command
+            .args(["--json", "--emit-proof"])
+            .arg(evidence)
+            .env("MESH_VERIFY_Z3", root.join("unavailable-solver"));
+        if verdict {
+            command.arg("--verdict");
+        }
+        command.output().unwrap()
+    };
+    for (name, law, access) in [("adjust", adjust, "public"), ("choose", choose, "private")] {
+        write(root, source, law);
+        let inventory = read_json(&list(root), true);
+        let ordinary = root.join(format!(".{name}-reference"));
+        let verdict = root.join(format!(".{name}-reference-verdict"));
+        for (directory, independent) in [(&ordinary, false), (&verdict, true)] {
+            let result = read_json(&verify(directory, independent), true);
+            let law = &result["laws"][0];
+            assert_eq!(law["status"], "verified");
+            assert_eq!(law["access"], access);
+            assert_eq!(
+                law["requirement_digest"],
+                inventory["laws"][0]["requirement_digest"]
+            );
+            let extensions: std::collections::BTreeSet<_> = fs::read_dir(directory)
+                .unwrap()
+                .map(|entry| {
+                    entry
+                        .unwrap()
+                        .path()
+                        .extension()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect();
+            assert_eq!(
+                extensions,
+                if independent {
+                    ["lean".to_owned(), "ndjson".to_owned()].into()
+                } else {
+                    ["lean".to_owned()].into()
+                }
+            );
+        }
+    }
+
+    // Ordinary well-typed changes, not malformed MIR or proof artifacts.
+    // Each differs in exactly one aspect of the returned aggregate.
+    for (name, from, to) in [
+        ("field", "ready: r.ready", "ready: !r.ready"),
+        ("payload", "Count(original)", "Count(original + 1)"),
+        ("tag", "}, Waiting, values)", "}, Count(r.amount), values)"),
+        ("tuple", "(original, r.ready)", "(original + 1, r.ready)"),
+    ] {
+        assert!(adjust.contains(from));
+        write(root, source, &adjust.replacen(from, to, 1));
+        assert_eq!(read_json(&list(root), true)["laws"][0]["access"], "public");
+        for independent in [false, true] {
+            let evidence = root.join(format!(".wrong-{name}-{independent}"));
+            let output = verify(&evidence, independent);
+            let result = read_json(&output, false);
+            let law = &result["laws"][0];
+            assert_eq!(law["status"], "unverified");
+            assert_eq!(diagnostics(&output)[0]["code"], "V0301");
+            assert!(law.get("assurance").is_none());
+            assert!(!evidence.exists());
+        }
+    }
+
+    // False proof of the original conditional and a wrong Bool branch
+    // both reach the kernel (not the unsupported-model guard).
+    let bad_refl = choose.replace(
+        "cases enabled do
+    false -> refl
+    true -> refl
+  end",
+        "refl",
+    );
+    let bad_branch = choose.replace("Flag(active)", "Flag(!active)");
+    for (i, law) in [bad_refl, bad_branch].iter().enumerate() {
+        write(root, source, law);
+        read_json(&list(root), true);
+        let evidence = root.join(format!(".wrong-choose-{i}"));
+        let output = verify(&evidence, true);
+        assert_eq!(read_json(&output, false)["laws"][0]["status"], "unverified");
+        assert_eq!(diagnostics(&output)[0]["code"], "V0301");
+        assert!(!evidence.exists());
+    }
+
+    let missing = choose.split("proof choose").next().unwrap();
+    let unsupported = format!(
+        "{missing}proof choose do exact enabled end
+"
+    );
+    let non_bool = choose.replace("cases enabled", "cases values");
+    let list_intermediate = choose.replace(
+        "    Flag(active)",
+        "    let discarded = [1, 2]\n    Flag(active)",
+    );
+    for (i, (law, reason)) in [
+        (missing, "an authored proof is required"),
+        (unsupported.as_str(), "only authored refl and Bool cases"),
+        (
+            non_bool.as_str(),
+            "cases requires an available Bool parameter",
+        ),
+        (
+            list_intermediate.as_str(),
+            "term outside the total concrete model subset",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        write(root, source, law);
+        read_json(&list(root), true);
+        let evidence = root.join(format!(".unsupported-choose-{i}"));
+        let output = verify(&evidence, true);
+        let result = read_json(&output, false);
+        assert_eq!(result["laws"][0]["status"], "unverified");
+        assert_eq!(diagnostics(&output)[0]["code"], "V0002");
+        assert!(result["laws"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains(reason));
+        assert!(result["laws"][0].get("assurance").is_none());
+        assert!(!evidence.exists());
+    }
+
+    // The complete admitted model includes implementation helpers, even
+    // when their results normalize to a parameter. A List intermediate
+    // in such a helper is outside this proof slice.
+    write(root, source, choose);
+    let implementation = include_str!("fixtures/context/context_authored.mpl")
+        .replace("    Count(n)\n", "    Count(payload(n))\n");
+    write(
+        root,
+        "context_authored.mpl",
+        &format!("{implementation}\nfn payload(n :: Int) -> Int = n\n"),
+    );
+    let evidence = root.join(".helper-good");
+    read_json(&verify(&evidence, true), true);
+    write(
+        root,
+        "context_authored.mpl",
+        &format!(
+            "{implementation}\nfn payload(n :: Int) -> Int do\n  let discarded = [n]\n  n\nend\n"
+        ),
+    );
+    let evidence = root.join(".helper-list");
+    let output = verify(&evidence, true);
+    let result = read_json(&output, false);
+    assert_eq!(diagnostics(&output)[0]["code"], "V0002");
+    assert!(result["laws"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("term outside the total concrete model subset"));
+    assert!(!evidence.exists());
+}
+
+#[test]
+fn contextual_nested_reference_cases_and_export_no_clobber() {
+    if std::env::var_os("MESH_VERIFY_LEAN").is_none() {
+        return;
+    }
+    let dir = project();
+    let root = dir.path();
+    write(
+        root,
+        "context_nested.mpl",
+        include_str!("fixtures/context/context_nested.mpl"),
+    );
+    let test = "tests/context_nested.test.mpl";
+    write(
+        root,
+        test,
+        include_str!("fixtures/context/context_nested.test.mpl"),
+    );
+    artifacts::ensure_mesh_rt_staticlib();
+    let tested = on_cli("test", &root.join(test)).output().unwrap();
+    assert!(
+        tested.status.success(),
+        "{}",
+        artifacts::command_output_text(&tested)
+    );
+    assert!(
+        String::from_utf8_lossy(&tested.stdout).contains("compiled nested contextual Bool cases")
+    );
+
+    let source = "laws/context_nested.law";
+    let law = include_str!("fixtures/context/context_nested.law");
+    write(root, source, law);
+    let inventory = read_json(&list(root), true);
+    let verify = |directory: &Path, verdict: bool| {
+        let mut command = on_cli("verify", root);
+        command
+            .args(["--json", "--emit-proof"])
+            .arg(directory)
+            .env("MESH_VERIFY_Z3", root.join("unavailable-solver"));
+        if verdict {
+            command.arg("--verdict");
+        }
+        command.output().unwrap()
+    };
+    let directory = root.join(".nested-reference");
+    let independent = root.join(".nested-reference-verdict");
+    for (evidence, verdict) in [(&directory, false), (&independent, true)] {
+        let result = read_json(&verify(evidence, verdict), true);
+        assert_eq!(result["laws"][0]["status"], "verified");
+        assert_eq!(
+            result["laws"][0]["requirement_digest"],
+            inventory["laws"][0]["requirement_digest"]
+        );
+        let extensions: std::collections::BTreeSet<_> = fs::read_dir(evidence)
+            .unwrap()
+            .map(|entry| {
+                entry
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            extensions,
+            if verdict {
+                ["lean".to_owned(), "ndjson".to_owned()].into()
+            } else {
+                ["lean".to_owned()].into()
+            }
+        );
+    }
+
+    // A repeated split is outside the authored cases subset.
+    write(root, source, &law.replacen("cases left", "cases right", 1));
+    read_json(&list(root), true);
+    for verdict in [false, true] {
+        let evidence = root.join(format!(".repeated-{verdict}"));
+        let output = verify(&evidence, verdict);
+        let result = read_json(&output, false);
+        assert_eq!(result["laws"][0]["status"], "unverified");
+        assert_eq!(diagnostics(&output)[0]["code"], "V0002");
+        assert!(result["laws"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("cases requires an available Bool parameter"));
+        assert!(result["laws"][0].get("assurance").is_none());
+        assert!(!evidence.exists());
+    }
+
+    // Export is idempotent, but must not replace an occupied output path.
+    write(root, source, law);
+    let path = fs::read_dir(&directory)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let bytes = fs::read(&path).unwrap();
+    read_json(&verify(&directory, false), true);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    let occupied = b"existing local file\n".to_vec();
+    fs::write(&path, &occupied).unwrap();
+    let result = read_json(&verify(&directory, false), false);
+    assert_eq!(result["laws"][0]["status"], "unverified");
+    assert!(result["laws"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("proof artifact differs"));
+    assert!(result["laws"][0].get("assurance").is_none());
+    assert_eq!(fs::read(&path).unwrap(), occupied);
+    assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+}
+
+#[test]
+fn contextual_laws_refuse_wrong_imports_and_wrong_typed_expected_bodies() {
+    let dir = project();
+    let root = dir.path();
+    let source = context_fixture(root);
+    write(
+        root,
+        "other.mpl",
+        "pub struct OtherLimits do\n  burst_bytes :: Int\nend\n",
+    );
+    for (import, message) in [
+        (
+            "context from Unknown import ProjectState",
+            "unknown checked module",
+        ),
+        (
+            "context from Other import OtherLimits",
+            "own same-package nominal declarations",
+        ),
+        (
+            "context from IngestQuota import Missing",
+            "expected a public struct or sum type",
+        ),
+        (
+            "context from IngestQuota import Hidden",
+            "must name public types",
+        ),
+        (
+            "context from IngestQuota import helper",
+            "expected a public struct or sum type",
+        ),
+        (
+            "context from IngestQuota import ExtraText",
+            "expected a non-generic data struct with Int, Bool or tuple fields",
+        ),
+        (
+            "context from IngestQuota import ProjectLimits",
+            "duplicate context import",
+        ),
+    ] {
+        write(root, "laws/transition.law", &format!("{import}\n{source}"));
+        fails(&list(root), message);
+    }
+
+    // An explicit context import must not bring the whole module into scope.
+    for bad in [
+        source.replace("context from IngestQuota import QuotaTime\n", ""),
+        source.replace("credit: state.credit", "credit: true"),
+        source.replace("credit: state.credit", "credit: hidden()"),
+        source.replace("credit: state.credit", "credit: helper()"),
+        source.replace("RateLimited(1)", "RateLimited(false)"),
+    ] {
+        write(root, "laws/transition.law", &bad);
+        fails(&list(root), "Invalid law body");
+    }
+
+    let wrong_field = source.replace("credit: state.credit", "credit: true");
+    write(root, "laws/transition.law", &wrong_field);
+    let output = list(root);
+    let line = wrong_field
+        .lines()
+        .position(|line| line.contains("credit: true"))
+        .unwrap()
+        + 1;
+    let diagnostic = &diagnostics(&output)[0];
+    assert!(
+        spans(diagnostic)
+            .iter()
+            .any(|(found, _, _)| *found == line as u64),
+        "{diagnostic}"
+    );
+
+    let wrong_signature = format!("{CONTEXT_IMPORTS}law assess(limits :: ProjectLimits, state :: ProjectState, now :: QuotaTime, bytes :: Bool) -> (ProjectState, QuotaDecision) do (state, Admitted) end\n");
+    write(root, "laws/transition.law", &wrong_signature);
+    let output = list(root);
+    fails(&output, "does not match the concrete target");
+    assert_eq!(diagnostics(&output)[0]["code"], "V0102");
+
+    let private_target = source.replace("import assess", "import private assess");
+    write(root, "laws/transition.law", &private_target);
+    fails(&list(root), "is public; remove `private`");
+
+    write(root, "laws/transition.law", &source);
+    write(
+        root,
+        "other.mpl",
+        "pub struct ProjectState do\n  used_bytes :: Int\nend\n",
+    );
+    fails(&list(root), "ambiguous nominal declaration name");
+}
+
+#[test]
+fn contextual_digest_binds_checked_layout_without_changing_legacy_scalar_requirements() {
+    let dir = project();
+    let root = dir.path();
+    write(root, "laws/retry.law", RETRY_LAW);
+    let initial = list(root);
+    let scalar = read_json(&initial, true)["laws"][0].clone();
+    let baseline = root.join(".scalar-baseline.json");
+    fs::write(&baseline, initial.stdout).unwrap();
+
+    let source = context_fixture(root);
+    let mixed = read_json(&list(root), true);
+    let nominal = &mixed["laws"][0];
+    assert_eq!(mixed["laws"][1], scalar);
+    let reversed = CONTEXT_IMPORTS.lines().rev().collect::<Vec<_>>().join("\n");
+    write(
+        root,
+        "laws/transition.law",
+        &format!("{reversed}\n{CONTEXT_BODY}"),
+    );
+    let reordered = read_json(&list(root), true);
+    assert_eq!(
+        reordered["laws"][0]["requirement_digest"],
+        nominal["requirement_digest"]
+    );
+    assert_eq!(reordered["laws"][1], scalar);
+
+    // A new constructor changes the checked declaration, but neither the
+    // target signature nor the expected expression mentions that variant.
+    write(root, "laws/transition.law", &source);
+    write(
+        root,
+        "ingest_quota.mpl",
+        &CONTEXT_POLICY.replace("  Admitted\n", "  Admitted\n  Paused\n"),
+    );
+    let changed = read_json(&list(root), true);
+    assert_eq!(changed["laws"][0]["target"], nominal["target"]);
+    assert_ne!(
+        changed["laws"][0]["requirement_digest"],
+        nominal["requirement_digest"]
+    );
+    assert_eq!(changed["laws"][1], scalar);
+
+    let report = read_json(
+        &Command::new(env!("CARGO_BIN_EXE_meshc"))
+            .arg("verify")
+            .arg(root)
+            .args(["--backend", "native", "--json", "--preserve"])
+            .arg(&baseline)
+            .output()
+            .unwrap(),
+        false,
+    );
+    assert_eq!(report["preservation"]["preserved"], true);
+    assert_eq!(report["laws"][0]["status"], "unverified");
+    assert_eq!(report["laws"][1]["status"], "verified");
+    assert_eq!(
+        report["laws"][1]["requirement_digest"],
+        scalar["requirement_digest"]
+    );
+
+    // Even if a scalar body's syntax and signature are unchanged, an
+    // explicit context is part of the requirement and cannot be erased
+    // to reach the legacy scalar proof path.
+    write(
+        root,
+        "policy.mpl",
+        &format!("{POLICY}\npub struct Marker do\n  value :: Int\nend\n"),
+    );
+    write(
+        root,
+        "laws/retry.law",
+        &format!("context from Policy import Marker\n{RETRY_LAW}"),
+    );
+    let contextual_scalar = read_json(&list(root), true);
+    assert_eq!(contextual_scalar["laws"][1]["target"], scalar["target"]);
+    assert_ne!(
+        contextual_scalar["laws"][1]["requirement_digest"],
+        scalar["requirement_digest"]
+    );
+    let report = read_json(
+        &Command::new(env!("CARGO_BIN_EXE_meshc"))
+            .arg("verify")
+            .arg(root)
+            .args(["--backend", "native", "--json", "--preserve"])
+            .arg(&baseline)
+            .output()
+            .unwrap(),
+        false,
+    );
+    assert_eq!(report["preservation"]["preserved"], false);
+    assert_eq!(report["laws"][1]["status"], "unverified");
+}
+
 #[test]
 fn a_named_proof_must_identify_one_overload_in_its_file() {
     let dir = project();

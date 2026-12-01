@@ -43,7 +43,14 @@ impl NativeArtifact {
         match self {
             Self::Scalar(artifact) => Some(&artifact.requirement),
             Self::List(artifact) => Some(&artifact.requirement),
-            Self::Dependent(_) => None,
+            Self::Dependent(artifact) => match artifact.requirements.as_slice() {
+                [request]
+                    if matches!(request.requirement.access.as_str(), "public" | "private") =>
+                {
+                    Some(&request.requirement)
+                }
+                _ => None,
+            },
             Self::Proof(artifact) => match artifact.requirements.as_slice() {
                 [request] if request.requirement.access != "theorem" => Some(&request.requirement),
                 _ => None,

@@ -27,6 +27,15 @@ pub(super) struct KernelModel {
     pub(super) parameter_models: Vec<ModelType>,
 }
 
+/// A pair of successfully admitted contextual roots and its checked types.
+/// The caller must retain the originating session; this is not proof evidence.
+pub(crate) struct AdmittedContextualResult {
+    pub(super) model: KernelModel,
+    pub(super) result: ModelType,
+    pub(crate) digest: [u8; 32],
+    pub(super) selected: BTreeSet<String>,
+}
+
 /// Symbols whose native calls or argument ABI can change if a project
 /// declaration shadows them. Validate these before translating a project.
 pub(super) const TRUSTED_BUILTINS: &[&str] = &[
@@ -1049,6 +1058,156 @@ impl<'a> ModelSession<'a> {
         })?;
         self.helpers.insert(symbol, helper.clone());
         Ok(helper)
+    }
+
+    /// Check a contextual result model, without producing or checking any
+    /// proof. The expected module is deliberately *not* in self.modules:
+    /// project ownership and MIR search order must remain unchanged.
+    pub(crate) fn admit_contextual_result(
+        &mut self,
+        owner_id: ModuleId,
+        module_name: &str,
+        package: &str,
+        selected: &TypeRegistry,
+        actual: CheckedCallee<'_>,
+        expected: CheckedCallee<'_>,
+        expected_module: &MirModule,
+    ) -> Result<AdmittedContextualResult, EncodingError> {
+        let owners = self
+            .project_owners
+            .as_ref()
+            .ok_or("missing contextual project owners")?;
+        let owner = owners.module(owner_id)?;
+        if owner.module != module_name
+            || owner.package != package
+            || owners.lowering_order.len() != self.modules.len()
+        {
+            return Err("contextual model project owner disagrees with checked binding".into());
+        }
+        let owner_index = owners
+            .lowering_order
+            .iter()
+            .position(|id| *id == owner_id)
+            .ok_or("missing contextual model owner MIR")?;
+        let modules = self.modules;
+        let owner_module = &modules[owner_index];
+        let callee = self
+            .callees
+            .get(actual.function.name.as_str())
+            .ok_or("missing actual contextual model callee")?;
+        if !std::ptr::eq(callee.function, actual.function)
+            || !std::ptr::eq(callee.registry, actual.registry)
+            || callee.lowering != actual.lowering
+            || !owner_module
+                .functions
+                .iter()
+                .any(|f| std::ptr::eq(f, actual.function))
+            || !expected_module
+                .functions
+                .iter()
+                .any(|f| std::ptr::eq(f, expected.function))
+            || self
+                .modules
+                .iter()
+                .any(|module| std::ptr::eq(module, expected_module))
+        {
+            return Err("contextual model body owner disagrees with checked binding".into());
+        }
+        actual
+            .checked_lowering()?
+            .ok_or("missing actual contextual model signature")?;
+        expected
+            .checked_lowering()?
+            .ok_or("missing expected contextual model signature")?;
+        if actual.signature != expected.signature || actual.signature != callee.signature {
+            return Err("contextual model signatures disagree".into());
+        }
+
+        if !self.definitions.is_empty() || !self.families.is_empty() || !self.nominals.is_empty() {
+            return Err("contextual model admission requires a fresh session".into());
+        }
+        check_contextual_nominal_layouts(selected, actual.registry, expected.registry)?;
+        let names = contextual_nominal_names(selected);
+        for &name in &names {
+            if owners.nominals.get(name) != Some(&Some(owner_id)) {
+                return Err(
+                    format!("contextual nominal `{name}` has a different checked owner").into(),
+                );
+            }
+            let mut declarations = self.declarations.iter().filter(|decl| decl.name == name);
+            if !matches!(declarations.next(), Some(decl) if std::ptr::eq(decl.registry, actual.registry))
+                || declarations.next().is_some()
+            {
+                return Err(format!(
+                    "contextual nominal `{name}` has a different checked owner registry"
+                )
+                .into());
+            }
+        }
+
+        for &name in &names {
+            let ty = Ty::Con(TyCon::new(name));
+            let actual_ty = TypeScope::new(self, actual.registry).source(&ty)?;
+            let expected_ty = TypeScope::new(self, expected.registry).source(&ty)?;
+            let ModelType::Nominal(nominal) = &actual_ty else {
+                return Err(format!(
+                    "contextual selection `{name}` did not resolve to a nominal model type"
+                )
+                .into());
+            };
+            if actual_ty != expected_ty {
+                return Err(format!("contextual model types disagree for `{name}`").into());
+            }
+            // TypeScope already checked every real module which carries this
+            // layout. Require the concrete defining module itself to carry it,
+            // and check the isolated law's layout separately, including tags.
+            let definition = &self.nominals[&nominal.key];
+            definition.require_layout(std::slice::from_ref(owner_module))?;
+            definition.require_layout(std::slice::from_ref(expected_module))?;
+        }
+
+        let actual_types = TypeScope::new(self, actual.registry).signature(actual.signature)?;
+        let expected_types =
+            TypeScope::new(self, expected.registry).signature(expected.signature)?;
+        if actual_types != expected_types
+            || actual_types
+                .0
+                .iter()
+                .chain(std::iter::once(&actual_types.1))
+                .any(|ty| !contextual_model_type(ty, &names))
+        {
+            return Err("typed contextual model signatures disagree or are unsupported".into());
+        }
+        let model = self.translate(actual.function, actual.registry, expected)?;
+        let actual_def = &self.definitions[model.actual.0];
+        let expected_def = &self.definitions[model.expected.0];
+        if model.actual == model.expected
+            || actual_def.params != actual_types.0
+            || actual_def.result != actual_types.1
+            || expected_def.params != expected_types.0
+            || expected_def.result != expected_types.1
+            || actual_def.scope != DefinitionScope::Project
+            || expected_def.scope != DefinitionScope::StandaloneLaw
+        {
+            return Err("admitted contextual model signatures or scopes disagree".into());
+        }
+        // This first slice is restricted to the selected nominal families.
+        // In particular an implementation's hidden families do not become
+        // law context via the shared session's nominal cache.
+        if self
+            .families
+            .keys()
+            .any(|name| !names.contains(name.as_str()))
+        {
+            return Err("contextual model uses an unselected nominal family".into());
+        }
+        let digest = self.project_model_digest(&[model.actual, model.expected])?;
+        Ok(AdmittedContextualResult {
+            model,
+            result: actual_types.1,
+            digest,
+            selected: names.into_iter().map(str::to_owned).collect(),
+        })
     }
 
     pub(super) fn translate(
@@ -2373,6 +2532,71 @@ pub(crate) enum ModelType {
     List(Box<ModelType>),
     Tuple(Vec<ModelType>),
     Nominal(NominalType),
+}
+
+fn contextual_nominal_names(selected: &TypeRegistry) -> BTreeSet<&str> {
+    selected
+        .struct_defs
+        .keys()
+        .chain(selected.sum_type_defs.keys())
+        .map(String::as_str)
+        .collect()
+}
+
+/// Compare retained checked public definitions with both checked registries
+/// before lowering the isolated body. Reuse the nominal model's typed
+/// declaration representation, not a second ABI-only layout model.
+pub(crate) fn check_contextual_nominal_layouts(
+    selected: &TypeRegistry,
+    actual: &TypeRegistry,
+    expected: &TypeRegistry,
+) -> Result<(), EncodingError> {
+    let names = contextual_nominal_names(selected);
+    if names.is_empty() {
+        return Err("missing selected contextual nominal layouts".into());
+    }
+    for name in names {
+        let checked = CheckedNominal::read(name, selected)?;
+        if !checked.parameters.is_empty()
+            || checked.origin.is_some()
+            || checked
+                .constructors
+                .iter()
+                .any(|ctor| ctor.fields.iter().any(|(_, ty)| !contextual_field_type(ty)))
+        {
+            return Err(format!("unsupported contextual nominal layout for `{name}`").into());
+        }
+        for registry in [selected, actual, expected] {
+            if registry
+                .struct_defs
+                .get(name)
+                .is_some_and(|def| def.schema.is_some())
+                || CheckedNominal::read(name, registry)? != checked
+            {
+                return Err(
+                    format!("checked contextual nominal layout disagrees for `{name}`").into(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn contextual_field_type(ty: &Ty) -> bool {
+    *ty == Ty::int()
+        || *ty == Ty::bool()
+        || matches!(ty, Ty::Tuple(parts) if parts.len() >= 2 && parts.iter().all(contextual_field_type))
+}
+
+fn contextual_model_type(ty: &ModelType, names: &BTreeSet<&str>) -> bool {
+    match ty {
+        ModelType::Int | ModelType::Bool => true,
+        ModelType::Tuple(parts) => parts.iter().all(|ty| contextual_model_type(ty, names)),
+        ModelType::Nominal(nominal) => {
+            nominal.arguments.is_empty() && names.contains(nominal.head.name.as_str())
+        }
+        _ => false,
+    }
 }
 
 fn parameter_symbol(index: usize) -> String {

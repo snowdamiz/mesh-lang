@@ -8,8 +8,8 @@ use mesh_codegen::mir::{MirFunction, MirModule, MirSourceId, MirSourceSpan};
 use mesh_common::module_graph::ModuleId;
 use mesh_common::span::{LineIndex, Span};
 use mesh_diagnostics::{Code, Diagnostic, Failed, Reporter, SourceFile};
-use mesh_parser::ast::item::FnDef;
-use mesh_parser::law::{LawDeclaration, LawFile, LawImport, LawProof, ProofTerm};
+use mesh_parser::ast::item::{FnDef, Item};
+use mesh_parser::law::{LawContextImport, LawDeclaration, LawFile, LawImport, LawProof, ProofTerm};
 use mesh_parser::{AstNode, SyntaxNode};
 use mesh_pkg::project::{laws, CheckedProject, ProjectData};
 use mesh_typeck::ty::Ty;
@@ -305,10 +305,21 @@ struct BoundLaw {
     entry: InventoryEntry,
     module_id: ModuleId,
     symbol: String,
+    source_symbol: String,
     signature: Ty,
     expected: mesh_parser::Parse,
     expected_types: mesh_typeck::TypeckResult,
+    context: Option<CheckedLawContext>,
     proof: Option<BoundProof>,
+}
+
+/// Selection is retained from binding, not recovered by MIR name. The
+/// registry is a snapshot of just the selected checked public exports.
+struct CheckedLawContext {
+    owner: ModuleId,
+    module: String,
+    selected: mesh_typeck::TypeRegistry,
+    digest_bindings: BTreeMap<String, serde_json::Value>,
 }
 
 struct BoundProof {
@@ -1221,6 +1232,7 @@ fn bind_file(
     };
     let LawFile {
         imports,
+        context_imports,
         laws,
         proofs,
     } = file;
@@ -1285,7 +1297,15 @@ fn bind_file(
         used.insert(import.name.as_str());
         let proof = proofs_by_name.remove(&law.name);
         bound.push(bind_law(
-            package, project, checked, import, law, proof, &at, source,
+            package,
+            project,
+            checked,
+            import,
+            &context_imports,
+            law,
+            proof,
+            &at,
+            source,
         )?);
     }
     if let Some((name, proof)) = proofs_by_name.first_key_value() {
@@ -1314,12 +1334,14 @@ fn bind_law(
     project: &ProjectData,
     checked: &CheckedProject,
     import: &LawImport,
+    context_imports: &[LawContextImport],
     law: LawDeclaration,
     proof: Option<LawProof>,
     at: &impl Fn(Span) -> Location,
     source: &SourceFile,
 ) -> Result<BoundLaw, Diagnostic> {
     let location = at(law.span);
+    let contextual = !context_imports.is_empty();
     let binding = |span, message| {
         Diagnostic::in_file(Code::LawBindingUnresolved, source, message).at(span, "")
     };
@@ -1443,6 +1465,23 @@ fn bind_law(
         }
     };
 
+    if contextual {
+        // The contextual slice binds exactly one concrete declaration, not
+        // the first clause of an overloaded/multi-clause source definition.
+        let matches = target_functions
+            .iter()
+            .filter(|function| {
+                function.name().and_then(|name| name.text()).as_deref() == Some(&import.name)
+                    && parameter_count(function) == arity
+            })
+            .count();
+        if matches != 1 || actual.visibility().is_some() != public {
+            return Err(binding(import.span, format!(
+                "Contextual law requires one checked target declaration with matching visibility: `{target_name}/{arity}`"
+            )));
+        }
+    }
+
     let actual_range = actual.syntax().text_range();
     let actual_type = checked.typeck[idx]
         .types
@@ -1452,7 +1491,13 @@ fn bind_law(
                 "Missing checked signature for `{target_name}/{arity}`"
             ))
         })?;
-    let expected_types = mesh_typeck::check(&law.expected);
+    let (expected_types, context) = if contextual {
+        let (types, context) =
+            check_law_context(project, checked, module_id, context_imports, &law, source)?;
+        (types, Some(context))
+    } else {
+        (mesh_typeck::check(&law.expected), None)
+    };
     if let Some(error) = expected_types.errors.first() {
         let location = error.span().map_or(location.clone(), |range| {
             at(Span::new(
@@ -1480,6 +1525,27 @@ fn bind_law(
         )));
     }
 
+    if let Some(context) = &context {
+        if public
+            && !checked.exports[idx]
+                .as_ref()
+                .and_then(|exports| exports.functions.get(&source_symbol))
+                .is_some_and(|scheme| &scheme.ty == actual_type)
+        {
+            return Err(signature(format!(
+                "Target export signature does not match `{target_name}/{arity}`"
+            )));
+        }
+        if !actual_type
+            .parts()
+            .all(|ty| contextual_signature_type(ty, &context.digest_bindings))
+        {
+            return Err(signature(format!(
+                "Contextual law signatures require Int, Bool, tuples or explicitly imported local nominal types; found {actual_type}"
+            )));
+        }
+    }
+
     let declaration = Location::new(
         &portable_path(&module.path)
             .map_err(|message| Diagnostic::new(Code::PathNotFound, message))?,
@@ -1495,7 +1561,16 @@ fn bind_law(
     };
     let entry = InventoryEntry {
         legacy_target: None,
-        requirement_digest: digest(&target, access, expected_function.syntax()),
+        requirement_digest: if let Some(context) = &context {
+            contextual_digest(
+                &target,
+                access,
+                expected_function.syntax(),
+                &context.digest_bindings,
+            )
+        } else {
+            digest(&target, access, expected_function.syntax())
+        },
         target,
         access,
         location,
@@ -1506,14 +1581,265 @@ fn bind_law(
         entry,
         module_id,
         symbol,
+        source_symbol,
         signature: actual_type.clone(),
         expected: law.expected,
         expected_types,
+        context,
         proof: proof.map(|proof| BoundProof {
             term: proof.term,
             location: at(proof.span),
         }),
     })
+}
+
+/// Ordinary Mesh nominal type equality is based on short names. This first
+/// slice permits only the target module's own public, globally unambiguous,
+/// non-generic declarations. Its checked exports, not reconstructed source
+/// declarations or the target's entire private environment, seed inference.
+/// Checked field types are restricted to closed scalar/tuple layouts.
+fn check_law_context(
+    project: &ProjectData,
+    checked: &CheckedProject,
+    target: ModuleId,
+    imports: &[LawContextImport],
+    law: &LawDeclaration,
+    source: &SourceFile,
+) -> Result<(mesh_typeck::TypeckResult, CheckedLawContext), Diagnostic> {
+    use mesh_typeck::{ImportContext, ModuleExports, VariantFieldInfo};
+
+    let binding = |span, message| {
+        Diagnostic::in_file(Code::LawBindingUnresolved, source, message).at(span, "")
+    };
+    let module = project.graph.get(target);
+    let idx = target.0 as usize;
+    let mut context = ImportContext::empty();
+    let mut selected = ModuleExports {
+        module_name: module.name.clone(),
+        ..Default::default()
+    };
+    let mut bindings = BTreeMap::new();
+    // A checked ordinary nominal key is not module-qualified. Count actual
+    // declaration owners, including private types and aliases, before any
+    // comparison involving such keys. Also exclude shadowed scalar builtins.
+    let mut declared_names = BTreeMap::<String, usize>::new();
+    for item in project
+        .module_parses
+        .iter()
+        .flat_map(|parse| parse.syntax().descendants().filter_map(Item::cast))
+    {
+        if let Some(name) = nominal_name(&item) {
+            *declared_names.entry(name).or_default() += 1;
+        }
+    }
+    if let Some(name) = ["Int", "Bool"]
+        .into_iter()
+        .find(|name| declared_names.contains_key(*name))
+    {
+        return Err(binding(
+            law.span,
+            format!("Contextual law cannot resolve shadowed scalar type `{name}`"),
+        ));
+    }
+    for import in imports {
+        let full_name = format!("{}.{}", import.module, import.name);
+        let invalid = |reason: &str| {
+            binding(
+                import.span,
+                format!("Invalid context import `{full_name}`: {reason}"),
+            )
+        };
+        let id = project
+            .graph
+            .resolve(&import.module)
+            .ok_or_else(|| invalid("unknown checked module"))?;
+        if id != target
+            || module.dependency_root.is_some()
+            || module.path.is_absolute()
+            || module.is_entry
+        {
+            return Err(invalid(
+                "only the target's own same-package nominal declarations are supported",
+            ));
+        }
+        if bindings.contains_key(&import.name) {
+            return Err(invalid("duplicate context import"));
+        }
+        let exports = checked.exports[idx]
+            .as_ref()
+            .ok_or_else(|| invalid("missing checked module exports"))?;
+        if exports.private_names.contains(&import.name) {
+            return Err(invalid("context imports must name public types"));
+        }
+        let tree = project.module_parses[idx].tree();
+        let declaration = tree
+            .items()
+            .find(|item| match item {
+                Item::StructDef(def) => {
+                    def.visibility().is_some() && nominal_name(item).as_ref() == Some(&import.name)
+                }
+                Item::SumTypeDef(def) => {
+                    def.visibility().is_some() && nominal_name(item).as_ref() == Some(&import.name)
+                }
+                _ => false,
+            })
+            .ok_or_else(|| {
+                invalid("expected a public struct or sum type declared in the target module")
+            })?;
+        if declared_names.get(&import.name) != Some(&1) {
+            return Err(invalid(
+                "ambiguous nominal declaration name in the checked project",
+            ));
+        }
+        if exports.resource_types.contains(&import.name)
+            || exports.plaintext_types.contains(&import.name)
+        {
+            return Err(invalid("resource and plaintext types are unsupported"));
+        }
+        let layout = match declaration {
+            Item::StructDef(_) => {
+                let def = exports
+                    .struct_defs
+                    .get(&import.name)
+                    .ok_or_else(|| invalid("missing checked struct export"))?;
+                if def.name != import.name
+                    || !def.generic_params.is_empty()
+                    || def.schema.is_some()
+                    || !def.fields.iter().all(|(_, ty)| context_field_type(ty))
+                {
+                    return Err(invalid(
+                        "expected a non-generic data struct with Int, Bool or tuple fields",
+                    ));
+                }
+                selected
+                    .struct_defs
+                    .insert(import.name.clone(), def.clone());
+                let fields = def
+                    .fields
+                    .iter()
+                    .map(|(name, ty)| (name, ty.to_string()))
+                    .collect::<Vec<_>>();
+                serde_json::json!({"kind": "struct", "fields": fields})
+            }
+            Item::SumTypeDef(_) => {
+                let def = exports
+                    .sum_type_defs
+                    .get(&import.name)
+                    .ok_or_else(|| invalid("missing checked sum export"))?;
+                if def.name != import.name
+                    || !def.generic_params.is_empty()
+                    || def.indexed.is_some()
+                {
+                    return Err(invalid("generic and indexed sum types are unsupported"));
+                }
+                let mut variants = Vec::new();
+                for variant in &def.variants {
+                    if variant.indexed.is_some() {
+                        return Err(invalid("indexed constructors are unsupported"));
+                    }
+                    let mut fields = Vec::new();
+                    for field in &variant.fields {
+                        let (name, ty) = match field {
+                            VariantFieldInfo::Positional(ty) => (None, ty),
+                            VariantFieldInfo::Named(name, ty) => (Some(name), ty),
+                        };
+                        if !context_field_type(ty) {
+                            return Err(invalid("expected Int, Bool or tuple constructor fields"));
+                        }
+                        fields.push((name, ty.to_string()));
+                    }
+                    variants.push((&variant.name, fields));
+                }
+                selected
+                    .sum_type_defs
+                    .insert(import.name.clone(), def.clone());
+                serde_json::json!({"kind": "sum", "variants": variants})
+            }
+            _ => unreachable!("only public nominal declarations passed the filter"),
+        };
+        bindings.insert(
+            import.name.clone(),
+            serde_json::json!({
+                "module": &module.name,
+                "name": &import.name,
+                "layout": layout,
+            }),
+        );
+    }
+    // Do not expose the ordinary module's unselected exports, trait impls,
+    // helpers or private names, nor let the expected body add declarations
+    // that replace the imported registry entries.
+    if let Some(item) = law
+        .expected
+        .syntax()
+        .descendants()
+        .filter_map(Item::cast)
+        .find(|item| !matches!(item, Item::FnDef(_) | Item::LetBinding(_)))
+    {
+        let range = item.syntax().text_range();
+        return Err(binding(
+            Span::new(
+                law.span.start + u32::from(range.start()),
+                law.span.start + u32::from(range.end()),
+            ),
+            "Contextual law bodies cannot declare additional imports or types".into(),
+        ));
+    }
+    context
+        .module_exports
+        .insert(module.name.clone(), selected.clone());
+    context.project_modules = project
+        .graph
+        .modules
+        .iter()
+        .map(|module| module.name.clone())
+        .collect();
+    let result = mesh_typeck::check_with_nominal_context(&law.expected, &context)
+        .map_err(|(nominal, conflicting)| {
+            let span = imports.iter().find(|import| import.name == nominal)
+                .map_or(law.span, |import| import.span);
+            binding(span, format!("Context import `{nominal}` conflicts with type or constructor name `{conflicting}`"))
+        })?;
+    let mut registry = mesh_typeck::TypeRegistry::default();
+    registry.struct_defs = selected.struct_defs;
+    registry.sum_type_defs = selected.sum_type_defs;
+    Ok((
+        result,
+        CheckedLawContext {
+            owner: target,
+            module: module.name.clone(),
+            selected: registry,
+            digest_bindings: bindings,
+        },
+    ))
+}
+
+fn nominal_name(item: &Item) -> Option<String> {
+    match item {
+        Item::StructDef(def) => def.name(),
+        Item::SumTypeDef(def) => def.name(),
+        Item::TypeAliasDef(def) => def.name(),
+        Item::InterfaceDef(def) => def.name(),
+        Item::ActorDef(def) => def.name(),
+        Item::ServiceDef(def) => def.name(),
+        Item::SupervisorDef(def) => def.name(),
+        _ => None,
+    }?
+    .text()
+}
+
+fn context_field_type(ty: &Ty) -> bool {
+    *ty == Ty::int()
+        || *ty == Ty::bool()
+        || matches!(ty, Ty::Tuple(parts) if parts.iter().all(context_field_type))
+}
+
+fn contextual_signature_type(ty: &Ty, bindings: &BTreeMap<String, serde_json::Value>) -> bool {
+    let nominal = |ty: &Ty| matches!(ty, Ty::Con(con) if con.indexed_origin.is_none() && bindings.contains_key(&con.name));
+    context_field_type(ty)
+        || nominal(ty)
+        || matches!(ty, Ty::Tuple(parts) if parts.iter().all(|part| contextual_signature_type(part, bindings)))
+        || matches!(ty, Ty::App(con, args) if args.is_empty() && nominal(con))
 }
 
 fn parameter_count(function: &FnDef) -> usize {
@@ -1546,6 +1872,24 @@ fn digest(target: &Target, access: Access, function: &SyntaxNode) -> String {
     format!("{:x}", hash.finalize())
 }
 
+/// Use a new digest domain only for contextual requirements. The declaring
+/// module, exported names and checked layouts (including field/variant order)
+/// travel with the existing target identity and expected expression.
+fn contextual_digest(
+    target: &Target,
+    access: Access,
+    function: &SyntaxNode,
+    bindings: &BTreeMap<String, serde_json::Value>,
+) -> String {
+    let identity =
+        serde_json::to_vec(&(target, access, bindings)).expect("law context is serializable");
+    let mut hash = Sha256::new();
+    hash.update(b"mesh-law-context-v1\0");
+    hash.update(identity);
+    hash_syntax(function, &mut hash);
+    format!("{:x}", hash.finalize())
+}
+
 /// Hash CST structure as well as token spelling. A newline that changes how
 /// Mesh parsed the function changes its tree even though trivia is skipped.
 fn hash_syntax(node: &SyntaxNode, hash: &mut Sha256) {
@@ -1566,6 +1910,190 @@ fn hash_syntax(node: &SyntaxNode, hash: &mut Sha256) {
     hash.update([2]);
 }
 
+/// Pair the original checked owner body and signature with an independently
+/// lowered standalone expected body. Consume the result while that exact
+/// session and isolated expected MIR are alive. Admission is extraction only.
+fn with_contextual_law<T>(
+    law: &BoundLaw,
+    context: &CheckedLawContext,
+    project: &ProjectData,
+    checked: &CheckedProject,
+    modules: &[MirModule],
+    signatures: &[Vec<mesh_codegen::mir::lower::LoweredSignature>],
+    consume: impl FnOnce(
+        &verify_proof::ModelSession<'_>,
+        verify_proof::model::AdmittedContextualResult,
+        &MirFunction,
+    ) -> T,
+) -> Result<T, verify_solver::EncodingError> {
+    if context.owner != law.module_id
+        || context.module != law.entry.target.module
+        || project.compilation_order.len() != modules.len()
+        || signatures.len() != modules.len()
+    {
+        return Err("contextual law target owner or lowering order disagrees".into());
+    }
+    let index = project
+        .compilation_order
+        .iter()
+        .position(|id| *id == context.owner)
+        .ok_or("missing contextual law target module")?;
+    let actual_body = lowered_function(&modules[index], &law.symbol)?;
+    verify_proof::require_unambiguous_definition(modules, actual_body)?;
+
+    let declared = verify_proof::nominal_declarations(project, checked);
+    let callees = verify_proof::checked_callees(project, checked, modules, signatures);
+    let actual = callees
+        .get(law.symbol.as_str())
+        .copied()
+        .ok_or("missing unique checked contextual target signature")?;
+    let actual_entry = actual
+        .lowering
+        .ok_or("missing lowered contextual target signature")?;
+    if !std::ptr::eq(actual.function, actual_body)
+        || !std::ptr::eq(
+            actual.registry,
+            &checked.typeck[context.owner.0 as usize].type_registry,
+        )
+        || actual.signature != &law.signature
+        || actual_entry.source_name != law.source_symbol
+        || actual_entry.source_file != Some(MirSourceId(context.owner.0 as usize))
+        || u32::from(actual_entry.declaration.start()) != law.entry.declaration.start
+        || u32::from(actual_entry.declaration.end()) != law.entry.declaration.end
+    {
+        return Err("lowered contextual target does not match its checked declaration".into());
+    }
+
+    let expected_source = MirSourceId(project.module_parses.len());
+    let function = law
+        .expected
+        .tree()
+        .fn_defs()
+        .next()
+        .ok_or("missing expected contextual law declaration")?;
+    let range = function.syntax().text_range();
+    let expected_type = law
+        .expected_types
+        .types
+        .get(&range)
+        .ok_or("missing checked contextual law signature")?;
+    verify_proof::model::check_contextual_nominal_layouts(
+        &context.selected,
+        actual.registry,
+        &law.expected_types.type_registry,
+    )?;
+    let (expected_module, expected_signatures) =
+        mesh_codegen::mir::lower::lower_contextual_law_to_mir_with_signatures(
+            &law.expected,
+            &law.expected_types,
+            &context.selected,
+            expected_source,
+        )?;
+    let expected_symbol =
+        mesh_codegen::verification_function_symbol("", &law.entry.target.function, false);
+    let expected = lowered_function(&expected_module, &expected_symbol)?;
+    let mut entries = expected_signatures
+        .iter()
+        .filter(|entry| entry.symbol == expected_symbol);
+    let entry = entries
+        .next()
+        .ok_or("missing lowered contextual law signature")?;
+    if entries.next().is_some()
+        || entry.source_file != Some(expected_source)
+        || entry.declaration != range
+        || entry.source_name != law.entry.target.function
+        || &entry.signature != expected_type
+        || expected_type != &law.signature
+    {
+        return Err("lowered contextual law does not match its checked declaration".into());
+    }
+    let expected = verify_proof::CheckedCallee {
+        function: expected,
+        signature: expected_type,
+        registry: &law.expected_types.type_registry,
+        lowering: Some(entry),
+    };
+    let mut session = verify_proof::ModelSession::new(modules, &declared)
+        .with_callees(callees)
+        .with_project_owners(project, &law.entry.target.package);
+    let admitted = session.admit_contextual_result(
+        context.owner,
+        &context.module,
+        &law.entry.target.package,
+        &context.selected,
+        actual,
+        expected,
+        &expected_module,
+    )?;
+    Ok(consume(&session, admitted, expected.function))
+}
+
+fn prove_admitted_contextual(
+    law: &BoundLaw,
+    session: &verify_proof::ModelSession<'_>,
+    admitted: verify_proof::model::AdmittedContextualResult,
+    expected: &MirFunction,
+    settings: verify_proof::Settings<'_>,
+    mode: Mode<'_>,
+) -> Result<Verdict, verify_solver::EncodingError> {
+    let unverified = |reason| verify_solver::EncodingError::new(Code::LawUnverified, reason);
+    let proof = law.proof.as_ref().ok_or_else(|| {
+        unverified("Checked contextual nominal proof-model admission succeeded; an authored proof is required")
+    })?;
+    match mode {
+        Mode::Verify(Backend::Reference) => {
+            return verify_proof::contextual::check_reference(
+                session,
+                admitted,
+                expected,
+                &proof.term,
+                settings,
+            );
+        }
+        Mode::Verify(Backend::Native) | Mode::Replay(NativeArtifact::Dependent(_)) => {}
+        Mode::Replay(_) => {
+            return Err(unverified("Checked contextual nominal proof-model admission succeeded; this replay calculus cannot check a contextual authored result proof"));
+        }
+    }
+
+    let deadline = verify_native::deadline_for(30_000)?;
+    verify_native::remaining(deadline)?;
+    let evidence =
+        verify_proof::contextual::native_evidence(session, &admitted, expected, &proof.term)?;
+    verify_native::remaining(deadline)?;
+    let requirements = vec![DependentRequirement {
+        requirement: law.entry.native_requirement(),
+        theorem: evidence.theorem,
+    }];
+    if settings.verdict {
+        verify_native::check_independent_dependent(evidence.checked.as_slice())?;
+        verify_native::remaining(deadline)?;
+    }
+    if let Mode::Replay(NativeArtifact::Dependent(artifact)) = mode {
+        // Saved evidence is not a substitute for the current authored proof.
+        // Both it and the freshly checked environment must satisfy the
+        // authentic current requirement and project-model identity.
+        artifact
+            .check_project_bound(&requirements, evidence.checked.as_slice(), admitted.digest)
+            .map_err(verify_native::replay_error)?;
+        verify_native::remaining(deadline)?;
+        return Ok(Verdict::Verified);
+    }
+    let artifact = DependentArtifact::new_encoded_from_checked(
+        requirements,
+        evidence.checked,
+        Some(admitted.digest),
+    )
+    .map_err(verify_native::replay_error)?;
+    verify_native::remaining(deadline)?;
+    if let Some(directory) = settings.emit {
+        // Publication is the last step, after all proof, independent,
+        // canonical encoding and deadline checks have succeeded.
+        verify_native::emit_dependent_artifact(directory, &artifact)?;
+    }
+    Ok(Verdict::Verified)
+}
+
 fn prove(
     law: &BoundLaw,
     project: &ProjectData,
@@ -1575,6 +2103,49 @@ fn prove(
     proof_settings: verify_proof::Settings<'_>,
     mode: Mode<'_>,
 ) -> Result<Verdict, verify_solver::EncodingError> {
+    if let Some(context) = &law.context {
+        // Admission remains ahead of every contextual proof/replay route.
+        // Unsupported models and scripts retain V0002 and cannot fall back.
+        let admission = with_contextual_law(
+            law,
+            context,
+            project,
+            checked,
+            modules,
+            signatures,
+            |session, admitted, expected| {
+                prove_admitted_contextual(law, session, admitted, expected, proof_settings, mode)
+            },
+        );
+        let mut error = match admission {
+            Ok(Ok(verdict)) => return Ok(verdict),
+            Ok(Err(error)) => error,
+            Err(error) => {
+                let mut refusal = verify_solver::EncodingError::new(
+                    Code::LawUnverified,
+                    format!(
+                        "Checked contextual nominal proof-model admission refused: {}",
+                        error.reason
+                    ),
+                );
+                refusal.location = error.location;
+                refusal
+            }
+        };
+        if error.code == Code::LawUnverified {
+            let range = law.expected.syntax().text_range();
+            error.location = error.location.or(Some(MirSourceSpan {
+                file: MirSourceId(project.module_parses.len()),
+                span: Span::new(range.start().into(), range.end().into()),
+            }));
+        }
+        return Err(error);
+    }
+    if matches!(mode, Mode::Replay(NativeArtifact::Dependent(_))) {
+        return Err(verify_native::replay_error(
+            "dependent result evidence requires a current contextual authored result law",
+        ));
+    }
     if law.proof.is_none()
         && !law
             .signature
@@ -2017,5 +2588,260 @@ mod native_named_identity_tests {
         ] {
             assert!(named_dependent_requirements(&theorems, &invalid, &declarations).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod contextual_admission_tests {
+    use super::*;
+    use mesh_codegen::mir::lower::LoweredSignature;
+    use mesh_codegen::mir::MirType;
+    use mesh_pkg::project::{check_project, load_modules, read_file};
+
+    const IMPLEMENTATION: &str = include_str!("../tests/fixtures/context/context_admission.mpl");
+    const REQUIREMENT: &str = include_str!("../tests/fixtures/context/context_admission.law");
+
+    struct Fixture {
+        _directory: tempfile::TempDir,
+        project: ProjectData,
+        checked: CheckedProject,
+        modules: Vec<MirModule>,
+        signatures: Vec<Vec<LoweredSignature>>,
+        law: BoundLaw,
+    }
+
+    fn fixture(file: &str, implementation: &str, requirement: &str) -> Fixture {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::write(
+            root.join("mesh.toml"),
+            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        // Force dependency order to differ from module-id order. The target
+        // file sorts before Zzz, but its ordinary import makes Zzz lower first.
+        fs::write(root.join("aaa.mpl"), "fn unused() -> Int = 1\n").unwrap();
+        fs::write(
+            root.join("zzz.mpl"),
+            "pub fn dependency_value() -> Int = 1\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join(file),
+            format!("from Zzz import dependency_value\n{implementation}"),
+        )
+        .unwrap();
+        let project = load_modules(root, None, &[], false, &read_file).unwrap();
+        let mut checked = check_project(&project, false);
+        for result in &checked.typeck {
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+        }
+        let path = "laws/context_admission.law";
+        let source = SourceFile::new(PathBuf::from(path), requirement.to_owned());
+        let mut laws = bind_file(
+            "fixture",
+            path,
+            &source,
+            mesh_parser::law::parse(requirement).unwrap(),
+            &project,
+            &checked,
+        )
+        .unwrap();
+        assert_eq!(laws.len(), 1);
+        let law = laws.pop().unwrap();
+        let owner_index = project
+            .compilation_order
+            .iter()
+            .position(|id| *id == law.module_id)
+            .unwrap();
+        let dependency = project.graph.resolve("Zzz").unwrap();
+        let dependency_index = project
+            .compilation_order
+            .iter()
+            .position(|id| *id == dependency)
+            .unwrap();
+        assert!(law.module_id.0 < dependency.0);
+        assert!(dependency_index < owner_index);
+        assert_ne!(owner_index, law.module_id.0 as usize);
+        let ids = source_ids(&project);
+        let mut lowering = crate::VerificationLowering::default();
+        let modules = crate::lower_checked_modules(
+            &project,
+            &mut checked,
+            |parse| ids.get(&std::ptr::from_ref(parse)).copied(),
+            &[],
+            Some(&mut lowering),
+            &mut Reporter::stderr(mesh_diagnostics::Format::Json),
+        )
+        .unwrap();
+        Fixture {
+            _directory: directory,
+            project,
+            checked,
+            modules,
+            signatures: lowering.signatures,
+            law,
+        }
+    }
+
+    fn admit(law: &BoundLaw, project: &Fixture) -> Result<[u8; 32], verify_solver::EncodingError> {
+        with_contextual_law(
+            law,
+            law.context.as_ref().unwrap(),
+            &project.project,
+            &project.checked,
+            &project.modules,
+            &project.signatures,
+            |_, admitted, _| admitted.digest,
+        )
+    }
+
+    #[test]
+    fn contextual_expected_mir_keeps_selected_checked_shapes_and_signatures() {
+        let fixture = fixture("context_admission.mpl", IMPLEMENTATION, REQUIREMENT);
+        let law = &fixture.law;
+        let context = law.context.as_ref().unwrap();
+        let source = MirSourceId(fixture.project.module_parses.len());
+        let (expected, signatures) =
+            mesh_codegen::mir::lower::lower_contextual_law_to_mir_with_signatures(
+                &law.expected,
+                &law.expected_types,
+                &context.selected,
+                source,
+            )
+            .unwrap();
+        let index = fixture
+            .project
+            .compilation_order
+            .iter()
+            .position(|id| *id == context.owner)
+            .unwrap();
+        for module in [&fixture.modules[index], &expected] {
+            let record = module
+                .structs
+                .iter()
+                .find(|def| def.name == "Reading")
+                .unwrap();
+            assert_eq!(
+                record.fields,
+                [
+                    ("amount".to_owned(), MirType::Int),
+                    ("ready".to_owned(), MirType::Bool),
+                    ("sample".to_owned(), MirType::Ptr),
+                ]
+            );
+            let sum = module
+                .sum_types
+                .iter()
+                .find(|def| def.name == "Choice")
+                .unwrap();
+            assert_eq!(
+                sum.variants
+                    .iter()
+                    .map(|variant| (variant.name.as_str(), variant.tag, variant.fields.clone()))
+                    .collect::<Vec<_>>(),
+                [
+                    ("Waiting", 0, vec![]),
+                    ("Count", 1, vec![MirType::Int]),
+                    ("Flag", 2, vec![MirType::Bool]),
+                ]
+            );
+        }
+        assert!(!expected
+            .structs
+            .iter()
+            .any(|def| def.name == "HiddenRecord"));
+        assert!(!expected
+            .sum_types
+            .iter()
+            .any(|def| def.name == "UnselectedChoice"));
+        assert!(!expected
+            .functions
+            .iter()
+            .any(|function| function.name == "helper"));
+        assert_eq!(signatures.len(), 1);
+        let signature = &signatures[0];
+        assert_eq!(signature.source_name, "adjust");
+        assert_eq!(signature.source_file, Some(source));
+        assert_eq!(signature.signature, law.signature);
+        assert_eq!(
+            signature.declaration,
+            law.expected
+                .tree()
+                .fn_defs()
+                .next()
+                .unwrap()
+                .syntax()
+                .text_range()
+        );
+        // Admission runs the existing typed translator over every arm of
+        // both programs and computes the project-bound structural digest.
+        let digest = admit(law, &fixture).unwrap();
+        assert_eq!(digest, admit(law, &fixture).unwrap());
+    }
+
+    #[test]
+    fn contextual_admission_rejects_binding_from_different_checked_source() {
+        let initial = fixture("context_admission.mpl", IMPLEMENTATION, REQUIREMENT);
+        let original = admit(&initial.law, &initial).unwrap();
+
+        // These are independently checked ordinary programs with unchanged
+        // function source ranges. The tuple field edit retains the same Ptr
+        // ABI; only its checked element types change.
+        let changed = IMPLEMENTATION.replace("sample :: (Int, Bool)", "sample :: (Bool, Int)");
+        let layout = fixture("context_admission.mpl", &changed, REQUIREMENT);
+        assert!(admit(&initial.law, &layout)
+            .unwrap_err()
+            .reason
+            .contains("checked contextual nominal layout disagrees"));
+        assert_ne!(admit(&layout.law, &layout).unwrap(), original);
+
+        // Reordering a sum's variants preserves each payload type but
+        // changes the declared tags. A retained selection cannot be reused.
+        let changed = IMPLEMENTATION.replace(
+            "  Waiting\n  Count(value :: Int)\n",
+            "  Count(value :: Int)\n  Waiting\n",
+        );
+        let reordered = fixture("context_admission.mpl", &changed, REQUIREMENT);
+        assert!(admit(&initial.law, &reordered)
+            .unwrap_err()
+            .reason
+            .contains("checked contextual nominal layout disagrees"));
+        assert_ne!(admit(&reordered.law, &reordered).unwrap(), original);
+
+        // The same declarations and body in a different owning module must
+        // have a different project identity, not resolve by their short names.
+        let moved_requirement = REQUIREMENT.replace("ContextAdmission", "ContextRelocated");
+        let moved = fixture("context_relocated.mpl", IMPLEMENTATION, &moved_requirement);
+        assert!(admit(&initial.law, &moved)
+            .unwrap_err()
+            .reason
+            .contains("owner"));
+        assert_ne!(admit(&moved.law, &moved).unwrap(), original);
+
+        // A different boxed tuple signature uses the same MIR ABI. It is
+        // not the checked function bound by the original law.
+        let change_signature = |source: &str| {
+            source
+                .replace("pair :: (Int, Bool)", "pair :: (Bool, Int)")
+                .replace(
+                    "(Reading, Choice, (Int, Bool))",
+                    "(Reading, Choice, (Bool, Int))",
+                )
+                .replace(
+                    "(reading.amount, reading.ready)",
+                    "(reading.ready, reading.amount)",
+                )
+        };
+        let signature = fixture(
+            "context_admission.mpl",
+            &change_signature(IMPLEMENTATION),
+            &change_signature(REQUIREMENT),
+        );
+        assert!(admit(&initial.law, &signature)
+            .unwrap_err()
+            .reason
+            .contains("checked declaration"));
+        assert_ne!(admit(&signature.law, &signature).unwrap(), original);
     }
 }

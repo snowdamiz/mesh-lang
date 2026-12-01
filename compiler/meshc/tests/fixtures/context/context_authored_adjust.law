@@ -1,0 +1,31 @@
+context from ContextAuthored import Reading
+context from ContextAuthored import Choice
+from ContextAuthored import adjust
+
+law adjust(r :: Reading, decision :: Choice, values :: (Int, Bool)) -> (Reading, Choice, (Int, Bool)) do
+  case decision do
+    Waiting ->
+      let original = r.amount
+      (Reading {
+        sample: r.sample,
+        ready: r.ready,
+        amount: original + 1
+      }, Count(original), values)
+    Count(n) ->
+      let original = r.amount
+      (Reading {
+        sample: r.sample,
+        ready: r.ready,
+        amount: original + n
+      }, Flag(r.ready), (original, r.ready))
+    Flag(active) -> (Reading {
+      ready: active,
+      sample: r.sample,
+      amount: r.amount
+    }, Waiting, values)
+  end
+end
+
+proof adjust do
+  refl
+end

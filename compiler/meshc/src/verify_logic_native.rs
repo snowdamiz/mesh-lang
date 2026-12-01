@@ -219,7 +219,7 @@ pub(super) fn evidence(program: &Program) -> std::result::Result<NativeEvidence,
         };
         let result = elaborator.declaration(id, declaration).map_err(|err| {
             failure(
-                Code::LawUnsupported,
+                err.code,
                 if err.in_proof {
                     proof_loc.unwrap_or(loc)
                 } else {
@@ -254,7 +254,26 @@ pub(super) fn evidence(program: &Program) -> std::result::Result<NativeEvidence,
 
 struct ElaborationError {
     in_proof: bool,
+    code: Code,
     reason: String,
+}
+
+// String errors propagated by proof elaboration retain their existing
+// unsupported classification. Only an encountered Goal has a distinct code.
+impl From<String> for ElaborationError {
+    fn from(reason: String) -> Self {
+        Self {
+            in_proof: true,
+            code: Code::LawUnsupported,
+            reason,
+        }
+    }
+}
+
+impl From<&str> for ElaborationError {
+    fn from(reason: &str) -> Self {
+        reason.to_owned().into()
+    }
 }
 
 #[derive(Clone)]
@@ -345,10 +364,7 @@ impl Elaborator {
     ) -> std::result::Result<Declaration, ElaborationError> {
         let statement = |reason: String| ElaborationError {
             in_proof: false,
-            reason,
-        };
-        let script = |reason: String| ElaborationError {
-            in_proof: true,
+            code: Code::LawUnsupported,
             reason,
         };
         let mut context = Context::default();
@@ -383,7 +399,7 @@ impl Elaborator {
                     }
                 }
                 let mut goal = self.prop(proposition, &mut context, 0).map_err(statement)?;
-                let mut evidence = self.proof(proof, &goal, &mut context, 0).map_err(script)?;
+                let mut evidence = self.proof(proof, &goal, &mut context, 0)?;
                 while let Some((_, local)) = context.names.last().copied() {
                     match local {
                         Local::Value(_, sort) => {
@@ -645,15 +661,22 @@ impl Elaborator {
         })
     }
 
-    fn proof(&self, proof: &Proof, goal: &P, context: &mut Context, depth: usize) -> Result<E> {
+    fn proof(
+        &self,
+        proof: &Proof,
+        goal: &P,
+        context: &mut Context,
+        depth: usize,
+    ) -> std::result::Result<E, ElaborationError> {
         self.visit(depth)?;
         Ok(match proof {
             Proof::Refl => E::Refl,
             Proof::Goal => {
-                return Err(format!(
-                    "open Mesh proof goal: ⊢ {} (core syntax)",
-                    goal_shape(goal)
-                ))
+                return Err(ElaborationError {
+                    in_proof: true,
+                    code: Code::LawUnverified,
+                    reason: format!("open Mesh proof goal: ⊢ {} (core syntax)", goal_shape(goal)),
+                })
             }
             Proof::Exact(term) => self.exact(term, context, depth + 1)?.1,
             Proof::Intro(name, rest) => match goal {
@@ -1371,6 +1394,25 @@ proof wrong do cases b do true -> refl; false -> refl end end
             add(unary(T::Var(1)), T::Var(2)),
         );
         assert!(found.get());
+    }
+
+    #[test]
+    fn open_goals_are_unverified_not_unsupported() {
+        let checked =
+            "theorem t() do forall n :: Nat do n == n end end\nproof t do intro n do refl end end";
+        accepts(checked);
+        for source in [
+            "theorem t() do True end\nproof t do goal end",
+            &checked.replace("refl", "goal"),
+        ] {
+            let error = rejects(source);
+            assert_eq!(error.code, Code::LawUnverified);
+            assert!(error.reason.contains("open Mesh proof goal: ⊢"));
+            assert_eq!(error.location.unwrap().path, "native-test.law");
+        }
+
+        let error = rejects("theorem t() do 1 + 1 == 2 end\nproof t do refl end");
+        assert_eq!(error.code, Code::LawUnsupported);
     }
 
     #[test]

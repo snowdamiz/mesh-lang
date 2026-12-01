@@ -9,6 +9,7 @@ use crate::{Parse, ParseError, SyntaxKind};
 
 pub struct LawFile {
     pub imports: Vec<LawImport>,
+    pub context_imports: Vec<LawContextImport>,
     pub laws: Vec<LawDeclaration>,
     pub proofs: Vec<LawProof>,
 }
@@ -17,6 +18,13 @@ pub struct LawImport {
     pub module: String,
     pub name: String,
     pub private: bool,
+    pub span: Span,
+}
+
+/// An explicit public type import for the expected expression, not a law target.
+pub struct LawContextImport {
+    pub module: String,
+    pub name: String,
     pub span: Span,
 }
 
@@ -56,7 +64,7 @@ pub enum ProofTerm {
     },
 }
 
-/// Parse target imports, result laws, and separately declared proofs. The
+/// Parse target and context imports, result laws, and separately declared proofs. The
 /// first syntax error is `P0201`, or `P0202` past a nesting limit.
 pub fn parse(source: &str) -> Result<LawFile, ParseError> {
     parse_law_file(source).map_err(law_error)
@@ -93,18 +101,25 @@ fn parse_law_file(source: &str) -> Result<LawFile, ParseError> {
     let mut parser = Parser::new(source);
     let root = parser.open();
     let mut imports = Vec::new();
+    let mut context_imports = Vec::new();
     let mut laws = Vec::new();
     let mut proofs = Vec::new();
     parser.eat_separators();
     while !parser.at(SyntaxKind::EOF) && !parser.has_error() {
         match parser.current_text() {
             "from" if laws.is_empty() => imports.push(parse_import(&mut parser)),
+            "context" if laws.is_empty() => {
+                if let Some(import) = parse_context_import(&mut parser) {
+                    context_imports.push(import);
+                }
+            }
             "law" => laws.push(parse_declaration(&mut parser)),
             "proof" if !laws.is_empty() => {
                 if let Some(proof) = parse_proof(&mut parser) {
                     proofs.push(proof);
                 }
             }
+            "context" => parser.error("context imports must precede laws"),
             _ => parser.error("expected a target import or a `law` declaration"),
         }
         if !parser.has_error() {
@@ -151,8 +166,33 @@ fn parse_law_file(source: &str) -> Result<LawFile, ParseError> {
         .collect::<Result<_, _>>()?;
     Ok(LawFile {
         imports,
+        context_imports,
         laws,
         proofs,
+    })
+}
+
+fn parse_context_import(parser: &mut Parser<'_>) -> Option<LawContextImport> {
+    let start = parser.current_span().start;
+    parser.advance(); // context
+    if parser.current_text() != "from" {
+        parser.error("expected `from` after `context`");
+        return None;
+    }
+    let import = parse_import(parser);
+    let span = Span::new(start, import.span.end);
+    if import.private {
+        parser.report_here(ParseError::new(
+            Code::LawSyntax,
+            "context imports must name public types",
+            span,
+        ));
+        return None;
+    }
+    Some(LawContextImport {
+        module: import.module,
+        name: import.name,
+        span,
     })
 }
 
@@ -345,12 +385,39 @@ mod tests {
         let source = format!("from Stats.List import private count\n{LAW}");
         let file = parse(&source).unwrap();
         assert_eq!(file.imports.len(), 1);
+        assert!(file.context_imports.is_empty());
         assert_eq!(file.imports[0].module, "Stats.List");
         assert_eq!(file.imports[0].name, "count");
         assert!(file.imports[0].private);
         assert_eq!(file.laws.len(), 1);
         assert_eq!(file.laws[0].name, "count");
         assert!(file.proofs.is_empty());
+    }
+
+    #[test]
+    fn context_imports_are_distinct_from_targets_and_preserve_offsets() {
+        let context = "context from Stats.List import Entry";
+        let source = format!("{context}\nfrom Stats.List import count\n{LAW}");
+        let file = parse(&source).unwrap();
+        assert_eq!(file.imports.len(), 1);
+        assert_eq!(file.imports[0].name, "count");
+        assert_eq!(file.context_imports.len(), 1);
+        let import = &file.context_imports[0];
+        assert_eq!(import.module, "Stats.List");
+        assert_eq!(import.name, "Entry");
+        assert_eq!(import.span, Span::new(0, context.len() as u32));
+        assert_eq!(
+            file.laws[0].span.start,
+            source.find("law count").unwrap() as u32
+        );
+        for bad in [
+            format!("context from Stats.List import private Entry\n{LAW}"),
+            format!("context from Stats.List import Entry, Other\n{LAW}"),
+            format!("{LAW}{context}\n"),
+            format!("context Stats.List import Entry\n{LAW}"),
+        ] {
+            assert!(parse(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

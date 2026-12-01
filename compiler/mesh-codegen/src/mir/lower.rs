@@ -24,7 +24,9 @@ use mesh_parser::syntax_kind::SyntaxKind;
 use mesh_parser::Parse;
 use mesh_typeck::error::TypeError;
 use mesh_typeck::ty::{NatIndex, Ty, TyVar};
-use mesh_typeck::{ClusteredRouteWrapperMetadata, TraitRegistry, TypeckResult};
+use mesh_typeck::{
+    ClusteredRouteWrapperMetadata, StructDefInfo, TraitRegistry, TypeRegistry, TypeckResult,
+};
 use rowan::TextRange;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -5844,17 +5846,7 @@ impl<'a> Lowerer<'a> {
             .get(&name)
             .expect("the type checker registers every struct");
 
-        let fields: Vec<(String, MirType)> = info
-            .fields
-            .iter()
-            // A tuple field holds the pointer to its heap block.
-            .map(|(fname, fty)| {
-                (
-                    fname.clone(),
-                    runtime_value_type(resolve_type(fty, registry)),
-                )
-            })
-            .collect();
+        let fields = checked_struct_fields(info, registry);
 
         // Check if this is a generic struct (trait functions generated lazily at instantiation).
         let has_generic_params = !info.generic_params.is_empty();
@@ -16760,6 +16752,15 @@ fn collect_bound_names(expr: &MirExpr, bound: &mut HashSet<String>) {
 
 // ── Public API ───────────────────────────────────────────────────────
 
+/// Layout of an ordinary checked struct, also used for selected contextual
+/// law imports. A tuple field holds the pointer to its heap block.
+fn checked_struct_fields(info: &StructDefInfo, registry: &TypeRegistry) -> Vec<(String, MirType)> {
+    info.fields
+        .iter()
+        .map(|(name, ty)| (name.clone(), runtime_value_type(resolve_type(ty, registry))))
+        .collect()
+}
+
 /// Lower a parsed and type-checked Mesh program to MIR.
 ///
 /// This is the main entry point for AST-to-MIR conversion. It walks the
@@ -16924,6 +16925,34 @@ pub fn lower_module_to_mir_with_signatures<'a>(
     .map(|lowered| (lowered.module, lowered.signatures))
 }
 
+/// Lower a checked standalone law, with only its selected nominal layout
+/// imports. No project code, default methods, specializations or exports are
+/// supplied to this lowering. The checked law registry already contains the
+/// selected sums (registered by ordinary sum lowering) and builtin types.
+/// The caller must compare these layouts and the lowered signature with the
+/// real checked project before interpreting the result.
+pub fn lower_contextual_law_to_mir_with_signatures(
+    parse: &Parse,
+    typeck: &TypeckResult,
+    selected: &TypeRegistry,
+    source_id: MirSourceId,
+) -> Result<(MirModule, Vec<LoweredSignature>), Diagnostic> {
+    lower_module_with_layout_context(
+        parse,
+        typeck,
+        "",
+        &HashSet::new(),
+        &HashMap::new(),
+        &[],
+        |_| Some(source_id),
+        &[],
+        true,
+        Some(selected),
+    )
+    .and_then(LoweredModule::without_errors)
+    .map(|lowered| (lowered.module, lowered.signatures))
+}
+
 pub struct LoweredModule {
     pub module: MirModule,
     pub signatures: Vec<LoweredSignature>,
@@ -17020,6 +17049,32 @@ pub fn lower_module_with_diagnostics<'a>(
     source_id: impl Fn(&Parse) -> Option<MirSourceId>,
     files: &'a [mesh_diagnostics::SourceFile],
     collect_signatures: bool,
+) -> Result<LoweredModule, Diagnostic> {
+    lower_module_with_layout_context(
+        parse,
+        typeck,
+        module_name,
+        pub_fns,
+        inferred_fn_usage_types,
+        other_modules,
+        source_id,
+        files,
+        collect_signatures,
+        None,
+    )
+}
+
+fn lower_module_with_layout_context<'a>(
+    parse: &'a Parse,
+    typeck: &'a TypeckResult,
+    module_name: &str,
+    pub_fns: &HashSet<String>,
+    inferred_fn_usage_types: &HashMap<String, Vec<Ty>>,
+    other_modules: &[(&'a Parse, &'a TypeckResult)],
+    source_id: impl Fn(&Parse) -> Option<MirSourceId>,
+    files: &'a [mesh_diagnostics::SourceFile],
+    collect_signatures: bool,
+    selected: Option<&TypeRegistry>,
 ) -> Result<LoweredModule, Diagnostic> {
     if !collect_signatures
         && (!typeck.proof_values.is_empty() || typeck.types.values().any(Ty::contains_proof))
@@ -17311,6 +17366,31 @@ pub fn lower_module_with_diagnostics<'a>(
                     );
                 }
             }
+        }
+    }
+
+    // Imported ordinary concrete structs normally get their native layout
+    // from the defining module at merge. A standalone law has no such merge.
+    // Seed only the retained selected layouts, without deriving methods or
+    // bringing the defining module into its namespace.
+    if let Some(selected) = selected {
+        let mut names: Vec<_> = selected.struct_defs.keys().collect();
+        names.sort_unstable();
+        for name in names {
+            let info = &selected.struct_defs[name];
+            if !info.generic_params.is_empty()
+                || info.schema.is_some()
+                || lowerer.structs.iter().any(|def| def.name == *name)
+                || lowerer.sum_types.iter().any(|def| def.name == *name)
+            {
+                return Err(Diagnostic::internal(format!(
+                    "invalid selected contextual struct layout for `{name}`"
+                )));
+            }
+            lowerer.structs.push(MirStructDef {
+                name: name.clone(),
+                fields: checked_struct_fields(info, &typeck.type_registry),
+            });
         }
     }
 
