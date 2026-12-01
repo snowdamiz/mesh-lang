@@ -6,7 +6,11 @@ use mesh_verify_core::dependent::{
     check_environment, Budget, CheckError, Constructor, Declaration, Elimination, Expr, GlobalId,
     InductiveFamily, Limits, Node, Primitive,
 };
-use mesh_verify_core::{replay::EVIDENCE_VERSION, scalar::Model, scalar_certificate::Certificate};
+use mesh_verify_core::{
+    replay::EVIDENCE_VERSION,
+    scalar::{Model, MODEL_VERSION},
+    scalar_certificate::{BddNode, Certificate, MAX_BDD_NODES, MAX_GATE_ROOTS},
+};
 use std::sync::{Arc, OnceLock};
 
 /// Reserved owner, disjoint from source declaration owners. Never reassign an
@@ -1736,17 +1740,20 @@ fn int_le(a: Expr, b: Expr, result: bool) -> Result<Expr> {
     ))
 }
 
-// Repository-owned, untrusted evidence in the compact scalar v2 JSON
-// format. Bound the whole payload before decoding; Model and Certificate
-// additionally enforce their own vector limits during deserialization.
+// Private, repository-owned evidence transport, not a public evidence format.
+// Eight magic/version bytes, then five little-endian u32 fields: evidence
+// version, model version, model byte length, BDD node count, gate root count.
+// The small model is canonical JSON; the large certificate is a packed
+// sequence of (var, low, high) u32 triples followed by u32 gate roots.
+// There is no padding, optional field, compression or trailing data.
+const LIBRARY_SCALAR_MAGIC: &[u8; 8] = b"MESHSB01";
+const LIBRARY_SCALAR_HEADER_BYTES: usize = 28;
 const MAX_LIBRARY_SCALAR_BYTES: usize = 4 * 1024 * 1024;
-const INT_LE_TRANS_BYTES: &[u8] = include_bytes!("verify_dependent_int_le_trans.json");
-const INT_LE_REVERSAL_BYTES: &[u8] = include_bytes!("verify_dependent_int_le_reversal.json");
+const MAX_LIBRARY_MODEL_BYTES: usize = 4 * 1024;
+const INT_LE_TRANS_BYTES: &[u8] = include_bytes!("verify_dependent_int_le_trans.bin");
+const INT_LE_REVERSAL_BYTES: &[u8] = include_bytes!("verify_dependent_int_le_reversal.bin");
 
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 struct StoredScalarEvidence {
-    evidence_version: u32,
     model: Model,
     certificate: Certificate,
 }
@@ -1761,18 +1768,75 @@ struct LoadedScalarEvidence {
 static INT_LE_TRANS_EVIDENCE: OnceLock<Result<LoadedScalarEvidence>> = OnceLock::new();
 static INT_LE_REVERSAL_EVIDENCE: OnceLock<Result<LoadedScalarEvidence>> = OnceLock::new();
 
+// Called only on exact four-byte fields after the enclosing header or
+// certificate section has been length-checked.
+fn scalar_word(bytes: &[u8]) -> u32 {
+    u32::from_le_bytes(bytes.try_into().expect("four-byte scalar evidence field"))
+}
+
 fn decode_scalar_evidence(bytes: &[u8]) -> Result<StoredScalarEvidence> {
     if bytes.len() > MAX_LIBRARY_SCALAR_BYTES {
         return Err(CheckError::SizeLimit);
     }
-    let stored: StoredScalarEvidence =
-        serde_json::from_slice(bytes).map_err(|_| CheckError::InvalidScalarCertificate)?;
-    if stored.evidence_version != EVIDENCE_VERSION
-        || serde_json::to_vec(&stored).map_err(|_| CheckError::InvalidScalarCertificate)? != bytes
+    let invalid = CheckError::InvalidScalarCertificate;
+    let header = bytes
+        .get(..LIBRARY_SCALAR_HEADER_BYTES)
+        .ok_or_else(|| invalid.clone())?;
+    if &header[..8] != LIBRARY_SCALAR_MAGIC
+        || scalar_word(&header[8..12]) != EVIDENCE_VERSION
+        || scalar_word(&header[12..16]) != MODEL_VERSION
     {
-        return Err(CheckError::InvalidScalarCertificate);
+        return Err(invalid);
     }
-    Ok(stored)
+
+    let model_len = scalar_word(&header[16..20]) as usize;
+    let node_count = scalar_word(&header[20..24]) as usize;
+    let root_count = scalar_word(&header[24..28]) as usize;
+    if model_len > MAX_LIBRARY_MODEL_BYTES
+        || node_count > MAX_BDD_NODES
+        || root_count > MAX_GATE_ROOTS
+    {
+        return Err(CheckError::SizeLimit);
+    }
+    // These bounded counts keep the arithmetic within usize even on 32-bit
+    // platforms. Validate the exact length before parsing or allocating.
+    let model_end = LIBRARY_SCALAR_HEADER_BYTES + model_len;
+    let nodes_end = model_end + 12 * node_count;
+    if bytes.len() != nodes_end + 4 * root_count {
+        return Err(invalid);
+    }
+
+    let model_bytes = &bytes[LIBRARY_SCALAR_HEADER_BYTES..model_end];
+    let model: Model = serde_json::from_slice(model_bytes).map_err(|_| invalid.clone())?;
+    if serde_json::to_vec(&model).map_err(|_| invalid.clone())? != model_bytes {
+        return Err(invalid);
+    }
+
+    let mut nodes = Vec::new();
+    nodes
+        .try_reserve_exact(node_count)
+        .map_err(|_| CheckError::Allocation)?;
+    for record in bytes[model_end..nodes_end].chunks_exact(12) {
+        nodes.push(BddNode {
+            var: scalar_word(&record[..4]),
+            low: scalar_word(&record[4..8]),
+            high: scalar_word(&record[8..12]),
+        });
+    }
+    let mut gate_roots = Vec::new();
+    gate_roots
+        .try_reserve_exact(root_count)
+        .map_err(|_| CheckError::Allocation)?;
+    for record in bytes[nodes_end..].chunks_exact(4) {
+        gate_roots.push(scalar_word(record));
+    }
+    // Fixed-width little-endian words and the exact length give the
+    // certificate a unique encoding without reserializing it. Its validity
+    // remains solely the responsibility of the full scalar kernel check.
+    Ok(StoredScalarEvidence {
+        model,
+        certificate: Certificate { nodes, gate_roots },
+    })
 }
 
 fn scalar_obligation(proposition: &Expr) -> Result<Model> {
@@ -1959,12 +2023,12 @@ mod tests {
 
     const SIGNED_SCALAR_FIXTURES: [SignedScalarFixture; 2] = [
         SignedScalarFixture {
-            file: "verify_dependent_int_le_trans.json",
+            file: "verify_dependent_int_le_trans.bin",
             bytes: INT_LE_TRANS_BYTES,
             proposition: int_le_trans_proposition,
         },
         SignedScalarFixture {
-            file: "verify_dependent_int_le_reversal.json",
+            file: "verify_dependent_int_le_reversal.bin",
             bytes: INT_LE_REVERSAL_BYTES,
             proposition: int_le_reversal_proposition,
         },
@@ -2018,6 +2082,36 @@ mod tests {
         Ok(())
     }
 
+    fn encode_scalar_evidence(stored: &StoredScalarEvidence) -> Vec<u8> {
+        let model = serde_json::to_vec(&stored.model).unwrap();
+        let certificate = &stored.certificate;
+        assert!(model.len() <= MAX_LIBRARY_MODEL_BYTES);
+        assert!(certificate.nodes.len() <= MAX_BDD_NODES);
+        assert!(certificate.gate_roots.len() <= MAX_GATE_ROOTS);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(LIBRARY_SCALAR_MAGIC);
+        for word in [
+            EVIDENCE_VERSION,
+            MODEL_VERSION,
+            model.len() as u32,
+            certificate.nodes.len() as u32,
+            certificate.gate_roots.len() as u32,
+        ] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        bytes.extend_from_slice(&model);
+        for node in &certificate.nodes {
+            for word in [node.var, node.low, node.high] {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        for root in &certificate.gate_roots {
+            bytes.extend_from_slice(&root.to_le_bytes());
+        }
+        assert!(bytes.len() <= MAX_LIBRARY_SCALAR_BYTES);
+        bytes
+    }
+
     fn generate_scalar_fixture(fixture: &SignedScalarFixture) -> Result<Vec<u8>> {
         use mesh_verify_core::scalar_decision::{self, Decision};
 
@@ -2029,14 +2123,11 @@ mod tests {
             return Err(CheckError::InvalidScalarCertificate);
         };
         let stored = StoredScalarEvidence {
-            evidence_version: EVIDENCE_VERSION,
             model,
             certificate: compact_certificate(certificate),
         };
         check_stored_scalar_proof(proposition, &stored)?;
-        let bytes = serde_json::to_vec(&stored).unwrap();
-        assert!(bytes.len() <= MAX_LIBRARY_SCALAR_BYTES);
-        Ok(bytes)
+        Ok(encode_scalar_evidence(&stored))
     }
 
     #[test]
@@ -2044,6 +2135,7 @@ mod tests {
         for fixture in &SIGNED_SCALAR_FIXTURES {
             let stored = decode_scalar_evidence(fixture.bytes)?;
             check_stored_scalar_proof((fixture.proposition)()?, &stored)?;
+            assert!(fixture.bytes == encode_scalar_evidence(&stored));
             assert!(
                 fixture.bytes == generate_scalar_fixture(fixture)?,
                 "{} differs from current canonical evidence; see dependent-builtins.md",
@@ -2072,26 +2164,57 @@ mod tests {
 
     #[test]
     fn signed_scalar_loader_rejects_stale_and_malformed_data() -> Result<()> {
-        let mut stored = decode_scalar_evidence(INT_LE_REVERSAL_BYTES)?;
-        stored.evidence_version = EVIDENCE_VERSION - 1;
-        let stale = serde_json::to_vec(&stored).unwrap();
-        assert!(matches!(
-            decode_scalar_evidence(&stale),
-            Err(CheckError::InvalidScalarCertificate)
-        ));
-        let mut noncanonical = INT_LE_REVERSAL_BYTES.to_vec();
-        noncanonical.push(b'\n');
-        assert!(matches!(
-            decode_scalar_evidence(&noncanonical),
-            Err(CheckError::InvalidScalarCertificate)
-        ));
-        assert!(matches!(
-            decode_scalar_evidence(&noncanonical[1..]),
-            Err(CheckError::InvalidScalarCertificate)
-        ));
+        for (offset, wrong_version) in [
+            (0, 0), // magic/transport version
+            (8, EVIDENCE_VERSION - 1),
+            (12, MODEL_VERSION - 1),
+        ] {
+            let mut stale = INT_LE_REVERSAL_BYTES.to_vec();
+            stale[offset..offset + 4].copy_from_slice(&wrong_version.to_le_bytes());
+            assert!(matches!(
+                decode_scalar_evidence(&stale),
+                Err(CheckError::InvalidScalarCertificate)
+            ));
+        }
+        let mut trailing = INT_LE_REVERSAL_BYTES.to_vec();
+        trailing.push(0);
+        for malformed in [
+            trailing.as_slice(),
+            &INT_LE_REVERSAL_BYTES[..INT_LE_REVERSAL_BYTES.len() - 1],
+            &INT_LE_REVERSAL_BYTES[..LIBRARY_SCALAR_HEADER_BYTES - 1],
+            &INT_LE_REVERSAL_BYTES[1..],
+        ] {
+            assert!(matches!(
+                decode_scalar_evidence(malformed),
+                Err(CheckError::InvalidScalarCertificate)
+            ));
+        }
+        for (offset, oversized) in [
+            (16, MAX_LIBRARY_MODEL_BYTES + 1),
+            (20, MAX_BDD_NODES + 1),
+            (24, MAX_GATE_ROOTS + 1),
+        ] {
+            let mut malformed = INT_LE_REVERSAL_BYTES.to_vec();
+            malformed[offset..offset + 4].copy_from_slice(&(oversized as u32).to_le_bytes());
+            assert!(matches!(
+                decode_scalar_evidence(&malformed),
+                Err(CheckError::SizeLimit)
+            ));
+        }
         assert!(matches!(
             decode_scalar_evidence(&vec![0; MAX_LIBRARY_SCALAR_BYTES + 1]),
             Err(CheckError::SizeLimit)
+        ));
+
+        // Correct total length is not enough: the small model must still
+        // use its exact canonical JSON encoding.
+        let mut noncanonical = INT_LE_REVERSAL_BYTES.to_vec();
+        let model_len = scalar_word(&noncanonical[16..20]);
+        noncanonical.insert(LIBRARY_SCALAR_HEADER_BYTES, b' ');
+        noncanonical[16..20].copy_from_slice(&(model_len + 1).to_le_bytes());
+        assert!(matches!(
+            decode_scalar_evidence(&noncanonical),
+            Err(CheckError::InvalidScalarCertificate)
         ));
 
         // No cache entry, even one with a valid certificate for the wrong
@@ -2110,7 +2233,7 @@ mod tests {
         // kernel to reject the resulting ScalarProof on every check.
         let mut stored = decode_scalar_evidence(INT_LE_REVERSAL_BYTES)?;
         stored.certificate.gate_roots[0] ^= 1;
-        let corrupt = serde_json::to_vec(&stored).unwrap();
+        let corrupt = encode_scalar_evidence(&stored);
         let proposition = int_le_reversal_proposition()?;
         let cache = OnceLock::new();
         for _ in 0..2 {

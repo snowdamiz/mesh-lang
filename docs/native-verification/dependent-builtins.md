@@ -284,14 +284,35 @@ an arbitrary Prop global denotes negation.
 For each scalar subproof, the checked core reconstructs the finite
 obligation from the exact proposition. Ordinary elaboration loads the
 repository-owned evidence in
-`compiler/meshc/src/verify_dependent_int_le_trans.json` and
-`compiler/meshc/src/verify_dependent_int_le_reversal.json` instead of
-running scalar search. Each file contains the scalar evidence version
-(currently 2), the exact finite obligation model, and a compact canonical
-JSON BDD certificate. The loader limits each file to 4 MiB, uses the
-core's bounded model and certificate decoders, rejects unknown fields,
-noncanonical encoding and stale evidence versions, and compares the
-stored model to the reconstructed proposition's obligation.
+`compiler/meshc/src/verify_dependent_int_le_trans.bin` and
+`compiler/meshc/src/verify_dependent_int_le_reversal.bin` instead of
+running scalar search. These private binary fixtures contain exactly the
+same finite obligation model and BDD certificate values as the prior
+JSON fixtures. This representation is only for compiler-internal loading;
+the public evidence and replay formats are unchanged.
+
+The private transport has the following canonical byte layout:
+
+| Field | Encoding |
+| --- | --- |
+| Transport magic/version | Eight ASCII bytes `MESHSB01` |
+| Scalar evidence version | Little-endian u32 (currently 2) |
+| Scalar model version | Little-endian u32 (currently 1) |
+| Model byte length | Little-endian u32 |
+| BDD node count | Little-endian u32 |
+| Gate root count | Little-endian u32 |
+| Exact model | Canonical compact JSON, using the core's model encoding |
+| BDD nodes | In order, three little-endian u32 values per node: var, low, high |
+| Gate roots | In order, one little-endian u32 per root |
+
+The loader limits each file to 4 MiB, its model to 4 KiB, and each
+certificate vector to the corresponding core count limit. It checks
+versions and the exact expected total length before decoding or allocating
+the vectors, uses the core's bounded model decoder, and reserializes only
+the small model to reject noncanonical model JSON. Fixed-width records
+have a unique encoding, with no padding, optional fields or trailing
+data; there is no need to reserialize the large certificate. The loader
+compares the stored model to the reconstructed proposition's obligation.
 
 Only the decoded data is cached in memory, not a checked environment
 or a proof verdict. Every consuming declaration check still invokes
@@ -315,8 +336,9 @@ by the library. The producer removes only BDD nodes unreachable from
 every gate root and renumbers the remaining nodes in original topological
 order; no gate roots are omitted. The regeneration test checks both
 resulting certificates through the kernel before writing either file.
-When the obligation reconstruction or scalar evidence version changes,
-regenerate and review the two files, then recompile and test:
+When the obligation reconstruction, scalar evidence or model version, or
+private transport version changes, regenerate and review the two files,
+then recompile and test:
 
 ```sh
 cargo test -p meshc verify_proof::dependent_builtins::tests::regenerate_signed_scalar_certificates -- --ignored --exact
@@ -326,8 +348,9 @@ cargo test -p meshc verify_proof::dependent_builtins::tests::
 The normal fixture test decodes the embedded data, compares its model
 with the current obligations, checks it through the kernel, regenerates
 the compact certificates using bounded search, and requires byte-for-byte
-equality. Loader tests reject stale versions, stale obligations, malformed
-or oversized transport, and noncanonical JSON. They also demonstrate
+equality. Loader tests reject stale transport, model or evidence versions,
+stale obligations, malformed or oversized lengths/counts, and noncanonical
+model JSON. They also demonstrate
 that a well-formed but corrupted certificate fails kernel replay even
 when its model matches and its decoded data is cached. Search failure
 during regeneration is an error, not permission to change the proposition.

@@ -193,31 +193,51 @@ fn preflight(bytes: &[u8]) -> Result<()> {
 #[derive(Default)]
 struct BoundedWriter(Vec<u8>);
 
-impl io::Write for BoundedWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+impl BoundedWriter {
+    fn append(&mut self, bytes: &[u8]) -> Result<()> {
         if bytes.len() > MAX_ARTIFACT_BYTES - self.0.len() {
-            return Err(io::Error::other("dependent replay bytes limit exceeded"));
+            return Err(DependentReplayError::LimitExceeded {
+                resource: "artifact bytes",
+                limit: MAX_ARTIFACT_BYTES,
+            });
         }
         self.0.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn json(&mut self, value: &impl Serialize) -> Result<()> {
+        serde_json::to_writer(self, value).map_err(|error| {
+            if error.is_io() {
+                DependentReplayError::LimitExceeded {
+                    resource: "artifact bytes",
+                    limit: MAX_ARTIFACT_BYTES,
+                }
+            } else {
+                DependentReplayError::Json(error)
+            }
+        })
+    }
+}
+
+impl io::Write for BoundedWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.write_all(bytes)?;
         Ok(bytes.len())
+    }
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.append(bytes)
+            .map_err(|_| io::Error::other("dependent replay bytes limit exceeded"))
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
 
+// Reference encoding, using the derived serializers all the way down.
+#[cfg(test)]
 fn bounded_json(value: &impl Serialize) -> Result<Vec<u8>> {
     let mut output = BoundedWriter::default();
-    serde_json::to_writer(&mut output, value).map_err(|error| {
-        if error.is_io() {
-            DependentReplayError::LimitExceeded {
-                resource: "artifact bytes",
-                limit: MAX_ARTIFACT_BYTES,
-            }
-        } else {
-            DependentReplayError::Json(error)
-        }
-    })?;
+    output.json(value)?;
     Ok(output.0)
 }
 
@@ -404,6 +424,107 @@ struct WireArtifact {
     #[serde(deserialize_with = "bounded::<_, _, MAX_DECLARATIONS>")]
     declarations: Vec<WireDeclaration>,
     obligation_digest: String,
+}
+
+// The large numeric certificate arrays dominate serialization of scalar
+// proofs. Write their fixed wire schema directly, avoiding a Serde struct
+// serializer and field-name escaping for every BDD row. Keep the derived
+// Serialize implementations as an independent byte-level test oracle.
+// All strings and ordinary wire values still use Serde's compact formatter.
+fn decimal_u32(mut value: u32, buffer: &mut [u8; 10]) -> &[u8] {
+    let mut start = buffer.len();
+    loop {
+        start -= 1;
+        buffer[start] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            return &buffer[start..];
+        }
+    }
+}
+
+impl BoundedWriter {
+    fn certificate(&mut self, certificate: &Certificate) -> Result<()> {
+        self.append(br#"{"nodes":["#)?;
+        let mut digits = [0; 10];
+        for (i, node) in certificate.nodes.iter().enumerate() {
+            if i != 0 {
+                self.append(b",")?;
+            }
+            self.append(br#"{"var":"#)?;
+            self.append(decimal_u32(node.var, &mut digits))?;
+            self.append(br#","low":"#)?;
+            self.append(decimal_u32(node.low, &mut digits))?;
+            self.append(br#","high":"#)?;
+            self.append(decimal_u32(node.high, &mut digits))?;
+            self.append(b"}")?;
+        }
+        self.append(br#"],"gate_roots":["#)?;
+        for (i, &root) in certificate.gate_roots.iter().enumerate() {
+            if i != 0 {
+                self.append(b",")?;
+            }
+            self.append(decimal_u32(root, &mut digits))?;
+        }
+        self.append(b"]}")
+    }
+
+    fn wire_nodes(&mut self, nodes: &[WireNode]) -> Result<()> {
+        self.append(b"[")?;
+        for (i, node) in nodes.iter().enumerate() {
+            if i != 0 {
+                self.append(b",")?;
+            }
+            match node {
+                WireNode::ScalarProof {
+                    proposition,
+                    certificate,
+                } => {
+                    self.append(br#"{"ScalarProof":{"proposition":"#)?;
+                    self.json(proposition)?;
+                    self.append(br#","certificate":"#)?;
+                    self.certificate(certificate)?;
+                    self.append(b"}}")?;
+                }
+                _ => self.json(node)?,
+            }
+        }
+        self.append(b"]")
+    }
+
+    fn wire_artifact(&mut self, wire: &WireArtifact) -> Result<()> {
+        // Keep field order synchronized with WireArtifact's derived Serialize.
+        self.append(b"{")?;
+        macro_rules! field {
+            ($name:ident) => {{
+                self.append(concat!("\"", stringify!($name), "\":").as_bytes())?;
+                self.json(&wire.$name)?;
+                self.append(b",")?;
+            }};
+        }
+        field!(format);
+        field!(artifact_version);
+        field!(model_version);
+        field!(semantics_version);
+        field!(evidence_version);
+        field!(verifier_version);
+        field!(evidence_kind);
+        field!(hash_algorithm);
+        field!(source_model_digest);
+        field!(requirements);
+        self.append(br#""nodes":"#)?;
+        self.wire_nodes(&wire.nodes)?;
+        self.append(b",")?;
+        field!(declarations);
+        self.append(br#""obligation_digest":"#)?;
+        self.json(&wire.obligation_digest)?;
+        self.append(b"}")
+    }
+
+    fn finish(self) -> Result<Vec<u8>> {
+        preflight(&self.0)?;
+        Ok(self.0)
+    }
 }
 
 fn primitive_id(op: Primitive) -> u8 {
@@ -909,14 +1030,32 @@ fn validate_bindings(
     Ok(())
 }
 
+fn semantic_payload(
+    source_model_digest: Option<[u8; 32]>,
+    requirements: &[DependentRequirement],
+    nodes: &[WireNode],
+    declarations: &[WireDeclaration],
+) -> Result<Vec<u8>> {
+    let mut output = BoundedWriter::default();
+    output.append(b"[")?;
+    output.json(&source_model_digest)?;
+    output.append(b",")?;
+    output.json(&requirements)?;
+    output.append(b",")?;
+    output.wire_nodes(nodes)?;
+    output.append(b",")?;
+    output.json(&declarations)?;
+    output.append(b"]")?;
+    output.finish()
+}
+
 fn obligation_digest(
     requirements: &[DependentRequirement],
     declarations: &[Declaration],
     source_model_digest: Option<[u8; 32]>,
 ) -> Result<String> {
     let (nodes, declarations) = wire_model(declarations, false)?;
-    let payload = bounded_json(&(source_model_digest, requirements, nodes, declarations))?;
-    preflight(&payload)?;
+    let payload = semantic_payload(source_model_digest, requirements, &nodes, &declarations)?;
     let mut hash = Sha256::new();
     hash.update(OBLIGATION_DOMAIN);
     hash.update(MODEL_VERSION.to_le_bytes());
@@ -1144,7 +1283,8 @@ impl DependentArtifact {
     // and supply a freshly computed digest or validate its representation.
     fn serialize_canonical(&self) -> Result<Vec<u8>> {
         let (nodes, declarations) = wire_model(&self.declarations, true)?;
-        let bytes = bounded_json(&WireArtifact {
+        let mut output = BoundedWriter::default();
+        output.wire_artifact(&WireArtifact {
             format: FORMAT.into(),
             artifact_version: ARTIFACT_VERSION,
             model_version: MODEL_VERSION,
@@ -1159,8 +1299,7 @@ impl DependentArtifact {
             declarations,
             obligation_digest: self.obligation_digest.clone(),
         })?;
-        preflight(&bytes)?;
-        Ok(bytes)
+        output.finish()
     }
 
     fn check_digest_and_evidence(&self) -> Result<()> {
@@ -1826,6 +1965,151 @@ mod tests {
             Err(DependentReplayError::Evidence(CheckError::InDeclaration(_, cause)))
                 if *cause == CheckError::InvalidScalarCertificate
         ));
+    }
+
+    #[test]
+    fn fast_scalar_certificate_serialization_matches_serde() {
+        use crate::scalar_certificate::BddNode;
+
+        // Cross every decimal width boundary, including the unsigned limit.
+        let values = [
+            0,
+            1,
+            9,
+            10,
+            99,
+            100,
+            999,
+            1_000,
+            9_999,
+            10_000,
+            99_999,
+            100_000,
+            999_999,
+            1_000_000,
+            9_999_999,
+            10_000_000,
+            99_999_999,
+            100_000_000,
+            999_999_999,
+            1_000_000_000,
+            u32::MAX,
+        ];
+        let certificate = Arc::new(Certificate {
+            nodes: values
+                .windows(3)
+                .map(|v| BddNode {
+                    var: v[0],
+                    low: v[1],
+                    high: v[2],
+                })
+                .collect(),
+            gate_roots: values.to_vec(),
+        });
+        let empty = Arc::new(Certificate {
+            nodes: vec![],
+            gate_roots: vec![],
+        });
+
+        // Compare complete artifact and semantic projection bytes with the
+        // derived Serde representation. Deliberately include syntax-only
+        // certificates (not kernel proofs), repeated shared occurrences,
+        // other node variants, Unicode and escaped requirement strings.
+        let mut wire: WireArtifact = serde_json::from_slice(&fixture().encode().unwrap()).unwrap();
+        wire.requirements[0].requirement.signature = "é\n\t\u{0000}\"\\".into();
+        for certificate in [certificate.clone(), empty, certificate] {
+            let proposition = wire.nodes.len() as u32;
+            wire.nodes.push(WireNode::BoolLit(true));
+            wire.nodes.push(WireNode::ScalarProof {
+                proposition,
+                certificate,
+            });
+            wire.nodes.push(WireNode::NatLit(u64::MAX));
+        }
+        let mut output = BoundedWriter::default();
+        output.wire_artifact(&wire).unwrap();
+        assert_eq!(output.finish().unwrap(), bounded_json(&wire).unwrap());
+        assert_eq!(
+            semantic_payload(
+                wire.source_model_digest,
+                &wire.requirements,
+                &wire.nodes,
+                &wire.declarations,
+            )
+            .unwrap(),
+            bounded_json(&(
+                wire.source_model_digest,
+                &wire.requirements,
+                &wire.nodes,
+                &wire.declarations,
+            ))
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn fast_scalar_certificate_serialization_retains_output_bounds() {
+        use crate::scalar_certificate::BddNode;
+
+        let certificate = Certificate {
+            nodes: vec![BddNode {
+                var: u32::MAX,
+                low: 0,
+                high: 1,
+            }],
+            gate_roots: vec![u32::MAX],
+        };
+        let expected = bounded_json(&certificate).unwrap();
+        // Exact byte boundary succeeds; each smaller capacity fails without
+        // ever appending past the limit, including mid-row and mid-number.
+        for remaining in [0, 1, expected.len() / 2, expected.len() - 1, expected.len()] {
+            let mut output = BoundedWriter(vec![0; MAX_ARTIFACT_BYTES - remaining]);
+            let result = output.certificate(&certificate);
+            assert!(output.0.len() <= MAX_ARTIFACT_BYTES);
+            if remaining == expected.len() {
+                result.unwrap();
+                assert!(output.0.ends_with(&expected));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(DependentReplayError::LimitExceeded {
+                        resource: "artifact bytes",
+                        limit: MAX_ARTIFACT_BYTES,
+                    })
+                ));
+            }
+        }
+
+        // Each BDD record contributes seven tokens (object, three keys,
+        // three values). The surrounding certificate contributes five.
+        // Exercise both sides of the same lexical bound on fast output.
+        for count in [(MAX_JSON_TOKENS - 5) / 7, (MAX_JSON_TOKENS - 5) / 7 + 1] {
+            let mut output = BoundedWriter::default();
+            let certificate = Certificate {
+                nodes: vec![
+                    BddNode {
+                        var: 0,
+                        low: 0,
+                        high: 1
+                    };
+                    count
+                ],
+                gate_roots: vec![],
+            };
+            output.certificate(&certificate).unwrap();
+            let result = output.finish();
+            if count * 7 + 5 <= MAX_JSON_TOKENS {
+                result.unwrap();
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(DependentReplayError::LimitExceeded {
+                        resource: "JSON tokens",
+                        limit: MAX_JSON_TOKENS,
+                    })
+                ));
+            }
+        }
     }
 
     #[test]

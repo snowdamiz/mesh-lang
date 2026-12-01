@@ -266,6 +266,14 @@ with `Expr::new`. Before serializing or checking any reconstructed or
 in-memory payload, occurrence traversal charges the aggregate
 expression bound before descending, including repeated subtrees.
 Serialization uses a byte-limited writer and the same JSON preflight.
+The large scalar certificate arrays use a direct compact JSON writer for
+their fixed field names and unsigned decimal values, while ordinary wire
+values (including escaped strings) use Serde. This applies to both full
+artifacts and the semantic projection: every certificate occurrence is
+written in full, with no extra copy of its arrays or change to the
+canonical representation. Tests compare both outputs byte-for-byte with
+the derived Serde encoders, including decimal boundaries and shared
+certificates, and exercise the byte and token limits.
 The dependent kernel additionally enforces its environment node,
 universe, and other resource limits. Exhaustion is rejection, not a
 partial positive verdict.
