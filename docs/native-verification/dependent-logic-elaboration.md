@@ -190,6 +190,12 @@ In addition to `refl`, `intro`, `exact`, `cases` and `induction`:
   explicit/omitted arms, unknown indices, and targets outside the bound
   (ordinary kernel size and budget limits still apply). This is not a
   recursive search for contradictions in constructor field propositions.
+- Bool cases and induction use the same primitive dependent eliminator,
+  with exactly one false and one true arm, no fields or induction
+  hypotheses, and the goal specialized to the corresponding Boolean
+  in each branch. The shared source binder removes the eliminated
+  binding from branch name resolution, while the kernel checks both
+  specialized branch proofs.
 - Nat cases and induction support explicit zero and successor arms with
   the appropriate predecessor and induction hypothesis binders. The
   adapter also elaborates mathematical Nat addition by induction on its

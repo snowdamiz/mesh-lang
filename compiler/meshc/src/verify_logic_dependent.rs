@@ -12,9 +12,9 @@ use crate::verify_proof::dependent_model::DependentModel;
 use mesh_diagnostics::Code;
 use mesh_parser::logic::{Binary, Declaration as SourceDecl};
 use mesh_verify_core::dependent::{
-    check_environment, substitute, Budget, CheckError, CheckedDeclarations, CheckedEnv, Constructor,
-    Declaration, Elimination, Expr, GlobalId, InductiveFamily, Limits, Node, Primitive,
-    MAX_CONSTRUCTORS, MAX_DECLARATIONS, MAX_TELESCOPE,
+    check_environment, substitute, Budget, CheckError, CheckedDeclarations, CheckedEnv,
+    Constructor, Declaration, Elimination, Expr, GlobalId, InductiveFamily, Limits, Node,
+    Primitive, MAX_CONSTRUCTORS, MAX_DECLARATIONS, MAX_TELESCOPE,
 };
 use std::collections::BTreeMap;
 
@@ -2649,6 +2649,67 @@ impl Elaborator<'_> {
         Ok(body)
     }
 
+    /// Bool cases and induction have the same two nullary branches. Induction
+    /// introduces no hypotheses because neither constructor has fields.
+    fn bool_eliminate<T>(
+        &mut self,
+        ctx: &Context,
+        subject_id: LocalId,
+        subject: Expr,
+        index: u32,
+        goal: &Expr,
+        arms: &[BoundArm<T>],
+        mut body: impl FnMut(&mut Self, &Context, &T, &Expr) -> Result<Expr>,
+    ) -> Result<Expr> {
+        if self.recursion.is_some() {
+            return Err("recursive Bool definitions are not supported".into());
+        }
+        let motive_sort = self.sort(ctx, goal)?;
+        let motive_body = weaken(goal, 1, Some(index), 0)?;
+        let motive = expr(Node::Lam(expr(Node::Bool)?, motive_body.clone()))?;
+        let mut branches = [None, None];
+        for arm in arms {
+            let value = match &arm.pattern {
+                BoundPattern::Bool(value) => *value,
+                BoundPattern::Constructor(ConstructorRef::Builtin("Bool", "false"), bindings)
+                    if bindings.is_empty() =>
+                {
+                    false
+                }
+                BoundPattern::Constructor(ConstructorRef::Builtin("Bool", "true"), bindings)
+                    if bindings.is_empty() =>
+                {
+                    true
+                }
+                _ => {
+                    return Err("Bool elimination requires explicit nullary false/true arms".into())
+                }
+            };
+            let slot = &mut branches[usize::from(value)];
+            if slot.is_some() {
+                return Err("duplicate Bool elimination arm".into());
+            }
+            let literal = expr(Node::BoolLit(value))?;
+            let target =
+                substitute(&motive_body, &literal, 0, self.budget).map_err(kernel_error)?;
+            let mut inner = ctx.clone();
+            inner
+                .refinements
+                .insert(subject_id, (inner.domains.len(), literal));
+            *slot = Some(body(self, &inner, &arm.body, &target)?);
+        }
+        let [Some(on_false), Some(on_true)] = branches else {
+            return Err("Bool elimination requires both false and true arms".into());
+        };
+        expr(Node::BoolEliminate {
+            motive_sort,
+            motive,
+            subject,
+            on_false,
+            on_true,
+        })
+    }
+
     /// Construct explicit branch lambdas in declaration order. All field and
     /// hypothesis domains are independently validated by the kernel when it
     /// checks the resulting eliminator; the adapter's motive is not trusted.
@@ -2932,6 +2993,17 @@ impl Elaborator<'_> {
         };
         let subject_ty = self.infer(ctx, &subject)?;
         let subject_ty = self.normalize(ctx, &subject_ty)?;
+        if matches!(subject_ty.node(), Node::Bool) {
+            return self.bool_eliminate(
+                ctx,
+                subject_id,
+                subject.clone(),
+                *subject_index,
+                goal,
+                arms,
+                body,
+            );
+        }
         if matches!(subject_ty.node(), Node::Nat) {
             return self.nat_eliminate(
                 ctx,
@@ -3219,7 +3291,9 @@ mod tests {
             assert_eq!(
                 declarations
                     .iter()
-                    .filter(|d| matches!(d, Declaration::Theorem { id: checked, .. } if checked == id))
+                    .filter(
+                        |d| matches!(d, Declaration::Theorem { id: checked, .. } if checked == id)
+                    )
                     .count(),
                 1,
                 "the source theorem must identify a unique member of the checked batch"
@@ -3235,8 +3309,7 @@ mod tests {
                 assert!(
                     id.owner == bi::OWNER || theorems.values().any(|candidate| candidate == id)
                 );
-                env.check_proof(proposition, evidence, &mut budget)
-                    .unwrap();
+                env.check_proof(proposition, evidence, &mut budget).unwrap();
             }
         }
     }
@@ -3329,6 +3402,76 @@ end
         })
         .unwrap();
         check_environment(ds.as_slice(), &mut budget).unwrap();
+    }
+
+    #[test]
+    fn dependent_bool_induction_and_cases() {
+        let shadowed = r#"
+theorem z() do 2 == 2 end
+proof z do refl end
+theorem a(z :: Bool) do 2 == 2 end
+proof a do
+  induction z do
+    false -> exact z()
+    true -> exact z()
+  end
+end
+"#;
+        for tactic in ["induction", "cases"] {
+            accepts(&shadowed.replace("induction", tactic));
+            let source = format!(
+                "theorem t(b :: Bool, n :: Nat) do b == false || b == true end\n\
+                 proof t do {tactic} b do true -> right do refl end; false -> left do refl end end end"
+            );
+            accepts(&source);
+            assert!(run(&source.replace("right do refl", "left do refl")).is_err());
+            let wrong_goal = shadowed
+                .replace(
+                    "theorem a(z :: Bool) do 2 == 2",
+                    "theorem a(z :: Bool) do 2 == 3",
+                )
+                .replace("induction", tactic);
+            assert!(run(&wrong_goal).is_err());
+        }
+    }
+
+    #[test]
+    fn dependent_bool_elimination_rejects_malformed_branches() {
+        for tactic in ["induction", "cases"] {
+            for arms in [
+                "false -> refl",
+                "true -> refl; true -> refl",
+                "false -> refl; true -> refl; false -> refl",
+                "false -> refl; _ -> refl",
+                "Nat.zero() -> refl; Nat.succ(n) -> refl",
+                "false -> refl; true -> goal",
+            ] {
+                let source = format!(
+                    "theorem t(b :: Bool) do b == b end\nproof t do {tactic} b do {arms} end end"
+                );
+                assert!(run(&source).is_err(), "unexpected acceptance: {source}");
+            }
+        }
+
+        // The parser's Bool literal patterns carry no slots. Check the
+        // elaborator's own arity validation at the resolved pattern boundary.
+        let parsed = logic::parse_body(
+            "theorem t(b :: Bool) do b == b end\n\
+             proof t do induction b do false -> refl; true -> refl end end",
+        )
+        .unwrap();
+        let mut plan = binding_plan(&parsed.declarations, &NativeImports::default()).unwrap();
+        let Kind::Theorem {
+            proof: Proof::Induction(_, arms),
+            ..
+        } = &mut plan.declarations[0].kind
+        else {
+            panic!("expected resolved Bool induction");
+        };
+        arms[0].pattern =
+            BoundPattern::Constructor(ConstructorRef::Builtin("Bool", "false"), vec![None]);
+        let result = elaborate_plan(plan, bi::declarations().unwrap(), &Imports::default());
+        assert!(matches!(result, Err(e) if e.reason.contains("explicit nullary false/true arms")));
     }
 
     #[test]
