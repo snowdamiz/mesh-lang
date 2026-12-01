@@ -2,8 +2,8 @@
 //! See docs/native-verification/dependent-replay-format.md.
 
 use crate::dependent::{
-    self, Budget, CheckError, Constructor, Declaration, Elimination, Expr, GlobalId,
-    InductiveFamily, Limits, Node, Primitive,
+    self, Budget, CheckError, CheckedDeclarations, Constructor, Declaration, Elimination, Expr,
+    GlobalId, InductiveFamily, Limits, Node, Primitive,
 };
 use crate::replay::{Requirement, MAX_REQUIREMENT_FIELD_BYTES};
 use crate::scalar_certificate::Certificate;
@@ -991,15 +991,52 @@ impl DependentArtifact {
             .map(|(_, bytes)| bytes)
     }
 
+    /// Export the exact declarations (including evidence) of a checked core
+    /// environment, without checking them a second time. Requirements and
+    /// frontend identity are validated/bound just as in `new_encoded`; the
+    /// caller still establishes source/model correspondence independently.
+    ///
+    /// All wire limits and the fixed replay checking budget apply even when
+    /// the original declarations were checked with larger or fresh budgets.
+    /// Successful kernel checks used depth <= MAX_DEPTH; their deterministic
+    /// cumulative charges must also fit CHECK_STEPS.
+    pub fn new_encoded_from_checked(
+        requirements: Vec<DependentRequirement>,
+        checked: CheckedDeclarations,
+        source_model_digest: Option<[u8; 32]>,
+    ) -> Result<CheckedDependentBytes> {
+        let (declarations, steps) = checked.into_parts();
+        let artifact = Self::new_model(requirements, declarations, source_model_digest)?;
+        let bytes = artifact.serialize_canonical()?;
+        if steps > u128::from(CHECK_STEPS) {
+            return Err(DependentReplayError::Evidence(CheckError::StepLimit));
+        }
+        Ok(CheckedDependentBytes(bytes))
+    }
+
     fn new_with_source_model(
-        mut requirements: Vec<DependentRequirement>,
+        requirements: Vec<DependentRequirement>,
         declarations: Vec<Declaration>,
         source_model_digest: Option<[u8; 32]>,
     ) -> Result<(Self, CheckedDependentBytes)> {
+        let artifact = Self::new_model(requirements, declarations, source_model_digest)?;
+        // The bindings were validated and the digest was freshly computed
+        // from this very model. Serialize once and check *all* evidence
+        // before making either the artifact or its bytes available.
+        let bytes = artifact.serialize_canonical()?;
+        artifact.check_evidence()?;
+        Ok((artifact, CheckedDependentBytes(bytes)))
+    }
+
+    fn new_model(
+        mut requirements: Vec<DependentRequirement>,
+        declarations: Vec<Declaration>,
+        source_model_digest: Option<[u8; 32]>,
+    ) -> Result<Self> {
         validate_requirement_fields_all(&requirements)?;
         requirements.sort_by(|a, b| target(a).cmp(&target(b)));
         validate_bindings(&requirements, &declarations)?;
-        let artifact = Self {
+        Ok(Self {
             obligation_digest: obligation_digest(
                 &requirements,
                 &declarations,
@@ -1008,13 +1045,7 @@ impl DependentArtifact {
             source_model_digest,
             requirements,
             declarations,
-        };
-        // The bindings were validated above and the digest was freshly
-        // computed from this very model. Serialize once and check *all*
-        // evidence before making either the artifact or its bytes available.
-        let bytes = artifact.serialize_canonical()?;
-        artifact.check_evidence()?;
-        Ok((artifact, CheckedDependentBytes(bytes)))
+        })
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
@@ -1350,6 +1381,208 @@ mod tests {
     }
 
     #[test]
+    fn checked_export_retains_exact_evidence_and_validates_bindings() {
+        let fixture = fixture();
+        let mut requirements = fixture.requirements.clone();
+        requirements.reverse();
+        let mut declarations = fixture.declarations.clone();
+        let mut fuel = Budget::new(Limits {
+            depth: 64, // stricter than the fixed replay depth
+            steps: CHECK_STEPS,
+        })
+        .unwrap();
+        let checked = dependent::check_environment(&declarations, &mut fuel)
+            .unwrap()
+            .into_checked_declarations();
+        // Change the caller's original evidence after checking. The token
+        // must export the exact checked syntax, rather than the replacement.
+        let Declaration::Theorem { evidence, .. } = &mut declarations[4] else {
+            unreachable!()
+        };
+        *evidence = nat(0);
+        assert!(matches!(
+            DependentArtifact::new_encoded(requirements.clone(), declarations, Some([7; 32])),
+            Err(DependentReplayError::Evidence(_))
+        ));
+        let bytes = DependentArtifact::new_encoded_from_checked(
+            requirements.clone(),
+            checked,
+            Some([7; 32]),
+        )
+        .unwrap();
+        let raw = DependentArtifact::new_encoded(
+            requirements.clone(),
+            fixture.declarations.clone(),
+            Some([7; 32]),
+        )
+        .unwrap();
+        assert_eq!(bytes.as_bytes(), raw.as_bytes());
+        let decoded = DependentArtifact::decode(bytes.as_bytes()).unwrap();
+        decoded
+            .check_project_bound(&requirements, &fixture.declarations, [7; 32])
+            .unwrap();
+        assert!(matches!(
+            decoded.check_project_bound(&requirements, &fixture.declarations, [8; 32]),
+            Err(DependentReplayError::ProjectSourceModelMismatch)
+        ));
+
+        let make = |requirements| {
+            let mut fuel = Budget::new(Limits::default()).unwrap();
+            let checked = dependent::check_environment(&fixture.declarations, &mut fuel)
+                .unwrap()
+                .into_checked_declarations();
+            DependentArtifact::new_encoded_from_checked(requirements, checked, None)
+        };
+        assert!(matches!(
+            make(vec![req("not_a_theorem", 2)]),
+            Err(DependentReplayError::MissingTheorem(_))
+        ));
+        assert!(matches!(
+            make(vec![req("same", 4), req("same", 5)]),
+            Err(DependentReplayError::DuplicateRequirement)
+        ));
+        assert!(matches!(
+            make(vec![req("first", 4), req("second", 4)]),
+            Err(DependentReplayError::DuplicateTheoremBinding(_))
+        ));
+        assert!(matches!(
+            make(vec![]),
+            Err(DependentReplayError::InvalidRequirement("empty inventory"))
+        ));
+        let mut bad_arity = req("first", 4);
+        bad_arity.requirement.arity = 1;
+        assert!(matches!(
+            make(vec![bad_arity]),
+            Err(DependentReplayError::InvalidRequirement("arity"))
+        ));
+        let detached = make(requirements).unwrap();
+        assert_eq!(detached.as_bytes(), fixture.encode().unwrap());
+    }
+
+    #[test]
+    fn checked_export_enforces_wire_limits() {
+        // The core accepts a compactly shared term with more unfolded
+        // occurrences than an artifact can encode.
+        let mut body = e(Node::BoolLit(true));
+        for _ in 0..16 {
+            body = e(Node::Prim(Primitive::BoolAnd, vec![body.clone(), body]));
+        }
+        let declarations = [
+            Declaration::Definition {
+                id: id(0),
+                ty: e(Node::Bool),
+                body,
+            },
+            Declaration::Theorem {
+                id: id(1),
+                proposition: equality(),
+                evidence: reflexivity(),
+            },
+        ];
+        let mut fuel = Budget::new(Limits {
+            steps: CHECK_STEPS,
+            depth: dependent::MAX_DEPTH,
+        })
+        .unwrap();
+        let checked = dependent::check_environment(&declarations, &mut fuel)
+            .unwrap()
+            .into_checked_declarations();
+        assert!(matches!(
+            DependentArtifact::new_encoded_from_checked(vec![req("proof", 1)], checked, None),
+            Err(DependentReplayError::LimitExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn checked_export_measures_successful_work_across_fresh_budgets() {
+        use crate::scalar_decision::{decide, Decision};
+        let proposition = e(Node::Pi(
+            e(Node::Bool),
+            e(Node::Eq(
+                e(Node::Bool),
+                e(Node::Local(0)),
+                e(Node::Local(0)),
+            )),
+        ));
+        let mut fuel = Budget::new(Limits::default()).unwrap();
+        let mut env = dependent::check_environment(&[], &mut fuel).unwrap();
+        let model = env.scalar_obligation(&proposition, &mut fuel).unwrap();
+        let Decision::Equivalent(certificate) = decide(&model).unwrap() else {
+            panic!("expected tautology");
+        };
+        let evidence = e(Node::ScalarProof {
+            proposition: proposition.clone(),
+            certificate: Arc::new(certificate),
+        });
+        let decl = |ordinal| Declaration::Theorem {
+            id: id(ordinal),
+            proposition: proposition.clone(),
+            evidence: evidence.clone(),
+        };
+        let mut bad = decl(0);
+        if let Declaration::Theorem { evidence, .. } = &mut bad {
+            *evidence = e(Node::ScalarProof {
+                proposition: proposition.clone(),
+                certificate: Arc::new(Certificate {
+                    nodes: vec![],
+                    gate_roots: vec![],
+                }),
+            });
+        }
+        let fresh = || {
+            Budget::new(Limits {
+                steps: CHECK_STEPS,
+                depth: dependent::MAX_DEPTH,
+            })
+            .unwrap()
+        };
+        // A failed (charged) replay must not enter the retained model or
+        // count toward its replay budget, nor may unrelated successful queries.
+        let mut failed = fresh();
+        assert!(env.append(&bad, &mut failed).is_err());
+        assert!(CHECK_STEPS - failed.remaining() >= 34_000_000);
+        env.check_proof(&proposition, &evidence, &mut fresh())
+            .unwrap();
+        for ordinal in 0..2 {
+            env.append(&decl(ordinal), &mut fresh()).unwrap();
+        }
+        let requirements = vec![req("proof", 1)];
+        let accepted = DependentArtifact::new_encoded_from_checked(
+            requirements.clone(),
+            env.into_checked_declarations(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            DependentArtifact::decode(accepted.as_bytes())
+                .unwrap()
+                .declarations
+                .len(),
+            2
+        );
+
+        // Three successful scalar replays exceed the artifact's shared
+        // 100M budget even though each fits its own checking request.
+        let declarations = vec![decl(0), decl(1), decl(2)];
+        let mut env = dependent::check_environment(&[], &mut fresh()).unwrap();
+        for decl in &declarations {
+            env.append(decl, &mut fresh()).unwrap();
+        }
+        assert!(matches!(
+            DependentArtifact::new_encoded_from_checked(
+                requirements.clone(),
+                env.into_checked_declarations(),
+                None
+            ),
+            Err(DependentReplayError::Evidence(CheckError::StepLimit))
+        ));
+        assert!(matches!(
+            DependentArtifact::new_encoded(requirements, declarations, None),
+            Err(DependentReplayError::Evidence(_))
+        ));
+    }
+
+    #[test]
     fn bound_identity_requires_digest_and_exact_semantic_model() {
         let detached = fixture();
         let digest = [7; 32];
@@ -1527,19 +1760,31 @@ mod tests {
                 }),
             });
         }
-        let artifact = DependentArtifact::new(
-            vec![req("transitivity", 0), req("totality", 1)],
-            declarations,
-        )
+        let requirements = vec![req("transitivity", 0), req("totality", 1)];
+        let mut fuel = Budget::new(Limits {
+            steps: CHECK_STEPS,
+            depth: dependent::MAX_DEPTH,
+        })
         .unwrap();
-        let bytes = artifact.encode().unwrap();
-        let decoded = DependentArtifact::decode(&bytes).unwrap();
+        let checked = dependent::check_environment(&declarations, &mut fuel)
+            .unwrap()
+            .into_checked_declarations();
+        let encoded =
+            DependentArtifact::new_encoded_from_checked(requirements.clone(), checked, None)
+                .unwrap();
+        let bytes = encoded.as_bytes();
+        assert_eq!(
+            DependentArtifact::new_encoded(requirements, declarations, None)
+                .unwrap()
+                .as_bytes(),
+            bytes
+        );
+        let decoded = DependentArtifact::decode(bytes).unwrap();
         assert_eq!(decoded.encode().unwrap(), bytes);
-        assert_eq!(decoded.obligation_digest, artifact.obligation_digest);
 
         // The nested certificate uses the same canonical field-order rule
         // as the surrounding artifact, not an opaque blob or a normalized BDD.
-        let wire: WireArtifact = serde_json::from_slice(&bytes).unwrap();
+        let wire: WireArtifact = serde_json::from_slice(bytes).unwrap();
         let certificate = wire
             .nodes
             .iter()
@@ -1554,7 +1799,7 @@ mod tests {
             serde_json::to_string(&certificate.gate_roots).unwrap(),
             serde_json::to_string(&certificate.nodes).unwrap()
         );
-        let noncanonical = std::str::from_utf8(&bytes)
+        let noncanonical = std::str::from_utf8(bytes)
             .unwrap()
             .replacen(&canonical, &reordered, 1);
         assert!(matches!(

@@ -899,10 +899,10 @@ fn verify_laws(
                         artifact.check_project(&requirements, &declarations).map_err(verify_native::replay_error)?;
                     }
                     (Some(NativeArtifact::Dependent(artifact)), logic::SelectedNativeEvidence::Dependent((declarations, ids), source_digest)) => {
-                        let requirements = named_dependent_requirements(&group.theorems, &ids, &declarations)?;
+                        let requirements = named_dependent_requirements(&group.theorems, &ids, declarations.as_slice())?;
                         match source_digest {
-                            Some(digest) => artifact.check_project_bound(&requirements, &declarations, digest),
-                            None if artifact.source_model_digest.is_none() => artifact.check_project(&requirements, &declarations),
+                            Some(digest) => artifact.check_project_bound(&requirements, declarations.as_slice(), digest),
+                            None if artifact.source_model_digest.is_none() => artifact.check_project(&requirements, declarations.as_slice()),
                             None => return Err(verify_native::replay_error("unexpected executable model binding for a closed named proof batch").into()),
                         }.map_err(verify_native::replay_error)?;
                     }
@@ -922,8 +922,8 @@ fn verify_laws(
                             verify_native::check_independent_proof(declarations)?;
                         }
                         logic::SelectedNativeEvidence::Dependent((declarations, ids), _) => {
-                            named_dependent_requirements(&group.theorems, ids, declarations)?;
-                            verify_native::check_independent_dependent(declarations)?;
+                            named_dependent_requirements(&group.theorems, ids, declarations.as_slice())?;
+                            verify_native::check_independent_dependent(declarations.as_slice())?;
                         }
                     }
                     verify_native::remaining(deadline)?;
@@ -937,8 +937,8 @@ fn verify_laws(
                             verify_native::emit_proof_artifact(directory, &artifact)?;
                         }
                         logic::SelectedNativeEvidence::Dependent((declarations, ids), source_digest) => {
-                            let requirements = named_dependent_requirements(&group.theorems, &ids, &declarations)?;
-                            let artifact = DependentArtifact::new_encoded(requirements, declarations, source_digest)
+                            let requirements = named_dependent_requirements(&group.theorems, &ids, declarations.as_slice())?;
+                            let artifact = DependentArtifact::new_encoded_from_checked(requirements, declarations, source_digest)
                                 .map_err(verify_native::replay_error)?;
                             verify_native::remaining(deadline)?;
                             verify_native::emit_dependent_artifact(directory, &artifact)?;

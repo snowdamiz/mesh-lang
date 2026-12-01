@@ -2679,6 +2679,9 @@ fn incremental_environment_matches_whole_with_shared_budget() {
         incremental.append(decl, &mut incremental_budget).unwrap();
     }
     assert_eq!(whole_budget.remaining(), incremental_budget.remaining());
+    let spent = Limits::default().steps - whole_budget.remaining();
+    assert_eq!(whole.checked.steps, u128::from(spent));
+    assert_eq!(incremental.checked.steps, whole.checked.steps);
     assert_eq!(whole.nodes, incremental.nodes);
     assert_eq!(whole.globals.len(), 5);
     assert_eq!(incremental.globals.len(), 5);
@@ -2698,7 +2701,6 @@ fn incremental_environment_matches_whole_with_shared_budget() {
 
     // Every insufficient fuel allowance has the same error and charge
     // whether the declarations are supplied together or one at a time.
-    let spent = Limits::default().steps - whole_budget.remaining();
     for steps in 0..spent {
         let mut whole_budget = Budget::new(Limits {
             steps,
@@ -2724,8 +2726,64 @@ fn incremental_environment_matches_whole_with_shared_budget() {
         if !prefix.families.contains_key(&list) {
             assert!(prefix.globals.is_empty());
             assert_eq!(prefix.nodes, 0);
+            assert!(prefix.checked.as_slice().is_empty());
+            assert_eq!(prefix.checked.steps, 0);
         }
     }
+}
+
+#[test]
+fn checked_declarations_retain_order_and_only_successful_append_work() {
+    let mut checked = env();
+    let family = list_family();
+    let family_id = family.id;
+    let alias = id(20, 42);
+    let mut declaration = Declaration::Inductive(family);
+    let mut first = budget();
+    let before = first.remaining();
+    checked.append(&declaration, &mut first).unwrap();
+    let first_spent = before - first.remaining();
+
+    // The caller may alter its original syntax; the checked token retains
+    // the original constructor vector and exact expressions, in order.
+    let Declaration::Inductive(family) = &mut declaration else {
+        unreachable!()
+    };
+    family.constructors.clear();
+    let mut second = budget();
+    let invalid = Declaration::Definition {
+        id: alias,
+        ty: e(Nat),
+        body: e(BoolLit(true)),
+    };
+    assert!(checked.append(&invalid, &mut second).is_err());
+    checked.infer(&e(Nat), &mut second).unwrap();
+    let before = second.remaining();
+    let body = nat(9);
+    checked
+        .append(
+            &Declaration::Definition {
+                id: alias,
+                ty: e(Nat),
+                body: body.clone(),
+            },
+            &mut second,
+        )
+        .unwrap();
+    let second_spent = before - second.remaining();
+
+    let token = checked.into_checked_declarations();
+    assert_eq!(token.steps, u128::from(first_spent + second_spent));
+    let [Declaration::Inductive(family), Declaration::Definition {
+        id, body: saved, ..
+    }] = token.as_slice()
+    else {
+        panic!("expected exactly the checked family and definition");
+    };
+    assert_eq!(family.id, family_id);
+    assert_eq!(family.constructors.len(), 2);
+    assert_eq!(*id, alias);
+    assert!(Arc::ptr_eq(&saved.0, &body.0));
 }
 
 #[test]

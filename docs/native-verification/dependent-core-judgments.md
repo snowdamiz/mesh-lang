@@ -484,6 +484,21 @@ refund any budget spent. Duplicate IDs, unknown/forward references, recursive
 definition references and cycles fail. There is no general axiom,
 opaque-definition declaration form, or unchecked insertion operation.
 
+Each successful append also retains the exact accepted declaration syntax
+(including the theorem's evidence and ordered constructor declarations) and
+records the difference in remaining kernel steps across that append. This
+ledger is bounded by the existing environment limits. It is independent of
+the caller's initial or remaining fuel: using fresh budgets cannot reset
+the cumulative charge. Failed appends spend caller fuel but do not change
+the retained syntax or charge; unrelated queries, conversions, and term or
+proof checks do not enter the ledger either.
+`CheckedEnv::into_checked_declarations(self)` consumes the environment and
+returns an opaque core-owned `CheckedDeclarations` token. Its read-only
+`as_slice()` exposes the dependency-ordered syntax, with no constructor
+from raw declarations and no operation to edit or replace that syntax.
+The token witnesses only the kernel acceptance of this exact sequence,
+not frontend correspondence or compliance with narrower artifact limits.
+
 The checked API is deliberately distinct from the raw syntax constructor:
 
 - `CheckedEnv::infer` checks a closed expression and returns a

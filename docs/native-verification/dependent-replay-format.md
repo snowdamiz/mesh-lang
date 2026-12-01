@@ -287,23 +287,39 @@ artifact.
 `DependentArtifact::new_encoded(requirements, declarations, source_model_digest)`
 uses the same checked construction with an optional source-model binding,
 but returns immutable canonical bytes rather than mutable artifact syntax.
-The compiler uses this path when exporting dependent artifacts: it computes
-the semantic obligation digest once, serializes and bounds the full canonical
-wire once, and runs the dependent kernel anew on the entire evidence
-environment before returning the bytes for saving. It does not re-run these
-operations merely to write the freshly constructed artifact. The semantic
-model projection and full evidence wire still require separate traversals
-and serializations, and saving still hashes the complete canonical bytes
-for the artifact's content-addressed filename. The format, versions, digest,
-resource limits, primary evidence checking,
-and verifier defaults are unchanged. This is same-checker evidence checking,
-not a second independent verifier. This optimization does not reuse
-unchecked proof terms or cache acceptance for later mutable or external data.
+It checks the complete declaration environment under the fixed replay limits.
+
+`DependentArtifact::new_encoded_from_checked(requirements, checked, source_model_digest)`
+instead consumes the opaque `CheckedDeclarations` token produced by the
+core when consuming a checked environment. The token contains the exact
+ordered declarations including all evidence, not just the semantic projection
+or an obligation digest. It is not possible to supply replacement declarations
+or evidence to this constructor. Requirements are sorted and validated against
+that sequence; the source-model digest remains opaque metadata whose
+correspondence to checked source the frontend must establish.
+The same semantic digest, full canonical serialization and all wire limits
+apply. The token's cumulative charges for successful declaration checks must
+fit the fixed 100,000,000-step allowance, even if the original checks used
+larger or separate budgets. Each original check used a depth limit no greater
+than the replay limit of 128. The checker takes the same deterministic
+metered path on identical syntax and prefix, independent of sharing and of
+the initial allowance on successful checks; unrelated queries and failed
+appends do not count toward replaying the retained sequence.
+Thus previously checked declarations need not be checked a second time in
+ordinary compiler export.
+The semantic model projection and full evidence wire still require separate
+traversals and serializations, and saving still hashes the complete canonical
+bytes for the artifact's content-addressed filename. The format, versions,
+digest, resource limits, primary evidence checking and verifier defaults
+are unchanged. This optimization does not reuse unchecked proof terms or
+cache acceptance for later mutable or external data.
+
 `decode` requires canonical bytes, matching obligation digest, valid
 bindings and valid evidence. `encode` and `check` revalidate even
-after payload mutation. All these checked APIs require successful
+after payload mutation. The raw and mutable artifact APIs require successful
 `dependent::check_environment` over the whole ordered sequence under
-one fixed shared budget, including unrequested library theorems.
+one fixed shared budget, including unrequested library theorems. The token
+constructor is only an alternative for an already checked exact sequence.
 No declaration is inserted as a trusted fact.
 
 `check_project(requirements, declarations)` is a semantic-only comparison:

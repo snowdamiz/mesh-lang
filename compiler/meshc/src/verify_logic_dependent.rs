@@ -12,9 +12,9 @@ use crate::verify_proof::dependent_model::DependentModel;
 use mesh_diagnostics::Code;
 use mesh_parser::logic::{Binary, Declaration as SourceDecl};
 use mesh_verify_core::dependent::{
-    check_environment, substitute, Budget, CheckError, CheckedEnv, Constructor, Declaration,
-    Elimination, Expr, GlobalId, InductiveFamily, Limits, Node, Primitive, MAX_CONSTRUCTORS,
-    MAX_DECLARATIONS, MAX_TELESCOPE,
+    check_environment, substitute, Budget, CheckError, CheckedDeclarations, CheckedEnv, Constructor,
+    Declaration, Elimination, Expr, GlobalId, InductiveFamily, Limits, Node, Primitive,
+    MAX_CONSTRUCTORS, MAX_DECLARATIONS, MAX_TELESCOPE,
 };
 use std::collections::BTreeMap;
 
@@ -98,7 +98,8 @@ impl std::fmt::Display for ElaborationError {
         f.write_str(&self.reason)
     }
 }
-pub(super) type DependentEvidence = (Vec<Declaration>, BTreeMap<String, GlobalId>);
+/// Exact kernel-checked declaration batch, with the source theorem associations.
+pub(super) type DependentEvidence = (CheckedDeclarations, BTreeMap<String, GlobalId>);
 
 /// Separate experimental entry point. No imported program code or axioms.
 pub(super) fn evidence(program: &Program) -> std::result::Result<DependentEvidence, ProofFailure> {
@@ -455,6 +456,9 @@ fn elaborate_plan(
             })
         })
         .ok_or("no disjoint dependent logic declaration owner")?;
+    // The kernel now owns the checked prefix. Do not retain a second export
+    // buffer alongside it while elaborating the source declarations.
+    drop(declarations);
     // Allocate exact identities from the bound declaration order, never from
     // the spelling of a constructor or a rendered expression.
     let mut allocate = || -> Result<GlobalId> {
@@ -518,23 +522,22 @@ fn elaborate_plan(
             };
             error.context(&decl.name)
         })?;
-        declarations.push(core);
-        match declarations.last().unwrap() {
+        match core {
             Declaration::Inductive(family) => {
-                families.get_mut(&decl.id).unwrap().checked = Some(family.clone())
+                families.get_mut(&decl.id).unwrap().checked = Some(family)
             }
             Declaration::Theorem { .. } => {
                 theorems.insert(decl.name.clone(), id);
             }
             Declaration::Definition { body, .. } => {
-                definitions.insert(id, body.clone());
+                definitions.insert(id, body);
             }
         }
     }
     if theorems.is_empty() {
         return Err("dependent logic requires at least one checked theorem".into());
     }
-    Ok((declarations, theorems))
+    Ok((env.into_checked_declarations(), theorems))
 }
 
 // Select the expensive optional library only from resolved source references.
@@ -3202,15 +3205,26 @@ mod tests {
         replay(declarations, theorems);
     }
 
-    fn replay(declarations: Vec<Declaration>, theorems: BTreeMap<String, GlobalId>) {
+    fn replay(declarations: CheckedDeclarations, theorems: BTreeMap<String, GlobalId>) {
         assert!(!theorems.is_empty());
         // Recheck the complete explicit output independently of elaboration.
+        let declarations = declarations.as_slice();
         let mut budget = Budget::new(Limits {
             steps: 1_000_000,
             ..Limits::default()
         })
         .unwrap();
-        let env = check_environment(&declarations, &mut budget).unwrap();
+        let env = check_environment(declarations, &mut budget).unwrap();
+        for id in theorems.values() {
+            assert_eq!(
+                declarations
+                    .iter()
+                    .filter(|d| matches!(d, Declaration::Theorem { id: checked, .. } if checked == id))
+                    .count(),
+                1,
+                "the source theorem must identify a unique member of the checked batch"
+            );
+        }
         for declaration in declarations {
             if let Declaration::Theorem {
                 id,
@@ -3219,9 +3233,9 @@ mod tests {
             } = declaration
             {
                 assert!(
-                    id.owner == bi::OWNER || theorems.values().any(|candidate| *candidate == id)
+                    id.owner == bi::OWNER || theorems.values().any(|candidate| candidate == id)
                 );
-                env.check_proof(&proposition, &evidence, &mut budget)
+                env.check_proof(proposition, evidence, &mut budget)
                     .unwrap();
             }
         }
@@ -3259,10 +3273,11 @@ end
         let proofs =
             logic::parse(include_str!("../tests/fixtures/proofs/sort/proofs.law")).unwrap();
         use crate::verify_proof::model::DefinitionId;
-        let (mut seed, _) = run(&format!(
+        let (seed, _) = run(&format!(
             "{SORT_DEFINITIONS}\ntheorem dummy() do True end\nproof dummy do exact True.intro end"
         ))
         .unwrap();
+        let mut seed = seed.as_slice().to_vec();
         seed.retain(|d| !matches!(d,Declaration::Theorem{id,..} if id.owner!=bi::OWNER));
         assert!(!seed
             .iter()
@@ -3300,7 +3315,8 @@ end
         declarations.extend(proofs.declarations);
         let (ds, theorems) = elaborate_with_model(&declarations, &prepared, model).unwrap();
         assert_eq!(
-            ds.iter()
+            ds.as_slice()
+                .iter()
                 .filter(|d| matches!(d,Declaration::Inductive(f) if f.id==bi::LIST_MEM))
                 .count(),
             1
@@ -3312,7 +3328,7 @@ end
             ..Limits::default()
         })
         .unwrap();
-        check_environment(&ds, &mut budget).unwrap();
+        check_environment(ds.as_slice(), &mut budget).unwrap();
     }
 
     #[test]
@@ -3443,7 +3459,7 @@ proof sort_prop do exact h end
         ] {
             let source = format!("theorem t() do {proposition} end\nproof t do refl end");
             assert_eq!(
-                run(&source).unwrap_err().code(),
+                run(&source).err().expect("expected rejection").code(),
                 Code::LawUnsupported,
                 "{source}"
             );
@@ -3456,7 +3472,7 @@ proof sort_prop do exact h end
         ] {
             let source = format!("theorem t() do {proposition} end\nproof t do refl end");
             assert_eq!(
-                run(&source).unwrap_err().code(),
+                run(&source).err().expect("expected rejection").code(),
                 Code::ProofRejected,
                 "{source}"
             );
@@ -3467,7 +3483,7 @@ proof sort_prop do exact h end
         ] {
             let source = format!("theorem t() do {proposition} end\nproof t do refl end");
             assert_eq!(
-                run(&source).unwrap_err().code(),
+                run(&source).err().expect("expected rejection").code(),
                 Code::LawUnsupported,
                 "{source}"
             );
@@ -3545,7 +3561,8 @@ end
 theorem dummy() do true == true end
 proof dummy do refl end
 "#;
-        let (mut declarations, _) = run(src).unwrap();
+        let (declarations, _) = run(src).unwrap();
+        let mut declarations = declarations.as_slice().to_vec();
         declarations
             .retain(|d| !matches!(d, Declaration::Theorem { id, .. } if id.owner != bi::OWNER));
         let families = declarations
@@ -4144,7 +4161,7 @@ end
             "theorem t() do 1 == 1 end\nproof t do rewrite True.intro do refl end end",
             "theorem t(xs :: List<Nat>) do List.append(xs,List.nil) == xs end\nproof t do induction xs do List.nil() -> refl; List.cons(h,t,ih) -> exact ih end end",
         ] {
-            let error = run(source).expect_err("invalid evidence must be rejected");
+            let error = run(source).err().expect("invalid evidence must be rejected");
             assert_eq!(error.code(), Code::ProofRejected, "{source}: {error}");
         }
         for source in [
@@ -4152,7 +4169,9 @@ end
             "theorem t() do 1 == 1 end\nproof t do goal end",
             "fn malformed() -> Nat do true end\ntheorem t() do 1 == 1 end\nproof t do refl end",
         ] {
-            let error = run(source).expect_err("unsupported declaration or open goal");
+            let error = run(source)
+                .err()
+                .expect("unsupported declaration or open goal");
             assert_eq!(error.code(), Code::LawUnsupported, "{source}: {error}");
         }
         for error in [

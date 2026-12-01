@@ -593,6 +593,36 @@ pub struct CheckedEnv {
     families: BTreeMap<GlobalId, inductive::FamilyInfo>,
     nodes: usize,
     certificate_elements: usize,
+    checked: CheckedDeclarations,
+}
+
+/// The exact ordered declaration syntax accepted by a checked environment,
+/// including evidence, and the cumulative metered work of successful appends.
+///
+/// Only consuming a checked environment can expose this token. It cannot be
+/// constructed from raw declarations or used to append to an environment.
+/// It does not establish frontend source/model correspondence or compliance
+/// with a particular artifact format's (possibly stricter) limits.
+///
+/// ```compile_fail
+/// use mesh_verify_core::dependent::CheckedDeclarations;
+/// let forged = CheckedDeclarations { declarations: vec![], steps: 0 };
+/// ```
+pub struct CheckedDeclarations {
+    declarations: Vec<Declaration>,
+    // At most MAX_DECLARATIONS successful appends, each spending <= u64::MAX.
+    // Keep an exact sum even if callers use fresh, very large budgets.
+    steps: u128,
+}
+
+impl CheckedDeclarations {
+    pub fn as_slice(&self) -> &[Declaration] {
+        &self.declarations
+    }
+
+    pub(crate) fn into_parts(self) -> (Vec<Declaration>, u128) {
+        (self.declarations, self.steps)
+    }
 }
 
 /// Account a retained signature/body, including every expanded occurrence.
@@ -685,6 +715,10 @@ pub fn check_environment(
         families: BTreeMap::new(),
         nodes: 0,
         certificate_elements: 0,
+        checked: CheckedDeclarations {
+            declarations: Vec::new(),
+            steps: 0,
+        },
     };
     for decl in declarations {
         env.append(decl, budget)?;
@@ -693,12 +727,33 @@ pub fn check_environment(
 }
 
 impl CheckedEnv {
+    /// Consume the checked environment, retaining its exact accepted
+    /// declarations in dependency order, including their checked evidence.
+    pub fn into_checked_declarations(self) -> CheckedDeclarations {
+        self.checked
+    }
+
     /// Check and append one declaration against the already checked prefix.
     /// The environment (including its cumulative resource counts) is unchanged
     /// on error, but work spent from the caller's budget is not refunded.
     /// Live checked handles borrow this environment, preventing extension
     /// during their use.
     pub fn append(
+        &mut self,
+        declaration: &Declaration,
+        budget: &mut Budget,
+    ) -> Result<(), CheckError> {
+        let before = budget.remaining();
+        self.append_checked(declaration, budget)?;
+        // Only successful declaration checking counts toward the cost of
+        // replaying the retained model. Failed checks and unrelated queries
+        // still spend caller fuel but cannot affect a later artifact.
+        self.checked.steps += u128::from(before - budget.remaining());
+        self.checked.declarations.push(declaration.clone());
+        Ok(())
+    }
+
+    fn append_checked(
         &mut self,
         declaration: &Declaration,
         budget: &mut Budget,
