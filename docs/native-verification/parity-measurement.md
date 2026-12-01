@@ -1,8 +1,28 @@
 # Candidate native/reference parity measurement (receipt schema 1)
 
-**Status:** measurement harness only. No candidate compiler measurement has
-been performed by this implementation task. The final candidate build must
-be measured before reporting a result.
+**Status:** the first full integrated preview measurement is retained in
+[candidate-parity-bb3999.json.gz](candidate-parity-bb3999.json.gz). It records
+all 32 pinned workloads, with one first and ten repeat runs per backend,
+on exact clean revision `bb3999b2107e9485fbda48ac43cbbdd01df9dd4c`.
+All status, requirement identity, diagnostic and evidence expectations were
+met; 291 of 294 applicable performance checks passed. The only misses were
+ordinary native sort first/median/p95 latency. The candidate did not pass
+the performance gate, and this receipt must not be reused for later source
+revisions.
+
+| Sort (ordinary, including export) | Native observed | M0 budget |
+| --- | ---: | ---: |
+| First wall time (ms) | 1451.945 | 887 |
+| Repeat median (ms) | 1287.400 | 913 |
+| Repeat p95 (ms) | 1606.810 | 1455 |
+| Peak RSS (KiB) | 94164 | 980416 |
+
+Independent native sort verdict/export also passed its applicable budgets
+(repeat median 1628.340 ms, 101784 KiB peak RSS). The ordinary sort artifact
+was 2486464 bytes; the reference format was 10451 bytes. These are distinct
+formats, so the baseline size threshold is not a native size acceptance
+threshold. Raw uncompressed receipt SHA-256:
+`a43082811774c33f415423a09fd0bf3461266ad343fe7096899ad54c20467b67`.
 
 This accompanies M1–M6 of the [migration plan](../native-verification-plan.md).
 It measures the exact 32 direct CLI workloads from M0, not the entire
