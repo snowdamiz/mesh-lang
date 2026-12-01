@@ -522,9 +522,9 @@ function Test-InteractiveSkills {
             $env:M034_S03_INSTALL_MODE = $choice
             $beforePath = [Environment]::GetEnvironmentVariable('Path', 'User')
             switch ($choice) {
-                'cancel' { Write-Host 'At the installer menu, enter 0.' }
-                'decline' { Write-Host 'Choose defaults (1), then confirm (1).' }
-                'accept' { Write-Host 'Choose customization (2), latest, skip PATH (2), open skills (2), confirm (1), then choose Codex account setup.' }
+                'cancel' { Write-Host 'At the installer menu, choose Cancel.' }
+                'decline' { Write-Host 'Press Enter to install with the defaults.' }
+                'accept' { Write-Host 'Customize: type latest, leave PATH unchanged, set up skills, install, then choose Codex account setup.' }
                 'agent' { Write-Host 'The agent installation must not prompt.' }
                 'fail' { Write-Host 'The agent installation must report a catchable download failure.' }
             }
@@ -551,7 +551,7 @@ function Test-InteractiveSkills {
                         throw "Installer returned a nonzero exit status."
                     }
                     if ($ErrorActionPreference -ne [System.Management.Automation.ActionPreference]::Continue -or
-                        (Get-Command Read-Choice -ErrorAction SilentlyContinue)) {
+                        (Get-Command Read-UiSelect -ErrorAction SilentlyContinue)) {
                         throw "Installer changed the caller scope."
                     }
                     Write-Host "Installer caller still running."
@@ -584,7 +584,7 @@ function Test-InteractiveSkills {
                 Assert-LogContains -Phase 'skills' -Needle 'meshc skills setup --yes --target <agent>' -LogPath $transcript
                 Assert-NoSkillWrites -Root $env:USERPROFILE -LogPath $transcript
             } elseif ($choice -eq 'decline') {
-                Assert-LogContains -Phase 'skills' -Needle "Optional: run 'meshc skills setup'" -LogPath $transcript
+                Assert-LogContains -Phase 'skills' -Needle 'add the Mesh skill to coding agents' -LogPath $transcript
                 Assert-NoSkillWrites -Root $env:USERPROFILE -LogPath $transcript
             } else {
                 $skillPath = Join-Path $env:USERPROFILE '.agents/skills/mesh'

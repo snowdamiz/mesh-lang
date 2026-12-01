@@ -12,9 +12,9 @@ Install Mesh and build a program that prints `Hello, World!`.
 Use the documented installer scripts to install both `meshc` and `meshpkg`.
 Run the guided installer to choose options before installing. If the installer
 has no usable interactive terminal, it installs with default options.
-Choose the default installation or customize the release version, PATH
-configuration, and optional coding-tool setup. Review the plan and confirm it
-before the installer changes any files.
+Use the arrow keys and Enter to install with the defaults or to customize the
+release version, PATH configuration, and optional coding-tool setup. The
+installer shows its plan before it changes any files.
 
 **macOS and Linux** (x86_64 or arm64, GNU libc on Linux)
 

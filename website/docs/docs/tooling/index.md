@@ -15,9 +15,9 @@ The installers support macOS and GNU libc Linux
 
 Run the guided installer to choose options before installing. If the installer
 has no usable interactive terminal, it installs with default options.
-Choose the default installation or customize the release version, PATH
-configuration, and optional coding-tool setup. Review and confirm the plan before
-the installer changes any files.
+Use the arrow keys and Enter to install with the defaults or to customize the
+release version, PATH configuration, and optional coding-tool setup. The
+installer shows its plan before it changes any files.
 
 **macOS and Linux:**
 
