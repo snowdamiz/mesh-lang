@@ -81,8 +81,8 @@ versions; it is not the production dependency inventory.
 | Capability | Direct dependency | Relevant resolved dependencies | License |
 |---|---|---|---|
 | CSPRNG, SHA-256/512, HMAC-SHA256, HKDF-SHA256 | `ring 0.17.14` | `getrandom` through `ring` | Apache-2.0 AND ISC |
-| X25519 | `x25519-dalek 2.0.1` | `curve25519-dalek 4.1.3`, `subtle 2.6.1`, `zeroize 1.8.2` | BSD-3-Clause |
-| Ed25519 | `ed25519-dalek 2.1.1` | `curve25519-dalek 4.1.3`, `ed25519 2.2.3`, `signature 2.2.0`, `sha2 0.10.9`, `zeroize 1.8.2` | BSD-3-Clause |
+| X25519 | `x25519-dalek 3.0.0` | `curve25519-dalek 5.1.0`, `subtle 2.6.1`, `zeroize 1.8.2`, `rand_core 0.10.1` | BSD-3-Clause |
+| Ed25519 | `ed25519-dalek 3.0.0` | `curve25519-dalek 5.1.0`, `ed25519 3.0.0`, `signature 3.0.0`, `sha2 0.11.3`, `zeroize 1.8.2` | BSD-3-Clause |
 | ChaCha20-Poly1305 | `chacha20poly1305 0.10.1`, `poly1305 0.8.0` | `aead 0.5.2`, `chacha20 0.9.1`, `zeroize 1.8.2` | Apache-2.0 OR MIT |
 | Constant-time comparison | `subtle 2.6.1` | none | BSD-3-Clause |
 | ML-KEM-768 (portable implementation on every target) | `libcrux-ml-kem 0.0.10` | `libcrux-sha3 0.0.10`, `libcrux-intrinsics 0.0.8`, `libcrux-platform 0.0.3`, `libcrux-secrets 0.0.6`, `libcrux-traits 0.0.8`, `hax-lib 0.3.7` (and the `hax-lib-macros 0.3.7` proc macro), `rand_core 0.10.1` through `rand 0.10.3` (trait bounds only) | Apache-2.0 (rand: MIT OR Apache-2.0) |
@@ -127,6 +127,37 @@ from both dependency graphs and archives, and that ML-KEM comes from
 CycloneDX SBOM, and reproducible isolated `meshc` builds from the release
 revision on the workflow host. Android and reproducibility of every advertised
 target archive remain Milestone 10 release gates before production activation.
+
+## Change review: Dalek dependency update (2026-12-01)
+
+The `v0.1.12` release audit failed on RUSTSEC-2026-0620 in
+`curve25519-dalek 4.1.3`. The advisory requires `5.1.0` or later. Mesh needs
+seed-based X25519 key agreement and strict Ed25519 signature verification with
+zeroizing private-key types on all advertised targets. The existing Dalek
+wrappers require a major version update to use the fixed curve library.
+
+Both locks resolve `x25519-dalek 3.0.0`, `ed25519-dalek 3.0.0`, and
+`curve25519-dalek 5.1.0`. The direct pins keep default features disabled and
+retain `static_secrets` for X25519 and `zeroize` for both wrappers. The other
+new or updated dependencies are `ed25519 3.0.0`, `signature 3.0.0`,
+`sha2 0.11.3`, `digest 0.11.3`, `block-buffer 0.12.1`,
+`crypto-common 0.2.2`, `hybrid-array 0.4.15`, and `fiat-crypto 0.3.0`.
+The Dalek crates use BSD-3-Clause, the RustCrypto crates offer MIT or
+Apache-2.0, and `fiat-crypto` offers MIT, Apache-2.0, or BSD-1-Clause.
+
+Mesh retains its seed, public-key and signature encodings, bounds, domain
+labels, rejection of non-contributory X25519 keys, and strict Ed25519
+verification. The wrappers still zeroize key material on drop. Mesh does
+not enable additional random generation, allocation, or batch verification
+features. The curve library selects its architecture-specific arithmetic
+backend, with serial arithmetic on targets without the supported x86 SIMD
+features. Mesh does not override that selection or enable a fallback provider.
+
+On macOS ARM64, the focused runtime crypto suite passed 89 tests with one
+ignored. Both locks passed `cargo audit` against RustSec database revision
+`8cfccd2c20916f01964332b40623bc7cb8e1f211`, with no findings or warnings.
+The advertised-target, compiled Mesh, fuzz, and other release gates still
+apply. The earlier release evidence does not qualify these versions.
 
 ## Change review: BR1 dependency update (2026-11-26)
 
