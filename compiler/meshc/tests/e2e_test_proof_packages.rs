@@ -43,6 +43,7 @@ fn run(root: &Path) -> Command {
     command
         .arg("test")
         .arg(root)
+        .env("MESH_VERIFY_BUILD_BACKEND", "reference")
         .env_remove("MESH_VERIFY_TIMEOUT_MS");
     command
 }

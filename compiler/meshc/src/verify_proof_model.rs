@@ -1,4 +1,4 @@
-//! Translate executable raw MIR into a closed fragment of Lean.
+//! Admit checked executable raw MIR into a typed model with a Lean reference adapter.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
@@ -7,16 +7,24 @@ use mesh_codegen::mir::lower::LoweredSignature;
 use mesh_codegen::mir::types::{mangle_type_name, resolve_type};
 use mesh_codegen::mir::{
     sum_type_base, BinOp, MirExpr, MirFunction, MirLiteral, MirMatchArm, MirModule, MirPattern,
-    MirSourceId, MirType, UnaryOp,
+    MirSourceId, MirSourceSpan, MirType, UnaryOp,
 };
+use mesh_common::module_graph::ModuleId;
+use mesh_parser::ast::item::Item;
+use mesh_pkg::project::ProjectData;
 use mesh_typeck::ty::{NatIndex, Ty, TyCon, TyVar};
 use mesh_typeck::{TypeRegistry, VariantFieldInfo};
+use sha2::{Digest, Sha256};
 
 use crate::verify_solver::EncodingError;
 
 pub(super) struct KernelModel {
     pub definitions: String,
     pub parameter_types: Vec<String>,
+    // IDs into the originating session, not names in the reference artifact.
+    pub(super) actual: DefinitionId,
+    pub(super) expected: DefinitionId,
+    pub(super) parameter_models: Vec<ModelType>,
 }
 
 /// Symbols whose native calls or argument ABI can change if a project
@@ -95,16 +103,233 @@ impl<'a> CheckedCallee<'a> {
 
 #[derive(Clone)]
 struct Helper {
+    definition: DefinitionId,
     symbol: String,
     params: Vec<ModelType>,
     result: ModelType,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum DefinitionScope {
+pub(crate) enum DefinitionScope {
     Project,
     StandaloneLaw,
     Parametric,
+}
+
+/// Package and module names, never filesystem paths or session ordinals.
+struct ModuleOwner {
+    package: String,
+    module: String,
+}
+
+struct ProjectOwners {
+    modules: Vec<Result<ModuleOwner, String>>,
+    lowering_order: Vec<ModuleId>,
+    nominals: BTreeMap<String, Option<ModuleId>>,
+}
+
+impl ProjectOwners {
+    fn new(project: &ProjectData, package: &str) -> Self {
+        let modules = project
+            .graph
+            .modules
+            .iter()
+            .map(|module| {
+                // Source discovery records the owning dependency root even
+                // for inline modules. Paths and nearest manifests are not
+                // authoritative ownership metadata.
+                let package = if let Some(root) = &module.dependency_root {
+                    mesh_pkg::manifest::Manifest::from_file(&root.join("mesh.toml"))
+                        .map_err(|error| crate::diagnostic_reason(&error))?
+                        .package
+                        .name
+                } else {
+                    package.to_owned()
+                };
+                Ok(ModuleOwner {
+                    package,
+                    module: module.name.clone(),
+                })
+            })
+            .collect();
+        let mut nominals = BTreeMap::new();
+        for &id in &project.compilation_order {
+            for item in project.module_parses[id.0 as usize].tree().items() {
+                let name = match item {
+                    Item::StructDef(record) => record.name(),
+                    Item::SumTypeDef(sum) => sum.name(),
+                    _ => continue,
+                };
+                if let Some(name) = name.and_then(|name| name.text()) {
+                    nominals
+                        .entry(name)
+                        .and_modify(|owner| *owner = None)
+                        .or_insert(Some(id));
+                }
+            }
+        }
+        Self {
+            modules,
+            lowering_order: project.compilation_order.clone(),
+            nominals,
+        }
+    }
+
+    fn module(&self, id: ModuleId) -> Result<&ModuleOwner, EncodingError> {
+        self.modules
+            .get(id.0 as usize)
+            .ok_or("missing project model module owner")?
+            .as_ref()
+            .map_err(|reason| EncodingError::from(reason.clone()))
+    }
+}
+
+struct ParametricBinding {
+    module: ModuleId,
+    /// Checked rigid aliases and native variants, respectively, in symbol order.
+    rigid: Vec<(String, Ty)>,
+    native: Vec<(String, Ty)>,
+}
+
+/// Project identity extends the canonical structural digest. The additional
+/// specialization signatures are not executable terms (in particular an
+/// indexed native variant may still have erased Nat inference variables).
+struct ProjectIdentity<'a> {
+    owners: Option<&'a ProjectOwners>,
+    hash: Sha256,
+    remaining: usize,
+}
+
+impl ProjectIdentity<'_> {
+    fn number(&mut self, value: usize) {
+        self.hash.update((value as u64).to_le_bytes());
+    }
+
+    fn field(&mut self, value: &str) {
+        self.number(value.len());
+        self.hash.update(value.as_bytes());
+    }
+
+    fn tag(&mut self, tag: u8) {
+        self.hash.update([tag]);
+    }
+
+    fn owner(&mut self, owner: &ModuleOwner) {
+        self.field(&owner.package);
+        self.field(&owner.module);
+    }
+
+    fn variants(
+        &mut self,
+        variants: &[(String, Ty)],
+        rigid: &[String],
+    ) -> Result<(), EncodingError> {
+        self.number(variants.len());
+        for (symbol, signature) in variants {
+            self.field(symbol);
+            self.signature(signature, rigid, &mut Vec::new(), 0)?;
+        }
+        Ok(())
+    }
+
+    fn signature(
+        &mut self,
+        ty: &Ty,
+        rigid: &[String],
+        variables: &mut Vec<TyVar>,
+        depth: usize,
+    ) -> Result<(), EncodingError> {
+        if depth >= 64 || self.remaining == 0 {
+            return Err("project specialization identity budget exceeded".into());
+        }
+        self.remaining -= 1;
+        match ty {
+            Ty::Con(head) => {
+                if head.indexed_origin.is_none() {
+                    if let Some(position) = rigid.iter().position(|name| name == &head.name) {
+                        self.tag(0);
+                        self.number(position);
+                        return Ok(());
+                    }
+                }
+                self.tag(1);
+                self.field(&head.name);
+                self.tag(u8::from(head.indexed_origin.is_some()));
+                if let Some(origin) = &head.indexed_origin {
+                    self.field(origin);
+                }
+                // Some verified aliases can name a concrete type that does
+                // not occur in the root template. Bind those owners as well.
+                let nominal_owner = self
+                    .owners
+                    .and_then(|owners| owners.nominals.get(&head.name).map(|id| (owners, *id)));
+                self.tag(u8::from(nominal_owner.is_some()));
+                if let Some((owners, id)) = nominal_owner {
+                    let id = id.ok_or("ambiguous checked specialization nominal owner")?;
+                    self.owner(owners.module(id)?);
+                }
+            }
+            Ty::Nat(index) => {
+                self.tag(2);
+                let (leaf, successors) = index_parts(index)?;
+                match leaf {
+                    NatIndex::Literal(value) => {
+                        self.tag(0);
+                        self.hash
+                            .update((u128::from(*value) + successors).to_le_bytes());
+                    }
+                    NatIndex::Parameter(name) => {
+                        self.tag(1);
+                        let position = rigid
+                            .iter()
+                            .position(|parameter| parameter == name)
+                            .ok_or("unbound specialization index parameter")?;
+                        self.number(position);
+                        self.hash.update(successors.to_le_bytes());
+                    }
+                    NatIndex::Variable(var) => {
+                        self.tag(2);
+                        let position = variables
+                            .iter()
+                            .position(|previous| previous == var)
+                            .unwrap_or_else(|| {
+                                variables.push(*var);
+                                variables.len() - 1
+                            });
+                        self.number(position);
+                        self.hash.update(successors.to_le_bytes());
+                    }
+                    NatIndex::Succ(_) => unreachable!("index_parts removes successors"),
+                }
+            }
+            Ty::Fun(params, result) => {
+                self.tag(3);
+                self.number(params.len());
+                for param in params {
+                    self.signature(param, rigid, variables, depth + 1)?;
+                }
+                self.signature(result, rigid, variables, depth + 1)?;
+            }
+            Ty::App(head, args) => {
+                self.tag(4);
+                self.signature(head, rigid, variables, depth + 1)?;
+                self.number(args.len());
+                for arg in args {
+                    self.signature(arg, rigid, variables, depth + 1)?;
+                }
+            }
+            Ty::Tuple(fields) => {
+                self.tag(5);
+                self.number(fields.len());
+                for field in fields {
+                    self.signature(field, rigid, variables, depth + 1)?;
+                }
+            }
+            Ty::Never => self.tag(6),
+            Ty::Var(_) => return Err("unresolved specialization runtime type".into()),
+        }
+        Ok(())
+    }
 }
 
 /// One Lean artifact's shared nominal declarations. Registries must come from
@@ -124,6 +349,10 @@ pub(crate) struct ModelSession<'a> {
     helpers: BTreeMap<&'a str, Helper>,
     next_helper: usize,
     helper_definitions: String,
+    definitions: Vec<Definition>,
+    family_definitions: Vec<FamilyDefinition>,
+    project_owners: Option<ProjectOwners>,
+    parametric_bindings: BTreeMap<usize, ParametricBinding>,
 }
 
 impl<'a> ModelSession<'a> {
@@ -144,12 +373,194 @@ impl<'a> ModelSession<'a> {
             helpers: BTreeMap::new(),
             next_helper: 0,
             helper_definitions: String::new(),
+            definitions: Vec::new(),
+            family_definitions: Vec::new(),
+            project_owners: None,
+            parametric_bindings: BTreeMap::new(),
         }
     }
 
     pub(crate) fn with_callees(mut self, callees: BTreeMap<&'a str, CheckedCallee<'a>>) -> Self {
         self.callees = callees;
         self
+    }
+
+    /// Attach exact owners from the checked project, in lowering order. The
+    /// reference path does not require the additional project replay identity.
+    pub(crate) fn with_project_owners(mut self, project: &ProjectData, package: &str) -> Self {
+        self.project_owners = Some(ProjectOwners::new(project, package));
+        self
+    }
+
+    /// Retain the identities of the variant signatures whose correspondence
+    /// to the template was checked by the caller. The normalized template
+    /// signature and each variant signature together determine its substitution.
+    pub(crate) fn bind_parametric_owner(
+        &mut self,
+        id: DefinitionId,
+        module: ModuleId,
+        rigid: &[(&MirFunction, &LoweredSignature)],
+        native: &[(&MirFunction, &LoweredSignature)],
+    ) {
+        if self.project_owners.is_none() {
+            return;
+        }
+        let definition = &self.definitions[id.0];
+        let collect = |entries: &[(&MirFunction, &LoweredSignature)], aliases_only: bool| {
+            let mut variants = entries
+                .iter()
+                .filter(|(_, entry)| {
+                    !aliases_only || definition.recursive_aliases.contains(&entry.symbol)
+                })
+                .map(|(_, entry)| (entry.symbol.clone(), entry.signature.clone()))
+                .collect::<Vec<_>>();
+            variants.sort_by(|a, b| a.0.cmp(&b.0));
+            variants
+        };
+        self.parametric_bindings.insert(
+            id.0,
+            ParametricBinding {
+                module,
+                rigid: collect(rigid, true),
+                native: collect(native, false),
+            },
+        );
+    }
+
+    /// Successfully admitted definitions, in dependency order. IDs are session-local
+    /// positions, not printed Lean names; recursion refers to the containing definition.
+    /// Earlier successful dependencies may remain even after a later extraction
+    /// error. Only use this model for a successfully admitted obligation.
+    /// This is extraction output, not independently checked proof evidence.
+    pub(crate) fn definitions(&self) -> &[Definition] {
+        &self.definitions
+    }
+
+    /// Admitted family signatures in reference declaration order. A nominal
+    /// constructor's ordinal indexes the corresponding family's constructors.
+    pub(crate) fn family_definitions(&self) -> &[FamilyDefinition] {
+        &self.family_definitions
+    }
+
+    /// Session-local structural identity of the admitted executable environment.
+    /// Roots must be supplied in obligation order. This does not establish
+    /// project-bound replay freshness or independently validate the model.
+    pub(crate) fn canonical_digest(
+        &self,
+        roots: &[DefinitionId],
+    ) -> Result<[u8; 32], EncodingError> {
+        canonical_model_digest(self.family_definitions(), self.definitions(), roots)
+    }
+
+    /// Project replay additionally binds the checked package/module owners
+    /// of admitted families, bodies, and verified specialization groups.
+    /// Source spans and file ordinals are not part of this identity.
+    pub(crate) fn project_model_digest(
+        &self,
+        roots: &[DefinitionId],
+    ) -> Result<[u8; 32], EncodingError> {
+        let owners = self
+            .project_owners
+            .as_ref()
+            .ok_or("missing checked project model owners")?;
+        if owners.lowering_order.len() != self.modules.len() {
+            return Err("project model lowering order disagrees with checked project".into());
+        }
+        let mut encoder = ProjectIdentity {
+            owners: Some(owners),
+            hash: Sha256::new(),
+            remaining: 200_000,
+        };
+        encoder.hash.update(b"mesh-project-proof-model-v2\0");
+        encoder.hash.update(self.canonical_digest(roots)?);
+        encoder.number(self.family_definitions.len());
+        for family in &self.family_definitions {
+            let id = owners
+                .nominals
+                .get(&family.name)
+                .copied()
+                .flatten()
+                .ok_or_else(|| {
+                    format!(
+                        "missing unique project model owner for nominal `{}`",
+                        family.name
+                    )
+                })?;
+            encoder.owner(owners.module(id)?);
+            encoder.field(&family.name);
+        }
+        encoder.number(self.definitions.len());
+        for (index, definition) in self.definitions.iter().enumerate() {
+            match definition.scope {
+                DefinitionScope::StandaloneLaw => {
+                    encoder.tag(0);
+                    continue;
+                }
+                DefinitionScope::Project => {
+                    encoder.tag(1);
+                    let callee = self
+                        .callees
+                        .get(definition.native_symbol.as_str())
+                        .ok_or_else(|| {
+                            format!(
+                                "missing checked project model body `{}`",
+                                definition.native_symbol
+                            )
+                        })?;
+                    let lowering = callee
+                        .checked_lowering()?
+                        .ok_or("missing checked project model signature")?;
+                    let mut module_indices =
+                        self.modules
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(index, module)| {
+                                module
+                                    .functions
+                                    .iter()
+                                    .any(|function| std::ptr::eq(function, callee.function))
+                                    .then_some(index)
+                            });
+                    let index = module_indices
+                        .next()
+                        .ok_or("missing checked project model body owner")?;
+                    if module_indices.next().is_some() {
+                        return Err("ambiguous checked project model body owner".into());
+                    }
+                    encoder.owner(owners.module(owners.lowering_order[index])?);
+                    encoder.field(&lowering.source_name);
+                    encoder.field(&lowering.symbol);
+                }
+                DefinitionScope::Parametric => {
+                    encoder.tag(2);
+                    let binding = self
+                        .parametric_bindings
+                        .get(&index)
+                        .ok_or("missing checked parametric project model binding")?;
+                    let source = definition
+                        .checked_source
+                        .as_ref()
+                        .ok_or("missing checked parametric project model source")?;
+                    encoder.owner(owners.module(binding.module)?);
+                    encoder.field(&source.name);
+                    encoder.field(&definition.native_symbol);
+                    encoder.variants(&binding.rigid, &definition.rigid_parameters)?;
+                    encoder.variants(&binding.native, &[])?;
+                }
+            }
+        }
+        Ok(encoder.hash.finalize().into())
+    }
+
+    /// Concrete instances whose declared native layout has been checked. The
+    /// cache keys are extraction implementation details, not replay identities.
+    pub(crate) fn nominal_instances(&self) -> impl Iterator<Item = &NominalDef> {
+        self.nominals.values()
+    }
+
+    /// Get a resolved helper's identity without interpreting its reference name.
+    pub(crate) fn import_definition(&mut self, name: &str) -> Result<DefinitionId, EncodingError> {
+        Ok(self.helper(name, 0)?.definition)
     }
 
     /// Prepend this once, after translating every import in the artifact.
@@ -184,7 +595,8 @@ impl<'a> ModelSession<'a> {
 
     /// Resolve explicit imports through the same cache as calls from checked code.
     pub(crate) fn import(&mut self, name: &str) -> Result<String, EncodingError> {
-        Ok(self.helper(name, 0)?.symbol)
+        let id = self.import_definition(name)?;
+        Ok(self.definitions[id.0].display_name.clone())
     }
 
     /// Render the checked type, including arguments to a generic family.
@@ -193,7 +605,16 @@ impl<'a> ModelSession<'a> {
         ty: &Ty,
         registry: &TypeRegistry,
     ) -> Result<String, EncodingError> {
-        Ok(TypeScope::new(self, registry).source(ty)?.lean())
+        Ok(self.checked_type(ty, registry)?.lean())
+    }
+
+    /// Admit a checked source type with its exact native layout where applicable.
+    pub(crate) fn checked_type(
+        &mut self,
+        ty: &Ty,
+        registry: &TypeRegistry,
+    ) -> Result<ModelType, EncodingError> {
+        TypeScope::new(self, registry).source(ty)
     }
 
     /// Validate the native nominal layouts used by an indexed specialization.
@@ -260,15 +681,32 @@ impl<'a> ModelSession<'a> {
     }
 
     /// Expose each feasible constructor's spelling, Lean symbol, and explicit fields.
+    #[cfg(test)]
     pub(crate) fn nominal_constructors(
         &mut self,
         ty: &Ty,
         registry: &TypeRegistry,
     ) -> Result<Vec<(String, String, Vec<String>)>, EncodingError> {
-        let ModelType::Nominal(ty) = TypeScope::new(self, registry).source(ty)? else {
+        let (_, constructors) = self.checked_nominal_constructors(ty, registry)?;
+        Ok(constructors
+            .into_iter()
+            .map(|(name, reference, fields)| (name, reference.lean(), fields))
+            .collect())
+    }
+
+    /// Admit the concrete nominal and return only its feasible constructors.
+    /// Ordinals are the original checked family ordinals, not positions in the
+    /// filtered list (an impossible indexed constructor still owns its tag).
+    pub(crate) fn checked_nominal_constructors(
+        &mut self,
+        ty: &Ty,
+        registry: &TypeRegistry,
+    ) -> Result<(ModelType, Vec<(String, ConstructorRef, Vec<String>)>), EncodingError> {
+        let model = self.checked_type(ty, registry)?;
+        let ModelType::Nominal(ty) = &model else {
             return Err("kernel model constructors require a checked nominal type".into());
         };
-        Ok(self.nominals[&ty.key]
+        let constructors = self.nominals[&ty.key]
             .constructors
             .iter()
             .enumerate()
@@ -276,11 +714,16 @@ impl<'a> ModelSession<'a> {
                 let fields = ctor.values.as_ref()?.iter().map(ModelType::lean).collect();
                 Some((
                     ctor.name.clone(),
-                    format!("{}.ctor{index}", ty.family),
+                    ConstructorRef {
+                        family: ty.head.clone(),
+                        ordinal: index,
+                        display_family: ty.family.clone(),
+                    },
                     fields,
                 ))
             })
-            .collect())
+            .collect();
+        Ok((model, constructors))
     }
 
     /// Sum constructors use their checked spelling. A struct uses "mk".
@@ -295,33 +738,64 @@ impl<'a> ModelSession<'a> {
             return Err("kernel model constructor requires a checked nominal type".into());
         };
         let (symbol, _) = self.nominals[&ty.key].constructor(variant)?;
-        Ok(symbol)
+        Ok(symbol.lean())
     }
 
     /// Return the Lean family and its constructors in checked declaration order.
+    #[cfg(test)]
     pub(crate) fn nominal_family(
         &mut self,
         name: &str,
         registry: &TypeRegistry,
     ) -> Result<(String, Vec<(String, String)>), EncodingError> {
+        let (family, _, constructors) = self.checked_nominal_family(name, registry)?;
+        Ok((
+            family,
+            constructors
+                .into_iter()
+                .map(|(name, reference)| (name, reference.lean()))
+                .collect(),
+        ))
+    }
+
+    /// Admit an unapplied family, retaining its exact checked source identity
+    /// and all constructor identities independently of reference aliases.
+    pub(crate) fn checked_nominal_family(
+        &mut self,
+        name: &str,
+        registry: &TypeRegistry,
+    ) -> Result<(String, TyCon, Vec<(String, ConstructorRef)>), EncodingError> {
         let family = TypeScope::new(self, registry).load_family(name)?;
-        let constructors = self.families[name]
+        let checked = &self.families[name];
+        let mut head = TyCon::new(name);
+        head.indexed_origin = checked.origin.clone().map(std::sync::Arc::new);
+        let constructors = checked
             .constructors
             .iter()
             .enumerate()
-            .map(|(index, ctor)| (ctor.name.clone(), format!("{family}.ctor{index}")))
+            .map(|(index, ctor)| {
+                (
+                    ctor.name.clone(),
+                    ConstructorRef {
+                        family: head.clone(),
+                        ordinal: index,
+                        display_family: family.clone(),
+                    },
+                )
+            })
             .collect();
-        let family = if self.families[name].reorders_arguments() {
+        let family = if checked.reorders_arguments() {
             format!("{family}_source")
         } else {
             family
         };
-        Ok((family, constructors))
+        Ok((family, head, constructors))
     }
 
     /// Encode a raw lowering at the caller-supplied rigid Type and Nat parameters.
     /// Lean binders follow the given parameter order. The caller checks the
     /// template's correspondence with each native specialization.
+    #[cfg(test)]
     pub(crate) fn parametric_definition(
         &mut self,
         function: &MirFunction,
@@ -331,10 +805,12 @@ impl<'a> ModelSession<'a> {
         emitted: &str,
     ) -> Result<String, EncodingError> {
         self.encode_parametric(function, entry, registry, parameters, emitted, None)
+            .map(|(_, rendered)| rendered)
     }
 
     /// The caller must establish that each alias is a checked variant of this
     /// same declaration and has the corresponding executable recursive body.
+    #[cfg(test)]
     pub(crate) fn parametric_definition_with_recursive_aliases(
         &mut self,
         function: &MirFunction,
@@ -344,16 +820,36 @@ impl<'a> ModelSession<'a> {
         emitted: &str,
         recursive_aliases: &HashSet<String>,
     ) -> Result<String, EncodingError> {
-        if recursive_aliases.is_empty() {
-            return self.parametric_definition(function, entry, registry, parameters, emitted);
-        }
+        self.checked_parametric_definition_with_recursive_aliases(
+            function,
+            entry,
+            registry,
+            parameters,
+            emitted,
+            recursive_aliases,
+        )
+        .map(|(_, rendered)| rendered)
+    }
+
+    /// Return the session-local identity of the admitted rigid template
+    /// alongside its unchanged reference rendering. As above, correspondence
+    /// with native specializations and recursive aliases is the caller's duty.
+    pub(crate) fn checked_parametric_definition_with_recursive_aliases(
+        &mut self,
+        function: &MirFunction,
+        entry: &LoweredSignature,
+        registry: &TypeRegistry,
+        parameters: &[String],
+        emitted: &str,
+        recursive_aliases: &HashSet<String>,
+    ) -> Result<(DefinitionId, String), EncodingError> {
         self.encode_parametric(
             function,
             entry,
             registry,
             parameters,
             emitted,
-            Some(recursive_aliases),
+            (!recursive_aliases.is_empty()).then_some(recursive_aliases),
         )
     }
 
@@ -365,7 +861,7 @@ impl<'a> ModelSession<'a> {
         parameters: &[String],
         emitted: &str,
         recursive_aliases: Option<&HashSet<String>>,
-    ) -> Result<String, EncodingError> {
+    ) -> Result<(DefinitionId, String), EncodingError> {
         (|| {
             if entry.symbol != function.name {
                 return Err("conflicting checked binding for the rigid MIR template".into());
@@ -384,6 +880,7 @@ impl<'a> ModelSession<'a> {
             Encoder::define(
                 function,
                 emitted,
+                &entry.signature,
                 &params,
                 &result,
                 &mut scope,
@@ -391,6 +888,10 @@ impl<'a> ModelSession<'a> {
                 DefinitionScope::Parametric,
                 Some(entry),
             )
+            .map(|definition| {
+                let id = DefinitionId(scope.session.definitions.len());
+                (id, scope.session.record_definition(definition))
+            })
         })()
         .map_err(|mut error: EncodingError| {
             error.location = error.location.or(function.body.source_span());
@@ -452,6 +953,7 @@ impl<'a> ModelSession<'a> {
             function,
             registry,
             symbol,
+            signature,
             &params,
             &result,
             0,
@@ -466,6 +968,7 @@ impl<'a> ModelSession<'a> {
         function: &MirFunction,
         registry: &TypeRegistry,
         symbol: &str,
+        signature: &Ty,
         params: &[ModelType],
         result: &ModelType,
         depth: usize,
@@ -477,6 +980,7 @@ impl<'a> ModelSession<'a> {
         let definition = Encoder::define(
             function,
             symbol,
+            signature,
             params,
             result,
             &mut scope,
@@ -485,7 +989,13 @@ impl<'a> ModelSession<'a> {
             lowering,
         );
         self.active_functions.pop();
-        definition
+        definition.map(|definition| self.record_definition(definition))
+    }
+
+    fn record_definition(&mut self, definition: Definition) -> String {
+        let rendered = definition.lean();
+        self.definitions.push(definition);
+        rendered
     }
 
     fn helper(&mut self, name: &str, depth: usize) -> Result<Helper, EncodingError> {
@@ -516,6 +1026,7 @@ impl<'a> ModelSession<'a> {
                 callee.function,
                 callee.registry,
                 &emitted,
+                callee.signature,
                 &params,
                 &result,
                 depth,
@@ -524,6 +1035,7 @@ impl<'a> ModelSession<'a> {
             )?;
             self.helper_definitions.push_str(&definition);
             Ok(Helper {
+                definition: DefinitionId(self.definitions.len() - 1),
                 symbol: emitted,
                 params,
                 result,
@@ -547,6 +1059,8 @@ impl<'a> ModelSession<'a> {
         let signature = expected.signature;
         let mut definitions = String::new();
         let mut parameter_types = Vec::new();
+        let mut parameter_models = Vec::new();
+        let mut roots = Vec::new();
         for (function, registry, symbol, label, definition_scope, lowering) in [
             (
                 actual,
@@ -580,6 +1094,8 @@ impl<'a> ModelSession<'a> {
                     error
                 })?;
             parameter_types = params.iter().map(ModelType::lean).collect();
+            parameter_models = params;
+            roots.push(DefinitionId(self.definitions.len() - 1));
             definitions.push_str(&definition);
         }
         Ok(KernelModel {
@@ -589,25 +1105,28 @@ impl<'a> ModelSession<'a> {
                 self.helper_definitions()
             ),
             parameter_types,
+            parameter_models,
+            actual: roots[0],
+            expected: roots[1],
         })
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum NominalKind {
+pub(crate) enum NominalKind {
     Struct,
     Sum,
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct NominalType {
-    head: TyCon,
-    arguments: Vec<Ty>,
-    lean_arguments: Vec<String>,
-    abi_name: String,
-    kind: NominalKind,
-    family: String,
-    key: String,
+pub(crate) struct NominalType {
+    pub(crate) head: TyCon,
+    pub(crate) arguments: Vec<Ty>,
+    pub(crate) model_arguments: Vec<ModelArgument>,
+    pub(crate) abi_name: String,
+    pub(crate) kind: NominalKind,
+    pub(crate) family: String,
+    pub(crate) key: String,
 }
 
 impl NominalType {
@@ -622,11 +1141,11 @@ impl NominalType {
 
     fn lean(&self) -> String {
         let mut ty = self.family.clone();
-        if self.lean_arguments.is_empty() {
+        if self.model_arguments.is_empty() {
             return ty;
         }
-        for argument in &self.lean_arguments {
-            write!(ty, " ({argument})").unwrap();
+        for argument in &self.model_arguments {
+            write!(ty, " ({})", argument.lean()).unwrap();
         }
         format!("({ty})")
     }
@@ -734,7 +1253,7 @@ fn index_parts(mut index: &NatIndex) -> Result<(&NatIndex, u128), EncodingError>
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ParameterKind {
+pub(crate) enum ParameterKind {
     Type,
     Nat,
 }
@@ -1064,18 +1583,18 @@ impl CheckedNominal {
 }
 
 #[derive(PartialEq, Eq)]
-struct NativeConstructor {
-    name: String,
-    fields: Vec<(Option<String>, MirType)>,
+pub(crate) struct NativeConstructor {
+    pub(crate) name: String,
+    pub(crate) fields: Vec<(Option<String>, MirType)>,
     // An infeasible constructor still occupies its declared native tag and storage.
-    values: Option<Vec<ModelType>>,
-    needs_refinement: bool,
+    pub(crate) values: Option<Vec<ModelType>>,
+    pub(crate) needs_refinement: bool,
 }
 
 #[derive(PartialEq, Eq)]
-struct NominalDef {
-    ty: NominalType,
-    constructors: Vec<NativeConstructor>,
+pub(crate) struct NominalDef {
+    pub(crate) ty: NominalType,
+    pub(crate) constructors: Vec<NativeConstructor>,
 }
 
 struct NominalField {
@@ -1087,7 +1606,7 @@ impl NominalDef {
     fn constructor(
         &self,
         name: &str,
-    ) -> Result<(String, Vec<(Option<String>, NominalField)>), EncodingError> {
+    ) -> Result<(ConstructorRef, Vec<(Option<String>, NominalField)>), EncodingError> {
         let (index, ctor) = self
             .constructors
             .iter()
@@ -1122,7 +1641,14 @@ impl NominalDef {
                 )
             })
             .collect();
-        Ok((format!("{}.ctor{index}", self.ty.family), fields))
+        Ok((
+            ConstructorRef {
+                family: self.ty.head.clone(),
+                ordinal: index,
+                display_family: self.ty.family.clone(),
+            },
+            fields,
+        ))
     }
 
     fn has_pointer_layout(&self) -> bool {
@@ -1198,7 +1724,7 @@ struct TypeScope<'session, 'project, 'registry> {
     rigid_kinds: Vec<ParameterKind>,
     recursive_aliases: Option<&'registry HashSet<String>>,
     index_parameters: &'registry [String],
-    arm_binder: Option<(String, String)>,
+    arm_binder: Option<(String, LocalId)>,
     // Rendering a checked family does not require a layout for abstract values.
     family_owner: Option<&'registry str>,
     validated: BTreeMap<String, NominalType>,
@@ -1221,13 +1747,6 @@ impl<'session, 'project, 'registry> TypeScope<'session, 'project, 'registry> {
             family_owner: None,
             validated: BTreeMap::new(),
             active: Vec::new(),
-        }
-    }
-
-    fn rigid_binder(&self, position: usize) -> (String, &'static str) {
-        match self.rigid_kinds[position] {
-            ParameterKind::Type => (parameter_symbol(position), "Type"),
-            ParameterKind::Nat => (index_symbol(position), "Nat"),
         }
     }
 
@@ -1426,63 +1945,43 @@ impl<'session, 'project, 'registry> TypeScope<'session, 'project, 'registry> {
         template.parameters = &type_parameters;
         template.family_owner = Some(name);
         let definition = (|| {
-            let mut output = format!("inductive {family}");
-            let mut result = family.clone();
-            for index in 0..type_parameters.len() {
-                let parameter = parameter_symbol(index);
-                write!(output, " ({parameter} : Type)").unwrap();
-                write!(result, " {parameter}").unwrap();
-            }
-            if !checked.index_positions.is_empty() {
-                output.push_str(" : ");
-                for _ in &checked.index_positions {
-                    output.push_str("Nat → ");
-                }
-                output.push_str("Type");
-            }
-            output.push_str(" where\n");
-            for (index, ctor) in checked.constructors.iter().enumerate() {
-                write!(output, "  | ctor{index} : ").unwrap();
+            let mut constructors = Vec::new();
+            for ctor in &checked.constructors {
                 template.index_parameters = ctor
                     .indexed
                     .as_ref()
                     .map_or(&[], |info| info.parameters.as_slice());
-                for index in 0..template.index_parameters.len() {
-                    write!(output, "{{{} : Nat}} → ", index_symbol(index)).unwrap();
-                }
-                for (_, field) in &ctor.fields {
-                    write!(output, "{} → ", template.source(field)?.lean()).unwrap();
-                }
-                if let Some(indexed) = &ctor.indexed {
-                    writeln!(output, "{}", template.source(&indexed.result)?.lean()).unwrap();
-                } else {
-                    writeln!(output, "{result}").unwrap();
-                }
+                let fields = ctor
+                    .fields
+                    .iter()
+                    .map(|(name, field)| Ok((name.clone(), template.source(field)?)))
+                    .collect::<Result<Vec<_>, EncodingError>>()?;
+                let result = ctor
+                    .indexed
+                    .as_ref()
+                    .map(|indexed| template.source(&indexed.result))
+                    .transpose()?;
+                constructors.push(FamilyConstructor {
+                    name: ctor.name.clone(),
+                    index_parameters: template.index_parameters.to_vec(),
+                    fields,
+                    indexed_result: result,
+                });
             }
-            if checked.reorders_arguments() {
-                write!(output, "\nabbrev {family}_source").unwrap();
-                let mut types = 0;
-                let mut indices = 0;
-                for position in 0..checked.parameters.len() {
-                    if checked.index_positions.contains(&position) {
-                        write!(output, " ({} : Nat)", index_symbol(indices)).unwrap();
-                        indices += 1;
-                    } else {
-                        write!(output, " ({} : Type)", parameter_symbol(types)).unwrap();
-                        types += 1;
-                    }
-                }
-                write!(output, " : Type := {result}").unwrap();
-                for index in 0..indices {
-                    write!(output, " {}", index_symbol(index)).unwrap();
-                }
-                output.push('\n');
-            }
-            output.push('\n');
-            Ok::<_, EncodingError>(output)
+            Ok::<_, EncodingError>(FamilyDefinition {
+                name: name.to_owned(),
+                origin: checked.origin.clone(),
+                kind: checked.kind,
+                display_family: family.clone(),
+                parameters: checked.parameters.clone(),
+                index_positions: checked.index_positions.clone(),
+                constructors,
+            })
         })();
         self.session.active_families.pop();
-        self.session.prelude.push_str(&definition?);
+        let definition = definition?;
+        self.session.prelude.push_str(&definition.lean());
+        self.session.family_definitions.push(definition);
         self.session
             .family_parts
             .push((name.to_owned(), self.session.prelude.len()));
@@ -1490,13 +1989,13 @@ impl<'session, 'project, 'registry> TypeScope<'session, 'project, 'registry> {
         Ok(family)
     }
 
-    fn render_index(&self, ty: &Ty) -> Result<String, EncodingError> {
+    fn model_index(&self, ty: &Ty) -> Result<ModelIndex, EncodingError> {
         let Ty::Nat(index) = ty else {
             return Err(format!("expected a checked Nat index, found {ty}").into());
         };
         let (leaf, successors) = index_parts(index)?;
         if let NatIndex::Literal(n) = leaf {
-            return Ok((u128::from(*n) + successors).to_string());
+            return Ok(ModelIndex::Ground(u128::from(*n) + successors));
         }
         if let NatIndex::Parameter(name) = leaf {
             let position = if self.family_owner.is_some() {
@@ -1507,15 +2006,12 @@ impl<'session, 'project, 'registry> TypeScope<'session, 'project, 'registry> {
                     .zip(&self.rigid_kinds)
                     .position(|(param, kind)| param == name && *kind == ParameterKind::Nat)
             };
-            let value = position.map(index_symbol).or_else(|| {
+            let value = position.map(IndexBinder::Parameter).or_else(|| {
                 let (binder, symbol) = self.arm_binder.as_ref()?;
-                (binder == name).then(|| symbol.clone())
+                (binder == name).then_some(IndexBinder::Arm(*symbol))
             });
-            if let Some(mut value) = value {
-                for _ in 0..successors {
-                    value = format!("(Nat.succ {value})");
-                }
-                return Ok(value);
+            if let Some(binder) = value {
+                return Ok(ModelIndex::Bound { binder, successors });
             }
         }
         Err("open Nat index in kernel model type".into())
@@ -1684,12 +2180,12 @@ impl<'session, 'project, 'registry> TypeScope<'session, 'project, 'registry> {
             .iter()
             .enumerate()
             .partition(|(position, _)| checked.index_positions.contains(position));
-        let mut lean_arguments = Vec::with_capacity(args.len());
+        let mut model_arguments = Vec::with_capacity(args.len());
         for (_, arg) in &type_arguments {
-            lean_arguments.push(self.source_at(arg, depth)?.lean());
+            model_arguments.push(ModelArgument::Type(self.source_at(arg, depth)?));
         }
         for (_, index) in indices {
-            lean_arguments.push(self.render_index(index)?);
+            model_arguments.push(ModelArgument::Index(self.model_index(index)?));
         }
         let family = if self.family_owner == Some(name) {
             if !type_arguments.iter().zip(self.parameters).all(|((_, arg), parameter)| {
@@ -1707,7 +2203,7 @@ impl<'session, 'project, 'registry> TypeScope<'session, 'project, 'registry> {
                 .iter()
                 .map(|arg| arg.replace_cons(&mut |_| None))
                 .collect(),
-            lean_arguments,
+            model_arguments,
             abi_name: if self.family_owner.is_some() {
                 name.to_owned()
             } else {
@@ -1868,7 +2364,7 @@ impl<'session, 'project, 'registry> TypeScope<'session, 'project, 'registry> {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-enum ModelType {
+pub(crate) enum ModelType {
     Bool,
     Int,
     Unit,
@@ -1951,7 +2447,7 @@ impl ModelType {
 }
 
 #[derive(Clone, Copy)]
-enum StructuralOrigin {
+pub(crate) enum StructuralOrigin {
     Parameter(usize),
     Smaller(usize),
 }
@@ -1963,22 +2459,11 @@ impl StructuralOrigin {
     }
 }
 
-#[derive(Clone)]
-struct Term {
-    lean: String,
-    ty: ModelType,
-    origin: Option<StructuralOrigin>,
-}
-
-impl Term {
-    fn new(lean: impl Into<String>, ty: ModelType) -> Self {
-        Self {
-            lean: lean.into(),
-            ty,
-            origin: None,
-        }
-    }
-}
+// The admitted executable model is constructed directly from checked MIR.
+// Keep the reference printer out of the extraction rules.
+#[path = "verify_proof_ir.rs"]
+mod ir;
+pub(crate) use ir::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PatternStorage {
@@ -2008,13 +2493,14 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
     fn define(
         function: &'a MirFunction,
         name: &'a str,
+        signature: &Ty,
         params: &'a [ModelType],
         result: &'a ModelType,
         types: &'a mut TypeScope<'session, 'project, 'registry>,
         depth: usize,
         definition_scope: DefinitionScope,
         lowering: Option<&'a LoweredSignature>,
-    ) -> Result<String, EncodingError> {
+    ) -> Result<Definition, EncodingError> {
         if function.is_closure_fn || !function.captures.is_empty() {
             return Err("unsupported closure function".into());
         }
@@ -2043,30 +2529,45 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
             remaining: 20_000,
         };
 
-        let mut output = format!("def {name}");
-        for index in 0..encoder.types.rigid_kinds.len() {
-            let (symbol, kind) = encoder.types.rigid_binder(index);
-            write!(output, " ({symbol} : {kind})").unwrap();
-        }
         for (index, ((local, mir), ty)) in function.params.iter().zip(params).enumerate() {
             ty.require_mir(mir)?;
             if encoder.lookup(local).is_some() {
                 return Err("duplicate kernel model parameter".into());
             }
-            let mut term = Term::new(format!("_mesh_p{index}"), ty.clone());
+            let mut term = Term::new(TermKind::Local(LocalId::Parameter(index)), ty.clone());
             if matches!(ty, ModelType::List(_) | ModelType::Nominal(_)) {
                 term.origin = Some(StructuralOrigin::Parameter(index));
             }
-            write!(output, " ({} : {})", term.lean, ty.lean()).unwrap();
             encoder.locals.push((local, term));
         }
         let body = encoder.expression(&function.body, Some(result), depth)?;
-        writeln!(output, " : {} :=\n  {}", result.lean(), body.lean).unwrap();
-        if let Some(indices) = encoder.decreasing_params {
-            writeln!(output, "termination_by structural _mesh_p{}", indices[0]).unwrap();
-        }
-        output.push('\n');
-        Ok(output)
+        let mut recursive_aliases: Vec<_> = encoder
+            .types
+            .recursive_aliases
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+        recursive_aliases.sort_unstable();
+        Ok(Definition {
+            recursive_aliases,
+            native_symbol: function.name.clone(),
+            signature: signature.clone(),
+            scope: definition_scope,
+            display_name: name.to_owned(),
+            checked_source: lowering.map(|entry| CheckedSource {
+                name: entry.source_name.clone(),
+                file: entry.source_file,
+                start: entry.declaration.start().into(),
+                end: entry.declaration.end().into(),
+            }),
+            rigid_parameters: encoder.types.parameters.to_vec(),
+            rigid_kinds: encoder.types.rigid_kinds.clone(),
+            params: params.to_vec(),
+            result: result.clone(),
+            body,
+            decreasing_parameter: encoder.decreasing_params.map(|indices| indices[0]),
+        })
     }
 
     fn check_call_abi(
@@ -2096,8 +2597,8 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
             .map(|(_, term)| term)
     }
 
-    fn fresh(&mut self) -> String {
-        let name = format!("_mesh_v{}", self.next_local);
+    fn fresh(&mut self) -> LocalId {
+        let name = LocalId::Generated(self.next_local);
         self.next_local += 1;
         name
     }
@@ -2191,7 +2692,8 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
                 }
             }
             let expected = checked.as_ref().or(expected);
-            let term = self.encode(expr, expected, depth + 1)?;
+            let mut term = self.encode(expr, expected, depth + 1)?;
+            term.location = expr.source_span().or(term.location);
             match expr {
                 // A let stores its initializer's MIR type and returns its continuation.
                 MirExpr::Let { .. } => {}
@@ -2223,9 +2725,9 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
         depth: usize,
     ) -> Result<Term, EncodingError> {
         Ok(match expr {
-            MirExpr::BoolLit(value, _) => Term::new(value.to_string(), ModelType::Bool),
-            MirExpr::IntLit(value, _) => Term::new(format!("{}#64", *value as u64), ModelType::Int),
-            MirExpr::Unit => Term::new("()", ModelType::Unit),
+            MirExpr::BoolLit(value, _) => Term::new(TermKind::Bool(*value), ModelType::Bool),
+            MirExpr::IntLit(value, _) => Term::new(TermKind::Int(*value), ModelType::Int),
+            MirExpr::Unit => Term::new(TermKind::Unit, ModelType::Unit),
             MirExpr::Var(name, _) => {
                 let term = self
                     .lookup(name)
@@ -2239,12 +2741,12 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
                 term
             }
             MirExpr::UnaryOp { op, operand, .. } => {
-                let (ty, operator) = match op {
-                    UnaryOp::Neg => (ModelType::Int, "-"),
-                    UnaryOp::Not => (ModelType::Bool, "!"),
+                let ty = match op {
+                    UnaryOp::Neg => ModelType::Int,
+                    UnaryOp::Not => ModelType::Bool,
                 };
                 let operand = self.expression(operand, Some(&ty), depth)?;
-                Term::new(format!("({operator}{})", operand.lean), ty)
+                Term::new(TermKind::Unary(*op, Box::new(operand)), ty)
             }
             MirExpr::BinOp {
                 op: BinOp::Concat,
@@ -2262,9 +2764,10 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
                 let cond = self.expression(cond, Some(&ModelType::Bool), depth)?;
                 let yes = self.expression(then_body, expected, depth)?;
                 let no = self.expression(else_body, Some(&yes.ty), depth)?;
+                let ty = yes.ty.clone();
                 Term::new(
-                    format!("(if {} then {} else {})", cond.lean, yes.lean, no.lean),
-                    yes.ty,
+                    TermKind::If(Box::new(cond), Box::new(yes), Box::new(no)),
+                    ty,
                 )
             }
             MirExpr::Let {
@@ -2276,29 +2779,27 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
                 let value = self.expression(value, None, depth)?;
                 value.ty.require_mir(ty)?;
                 let symbol = self.fresh();
-                let mut local = Term::new(symbol.clone(), value.ty);
+                let mut local = Term::new(TermKind::Local(symbol), value.ty.clone());
                 local.origin = value.origin;
                 self.locals.push((name, local));
                 let body = self.expression(body, expected, depth);
                 self.locals.pop();
                 let body = body?;
-                Term::new(
-                    format!("(let {symbol} := {}; {})", value.lean, body.lean),
-                    body.ty,
-                )
+                let ty = body.ty.clone();
+                Term::new(TermKind::Let(symbol, Box::new(value), Box::new(body)), ty)
             }
             MirExpr::Block(expressions, _) => {
                 let Some((last, discarded)) = expressions.split_last() else {
-                    return Ok(Term::new("()", ModelType::Unit));
+                    return Ok(Term::new(TermKind::Unit, ModelType::Unit));
                 };
-                let mut block = String::from("(");
+                let mut block = Vec::new();
                 for step in discarded {
-                    let step = self.expression(step, None, depth)?;
-                    write!(block, "let _ := {}; ", step.lean).unwrap();
+                    block.push(self.expression(step, None, depth)?);
                 }
                 let last = self.expression(last, expected, depth)?;
-                write!(block, "{})", last.lean).unwrap();
-                Term::new(block, last.ty)
+                let ty = last.ty.clone();
+                block.push(last);
+                Term::new(TermKind::Block(block), ty)
             }
             MirExpr::ListLit { elements, .. } => self.list_literal(elements, expected, depth)?,
             MirExpr::ConstructVariant {
@@ -2323,10 +2824,10 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
                 }
                 let mut values = Vec::new();
                 for (field, (_, checked)) in fields.iter().zip(&types) {
-                    values.push(self.expression(field, Some(&checked.ty), depth)?.lean);
+                    values.push(self.expression(field, Some(&checked.ty), depth)?);
                 }
                 Term::new(
-                    Self::constructor_application(&nominal, symbol, values),
+                    TermKind::Construct(symbol, values),
                     ModelType::Nominal(nominal),
                 )
             }
@@ -2399,11 +2900,16 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
                     let arguments = args
                         .iter()
                         .zip(&helper.params)
-                        .map(|(arg, ty)| {
-                            self.expression(arg, Some(ty), depth).map(|term| term.lean)
-                        })
+                        .map(|(arg, ty)| self.expression(arg, Some(ty), depth))
                         .collect::<Result<_, _>>()?;
-                    Term::new(Self::application(helper.symbol, arguments), helper.result)
+                    Term::new(
+                        TermKind::Call {
+                            definition: helper.definition,
+                            display: helper.symbol,
+                            arguments,
+                        },
+                        helper.result,
+                    )
                 }
             }
             MirExpr::TailCall { args, .. } if self.function.has_tail_calls => {
@@ -2418,29 +2924,6 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
                 .into());
             }
         })
-    }
-
-    fn application(mut symbol: String, fields: Vec<String>) -> String {
-        if fields.is_empty() {
-            return symbol;
-        }
-        for field in fields {
-            write!(symbol, " ({field})").unwrap();
-        }
-        format!("({symbol})")
-    }
-
-    fn constructor_application(ty: &NominalType, symbol: String, fields: Vec<String>) -> String {
-        if ty.head.indexed_origin.is_some() {
-            let value = Self::application(symbol, fields);
-            return format!("({value} : {})", ty.lean());
-        }
-        if ty.lean_arguments.is_empty() {
-            return Self::application(symbol, fields);
-        }
-        let mut arguments = ty.lean_arguments.clone();
-        arguments.extend(fields);
-        Self::application(format!("@{symbol}"), arguments)
     }
 
     fn struct_literal(
@@ -2462,7 +2945,7 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
             );
         }
         let mut values = vec![None; fields.len()];
-        let mut bindings = String::new();
+        let mut bindings = Vec::new();
         for (name, field) in fields {
             let index = types
                 .iter()
@@ -2473,16 +2956,15 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
             }
             let field = self.expression(field, Some(&types[index].1.ty), depth)?;
             let local = self.fresh();
-            write!(bindings, "let {local} := {}; ", field.lean).unwrap();
-            values[index] = Some(local);
+            values[index] = Some(Term::new(TermKind::Local(local), field.ty.clone()));
+            bindings.push((local, field));
         }
-        let value = Self::constructor_application(
-            &nominal,
-            symbol,
-            values.into_iter().map(Option::unwrap).collect(),
-        );
         Ok(Term::new(
-            format!("({bindings}{value})"),
+            TermKind::Struct {
+                constructor: symbol,
+                bindings,
+                fields: values.into_iter().map(Option::unwrap).collect(),
+            },
             ModelType::Nominal(nominal),
         ))
     }
@@ -2496,7 +2978,7 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
         let object_ty = object.ty();
         let value = self.expression(object, None, depth)?;
         value.ty.require_mir(object_ty)?;
-        let ModelType::Nominal(nominal) = value.ty else {
+        let ModelType::Nominal(nominal) = &value.ty else {
             return Err("kernel model field access requires an exact checked struct type".into());
         };
         if nominal.kind != NominalKind::Struct {
@@ -2508,12 +2990,15 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
             .position(|(name, _)| name.as_deref() == Some(field))
             .ok_or_else(|| format!("unknown kernel model struct field `{field}`"))?;
         let ty = types[selected].1.ty.clone();
-        let mut fields = vec!["_".to_owned(); types.len()];
         let local = self.fresh();
-        fields[selected] = local.clone();
-        let pattern = Self::application(symbol, fields);
         Ok(Term::new(
-            format!("(match {} with | {pattern} => {local})", value.lean),
+            TermKind::Field {
+                object: Box::new(value),
+                constructor: symbol,
+                field: selected,
+                arity: types.len(),
+                local,
+            },
             ty,
         ))
     }
@@ -2527,39 +3012,52 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
     ) -> Result<Term, EncodingError> {
         let left = self.expression(lhs, None, depth)?;
         let right = self.expression(rhs, Some(&left.ty), depth)?;
-        let (l, r) = (left.lean, right.lean);
-        let ty = left.ty;
         use BinOp::*;
-        let (text, result) = match (op, ty) {
-            // The BitVec BEq instance depends on Classical.choice and Quot.sound;
-            // its constructive DecidableEq has the same native equality semantics.
-            (Eq, ModelType::Int) => (format!("(decide ({l} = {r}))"), ModelType::Bool),
-            (NotEq, ModelType::Int) => (format!("(!decide ({l} = {r}))"), ModelType::Bool),
-            (Eq, ModelType::Bool) => (format!("({l} == {r})"), ModelType::Bool),
-            (NotEq, ModelType::Bool) => (format!("(!({l} == {r}))"), ModelType::Bool),
-            (And, ModelType::Bool) => (format!("({l} && {r})"), ModelType::Bool),
-            (Or, ModelType::Bool) => (format!("({l} || {r})"), ModelType::Bool),
-            (Lt, ModelType::Bool) => (format!("(decide ({l} < {r}))"), ModelType::Bool),
-            (Gt, ModelType::Bool) => (format!("(decide ({r} < {l}))"), ModelType::Bool),
-            (LtEq, ModelType::Bool) => (format!("(decide ({l} ≤ {r}))"), ModelType::Bool),
-            (GtEq, ModelType::Bool) => (format!("(decide ({r} ≤ {l}))"), ModelType::Bool),
-            (Add, ModelType::Int) => (format!("({l} + {r})"), ModelType::Int),
-            (Sub, ModelType::Int) => (format!("({l} - {r})"), ModelType::Int),
-            (Mul, ModelType::Int) => (format!("({l} * {r})"), ModelType::Int),
-            (Lt, ModelType::Int) => (format!("(BitVec.slt {l} {r})"), ModelType::Bool),
-            (Gt, ModelType::Int) => (format!("(BitVec.slt {r} {l})"), ModelType::Bool),
-            (LtEq, ModelType::Int) => (format!("(BitVec.sle {l} {r})"), ModelType::Bool),
-            (GtEq, ModelType::Int) => (format!("(BitVec.sle {r} {l})"), ModelType::Bool),
+        // Native Bool values order false before true. Admit both checked
+        // operands and normalize comparisons to the existing logical terms,
+        // matching the scalar DAG without extending any proof calculus.
+        if left.ty == ModelType::Bool && matches!(op, Lt | Gt | LtEq | GtEq) {
+            let (negated, other, operator) = match op {
+                Lt => (left, right, BinaryOperator::And),
+                Gt => (right, left, BinaryOperator::And),
+                LtEq => (left, right, BinaryOperator::Or),
+                GtEq => (right, left, BinaryOperator::Or),
+                _ => unreachable!(),
+            };
+            let not = Term::new(
+                TermKind::Unary(UnaryOp::Not, Box::new(negated)),
+                ModelType::Bool,
+            );
+            return Ok(Term::new(
+                TermKind::Binary(operator, Box::new(not), Box::new(other)),
+                ModelType::Bool,
+            ));
+        }
+        let (operator, result) = match (op, &left.ty) {
+            (Eq, ModelType::Bool | ModelType::Int) => (BinaryOperator::Eq, ModelType::Bool),
+            (NotEq, ModelType::Bool | ModelType::Int) => (BinaryOperator::NotEq, ModelType::Bool),
+            (And, ModelType::Bool) => (BinaryOperator::And, ModelType::Bool),
+            (Or, ModelType::Bool) => (BinaryOperator::Or, ModelType::Bool),
+            (Add, ModelType::Int) => (BinaryOperator::Add, ModelType::Int),
+            (Sub, ModelType::Int) => (BinaryOperator::Sub, ModelType::Int),
+            (Mul, ModelType::Int) => (BinaryOperator::Mul, ModelType::Int),
+            (Lt, ModelType::Int) => (BinaryOperator::SignedLt, ModelType::Bool),
+            (Gt, ModelType::Int) => (BinaryOperator::SignedGt, ModelType::Bool),
+            (LtEq, ModelType::Int) => (BinaryOperator::SignedLe, ModelType::Bool),
+            (GtEq, ModelType::Int) => (BinaryOperator::SignedGe, ModelType::Bool),
             _ => return Err(format!("unsupported kernel model binary operator {op:?}").into()),
         };
-        Ok(Term::new(text, result))
+        Ok(Term::new(
+            TermKind::Binary(operator, Box::new(left), Box::new(right)),
+            result,
+        ))
     }
 
     fn empty_list(expected: Option<&ModelType>) -> Result<Term, EncodingError> {
         let Some(ty @ ModelType::List(_)) = expected else {
             return Err("empty list needs a concrete List<T> context".into());
         };
-        Ok(Term::new(format!("([] : {})", ty.lean()), ty.clone()))
+        Ok(Term::new(TermKind::List(Vec::new()), ty.clone()))
     }
 
     fn list_literal(
@@ -2576,13 +3074,14 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
             _ => None,
         };
         let first = self.expression(first, hint, depth)?;
-        let mut elements = vec![first.lean];
+        let first_ty = first.ty.clone();
+        let mut elements = vec![first];
         for element in rest {
-            elements.push(self.expression(element, Some(&first.ty), depth)?.lean);
+            elements.push(self.expression(element, Some(&first_ty), depth)?);
         }
         Ok(Term::new(
-            format!("[{}]", elements.join(", ")),
-            ModelType::List(Box::new(first.ty)),
+            TermKind::List(elements),
+            ModelType::List(Box::new(first_ty)),
         ))
     }
 
@@ -2598,9 +3097,10 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
             return Err("kernel model concatenation requires lists".into());
         }
         let right = self.expression(rhs, Some(&left.ty), depth)?;
+        let ty = left.ty.clone();
         Ok(Term::new(
-            format!("({} ++ {})", left.lean, right.lean),
-            left.ty,
+            TermKind::Concat(Box::new(left), Box::new(right)),
+            ty,
         ))
     }
 
@@ -2619,13 +3119,10 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
         let mut types = Vec::new();
         for (index, element) in elements.iter().enumerate() {
             let field = self.expression(element, hints.map(|fields| &fields[index]), depth)?;
-            values.push(field.lean);
-            types.push(field.ty);
+            types.push(field.ty.clone());
+            values.push(field);
         }
-        Ok(Term::new(
-            format!("({})", values.join(", ")),
-            ModelType::Tuple(types),
-        ))
+        Ok(Term::new(TermKind::Tuple(values), ModelType::Tuple(types)))
     }
 
     fn tuple_access(
@@ -2654,23 +3151,23 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
             }
         };
         let tuple = self.expression(object, None, depth)?;
-        let ModelType::Tuple(fields) = tuple.ty else {
+        let ModelType::Tuple(fields) = &tuple.ty else {
             return Err("kernel model tuple access requires a concrete tuple".into());
         };
         let Some(index) = index else {
+            let size = fields.len();
             return Ok(Term::new(
-                format!("(let _ := {}; {}#64)", tuple.lean, fields.len()),
+                TermKind::TupleSize(Box::new(tuple), size),
                 ModelType::Int,
             ));
         };
         let selected = fields
             .get(index)
-            .ok_or("kernel model tuple index out of bounds")?;
-        let tail = ".2".repeat(index);
-        let select = if index + 1 == fields.len() { "" } else { ".1" };
+            .ok_or("kernel model tuple index out of bounds")?
+            .clone();
         Ok(Term::new(
-            format!("({}){tail}{select}", tuple.lean),
-            selected.clone(),
+            TermKind::TupleField(Box::new(tuple), index),
+            selected,
         ))
     }
 
@@ -2703,7 +3200,7 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
             }
             _ => PatternStorage::Standalone,
         };
-        let mut output = format!("(match {} with", subject.lean);
+        let mut branches = Vec::new();
         let mut result = expected.cloned();
         for arm in arms {
             if let Some(guard) = &arm.guard {
@@ -2725,12 +3222,11 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
             let body = self.expression(&arm.body, result.as_ref(), depth);
             self.locals.truncate(count);
             let body = body?;
-            write!(output, " | {pattern} => {}", body.lean).unwrap();
-            result = Some(body.ty);
+            result = Some(body.ty.clone());
+            branches.push((pattern, body));
         }
-        output.push(')');
         Ok(Term::new(
-            output,
+            TermKind::Match(Box::new(subject), branches),
             result.expect("each arm determines a type"),
         ))
     }
@@ -2758,9 +3254,8 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
         let Ty::Nat(NatIndex::Parameter(name)) = &nominal.arguments[*position] else {
             return Err("dependent kernel model cases require a bare rigid Nat index".into());
         };
-        let index = self.types.render_index(&nominal.arguments[*position])?;
-        let motive = format!("({index} : Nat) → {} → {}", nominal.lean(), result.lean());
-        let mut output = format!("(match (motive := {motive}) {index}, {} with", subject.lean);
+        let index = self.types.model_index(&nominal.arguments[*position])?;
+        let mut branches = Vec::new();
         for arm in arms {
             if let Some(guard) = &arm.guard {
                 return Err(EncodingError {
@@ -2792,7 +3287,7 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
             };
             let (index_pattern, replacement) = match IndexForm::read(constructor_index)? {
                 ground @ IndexForm::Ground(value) => {
-                    (value.to_string(), Ty::Nat(ground.into_index()))
+                    (IndexPattern::Ground(value), Ty::Nat(ground.into_index()))
                 }
                 IndexForm::Rigid(parameter, successors)
                     if constructor.parameters.as_slice() == [parameter] =>
@@ -2804,10 +3299,7 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
                             "rigid kernel model parameter collides with a case arm binder".into(),
                         );
                     }
-                    let mut index_pattern = symbol.clone();
-                    for _ in 0..successors {
-                        index_pattern = format!("(Nat.succ {index_pattern})");
-                    }
+                    let index_pattern = IndexPattern::Successors(symbol, successors);
                     let replacement = Ty::Nat(IndexForm::Rigid(&binder, successors).into_index());
                     self.types.arm_binder = Some((binder, symbol));
                     (index_pattern, replacement)
@@ -2845,13 +3337,17 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
                 )?;
                 if let Some(local) = scrutinee.var_name() {
                     let symbol = self.fresh();
-                    pattern = format!("{symbol}@({pattern})");
+                    pattern = Pattern {
+                        ty: ty.clone(),
+                        kind: PatternKind::Alias(symbol, Box::new(pattern)),
+                    };
                     self.locals.insert(
                         scope,
                         (
                             local,
                             Term {
-                                lean: symbol,
+                                kind: TermKind::Local(symbol),
+                                location: None,
                                 ty,
                                 origin: subject.origin,
                             },
@@ -2867,10 +3363,17 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
             self.arm_variable = None;
             self.types.arm_binder = None;
             let (pattern, body) = branch?;
-            write!(output, " | {index_pattern}, {pattern} => {}", body.lean).unwrap();
+            branches.push((index_pattern, pattern, body));
         }
-        output.push(')');
-        Ok(Term::new(output, result.clone()))
+        Ok(Term::new(
+            TermKind::DependentMatch {
+                subject: Box::new(subject.clone()),
+                index,
+                index_parameter: name.clone(),
+                branches,
+            },
+            result.clone(),
+        ))
     }
 
     fn pattern(
@@ -2881,13 +3384,13 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
         storage: PatternStorage,
         scope: usize,
         depth: usize,
-    ) -> Result<String, EncodingError> {
+    ) -> Result<Pattern, EncodingError> {
         if depth >= 96 || self.remaining == 0 {
             return Err("kernel model MIR encoding budget exhausted".into());
         }
         self.remaining -= 1;
-        Ok(match (pattern, ty) {
-            (MirPattern::Wildcard, _) => "_".into(),
+        let kind = match (pattern, ty) {
+            (MirPattern::Wildcard, _) => PatternKind::Wildcard,
             (MirPattern::Var(local, mir), _) => {
                 ty.require_mir(mir)?;
                 if self.locals[scope..].iter().any(|(name, _)| *name == local) {
@@ -2897,18 +3400,21 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
                 self.locals.push((
                     local,
                     Term {
-                        lean: symbol.clone(),
+                        kind: TermKind::Local(symbol),
+                        location: None,
                         ty: ty.clone(),
                         origin,
                     },
                 ));
-                symbol
+                PatternKind::Bind(symbol)
             }
-            (MirPattern::Literal(MirLiteral::Bool(value)), ModelType::Bool) => value.to_string(),
+            (MirPattern::Literal(MirLiteral::Bool(value)), ModelType::Bool) => {
+                PatternKind::Bool(*value)
+            }
             (MirPattern::Literal(MirLiteral::Int(value)), ModelType::Int) => {
-                format!("{}#64", *value as u64)
+                PatternKind::Int(*value)
             }
-            (MirPattern::ListNil, ModelType::List(_)) => "[]".into(),
+            (MirPattern::ListNil, ModelType::List(_)) => PatternKind::Nil,
             (
                 MirPattern::ListCons {
                     head,
@@ -2936,7 +3442,7 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
                     scope,
                     depth + 1,
                 )?;
-                format!("({head} :: {tail})")
+                PatternKind::Cons(Box::new(head), Box::new(tail))
             }
             (MirPattern::Tuple(fields), ModelType::Tuple(types)) if fields.len() == types.len() => {
                 let element_storage = if storage == PatternStorage::TupleColumns {
@@ -2951,9 +3457,9 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
                         self.pattern(field, ty, None, element_storage, scope, depth + 1)
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                format!("({})", fields.join(", "))
+                PatternKind::Tuple(fields)
             }
-            (MirPattern::Tuple(fields), ModelType::Unit) if fields.is_empty() => "()".into(),
+            (MirPattern::Tuple(fields), ModelType::Unit) if fields.is_empty() => PatternKind::Unit,
             (
                 MirPattern::Constructor {
                     type_name,
@@ -3010,7 +3516,7 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
                         depth + 1,
                     )?);
                 }
-                Self::application(symbol, patterns)
+                PatternKind::Constructor(symbol, patterns)
             }
             (MirPattern::Struct { name, fields }, ModelType::Nominal(nominal))
                 if nominal.kind == NominalKind::Struct && nominal.abi_name == *name =>
@@ -3037,9 +3543,13 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
                         depth + 1,
                     )?);
                 }
-                Self::application(symbol, patterns)
+                PatternKind::Constructor(symbol, patterns)
             }
             _ => return Err(format!("unsupported kernel model pattern for {}", ty.lean()).into()),
+        };
+        Ok(Pattern {
+            ty: ty.clone(),
+            kind,
         })
     }
 
@@ -3078,14 +3588,17 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
         } else {
             None
         };
-        let mut arguments = Vec::new();
+        let mut rigid_arguments = Vec::new();
         for (position, parameter) in self.types.parameters.iter().enumerate() {
             let argument = match &substitution {
-                Some((name, index)) if parameter == name => self.types.render_index(index)?,
-                _ => self.types.rigid_binder(position).0,
+                Some((name, index)) if parameter == name => {
+                    RigidArgument::Index(self.types.model_index(index)?)
+                }
+                _ => RigidArgument::Parameter(position, self.types.rigid_kinds[position]),
             };
-            arguments.push(argument);
+            rigid_arguments.push(argument);
         }
+        let mut arguments = Vec::new();
         let mut decreasing = Vec::new();
         for (index, (argument, ty)) in args.iter().zip(self.params).enumerate() {
             let ty = match &substitution {
@@ -3096,7 +3609,7 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
             if matches!(argument.origin, Some(StructuralOrigin::Smaller(root)) if root == index) {
                 decreasing.push(index);
             }
-            arguments.push(argument.lean);
+            arguments.push(argument);
         }
         // Require the same structural parameter to decrease at every recursive
         // call. Lean independently checks the chosen parameter on elaboration.
@@ -3115,7 +3628,11 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
             None => self.result.clone(),
         };
         Ok(Term::new(
-            format!("({} {})", self.name, arguments.join(" ")),
+            TermKind::Recur {
+                display: self.name.to_owned(),
+                rigid_arguments,
+                arguments,
+            },
             result,
         ))
     }
@@ -3164,6 +3681,435 @@ mod tests {
 
     fn function<'a>(module: &'a MirModule, name: &str) -> &'a MirFunction {
         module.functions.iter().find(|f| f.name == name).unwrap()
+    }
+
+    #[test]
+    fn project_model_owner_uses_dependency_root_not_path_spelling() {
+        let mut project = mesh_pkg::project::single_source_project("fn f() -> Int = 1").unwrap();
+        let dependency = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dependency.path().join("mesh.toml"),
+            "[package]\nname = \"dependency\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let id = project.compilation_order[0];
+        let module = &mut project.graph.modules[id.0 as usize];
+        module.path = dependency.path().join("inline.mpl");
+        let root_owners = ProjectOwners::new(&project, "root");
+        assert_eq!(root_owners.module(id).unwrap().package, "root");
+
+        let module = &mut project.graph.modules[id.0 as usize];
+        module.path = "inline.mpl".into();
+        module.dependency_root = Some(dependency.path().to_owned());
+        let dependency_owners = ProjectOwners::new(&project, "root");
+        assert_eq!(dependency_owners.module(id).unwrap().package, "dependency");
+        assert_eq!(
+            dependency_owners.module(id).unwrap().module,
+            root_owners.module(id).unwrap().module
+        );
+    }
+
+    #[test]
+    fn scalar_model_uses_constructive_equality_and_normalized_bool_ordering() {
+        for (operator, rendering) in [
+            ("==", "(decide (_mesh_p0 = _mesh_p1))"),
+            ("!=", "(!decide (_mesh_p0 = _mesh_p1))"),
+        ] {
+            let (function, signature) = lower(&format!(
+                "fn compare(a :: Int, b :: Int) -> Bool = a {operator} b\n"
+            ));
+            let definition = translate_definition(&function, &signature, "compare").unwrap();
+            assert!(definition.contains(rendering), "{definition}");
+        }
+        for (operator, rendering, normalized) in [
+            ("<", "((!_mesh_p0) && _mesh_p1)", "(!a) && b"),
+            (">", "((!_mesh_p1) && _mesh_p0)", "(!b) && a"),
+            ("<=", "((!_mesh_p0) || _mesh_p1)", "(!a) || b"),
+            (">=", "((!_mesh_p1) || _mesh_p0)", "(!b) || a"),
+        ] {
+            let (actual, signature) = lower(&format!(
+                "fn compare(a :: Bool, b :: Bool) -> Bool = a {operator} b\n"
+            ));
+            let (expected, _) = lower(&format!(
+                "fn expected(a :: Bool, b :: Bool) -> Bool = {normalized}\n"
+            ));
+            let definition = translate_definition(&actual, &signature, "compare").unwrap();
+            assert!(definition.contains(rendering), "{definition}");
+            let registry = TypeRegistry::default();
+            assert_eq!(
+                super::super::check_native(
+                    &mut ModelSession::new(&[], &[]),
+                    (&actual, &registry),
+                    (&expected, &registry),
+                    &signature,
+                    &mesh_parser::law::ProofTerm::Refl,
+                ),
+                Ok(crate::verify_solver::Verdict::Verified)
+            );
+        }
+    }
+
+    #[test]
+    fn family_capture_matches_typed_dependency_order_and_deduplicates() {
+        let (_, registry, _) = checked_program(
+            "struct Inner do\n  value :: Int\nend\nstruct Outer do\n  inner :: Inner\nend\n",
+        );
+        let declarations = ["Inner", "Outer"].map(|name| NominalDeclaration {
+            name: name.into(),
+            registry: &registry,
+        });
+        let mut session = ModelSession::new(&[], &declarations);
+        session.checked_nominal_family("Outer", &registry).unwrap();
+        session.checked_nominal_family("Inner", &registry).unwrap();
+        session.checked_nominal_family("Outer", &registry).unwrap();
+        let prelude = session.prelude().to_owned();
+        let typed = session
+            .family_definitions()
+            .iter()
+            .map(|family| (family.name.clone(), family.lean()))
+            .collect::<Vec<_>>();
+        let captured = session.into_families();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[0].name, "Inner");
+        assert_eq!(captured[1].name, "Outer");
+        assert!(captured
+            .iter()
+            .zip(&typed)
+            .all(|(family, (name, source))| &family.name == name && &family.source == source));
+        assert_eq!(
+            captured
+                .iter()
+                .map(|family| family.source.as_str())
+                .collect::<String>(),
+            prelude
+        );
+    }
+
+    #[test]
+    fn project_model_binds_checked_owners_not_source_positions() {
+        use mesh_pkg::project::{check_project, load_modules, read_file};
+
+        // Public functions have unqualified native symbols. Ordinary nominal
+        // families likewise have bare names in the structural model.
+        let digest = |function_module: &str,
+                      family_module: &str,
+                      package: &str,
+                      shifted: bool,
+                      dependency: Option<&str>| {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().join("app");
+            std::fs::create_dir(&root).unwrap();
+            let mut manifest = format!("[package]\nname = \"{package}\"\nversion = \"0.1.0\"\n");
+            let function_root = if let Some(name) = dependency {
+                let dependency_root = directory.path().join("dependency");
+                std::fs::create_dir(&dependency_root).unwrap();
+                std::fs::write(
+                    dependency_root.join("mesh.toml"),
+                    format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+                )
+                .unwrap();
+                manifest.push_str(&format!(
+                    "\n[dependencies]\n{name} = {{ path = \"../dependency\" }}\n"
+                ));
+                dependency_root
+            } else {
+                root.clone()
+            };
+            std::fs::write(root.join("mesh.toml"), manifest).unwrap();
+            let prefix = if shifted { "\n\n\n" } else { "" };
+            if shifted {
+                std::fs::write(root.join("aaa.mpl"), "fn unused() -> Int = 7\n").unwrap();
+            }
+            std::fs::write(
+                function_root.join(function_module),
+                format!("{prefix}pub fn identity(value :: Int) -> Int = value\n"),
+            )
+            .unwrap();
+            std::fs::write(
+                root.join(family_module),
+                format!("{prefix}struct Parcel do\n  value :: Int\nend\n"),
+            )
+            .unwrap();
+
+            let project = load_modules(&root, None, &[], false, &read_file).unwrap();
+            let mut checked = check_project(&project, false);
+            for result in &checked.typeck {
+                assert!(result.errors.is_empty(), "{:?}", result.errors);
+            }
+            let mut verification = crate::VerificationLowering::default();
+            let modules = crate::lower_checked_modules(
+                &project,
+                &mut checked,
+                |parse| {
+                    project
+                        .module_parses
+                        .iter()
+                        .position(|candidate| std::ptr::eq(candidate, parse))
+                        .map(MirSourceId)
+                },
+                &[],
+                Some(&mut verification),
+                &mut mesh_diagnostics::Reporter::stderr(mesh_diagnostics::Format::Json),
+            )
+            .unwrap();
+            let declarations = super::super::nominal_declarations(&project, &checked);
+            let callees = super::super::checked_callees(
+                &project,
+                &checked,
+                &modules,
+                &verification.signatures,
+            );
+            let mut session = ModelSession::new(&modules, &declarations)
+                .with_callees(callees)
+                .with_project_owners(&project, package);
+            let identity = session.import_definition("identity").unwrap();
+            session
+                .checked_nominal_family("Parcel", declarations[0].registry)
+                .unwrap();
+            let roots = [identity];
+            (
+                session.canonical_digest(&roots).unwrap(),
+                session.project_model_digest(&roots).unwrap(),
+            )
+        };
+        let baseline = digest("logic.mpl", "records.mpl", "sample", false, None);
+        assert_eq!(
+            baseline,
+            digest("logic.mpl", "records.mpl", "sample", true, None)
+        );
+        for rebound in [
+            digest("helpers.mpl", "records.mpl", "sample", false, None),
+            digest("logic.mpl", "containers.mpl", "sample", false, None),
+            digest("logic.mpl", "records.mpl", "different", false, None),
+            digest("logic.mpl", "records.mpl", "sample", false, Some("dep")),
+        ] {
+            assert_eq!(baseline.0, rebound.0);
+            assert_ne!(baseline.1, rebound.1);
+        }
+        let dependency = digest("logic.mpl", "records.mpl", "sample", false, Some("dep"));
+        assert_eq!(
+            dependency,
+            digest("logic.mpl", "records.mpl", "sample", true, Some("dep"))
+        );
+        let rebound = digest("logic.mpl", "records.mpl", "sample", false, Some("other"));
+        assert_eq!(dependency.0, rebound.0);
+        assert_ne!(dependency.1, rebound.1);
+    }
+
+    #[test]
+    fn project_model_binds_the_checked_parametric_specialization_signature() {
+        use mesh_codegen::mir::lower::lower_module_to_mir_with_signatures;
+        use mesh_pkg::project::{check_project, single_source_project};
+
+        let project =
+            single_source_project("pub fn retain<T>(items :: List<T>) -> List<T> = items\n")
+                .unwrap();
+        let checked = check_project(&project, false);
+        let id = project.compilation_order[0];
+        let parse = &project.module_parses[id.0 as usize];
+        let types = &checked.typeck[id.0 as usize];
+        assert!(types.errors.is_empty(), "{:?}", types.errors);
+        let registry = &types.type_registry;
+        let parameters = ["\0mesh_type_0".to_owned()];
+        let signature = |element: &str| {
+            let list = Ty::App(
+                Box::new(Ty::Con(TyCon::new("List"))),
+                vec![Ty::Con(TyCon::new(element))],
+            );
+            Ty::fun(vec![list.clone()], list)
+        };
+        let lower = |element: &str| {
+            let requests = [("retain".into(), vec![signature(element)])].into();
+            lower_module_to_mir_with_signatures(
+                parse,
+                types,
+                &project.graph.get(id).name,
+                &["retain".into()].into(),
+                &requests,
+                &[],
+                |_| Some(MirSourceId(id.0 as usize)),
+            )
+            .unwrap()
+        };
+        let (template, entries) = lower(&parameters[0]);
+        let entry = entries
+            .iter()
+            .find(|entry| entry.source_name == "retain")
+            .unwrap();
+        let root = function(&template, &entry.symbol);
+        let rigid = [(root, entry)];
+        let digest = |element: &str| {
+            let (module, entries) = lower(element);
+            let actual = entries
+                .iter()
+                .find(|entry| entry.source_name == "retain")
+                .unwrap();
+            let native = [(function(&module, &actual.symbol), actual)];
+            let aliases = crate::verify_parametric::check_specializations(
+                (root, entry),
+                &rigid,
+                &native,
+                &parameters,
+                registry,
+            )
+            .unwrap();
+            let mut session = ModelSession::new(std::slice::from_ref(&module), &[])
+                .with_project_owners(&project, "sample");
+            let (root, _) = session
+                .checked_parametric_definition_with_recursive_aliases(
+                    root,
+                    entry,
+                    registry,
+                    &parameters,
+                    "retain",
+                    &aliases,
+                )
+                .unwrap();
+            assert!(session.project_model_digest(&[root]).is_err());
+            session.bind_parametric_owner(root, id, &rigid, &native);
+            (
+                session.canonical_digest(&[root]).unwrap(),
+                session.project_model_digest(&[root]).unwrap(),
+            )
+        };
+        let ints = digest("Int");
+        let bools = digest("Bool");
+        assert_eq!(ints.0, bools.0);
+        assert_ne!(ints.1, bools.1);
+    }
+
+    #[test]
+    fn project_specialization_indices_ignore_inference_variable_ordinals() {
+        let digest = |a, b| {
+            let ty = Ty::Tuple(vec![
+                Ty::Nat(NatIndex::Variable(TyVar(a))),
+                Ty::Nat(NatIndex::Succ(Box::new(NatIndex::Variable(TyVar(b))))),
+            ]);
+            let mut encoder = ProjectIdentity {
+                owners: None,
+                hash: Sha256::new(),
+                remaining: 200_000,
+            };
+            encoder.signature(&ty, &[], &mut Vec::new(), 0).unwrap();
+            let result: [u8; 32] = encoder.hash.finalize().into();
+            result
+        };
+        assert_eq!(digest(0, 1), digest(42, 3));
+        assert_ne!(digest(0, 1), digest(42, 42));
+    }
+
+    #[test]
+    fn structural_model_keeps_definition_and_local_identity_and_reference_bytes() {
+        let int = Ty::Con(TyCon::new("Int"));
+        let signature = Ty::Fun(vec![int.clone()], Box::new(int));
+        let helper = MirFunction {
+            name: "increment".into(),
+            params: vec![("value".into(), MirType::Int)],
+            return_type: MirType::Int,
+            body: MirExpr::BinOp {
+                source_span: None,
+                op: BinOp::Add,
+                lhs: Box::new(MirExpr::Var("value".into(), MirType::Int)),
+                rhs: Box::new(MirExpr::IntLit(-1, MirType::Int)),
+                ty: MirType::Int,
+            },
+            is_closure_fn: false,
+            captures: vec![],
+            has_tail_calls: false,
+        };
+        let mut actual = helper.clone();
+        actual.name = "target".into();
+        actual.body = MirExpr::Call {
+            source_span: None,
+            func: Box::new(MirExpr::Var(
+                helper.name.clone(),
+                MirType::FnPtr(vec![MirType::Int], Box::new(MirType::Int)),
+            )),
+            args: vec![MirExpr::Var("value".into(), MirType::Int)],
+            ty: MirType::Int,
+        };
+        // A standalone law can have the same MIR name as a project declaration;
+        // the two definitions still occupy distinct identities.
+        let mut expected = helper.clone();
+        expected.name = actual.name.clone();
+        let registry = TypeRegistry::default();
+        let callees = BTreeMap::from([(
+            helper.name.as_str(),
+            CheckedCallee {
+                function: &helper,
+                signature: &signature,
+                registry: &registry,
+                lowering: None,
+            },
+        )]);
+        let mut session = ModelSession::new(&[], &[]).with_callees(callees);
+        let model = session
+            .translate(
+                &actual,
+                &registry,
+                CheckedCallee {
+                    function: &expected,
+                    registry: &registry,
+                    signature: &signature,
+                    lowering: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(model.actual, DefinitionId(1));
+        assert_eq!(model.expected, DefinitionId(2));
+        assert!(matches!(
+            model.parameter_models.as_slice(),
+            [ModelType::Int]
+        ));
+        let definitions = session.definitions();
+        assert_eq!(definitions.len(), 3);
+        assert_eq!(definitions[0].native_symbol, "increment");
+        assert_eq!(definitions[1].native_symbol, definitions[2].native_symbol);
+        assert!(definitions[1].scope == DefinitionScope::Project);
+        assert!(definitions[2].scope == DefinitionScope::StandaloneLaw);
+        assert_eq!(definitions[1].signature, signature);
+        assert!(matches!(
+            &definitions[1].body.kind,
+            TermKind::Call { definition: DefinitionId(0), arguments, .. }
+                if matches!(arguments.as_slice(), [Term { kind: TermKind::Local(LocalId::Parameter(0)), .. }])
+        ));
+        assert!(matches!(
+            &definitions[2].body.kind,
+            TermKind::Binary(BinaryOperator::Add, lhs, rhs)
+                if matches!(&lhs.kind, TermKind::Local(LocalId::Parameter(0)))
+                    && matches!(&rhs.kind, TermKind::Int(-1))
+        ));
+        assert_eq!(
+            model.definitions,
+            concat!(
+                "def mesh_helper_0 (_mesh_p0 : BitVec 64) : BitVec 64 :=\n",
+                "  (_mesh_p0 + 18446744073709551615#64)\n\n",
+                "def mesh_actual (_mesh_p0 : BitVec 64) : BitVec 64 :=\n",
+                "  (mesh_helper_0 (_mesh_p0))\n\n",
+                "def mesh_expected (_mesh_p0 : BitVec 64) : BitVec 64 :=\n",
+                "  (_mesh_p0 + 18446744073709551615#64)\n\n",
+            )
+        );
+        assert_eq!(
+            session.import_definition("increment").unwrap(),
+            DefinitionId(0)
+        );
+        assert_eq!(session.definitions().len(), 3);
+        let digest = session
+            .canonical_digest(&[model.actual, model.expected])
+            .unwrap();
+        assert_eq!(
+            digest,
+            session
+                .canonical_digest(&[model.actual, model.expected])
+                .unwrap()
+        );
+        assert_ne!(
+            digest,
+            session
+                .canonical_digest(&[model.expected, model.actual])
+                .unwrap()
+        );
     }
 
     #[test]
@@ -3797,6 +4743,35 @@ end
         let empty_ctor = session.constructor(empty, registry, "Empty").unwrap();
         let rendered_empty = session.source_type(empty, registry).unwrap();
         let (source_family, _) = session.nominal_family("Indexed_Vec", registry).unwrap();
+        let family = &session.family_definitions()[0];
+        assert_eq!(family.name, "Indexed_Vec");
+        assert_eq!(family.index_positions, [0]);
+        assert_eq!(family.constructors[0].name, "Empty");
+        assert!(matches!(
+            &family.constructors[1].indexed_result,
+            Some(ModelType::Nominal(ty))
+                if matches!(ty.model_arguments.as_slice(),
+                    [ModelArgument::Type(ModelType::Parameter { index: 0, .. }),
+                     ModelArgument::Index(ModelIndex::Bound { binder: IndexBinder::Parameter(0), successors: 1 })])
+        ));
+        let instances: Vec<_> = session.nominal_instances().collect();
+        assert!(instances.iter().any(|instance| {
+            matches!(
+                instance.ty.model_arguments.as_slice(),
+                [
+                    ModelArgument::Type(ModelType::Int),
+                    ModelArgument::Index(ModelIndex::Ground(0))
+                ]
+            ) && instance.constructors[0].values.is_some()
+                && instance.constructors[1].values.is_none()
+        }));
+        let singleton_id = session.import_definition("singleton").unwrap();
+        let singleton_definition = &session.definitions()[singleton_id.0];
+        let source = singleton_definition.checked_source.as_ref().unwrap();
+        assert_eq!(source.file, Some(MirSourceId(0)));
+        assert!(source.start < source.end);
+        assert!(session.canonical_digest(&[singleton_id]).is_ok());
+
         assert!(session.prelude().contains(" : Nat → Type where"));
         assert_eq!(session.prelude().matches("inductive ").count(), 1);
         assert_eq!(
@@ -3811,6 +4786,42 @@ end
                 vec!["BitVec 64".into(), rendered_empty.clone()]
             )]
         );
+        // Imported indexed instances must retain the constructor's original
+        // ordinal even when an earlier constructor cannot inhabit the type.
+        let (one_model, one_constructors) =
+            session.checked_nominal_constructors(one, registry).unwrap();
+        let (empty_model, empty_constructors) = session
+            .checked_nominal_constructors(empty, registry)
+            .unwrap();
+        let (family_alias, head, all_constructors) = session
+            .checked_nominal_family("Indexed_Vec", registry)
+            .unwrap();
+        assert_eq!(family_alias, source_family);
+        assert_eq!(head.name, "Indexed_Vec");
+        assert_eq!(
+            head.indexed_origin.as_deref(),
+            session.family_definitions()[0].origin.as_ref()
+        );
+        assert!(head.indexed_origin.is_some());
+        assert!(matches!(&one_model, ModelType::Nominal(ty) if ty.head == head));
+        assert!(matches!(&empty_model, ModelType::Nominal(ty) if ty.head == head));
+        assert_ne!(one_model.lean(), empty_model.lean());
+        assert_eq!(one_constructors.len(), 1);
+        assert_eq!(one_constructors[0].0, "Push");
+        assert_eq!(one_constructors[0].1.ordinal, 1);
+        assert_eq!(one_constructors[0].1.family, head);
+        assert_eq!(one_constructors[0].1.lean(), push);
+        assert_eq!(empty_constructors.len(), 1);
+        assert_eq!(empty_constructors[0].0, "Empty");
+        assert_eq!(empty_constructors[0].1.ordinal, 0);
+        assert_eq!(empty_constructors[0].1.family, head);
+        assert_eq!(empty_constructors[0].1.lean(), empty_ctor);
+        assert_eq!(all_constructors.len(), 2);
+        assert_eq!(all_constructors[0].1.family, head);
+        assert_eq!(all_constructors[0].1.ordinal, 0);
+        assert_eq!(all_constructors[1].1.family, head);
+        assert_eq!(all_constructors[1].1.ordinal, 1);
+        assert_eq!(all_constructors[1].1.lean(), push);
         assert!(session
             .constructor(one, registry, "Empty")
             .unwrap_err()
@@ -4012,11 +5023,18 @@ end
         .unwrap();
         assert!(!aliases.is_empty());
         let error = session
-            .parametric_definition(copy, entry, registry, &parameters, "copy")
+            .parametric_definition_with_recursive_aliases(
+                copy,
+                entry,
+                registry,
+                &parameters,
+                "copy",
+                &HashSet::new(),
+            )
             .unwrap_err();
         assert!(error.reason.contains("unsupported MIR call"), "{error:?}");
-        let body = session
-            .parametric_definition_with_recursive_aliases(
+        let (root, body) = session
+            .checked_parametric_definition_with_recursive_aliases(
                 copy,
                 entry,
                 registry,
@@ -4026,7 +5044,21 @@ end
             )
             .unwrap_or_else(|error| panic!("copy: {error:?}"));
         assert!(body.contains("termination_by structural _mesh_p0"));
+        assert_eq!(root, DefinitionId(session.definitions().len() - 1));
+        assert_eq!(session.definitions()[root.0].display_name, "copy");
+        assert_eq!(session.definitions()[root.0].lean(), body);
         definitions.push_str(&body);
+        // Covers rigid Type/Nat binders, dependent match arm indices and
+        // recursive calls in a genuinely admitted executable environment.
+        let digest = session.canonical_digest(&[root]).unwrap();
+        assert_eq!(digest, session.canonical_digest(&[root]).unwrap());
+        let decreasing = session.definitions[root.0].decreasing_parameter.take();
+        assert!(session.canonical_digest(&[root]).is_err());
+        session.definitions[root.0].decreasing_parameter = decreasing;
+        let alias = session.definitions[root.0].recursive_aliases.pop().unwrap();
+        assert_ne!(digest, session.canonical_digest(&[root]).unwrap());
+        session.definitions[root.0].recursive_aliases.push(alias);
+        assert_eq!(digest, session.canonical_digest(&[root]).unwrap());
 
         let (native, native_entries) =
             mesh_codegen::mir::lower::lower_module_to_mir_with_signatures(

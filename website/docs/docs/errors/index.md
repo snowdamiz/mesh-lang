@@ -4000,23 +4000,23 @@ The law does not declare the same concrete function signature as its target.
 
 **solver-missing** · error · verify · guide: `meshc guide verification`
 
-Verification could not use the required Z3 4.15.7 solver.
+The explicitly selected reference backend could not use Z3 4.15.7.
 
-**Repair:** Install Z3 4.15.7 and put it on `PATH` or set `MESH_VERIFY_Z3` to its executable.
+**Repair:** For reference verification, install Z3 4.15.7 and put it on `PATH` or set `MESH_VERIFY_Z3` to its executable. Normal native verification needs no Z3.
 
 ## V0202
 
 **prover-missing** · error · verify · guide: `meshc guide verification`
 
-Verification could not use the required Lean 4.36.0 toolchain.
+The explicitly selected reference backend could not use Lean 4.36.0.
 
-**Repair:** Install Lean 4.36.0 and set `MESH_VERIFY_LEAN` to the trusted Lean executable. For `--verdict`, install the replay tools in the toolchain as well.
+**Repair:** For reference verification, install Lean 4.36.0 and set `MESH_VERIFY_LEAN` to the trusted Lean executable. Reference `--verdict` also needs the replay tools. Normal native verification needs no Lean.
 
 ## V0203
 
 **solver-timeout** · error · verify · guide: `meshc guide verification`
 
-A verification tool did not finish within the time budget.
+Native or reference verification did not finish within the configured time budget.
 
 **Repair:** Simplify the obligation or increase `MESH_VERIFY_TIMEOUT_MS` in milliseconds and retry.
 
@@ -4032,9 +4032,9 @@ A proof checker or proof scenario failed.
 
 **proof-replay-mismatch** · error · verify · guide: `meshc guide verification`
 
-The independent replay failed to confirm the exported proof.
+An independent checker could not establish the required verdict or replayed evidence.
 
-**Repair:** Inspect the export and independent checker output, fix the proof or replay toolchain, and rerun `meshc verify --verdict`.
+**Repair:** Inspect the reported mismatch, unsupported evidence, or checker error, then correct the proof or regenerate the artifact from the checked source. Rerun `meshc verify --verdict` or `meshc replay --verdict`; do not treat unconfirmed evidence as verified.
 
 ## W0001
 

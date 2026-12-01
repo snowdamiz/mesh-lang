@@ -48,6 +48,7 @@ mod proof_gates;
 mod skills;
 mod test_runner;
 mod verify;
+mod verify_native;
 mod verify_parametric;
 mod verify_process;
 mod verify_proof;
@@ -162,15 +163,37 @@ enum Commands {
         #[arg(long, conflicts_with = "list")]
         preserve: Option<PathBuf>,
 
-        /// Write checked proof artifacts to this directory for independent replay
+        /// Write checked proof artifacts to this directory for replay
         #[arg(long, conflicts_with = "list")]
         emit_proof: Option<PathBuf>,
 
-        /// Recheck Mesh proof terms with an independent kernel
+        /// Require independent evidence checking (see backend documentation)
         #[arg(long, conflicts_with = "list")]
+        verdict: bool,
+
+        /// Select the verification backend (native needs no external checker; reference uses Z3/Lean)
+        #[arg(long, value_enum, default_value = "native")]
+        backend: verify::Backend,
+    },
+    /// Replay a checked native artifact, optionally against a current project
+    Replay {
+        /// Native .mesh-proof.json artifact exported by `verify --emit-proof`
+        artifact: PathBuf,
+        /// Regenerate and compare the obligation from this checked project
+        #[arg(long)]
+        project: Option<PathBuf>,
+        /// Also require the current project's full law inventory to preserve this baseline
+        #[arg(long, requires = "project")]
+        preserve: Option<PathBuf>,
+
+        /// Also check the evidence with an independent implementation when supported
+        #[arg(long)]
         verdict: bool,
     },
     /// Compile a Mesh project to a native binary
+    ///
+    /// Embedded proofs use the native checker by default. Set MESH_VERIFY_BUILD_BACKEND=reference
+    /// to use the external reference checker instead.
     Build {
         /// Project directory with an entrypoint, or a standalone Mesh source file
         dir: PathBuf,
@@ -286,6 +309,9 @@ enum Commands {
     /// Start the LSP server (communicates via stdin/stdout)
     Lsp,
     /// Run test files (*.test.mpl) from a project root, tests directory, or specific test file
+    ///
+    /// Embedded proofs, including original entrypoint proofs, use the native checker by default.
+    /// Set MESH_VERIFY_BUILD_BACKEND=reference to use the external reference checker instead.
     Test {
         /// Path to a Mesh project, test directory, or specific *.test.mpl file (default: current directory)
         path: Option<PathBuf>,
@@ -523,6 +549,7 @@ fn dispatch(cli: Cli, reporter: &mut Reporter) -> Result<(), Failed> {
             preserve,
             emit_proof,
             verdict,
+            backend,
         } => verify::run(
             &dir,
             list,
@@ -532,6 +559,20 @@ fn dispatch(cli: Cli, reporter: &mut Reporter) -> Result<(), Failed> {
                 emit: emit_proof.as_deref(),
                 verdict,
             },
+            backend,
+            reporter,
+        ),
+        Commands::Replay {
+            artifact,
+            project,
+            preserve,
+            verdict,
+        } => verify::replay(
+            &artifact,
+            project.as_deref(),
+            preserve.as_deref(),
+            json,
+            verdict,
             reporter,
         ),
         Commands::Fmt {

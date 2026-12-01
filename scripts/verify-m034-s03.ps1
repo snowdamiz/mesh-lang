@@ -1,6 +1,7 @@
 # Run on Windows x64 with PowerShell 7 and Python. Prebuilt releases also need the native Mesh linker.
 # Set M034_S03_PREBUILT_RELEASE_DIR to the directory containing both Windows ZIPs and the shared SHA256SUMS.
 # Set M034_S03_REQUIRE_SKILLS=1 for prebuilt candidates that include the skill picker.
+# Set M034_S03_NATIVE_ARTIFACT_OUTPUT_DIR to a new directory to retain replayed fixture artifacts.
 # Add -InteractiveSkills in a console to exercise the downloaded-script entry point with real input.
 param([switch]$InteractiveSkills)
 
@@ -1101,6 +1102,16 @@ try {
     if ((Get-Content $LastStdoutPath -Raw).TrimEnd("`r", "`n") -cne 'hello') {
         Fail-Phase 'runtime' 'installer smoke binary printed unexpected output' $LastLogPath
     }
+    $nativeSmoke = Join-Path $PSScriptRoot 'native-verification-install-smoke.py'
+    $python = Get-PythonCommand
+    Invoke-LoggedCommand -Phase 'native' -Label '09-native-default' -Display 'installed meshc.exe default native verification' -Command {
+        $nativeArgs = @('--meshc', $installedMeshc, '--home', $goodHome)
+        if ($env:M034_S03_NATIVE_ARTIFACT_OUTPUT_DIR) {
+            $nativeArgs += @('--artifact-output-dir', $env:M034_S03_NATIVE_ARTIFACT_OUTPUT_DIR)
+        }
+        & $python $nativeSmoke @nativeArgs
+    }
+    Get-Content -LiteralPath $LastStdoutPath
 
 } finally {
     Stop-LocalServer
@@ -1113,7 +1124,12 @@ try {
         try {
             $currentPath = $userEnvironment.GetValue('Path', $null, $pathOptions)
             if ($currentPath) {
-                $proofBins = @('good', 'no-console', 'accept', 'decline' | ForEach-Object { Join-Path $HomeRoot "$_\.mesh\bin" })
+                # Include every isolated install home, including failed guided
+                # runs that may have reached a PATH write before reporting failure.
+                $proofBins = @('good', 'no-console', 'agent',
+                    'interactive-cancel', 'interactive-decline', 'interactive-accept',
+                    'interactive-agent', 'interactive-fail' |
+                    ForEach-Object { Join-Path $HomeRoot "$_\.mesh\bin" })
                 $restoredPath = ($currentPath -split ';' | Where-Object { $_ -notin $proofBins }) -join ';'
                 if ($restoredPath -cne $currentPath) {
                     if ($restoredPath -ceq [string]$originalReadPath) {

@@ -1,7 +1,15 @@
 //! Check Mesh proof terms against definitions generated from the checked program.
 
+#[path = "verify_dependent_builtins.rs"]
+pub(crate) mod dependent_builtins;
+#[path = "verify_dependent_model.rs"]
+pub(crate) mod dependent_model;
+#[path = "verify_proof_list.rs"]
+mod list;
 #[path = "verify_proof_model.rs"]
-mod model;
+pub(crate) mod model;
+#[path = "verify_proof_native.rs"]
+mod native;
 
 use mesh_diagnostics::Code;
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,6 +23,8 @@ use mesh_codegen::mir::{lower::LoweredSignature, MirFunction, MirModule};
 use mesh_parser::ast::item::Item;
 use mesh_parser::law::ProofTerm;
 use mesh_pkg::project::{CheckedProject, ProjectData};
+#[cfg(test)]
+use mesh_typeck::ty::Ty;
 use mesh_typeck::TypeRegistry;
 use sha2::{Digest, Sha256};
 
@@ -45,6 +55,87 @@ pub(crate) fn check(
         .map_err(|reason| EncodingError::new(Code::ProofRejected, reason))?;
     check_artifact(source, &["mesh_law".to_owned()], settings)?;
     Ok(Verdict::Verified)
+}
+
+/// Experimental native authored-proof checker. The reference path above is
+/// unchanged; native rejection is never turned into success by another backend.
+#[cfg(test)]
+pub(crate) fn check_native(
+    session: &mut ModelSession<'_>,
+    actual: (&MirFunction, &TypeRegistry),
+    expected: (&MirFunction, &TypeRegistry),
+    signature: &Ty,
+    proof: &ProofTerm,
+) -> Result<Verdict, EncodingError> {
+    // Synthetic test fixtures lack a checked project. Exercise the same
+    // calculus with a session-local identity, not project replay evidence.
+    let model = session.translate(
+        actual.0,
+        actual.1,
+        CheckedCallee {
+            function: expected.0,
+            registry: expected.1,
+            signature,
+            lowering: None,
+        },
+    )?;
+    let source_digest = session.canonical_digest(&[model.actual, model.expected])?;
+    native_model_evidence(session, &model, expected.0, proof, source_digest)?;
+    Ok(Verdict::Verified)
+}
+
+pub(crate) enum NativeProofEvidence {
+    FirstOrder(
+        mesh_verify_core::proof::Proposition,
+        mesh_verify_core::proof::Evidence,
+        [u8; 32],
+    ),
+    List(
+        Vec<mesh_verify_core::list_proof::Definition>,
+        mesh_verify_core::list_proof::Goal,
+        mesh_verify_core::list_proof::Evidence,
+        [u8; 32],
+    ),
+}
+
+/// Return the actual checked evidence for the selected native calculus.
+pub(crate) fn check_native_evidence(
+    session: &mut ModelSession<'_>,
+    actual: (&MirFunction, &TypeRegistry),
+    expected: CheckedCallee<'_>,
+    proof: &ProofTerm,
+) -> Result<NativeProofEvidence, EncodingError> {
+    let model = session.translate(actual.0, actual.1, expected)?;
+    let source_digest = session.project_model_digest(&[model.actual, model.expected])?;
+    native_model_evidence(session, &model, expected.function, proof, source_digest)
+}
+
+fn native_model_evidence(
+    session: &ModelSession<'_>,
+    model: &model::KernelModel,
+    expected: &MirFunction,
+    proof: &ProofTerm,
+    source_digest: [u8; 32],
+) -> Result<NativeProofEvidence, EncodingError> {
+    let definitions = session.definitions();
+    if let Some(dependencies) = list::dependencies(definitions, model)? {
+        let (definitions, goal, evidence) =
+            list::check_with_evidence(definitions, model, expected, proof, &dependencies)?;
+        Ok(NativeProofEvidence::List(
+            definitions,
+            goal,
+            evidence,
+            source_digest,
+        ))
+    } else {
+        let (proposition, evidence) =
+            native::check_with_evidence(definitions, model, expected, proof)?;
+        Ok(NativeProofEvidence::FirstOrder(
+            proposition,
+            evidence,
+            source_digest,
+        ))
+    }
 }
 
 pub(crate) fn nominal_declarations<'a>(

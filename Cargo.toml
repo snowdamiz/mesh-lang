@@ -9,6 +9,7 @@ members = [
     "compiler/mesh-test-rt",
     "compiler/mesh-codegen",
     "compiler/meshc",
+    "compiler/mesh-verify-core",
     "compiler/mesh-pkg",
     "compiler/mesh-lsp",
     "compiler/mesh-fmt",

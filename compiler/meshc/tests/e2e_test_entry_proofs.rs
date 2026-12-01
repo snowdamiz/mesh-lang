@@ -46,6 +46,7 @@ fn test_command(root: &Path) -> Command {
     command
         .arg("test")
         .arg(root)
+        .env("MESH_VERIFY_BUILD_BACKEND", "reference")
         .env_remove("MESH_VERIFY_TIMEOUT_MS");
     command
 }
@@ -425,4 +426,149 @@ end
 "#,
     );
     passed(&test_command(root).output().unwrap());
+}
+
+// Native entry checks must work with Lean deliberately unavailable. In
+// particular, the staged harness can have a different executable definition
+// with the same source spelling as an original-entry logic import.
+fn native_test_command(root: &Path) -> Command {
+    let mut command = test_command(root);
+    command
+        .env("MESH_VERIFY_BUILD_BACKEND", "native")
+        .env("MESH_VERIFY_LEAN", root.join("missing-lean"));
+    command
+}
+
+#[test]
+fn native_staged_entry_lemmas_and_function_imports_keep_original_meaning() {
+    for (entry, module) in [("main.mpl", "Main"), ("lib/start.mpl", "Lib.Start")] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        project(root, (entry != "main.mpl").then_some(entry));
+        write(root, entry, &proof(module, 42));
+        write(root, "tests/answer.test.mpl",
+            "from Policy import entry_answer\ntest(\"isolated entry\") do\n assert(entry_answer() == 7)\nend\n");
+        write(
+            root,
+            "policy.mpl",
+            &format!(
+                r#"logic do
+  from {module} import entry_answer() -> Int
+  theorem uses_entry() do entry_answer() == 42 end
+  proof uses_entry do exact entry_value() end
+end
+"#
+            ),
+        );
+        let support = r#"pub fn entry_answer() -> Int = 7
+logic do
+  from Policy import entry_answer as staged_answer
+  theorem both_values() do entry_answer() == 42 && staged_answer() == 7 end
+  proof both_values do split do exact uses_entry(), refl end end
+end
+"#;
+        write(root, "policy.test-support.mpl", support);
+        // Original theorem, staged alias, and theorem evidence all checked.
+        passed(&native_test_command(root).output().unwrap());
+        write(
+            root,
+            "policy.test-support.mpl",
+            &support.replace("staged_answer() == 7", "staged_answer() == 42"),
+        );
+        let wrong_staged = native_test_command(root).output().unwrap();
+        failed(&wrong_staged, "both_values");
+        failed(&wrong_staged, "V0301");
+        write(root, "policy.test-support.mpl", support);
+        write(root, entry, &proof(module, 43));
+        let wrong_entry = native_test_command(root).output().unwrap();
+        failed(&wrong_entry, "entry_value");
+        failed(&wrong_entry, "V0301");
+    }
+}
+
+#[test]
+fn native_original_entry_import_from_surviving_module_without_inline_entry_proof() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    project(root, None);
+    write(root, "main.mpl", "pub fn main() -> Int = 42\n");
+    write(
+        root,
+        "policy.mpl",
+        r#"logic do
+  from Main import main as original
+  theorem entry_value() do original() == 42 end
+  proof entry_value do refl end
+end
+"#,
+    );
+    passed(&native_test_command(root).output().unwrap());
+    write(root, "main.mpl", "pub fn main() -> Int = 43\n");
+    let wrong_entry = native_test_command(root).output().unwrap();
+    failed(&wrong_entry, "entry_value");
+    failed(&wrong_entry, "V0301");
+}
+
+#[test]
+fn native_composed_nominal_models_share_only_checked_owners() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    project(root, None);
+    write(
+        root,
+        "flag.mpl",
+        "pub type SharedFlag do\n On\n Off\nend\npub fn enabled() -> SharedFlag = On\n",
+    );
+    write(
+        root,
+        "main.mpl",
+        r#"from Flag import SharedFlag, enabled
+pub type PrivateFlag do
+  Up
+  Down
+end
+pub fn entry_flag() -> SharedFlag = enabled()
+pub fn entry_private() -> PrivateFlag = Up
+fn main() = 0
+logic do
+  from Main import entry_flag
+  from Main import entry_private
+  from Main import PrivateFlag as ApplicationFlag
+  from Flag import enabled
+  theorem entry_enabled() do entry_flag() == enabled() end
+  proof entry_enabled do refl end
+  theorem entry_up() do entry_private() == ApplicationFlag.Up end
+  proof entry_up do refl end
+end
+"#,
+    );
+    write(root, "policy.mpl", "pub fn alive() -> Int = 1\n");
+    let support = r#"pub type PrivateFlag do
+  Up
+  Down
+end
+pub fn test_flag() -> PrivateFlag = Up
+logic do
+  from Policy import PrivateFlag as TestFlag
+  from Policy import test_flag
+  theorem shared_and_private() do entry_flag() == enabled() && test_flag() == TestFlag.Up end
+  proof shared_and_private do split do exact entry_enabled(), refl end end
+end
+"#;
+    write(root, "policy.test-support.mpl", support);
+    passed(&native_test_command(root).output().unwrap());
+    // Identical private family names and constructor signatures do not
+    // establish identity across an entry displacement.
+    write(
+        root,
+        "policy.test-support.mpl",
+        &support.replace(
+            "test_flag() == TestFlag.Up",
+            "test_flag() == ApplicationFlag.Up",
+        ),
+    );
+    failed(
+        &native_test_command(root).output().unwrap(),
+        "shared_and_private",
+    );
 }

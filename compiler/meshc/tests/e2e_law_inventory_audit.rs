@@ -22,7 +22,7 @@ fn verify(root: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_meshc"))
         .arg("verify")
         .arg(root)
-        .arg("--json")
+        .args(["--backend", "reference", "--json"])
         .args(args)
         .env_remove("MESH_VERIFY_TIMEOUT_MS")
         .output()

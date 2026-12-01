@@ -44,6 +44,27 @@ const CASES: &[Case] = &[
         mutant: "x * 2",
         samples: &["-9223372036854775808", "-1", "0", "9223372036854775807"],
     },
+    // Qualified primitive Default methods lower to the same literal MIR
+    // used by bare default(). Both verification models must agree with
+    // native execution, including the counterexamples for changed laws.
+    Case {
+        name: "qualified_int_default",
+        params: "x :: Int",
+        result: "Int",
+        implementation: "x + Int.default()",
+        expected: "x",
+        mutant: "x + 1",
+        samples: &["-9223372036854775808", "-1", "0", "9223372036854775807"],
+    },
+    Case {
+        name: "qualified_bool_default",
+        params: "x :: Bool",
+        result: "Bool",
+        implementation: "x || Bool.default()",
+        expected: "x",
+        mutant: "true",
+        samples: &["false", "true"],
+    },
     Case {
         name: "signed_order",
         params: "x :: Int",
@@ -144,12 +165,17 @@ const CASES: &[Case] = &[
     },
 ];
 
-fn compiler(action: &str, project: &Path) -> Command {
+fn compiler(action: &str, project: &Path, backend: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_meshc"));
     command
         .arg(action)
         .arg(project)
         .env_remove("MESH_VERIFY_TIMEOUT_MS");
+    if action == "verify" {
+        command.args(["--backend", backend]);
+    } else {
+        command.env("MESH_VERIFY_BUILD_BACKEND", backend);
+    }
     command
 }
 
@@ -232,6 +258,15 @@ fn automatic_scalar_laws_and_every_reported_witness_agree_with_native_results() 
     if !pinned_solver_available() {
         return;
     }
+    run_scalar_audit("reference");
+}
+
+#[test]
+fn native_scalar_laws_and_every_reported_witness_agree_with_compiled_results() {
+    run_scalar_audit("native");
+}
+
+fn run_scalar_audit(backend: &str) {
     artifacts::ensure_mesh_rt_staticlib();
     let dir = project();
     let root = dir.path();
@@ -249,11 +284,18 @@ fn automatic_scalar_laws_and_every_reported_witness_agree_with_native_results() 
         policy.push_str(&declaration("pub fn", case.name, case, case.implementation));
     }
     write(root, "policy.mpl", &policy);
+    let verify = || {
+        let mut command = compiler("verify", root, backend);
+        command.arg("--json");
+        if backend == "native" {
+            command
+                .env("MESH_VERIFY_Z3", root.join("missing-z3"))
+                .env("MESH_VERIFY_LEAN", root.join("missing-lean"));
+        }
+        command
+    };
     write_laws(root, false);
-    let baseline = checked_report(
-        compiler("verify", root).arg("--json").output().unwrap(),
-        true,
-    );
+    let baseline = checked_report(verify().output().unwrap(), true);
     for case in CASES {
         assert_eq!(
             law(&baseline, case.name)["status"],
@@ -264,10 +306,7 @@ fn automatic_scalar_laws_and_every_reported_witness_agree_with_native_results() 
     }
 
     write_laws(root, true);
-    let mutated = checked_report(
-        compiler("verify", root).arg("--json").output().unwrap(),
-        false,
-    );
+    let mutated = checked_report(verify().output().unwrap(), false);
     let mut runner = format!(
         "from Policy import {}\n",
         CASES
@@ -333,7 +372,7 @@ fn automatic_scalar_laws_and_every_reported_witness_agree_with_native_results() 
     } else {
         "runner"
     });
-    let built = compiler("build", root)
+    let built = compiler("build", root, backend)
         .arg("--output")
         .arg(&binary)
         .output()
@@ -393,7 +432,7 @@ end
     } else {
         "runner"
     });
-    let build = compiler("build", root)
+    let build = compiler("build", root, "reference")
         .arg("--output")
         .arg(&bin)
         .output()
@@ -415,7 +454,10 @@ end
     );
     if pinned_solver_available() {
         let report = checked_report(
-            compiler("verify", root).arg("--json").output().unwrap(),
+            compiler("verify", root, "reference")
+                .arg("--json")
+                .output()
+                .unwrap(),
             true,
         );
         assert_eq!(law(&report, "identity")["status"], "verified");
