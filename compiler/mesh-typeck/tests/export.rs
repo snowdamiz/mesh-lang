@@ -75,3 +75,22 @@ fn export_declarations_are_plain_functions() {
         );
     }
 }
+
+#[test]
+fn export_declaration_type_checks_expr_bodies() {
+    let ok = check(&mesh_parser::parse(
+        "@export(\"mesh_expr_echo\")\npub fn echo(request :: Bytes) -> Bytes!String = Ok(request)\n",
+    ));
+    assert!(ok.errors.is_empty(), "{:?}", ok.errors);
+
+    let bad = check(&mesh_parser::parse(
+        "@export(\"mesh_expr_bad\")\npub fn echo(request :: Bytes) -> Bytes!String = 42\n",
+    ));
+    assert!(
+        bad.errors.iter().any(|error| error
+            .to_string()
+            .contains("expected `Result<Bytes, String>`, found `Int`")),
+        "{:?}",
+        bad.errors
+    );
+}

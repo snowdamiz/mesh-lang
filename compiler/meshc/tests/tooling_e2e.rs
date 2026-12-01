@@ -2804,6 +2804,65 @@ fn test_update_runs_the_installer_it_downloads() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn test_update_json_hides_installer_output_and_status_line() {
+    use std::io::{Read, Write};
+
+    let serve_script = |script: &'static str| {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/install.sh", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0_u8; 1024]);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{script}",
+                script.len()
+            )
+            .unwrap();
+        });
+        (url, server)
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let (ok_url, ok_server) = serve_script("echo installer-noise\nexit 0\n");
+    let ok_output = Command::new(meshc_bin())
+        .args(["update", "--json"])
+        .current_dir(dir.path())
+        .env("MESH_UPDATE_INSTALLER_URL", &ok_url)
+        .output()
+        .expect("meshc update --json runs");
+    ok_server.join().unwrap();
+    assert!(ok_output.status.success(), "{ok_output:?}");
+    assert!(ok_output.stdout.is_empty(), "{ok_output:?}");
+    assert!(ok_output.stderr.is_empty(), "{ok_output:?}");
+
+    let (fail_url, fail_server) = serve_script("echo boom-detail >&2\nexit 7\n");
+    let fail_output = Command::new(meshc_bin())
+        .args(["update", "--json"])
+        .current_dir(dir.path())
+        .env("MESH_UPDATE_INSTALLER_URL", &fail_url)
+        .output()
+        .expect("meshc update --json runs");
+    fail_server.join().unwrap();
+    assert_eq!(fail_output.status.code(), Some(1), "{fail_output:?}");
+    assert!(fail_output.stdout.is_empty(), "{fail_output:?}");
+    let stderr = String::from_utf8(fail_output.stderr).unwrap();
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(lines.len(), 1, "{stderr}");
+    let diagnostic: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(diagnostic["code"], "X0301", "{diagnostic}");
+    assert!(
+        diagnostic["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note.as_str().unwrap_or("").contains("boom-detail")),
+        "{diagnostic}"
+    );
+}
+
 #[test]
 fn test_build_needs_a_project_directory() {
     let dir = tempfile::tempdir().unwrap();

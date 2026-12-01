@@ -1884,8 +1884,8 @@
         "topic": "traits"
       },
       "example": {
-        "bad": "interface Maker do\n  fn make(self)\nend\n\nstruct Item do\n  n :: Int\nend\n\nimpl Maker for Item do\n  fn make(self) = self.make()\nend\n\nfn main() = Item { n: 0 }.make()\n",
-        "fixed": "interface Maker do\n  fn make(self) -> Int\nend\n\nstruct Item do\n  n :: Int\nend\n\nimpl Maker for Item do\n  fn make(self) -> Int = self.n\nend\n\nfn main() = Item { n: 0 }.make()\n"
+        "bad": "interface Maker do\n  fn make(self)\nend\n\nstruct Item do\n  n :: Int\nend\n\nimpl Maker for Item do\n  fn make(self) = []\nend\n\nfn main() = Item { n: 0 }.make()\n",
+        "fixed": "interface Maker do\n  fn make(self) -> List<Int>\nend\n\nstruct Item do\n  n :: Int\nend\n\nimpl Maker for Item do\n  fn make(self) -> List<Int> = []\nend\n\nfn main() = Item { n: 0 }.make()\n"
       },
       "status": "active"
     },
