@@ -8,6 +8,7 @@ pub(crate) mod blind_rsa;
 #[cfg(test)]
 mod mlkem_tests;
 pub(crate) mod provider;
+mod rs256;
 
 use std::ptr;
 
@@ -424,6 +425,42 @@ pub extern "C" fn mesh_crypto_hmac_sha256_tag(
         hmac_sha256_tag_for_process(process, &SystemProvider, key, message)
     });
     crypto_result(tag.map(|tag| bytes_value(&tag)))
+}
+
+/// Sign an ordinary binary message with a borrowed, actor-owned RSA PEM key.
+fn rs256_sign_for_process(
+    process: &Process,
+    key: *const MeshSecretHandle,
+    message: *const MeshBytes,
+) -> Result<Vec<u8>, CryptoFailure> {
+    let message = unsafe { required_bytes(message, MAX_INPUT_BYTES) }?;
+    with_owned_resource(process, key, ResourceKind::SecretBytes, |pem| {
+        rs256::sign(pem, message)
+    })
+    .map_err(resource_failure)?
+}
+
+/// RSASSA-PKCS1-v1_5 with SHA-256; no token or claims processing.
+#[no_mangle]
+pub extern "C" fn mesh_crypto_rs256_sign(
+    key: *const MeshSecretHandle,
+    message: *const MeshBytes,
+) -> *mut MeshResult {
+    let signature = with_current_process(|process| rs256_sign_for_process(process, key, message));
+    crypto_result(signature.map(|signature| bytes_value(&signature)))
+}
+
+/// Verify a standard RS256 signature under a public RSA PEM key.
+#[no_mangle]
+pub extern "C" fn mesh_crypto_rs256_verify(
+    key: *const MeshBytes,
+    message: *const MeshBytes,
+    signature: *const MeshBytes,
+) -> *mut MeshResult {
+    let key = try_crypto!(unsafe { required_bytes(key, rs256::MAX_PEM_BYTES) });
+    let message = try_crypto!(unsafe { required_bytes(message, MAX_INPUT_BYTES) });
+    let signature = try_crypto!(unsafe { required_bytes(signature, rs256::MAX_SIGNATURE_BYTES) });
+    crypto_result(rs256::verify(key, message, signature).map(allocate_value))
 }
 
 fn hkdf_sha256_for_process(
@@ -2235,6 +2272,9 @@ pub fn fuzz_crypto_boundaries(data: &[u8]) {
         let _ = hpke_open_material(&fixed, &key, info, associated_data, input);
     }
 
+    // RS256: bounded PEM and public/private key parsing.
+    rs256::fuzz_boundaries(input);
+
     // Blind RSA: SPKI parsing always; blinding, finalizing, verifying and
     // (on servers) import and signing rejection on a selector, as they cost
     // modular exponentiations.
@@ -2275,6 +2315,13 @@ mod tests {
             mesh_crypto_hmac_sha256;
         let _: extern "C" fn(*const MeshSecretHandle, *const MeshBytes) -> *mut MeshResult =
             mesh_crypto_hmac_sha256_tag;
+        let _: extern "C" fn(*const MeshSecretHandle, *const MeshBytes) -> *mut MeshResult =
+            mesh_crypto_rs256_sign;
+        let _: extern "C" fn(
+            *const MeshBytes,
+            *const MeshBytes,
+            *const MeshBytes,
+        ) -> *mut MeshResult = mesh_crypto_rs256_verify;
         let _: extern "C" fn(
             *const MeshSecretHandle,
             *const MeshBytes,
@@ -3648,6 +3695,100 @@ mod tests {
         assert_eq!(tag_of(mesh_crypto_mlkem_generate()), internal);
         assert_eq!(tag_of(mesh_crypto_signing_generate()), internal);
         assert_eq!(tag_of(mesh_crypto_aead_key(ptr::null())), internal);
+    }
+
+    /// The public entry point borrows only from the calling actor. No key
+    /// bytes or provider diagnostics escape on failure; the key survives.
+    #[test]
+    fn rs256_secret_ownership_and_public_bounds() {
+        mesh_rt_init();
+        let message = bytes(b"mesh rs256 test");
+        assert_eq!(
+            tag_of(mesh_crypto_rs256_sign(ptr::null(), message)),
+            CryptoErrorTag::InternalFailure as u8
+        );
+        crate::secret::as_test_actor(|owner| {
+            let baseline = crate::secret::owned_secret_count_for_test(owner);
+            let key = secret(b"not a PEM document");
+            let expected = if cfg!(any(target_os = "linux", target_os = "macos")) {
+                CryptoErrorTag::InvalidKey
+            } else {
+                CryptoErrorTag::UnsupportedTarget
+            };
+            assert_eq!(tag_of(mesh_crypto_rs256_sign(key, message)), expected as u8);
+            assert_eq!(tag_of(mesh_crypto_rs256_sign(key, message)), expected as u8);
+            assert_eq!(
+                crate::secret::owned_secret_count_for_test(owner),
+                baseline + 1
+            );
+            assert_eq!(
+                tag_of(mesh_crypto_rs256_sign(
+                    key,
+                    bytes(&vec![0; MAX_INPUT_BYTES + 1])
+                )),
+                CryptoErrorTag::InvalidLength as u8
+            );
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                let long_key = secret(&vec![0; rs256::MAX_PEM_BYTES + 1]);
+                assert_eq!(
+                    refused(mesh_crypto_rs256_sign(long_key, message)),
+                    (
+                        CryptoErrorTag::InvalidLength as u8,
+                        rs256::MAX_PEM_BYTES as i64,
+                        rs256::MAX_PEM_BYTES as i64 + 1
+                    )
+                );
+                crate::secret::mesh_resource_destroy(long_key);
+            }
+            let wrong_kind = created(mesh_crypto_aead_key(secret(&[1; 32])));
+            assert_eq!(
+                tag_of(mesh_crypto_rs256_sign(wrong_kind, message)),
+                CryptoErrorTag::InvalidKey as u8
+            );
+            crate::secret::mesh_resource_destroy(wrong_kind);
+            let other = Process::new(ProcessId(70_091), Priority::Normal);
+            assert_eq!(
+                rs256_sign_for_process(&other, key, message)
+                    .expect_err("other actor")
+                    .tag,
+                CryptoErrorTag::SecretDestroyed
+            );
+            crate::secret::mesh_resource_destroy(key);
+            assert_eq!(
+                tag_of(mesh_crypto_rs256_sign(key, message)),
+                CryptoErrorTag::SecretDestroyed as u8
+            );
+            assert_eq!(crate::secret::owned_secret_count_for_test(owner), baseline);
+            assert_eq!(
+                tag_of(mesh_crypto_rs256_verify(
+                    bytes(b"not PEM"),
+                    message,
+                    bytes(&[0; 256])
+                )),
+                CryptoErrorTag::InvalidPublicKey as u8
+            );
+            assert_eq!(
+                refused(mesh_crypto_rs256_verify(
+                    bytes(&vec![0; rs256::MAX_PEM_BYTES + 1]),
+                    message,
+                    bytes(&[0; 256]),
+                )),
+                (
+                    CryptoErrorTag::InvalidLength as u8,
+                    rs256::MAX_PEM_BYTES as i64,
+                    rs256::MAX_PEM_BYTES as i64 + 1
+                )
+            );
+            assert_eq!(
+                tag_of(mesh_crypto_rs256_verify(
+                    bytes(b"not PEM"),
+                    message,
+                    bytes(&[0; rs256::MAX_SIGNATURE_BYTES + 1]),
+                )),
+                CryptoErrorTag::InvalidLength as u8
+            );
+        });
     }
 
     /// Every provider and retype failure has the CryptoError it documents,

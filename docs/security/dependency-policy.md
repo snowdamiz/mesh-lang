@@ -128,6 +128,57 @@ CycloneDX SBOM, and reproducible isolated `meshc` builds from the release
 revision on the workflow host. Android and reproducibility of every advertised
 target archive remain Milestone 10 release gates before production activation.
 
+## Change review: RS256
+
+**Capability and profile.** Mesh exposes the binary RFC 8017
+RSASSA-PKCS1-v1_5 SHA-256 signing and verification primitive (RS256).
+There is no algorithm negotiation, token processing, raw RSA or prehashed
+message API. Ordinary unencrypted PKCS#8 and PKCS#1 private PEM and
+rsaEncryption SPKI and PKCS#1 public PEM are supported. No existing
+Crypto V2 capability provides this exact signature algorithm.
+
+**Provider selection.** Reuse existing exact pins: AWS-LC
+(`aws-lc-sys 0.45.0`) handles private RSA parsing, consistency checking
+and its standard `RSA_sign` operation with SHA-256. The preexisting
+`ring 0.17.14` supplies SHA-256 and RS256 verification, including the
+verification of a freshly produced signature before release. AWS-LC is
+already linked on Linux and macOS and remains absent from mobile and
+Windows builds; signing there returns `UnsupportedTarget`, without a
+fallback implementation. Verification uses ring on all targets. No
+provider version, feature or existing algorithm changes.
+
+**Additional encoding dependencies.** The historical key format handling
+uses these exact direct pins, with defaults disabled:
+`pem-rfc7468 0.7.0` (strict PEM decoder into a caller-owned buffer),
+`pkcs1 0.7.5` and `spki 0.7.3` (borrowed strict DER views of public
+RSA keys and SPKI algorithm parameters). Their encoding dependencies
+resolve to `base64ct 1.8.3` (already present), `der 0.7.10` and
+`const-oid 0.9.6`. Each declares Apache-2.0 OR MIT. No new private-key
+arithmetic dependency or decoder allocation feature is needed.
+Both lockfiles, security advisory dispositions and the licensing and
+release artifacts must be verified by the normal release gates.
+
+**Secret memory and bounds.** Signing borrows the caller's actor-owned
+`SecretBytes`. The existing resource callback lends a temporary
+zeroizing copy; decoded private DER is placed into a zeroizing fixed
+buffer even on parse failure. AWS-LC private key objects are scoped with
+RAII, using the same cleansed native free behavior as the existing BR1
+provider. No provider diagnostics or private material are returned. PEM
+size is capped at 8 KiB, modulus at 2,048–4,096 actual bits, and public
+exponents at 33 bits. Messages are capped at 64 KiB. Verification and
+public parsing need not be constant time with respect to public data.
+The provider performs private signing with RSA blinding enabled; Mesh
+does not implement private arithmetic.
+
+**Qualification.** The compiled Mesh OpenSSL differential uses only
+fresh, locally generated test RSA keys with both encodings and sizes
+2,048 and 4,096 bits, comparing ordinary signatures and verification.
+The runtime tests cover typed errors and resource lifetime; the
+`crypto_provider` fuzz target also exercises bounds and PEM/DER parsing.
+Advertised-target compile/link checks, the normal dependency audit and
+license evidence, and release gates are required before acceptance.
+The presence of this description is not a passing test report.
+
 ## Change review: Dalek dependency update (2026-12-01)
 
 The `v0.1.12` release audit failed on RUSTSEC-2026-0620 in

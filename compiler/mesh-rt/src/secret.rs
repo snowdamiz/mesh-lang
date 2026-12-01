@@ -41,7 +41,7 @@ pub(crate) enum CryptoErrorTag {
     ResourceLimitExceeded = 7,
     UnsupportedOperation = 8,
     InternalFailure = 9,
-    /// A server-only operation (blind RSA signing) on a target that has no
+    /// A server-only operation (RSA signing) on a target that has no
     /// signing provider: iOS, Android and Windows.
     UnsupportedTarget = 10,
 }

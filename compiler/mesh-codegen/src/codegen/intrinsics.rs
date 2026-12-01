@@ -778,6 +778,16 @@ pub fn declare_intrinsics<'ctx>(module: &Module<'ctx>) {
     );
 
     module.add_function(
+        "mesh_crypto_rs256_sign",
+        hmac256_ty,
+        Some(inkwell::module::Linkage::External),
+    );
+    module.add_function(
+        "mesh_crypto_rs256_verify",
+        ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), ptr_type.into()], false),
+        Some(inkwell::module::Linkage::External),
+    );
+    module.add_function(
         "mesh_crypto_hkdf_sha256",
         ptr_type.fn_type(
             &[
@@ -5723,6 +5733,8 @@ mod tests {
             ("mesh_crypto_random_bytes", 1),
             ("mesh_crypto_hmac_sha256", 2),
             ("mesh_crypto_hmac_sha256_tag", 2),
+            ("mesh_crypto_rs256_sign", 2),
+            ("mesh_crypto_rs256_verify", 3),
             ("mesh_crypto_hkdf_sha256", 4),
             ("mesh_crypto_argon2id", 6),
             ("mesh_crypto_x25519_generate", 0),
