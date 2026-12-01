@@ -44,6 +44,27 @@ const CASES: &[Case] = &[
         mutant: "x * 2",
         samples: &["-9223372036854775808", "-1", "0", "9223372036854775807"],
     },
+    // Qualified primitive Default methods lower to the same literal MIR
+    // used by bare default(). Both verification models must agree with
+    // native execution, including the counterexamples for changed laws.
+    Case {
+        name: "qualified_int_default",
+        params: "x :: Int",
+        result: "Int",
+        implementation: "x + Int.default()",
+        expected: "x",
+        mutant: "x + 1",
+        samples: &["-9223372036854775808", "-1", "0", "9223372036854775807"],
+    },
+    Case {
+        name: "qualified_bool_default",
+        params: "x :: Bool",
+        result: "Bool",
+        implementation: "x || Bool.default()",
+        expected: "x",
+        mutant: "true",
+        samples: &["false", "true"],
+    },
     Case {
         name: "signed_order",
         params: "x :: Int",
