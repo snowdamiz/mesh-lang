@@ -62,6 +62,51 @@ def typescript_source_notice(package, directory, lock, target):
     return provenance
 
 
+
+def refi_packaged_notice(package, directory, lock, target):
+    """Recognize the exact license-bearing AUTHORS file of r-efi 6.0.0."""
+    if (package["name"], package["version"]) != ("r-efi", "6.0.0"):
+        return None
+    repository = "https://github.com/r-efi/r-efi"
+    commit = "7e1b0322d31d625f81a5656096330934f9cd835d"
+    checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
+    license_expression = "MIT OR Apache-2.0 OR LGPL-2.1-or-later"
+    release = [p for p in lock["package"] if
+               (p["name"], p["version"]) == (package["name"], package["version"])]
+    vcs = json.loads((directory / ".cargo_vcs_info.json").read_text(encoding="utf-8"))
+    if (package.get("repository") != repository or package.get("license") != license_expression
+            or len(release) != 1 or release[0].get("source") != package["source"]
+            or release[0].get("checksum") != checksum
+            or vcs.get("git", {}).get("sha1") != commit or vcs.get("path_in_vcs") != ""):
+        raise SystemExit("r-efi packaged notice provenance mismatch")
+    expected = {
+        "AUTHORS": ("79c8b7c4a1dabcfbc718b7fe6d43b1892f9850cd",
+                    "d027e91dbc9cdbb2f1190068e498bd6b61cff022b6a032b191021ba658d96111"),
+        "README.md": ("b5b8f8757693ddeeda3e45e2a8a6488cb9bb6a82",
+                      "420f65fec3ba2e89d49da51b222d2881d26959037a7b7d3794143db4bd4627b1"),
+    }
+    provenance = {
+        "source_commit": commit, "crate_sha256": checksum, "license": license_expression,
+        "repository": repository, "files": {},
+    }
+    target.mkdir(parents=True, exist_ok=True)
+    for name, (git_blob, digest) in expected.items():
+        source = (directory / name).resolve(strict=True)
+        source.relative_to(directory)
+        data = source.read_bytes()
+        blob = hashlib.sha1(b"blob " + str(len(data)).encode("ascii") + b"\0" + data).hexdigest()
+        if blob != git_blob or hashlib.sha256(data).hexdigest() != digest:
+            raise SystemExit("r-efi packaged notice bytes mismatch")
+        (target / name).write_bytes(data)
+        provenance["files"][name] = {
+            "git_blob_sha1": blob, "sha256": digest,
+            "source_url": repository + "/blob/" + commit + "/" + name,
+        }
+    (target / "packaged-notice-provenance.json").write_text(
+        json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
+    return provenance
+
+
 def main():
     if len(sys.argv) != 3:
         raise SystemExit("usage: collect-notices.py CARGO_METADATA_JSON NEW_OUTPUT_DIR")
@@ -102,6 +147,11 @@ def main():
             supplemental = typescript_source_notice(package, directory, lock, out / key)
             if supplemental is not None:
                 copied.append("upstream-LICENSE")
+        packaged_notice = None
+        if not copied:
+            packaged_notice = refi_packaged_notice(package, directory, lock, out / key)
+            if packaged_notice is not None:
+                copied.extend(["AUTHORS", "README.md"])
         if not copied or not (declared or package.get("license_file")):
             missing.append(key)
         row = {
@@ -110,6 +160,8 @@ def main():
         }
         if supplemental is not None:
             row["supplemental_notice"] = supplemental
+        if packaged_notice is not None:
+            row["packaged_notice_provenance"] = packaged_notice
         rows.append(row)
     (out / "inventory.json").write_text(
         json.dumps(rows, indent=2, ensure_ascii=False) + "\n", encoding="utf-8",

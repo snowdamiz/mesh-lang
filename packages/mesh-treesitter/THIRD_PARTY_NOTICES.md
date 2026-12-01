@@ -46,3 +46,17 @@ lockfile checksums. The collector verifies the release identity and
 exact supplemental bytes before copying this notice. Other missing
 notices still fail; this is not an advisory or license-policy exception.
 Manual license review remains required.
+
+### Exact r-efi packaged notice
+
+The fuzz lock resolves `r-efi 6.0.0` with its declared
+`MIT OR Apache-2.0 OR LGPL-2.1-or-later` license expression. The published
+archive and [source commit `7e1b0322`](https://github.com/r-efi/r-efi/tree/7e1b0322d31d625f81a5656096330934f9cd835d)
+contain the license and attribution in `AUTHORS`, as explicitly
+referenced by `README.md`, rather than a file named LICENSE or NOTICE.
+The collector recognizes these two exact packaged files for this
+specific locked release, verifies the crate checksum, VCS commit and
+file hashes, and copies the verbatim bytes and provenance into the
+evidence. Arbitrary AUTHORS files do not qualify as licenses. This
+retains the published license expression without selecting a license
+or waiving manual review.
