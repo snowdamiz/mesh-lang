@@ -24,6 +24,18 @@ formats, so the baseline size threshold is not a native size acceptance
 threshold. Raw uncompressed receipt SHA-256:
 `a43082811774c33f415423a09fd0bf3461266ad343fe7096899ad54c20467b67`.
 
+A second full measurement after stack-safe traversal and checked-declaration
+export on clean revision `3e5b1e51f54954cbe0e384ad34cae2b9c553ec38` is
+retained in [candidate-parity-3e5b.json.gz](candidate-parity-3e5b.json.gz).
+All 32 fixture expectations again matched. Ordinary native sort improved to
+1060.611 ms first, 1078.050 ms repeat median, and 1411.565 ms p95. The p95
+now fits its 1455 ms budget; first and median still exceed their original
+budgets. Two other checks missed (native unsupported-division repeat p95
+149.629 ms vs 95 ms; reference missing-Lean first wall time 147.764 ms vs
+145 ms). The complete receipt therefore remains a failed performance gate,
+not a qualification. Raw receipt SHA-256:
+`e41b6f11d6cd543828c228f30e5f6221367d012bad16371da91cbeab4d63d93c`.
+
 This accompanies M1–M6 of the [migration plan](../native-verification-plan.md).
 It measures the exact 32 direct CLI workloads from M0, not the entire
 law/proof suite. It imports the fixture generator, Linux wait4 measurement
