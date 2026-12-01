@@ -51,6 +51,7 @@ expect $'compiler/mesh-rt/src/lib.rs\ncompiler/mesh-fmt/src/lib.rs' "compiler de
 for path in compiler/mesh-codegen/src/lib.rs compiler/meshc/tests/support/test_artifacts.rs \
   compiler/mesh-fmt/Cargo.toml compiler/mesh-lsp/tests/nested/Cargo.toml \
   compiler/mesh-parser/build.rs compiler/mesh-lexer/tests/helper.c \
+  compiler/mesh-fmt/src/new-input.xyz compiler/mesh-parser/tests/unknown.xyz \
   compiler/mesh-lsp/src/script.sh Cargo.toml Cargo.lock scripts/verify-postgres-jobs.sh \
   tests/e2e/durable_jobs/main.mpl tools/performance/run.py; do
   expect "$path" "compiler deep"
@@ -65,7 +66,7 @@ done
 
 all="$(bash "${SCRIPT_PATH}" --all </dev/null)"
 [[ "$all" == $'compiler=true\ndocs_site=true\npackages_site=true\nregistry=true\neditors=true\ntooling_only=false\ndeep=true\nparity_baseline=true' ]]
-[[ "$(printf '%s\0' $'compiler/mesh-fmt/tests/a\nunknown.rs' | bash "${SCRIPT_PATH}" --null)" == "$(printf '%s' 'compiler/mesh-fmt/tests/a' | bash "${SCRIPT_PATH}")" ]]
+[[ "$(printf '%s\0' $'compiler/mesh-fmt/tests/a\nunknown.rs' | bash "${SCRIPT_PATH}" --null)" == "$(printf '%s' 'compiler/mesh-fmt/tests/a.rs' | bash "${SCRIPT_PATH}")" ]]
 [[ "$(printf '%s\0' $'tests/e2e/durable_jobs/.parity/a\nb' | bash "${SCRIPT_PATH}" --null)" == "$(printf '%s' 'tests/e2e/durable_jobs/.parity/a' | bash "${SCRIPT_PATH}")" ]]
 
 printf 'ci changed areas contract passed\n'

@@ -15,6 +15,8 @@ name: Changed areas
 on:
   workflow_call:
     outputs:
+      base_sha:
+        value: ${{ jobs.changes.outputs.base_sha }}
       compiler:
         value: ${{ jobs.changes.outputs.compiler }}
       docs_site:
@@ -38,6 +40,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      base_sha: ${{ steps.areas.outputs.base_sha }}
       compiler: ${{ steps.areas.outputs.compiler }}
       docs_site: ${{ steps.areas.outputs.docs_site }}
       packages_site: ${{ steps.areas.outputs.packages_site }}
@@ -86,11 +89,13 @@ jobs:
           fi
 
           if [[ -n "$base" ]] && git cat-file -e "$base^{commit}" 2>/dev/null; then
+            echo "base_sha=$base" >> "$GITHUB_OUTPUT"
             echo "changes since $base:"
             git diff --name-only --no-renames -z "$base" HEAD >changed-paths.txt
             git diff --name-only --no-renames "$base" HEAD
             bash scripts/ci-changed-areas.sh --null <changed-paths.txt | tee -a "$GITHUB_OUTPUT"
           else
+            echo "base_sha=" >> "$GITHUB_OUTPUT"
             echo "nothing to compare with ($EVENT): everything runs"
             bash scripts/ci-changed-areas.sh --all | tee -a "$GITHUB_OUTPUT"
           fi

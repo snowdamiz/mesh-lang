@@ -94,12 +94,15 @@ end
 changes = load_workflow.call("changes")
 change_job = changes.fetch("jobs").fetch("changes")
 areas = %w[compiler docs_site packages_site registry editors tooling_only deep parity_baseline]
-assert_policy(events(changes).fetch("workflow_call").fetch("outputs").keys.sort == areas.sort, "classifier workflow outputs drifted")
+assert_policy(events(changes).fetch("workflow_call").fetch("outputs").keys.sort == (areas + ["base_sha"]).sort, "classifier workflow outputs drifted")
 areas.each do |area|
   assert_expression(events(changes).fetch("workflow_call").fetch("outputs").fetch(area).fetch("value"),
                     "jobs.changes.outputs.#{area}", "must forward #{area} from classifier job")
   assert_expression(change_job.fetch("outputs").fetch(area), "steps.areas.outputs.#{area}", "must forward #{area} from classifier step")
 end
+assert_expression(events(changes).fetch("workflow_call").fetch("outputs").fetch("base_sha").fetch("value"),
+                  "jobs.changes.outputs.base_sha", "must forward comparison base from classifier job")
+assert_expression(change_job.fetch("outputs").fetch("base_sha"), "steps.areas.outputs.base_sha", "must forward comparison base from classifier step")
 classifier = change_job.fetch("steps").find { |step| step["id"] == "areas" }.fetch("run")
 assert_policy(classifier.include?('if [[ "$workflow" == authoritative-verification.yml ]]; then') &&
               classifier.include?('event_filter=(--event push)') &&
@@ -107,7 +110,9 @@ assert_policy(classifier.include?('if [[ "$workflow" == authoritative-verificati
               "baseline-only nightly runs must not advance the authoritative push diff base")
 assert_policy(classifier.include?('git diff --name-only --no-renames -z') &&
               classifier.include?('ci-changed-areas.sh --null') &&
-              classifier.include?('ci-changed-areas.sh --all'), "classifier must handle exact paths and missing bases")
+              classifier.include?('ci-changed-areas.sh --all') &&
+              classifier.include?('echo "base_sha=$base"') && classifier.include?('echo "base_sha="'),
+              "classifier must handle exact paths and missing bases")
 
 performance = load_workflow.call("performance-smoke").fetch("jobs")
 assert_expression(performance.fetch("smoke").fetch("if"), "#{compiler} && (#{full_compiler})",
@@ -130,6 +135,17 @@ authoritative_workflow = load_workflow.call("authoritative-verification")
 assert_policy(events(authoritative_workflow).fetch("schedule") == [{"cron" => "23 4 * * *"}], "one nightly Jobs baseline schedule is required")
 authoritative = authoritative_workflow.fetch("jobs")
 assert_expression(authoritative.fetch("whitespace-guard").fetch("if"), not_schedule, "nightly must not run whitespace guard")
+guard = authoritative.fetch("whitespace-guard")
+assert_policy(guard.fetch("needs") == "changes", "whitespace guard must use the classified comparison base")
+assert_policy(guard.fetch("steps").any? { |step| step["run"] == "bash scripts/tests/ci-whitespace-base.test.sh" },
+              "guard must exercise the cancelled-push comparison contract")
+guard_step = guard.fetch("steps").find { |step| step["name"] == "Verify incoming diff is whitespace-clean" }
+assert_expression(guard_step.dig("env", "DIFF_BASE"), "needs.changes.outputs.base_sha", "guard must reuse the last verified base")
+assert_policy(guard_step.fetch("run").include?('range="$DIFF_BASE..HEAD"') &&
+              guard_step.fetch("run").include?('git mktree </dev/null') &&
+              !guard_step.fetch("run").include?("github.event.before"),
+              "guard must cover cancelled main runs and fail closed on a missing comparison base")
+
 %w[formatting rust-core].each do |job|
   assert_expression(authoritative.fetch(job).fetch("if"), "#{not_schedule} && #{compiler}", "nightly must not run #{job}")
 end

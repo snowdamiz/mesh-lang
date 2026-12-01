@@ -30,6 +30,7 @@ jobs:
 
   whitespace-guard:
     name: Whitespace guard
+    needs: changes
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
@@ -37,24 +38,32 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Test guard comparison contract
+        shell: bash
+        run: bash scripts/tests/ci-whitespace-base.test.sh
+
       - name: Verify incoming diff is whitespace-clean
         shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          DIFF_BASE: ${{ needs.changes.outputs.base_sha }}
         run: |
           set -euo pipefail
 
-          case "${{ github.event_name }}" in
-            pull_request)
-              range="${{ github.event.pull_request.base.sha }}...HEAD"
-              ;;
-            push)
-              if [[ "${{ github.event.before }}" == "0000000000000000000000000000000000000000" ]]; then
-                range="HEAD^..HEAD"
+          case "$EVENT" in
+            pull_request|push)
+              if [[ -n "$DIFF_BASE" ]] && git cat-file -e "$DIFF_BASE^{commit}" 2>/dev/null; then
+                range="$DIFF_BASE..HEAD"
               else
-                range="${{ github.event.before }}..HEAD"
+                range="$(git mktree </dev/null)..HEAD"
               fi
               ;;
             *)
-              range="HEAD^..HEAD"
+              if git cat-file -e 'HEAD^' 2>/dev/null; then
+                range="HEAD^..HEAD"
+              else
+                range="$(git mktree </dev/null)..HEAD"
+              fi
               ;;
           esac
 

@@ -73,11 +73,17 @@ else
       compiler/mesh-lint/src/* | compiler/mesh-lint/tests/* | \
       compiler/mesh-lsp/src/* | compiler/mesh-lsp/tests/* | \
       compiler/meshc/tests/tooling_e2e.rs | compiler/meshc/tests/e2e_lsp.rs | compiler/meshc/tests/e2e_fmt.rs)
-        tooling_only=true; compiler=true ;;
+        case "$path" in
+          *.rs | *.mpl | *.snap) tooling_only=true compiler=true ;;
+          *) compiler=true deep=true non_tooling=true ;;
+        esac ;;
       compiler/mesh-lexer/src/* | compiler/mesh-lexer/tests/* | \
       compiler/mesh-parser/src/* | compiler/mesh-parser/tests/* | \
       compiler/mesh-typeck/src/* | compiler/mesh-typeck/tests/* | compiler/meshc/tests/e2e_language_fixes.rs)
-        compiler=true non_tooling=true ;;
+        case "$path" in
+          *.rs | *.mpl | *.snap) compiler=true non_tooling=true ;;
+          *) compiler=true deep=true non_tooling=true ;;
+        esac ;;
       # The Rust suites read examples/, tests/, packages/, scripts/ and more.
       *) compiler=true deep=true non_tooling=true ;;
     esac
