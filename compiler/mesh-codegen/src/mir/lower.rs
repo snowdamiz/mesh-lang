@@ -270,8 +270,11 @@ struct Lowerer<'a> {
     /// type; without this, an inner expression typed by one of its variables
     /// (`Tuple.first(p)` in `fn head(p)`) had no concrete type to lower with.
     spec_types: FxHashMap<TextRange, Ty>,
-    /// Type registry for struct/sum type lookups.
+    /// Nominal layout registry, including declarations outside the module's
+    /// import scope. Use only for the representation of checked types.
     registry: &'a mesh_typeck::TypeRegistry,
+    /// The module's original registry for recognizing source-level names.
+    visible_registry: &'a mesh_typeck::TypeRegistry,
     /// Which sum types each sum type reaches through by-value payloads; a
     /// payload naming a type on a cycle with its owner is stored boxed.
     sum_reach: HashMap<String, HashSet<String>>,
@@ -646,6 +649,7 @@ impl<'a> Lowerer<'a> {
         module_name: &str,
         pub_fns: &HashSet<String>,
         inferred_fn_usage_types: &HashMap<String, Vec<Ty>>,
+        registry: &'a mesh_typeck::TypeRegistry,
     ) -> Self {
         let mut ownership_signatures: HashMap<String, Vec<ParamOwnership>> = typeck
             .function_ownership
@@ -771,8 +775,9 @@ impl<'a> Lowerer<'a> {
             types: &typeck.types,
             assoc_projections: &typeck.assoc_projections,
             spec_types: FxHashMap::default(),
-            registry: &typeck.type_registry,
-            sum_reach: sum_type_reach(&typeck.type_registry),
+            registry,
+            visible_registry: &typeck.type_registry,
+            sum_reach: sum_type_reach(registry),
             trait_registry: &typeck.trait_registry,
             default_method_bodies: &typeck.default_method_bodies,
             parse,
@@ -1047,17 +1052,13 @@ impl<'a> Lowerer<'a> {
         // Generic sum payloads use the base MIR definition's storage layout.
         // In particular, Result<T, E> stores T/E behind a pointer even when the
         // concrete semantic type is an unboxed integer handle such as PgConn.
-        let storage_variants = &self
-            .sum_types
-            .iter()
-            .find(|sum| sum.name == name)
-            .expect("every sum type is registered before lowering")
-            .variants;
+        // The definition can be transitive and not emitted by this module.
+        let storage = self.sum_storage_layout(name);
         let variants = definition
             .variants
             .iter()
-            .enumerate()
-            .filter_map(|(tag, variant)| {
+            .zip(storage.variants)
+            .filter_map(|(variant, storage_variant)| {
                 let concrete_fields = variant
                     .fields
                     .iter()
@@ -1068,7 +1069,6 @@ impl<'a> Lowerer<'a> {
                         }
                     })
                     .collect::<Vec<_>>();
-                let field_types = storage_variants[tag].fields.clone();
                 let resource_fields = concrete_fields
                     .iter()
                     .enumerate()
@@ -1082,8 +1082,8 @@ impl<'a> Lowerer<'a> {
                     })
                     .collect::<Vec<_>>();
                 (!resource_fields.is_empty()).then_some(MirResourceVariant {
-                    tag: tag as u8,
-                    field_types,
+                    tag: storage_variant.tag,
+                    field_types: storage_variant.fields,
                     resource_fields,
                 })
             })
@@ -5030,7 +5030,7 @@ impl<'a> Lowerer<'a> {
         );
 
         // Also register variant constructors as known functions.
-        for sum_info in self.registry.sum_type_defs.values() {
+        for sum_info in self.visible_registry.sum_type_defs.values() {
             for variant in &sum_info.variants {
                 if !variant.fields.is_empty() {
                     // Variant constructor is a function
@@ -6655,9 +6655,9 @@ impl<'a> Lowerer<'a> {
         // Returns List<String> where each string is
         // "kind:name:target:fk:target_table:key:owner", `key` being the primary key
         // the foreign key refers to: the owner's for has_many and has_one, the
-        // target's for belongs_to. The target's table and key are what its own
-        // deriving(Schema) declares, wherever it is declared. `owner` is this
-        // struct: Repo.preload reads a nested path's next association from
+        // target's for belongs_to. Use the target's deriving(Schema) table and
+        // key when visible in this module, otherwise use the conventional defaults.
+        // `owner` is this struct: Repo.preload reads a nested path's next association from
         // the struct the previous one loads, where two may share a name.
         let meta_elements: Vec<MirExpr> = relationships
             .iter()
@@ -6666,7 +6666,7 @@ impl<'a> Lowerer<'a> {
                 let assoc = rel.assoc_name()?;
                 let target = rel.target_type()?;
                 let target_schema = self
-                    .registry
+                    .visible_registry
                     .struct_defs
                     .get(&target)
                     .and_then(|info| info.schema.as_ref());
@@ -8222,7 +8222,9 @@ impl<'a> Lowerer<'a> {
         // These are NameRef nodes that refer to sum type variants with no fields.
         // The type checker types a constructor as the instance of its sum
         // type it builds (`Option_Int`).
-        if find_type_for_variant(&name, Some(&resolved_ty), self.registry, Some(0)).is_some() {
+        if find_type_for_variant(&name, Some(&resolved_ty), self.visible_registry, Some(0))
+            .is_some()
+        {
             let concrete_name = mir_type_to_impl_name(&resolved_ty);
             return MirExpr::ConstructVariant {
                 source_span: None,
@@ -8444,13 +8446,13 @@ impl<'a> Lowerer<'a> {
     /// Check if a name refers to a sum type (e.g., Shape, Option).
     /// Used to prevent intercepting variant constructor calls like Shape.Circle(5.0).
     fn is_sum_type_name(&self, name: &str) -> bool {
-        self.registry.sum_type_defs.contains_key(name)
+        self.visible_registry.sum_type_defs.contains_key(name)
     }
 
     /// Check if a name refers to a struct type (e.g., Point).
     /// Used to prevent intercepting module-style qualified calls on struct names.
     fn is_struct_type_name(&self, name: &str) -> bool {
-        self.registry.struct_defs.contains_key(name)
+        self.visible_registry.struct_defs.contains_key(name)
     }
 
     /// Resolve a trait method callee: given a method name and the first argument's type,
@@ -9260,7 +9262,9 @@ impl<'a> Lowerer<'a> {
 
         // Check if this is a variant constructor call (e.g., Circle(5.0)).
         if let Some(name) = callee.var_name() {
-            if find_type_for_variant(name, Some(&ty), self.registry, Some(args.len())).is_some() {
+            if find_type_for_variant(name, Some(&ty), self.visible_registry, Some(args.len()))
+                .is_some()
+            {
                 let concrete_name = mir_type_to_impl_name(&ty);
                 return MirExpr::ConstructVariant {
                     source_span: None,
@@ -10096,12 +10100,16 @@ impl<'a> Lowerer<'a> {
             } else {
                 base_name.clone()
             };
-            let variant_arity = self.registry.sum_type_defs.get(&owner).and_then(|info| {
-                info.variants
-                    .iter()
-                    .find(|v| v.name == field)
-                    .map(|v| v.fields.len())
-            });
+            let variant_arity = self
+                .visible_registry
+                .sum_type_defs
+                .get(&owner)
+                .and_then(|info| {
+                    info.variants
+                        .iter()
+                        .find(|v| v.name == field)
+                        .map(|v| v.fields.len())
+                });
             if let Some(arity) = variant_arity {
                 let ty = self.resolve_range(range);
                 if arity > 0 {
@@ -10126,8 +10134,8 @@ impl<'a> Lowerer<'a> {
             }
 
             // `Type.name` of a struct or sum type: a function of the type.
-            let is_struct = self.registry.struct_defs.contains_key(&base_name);
-            if is_struct || self.registry.sum_type_defs.contains_key(&base_name) {
+            let is_struct = self.is_struct_type_name(&base_name);
+            if is_struct || self.is_sum_type_name(&base_name) {
                 return self.type_function(fa, &base_name, &field, is_struct);
             }
         }
@@ -10727,12 +10735,12 @@ impl<'a> Lowerer<'a> {
         // A qualifier that is not a type is the module exporting it (`Geo.Dot`).
         if let Some(type_name) = ctor.type_name() {
             let type_name = type_name.text().to_string();
-            if self.registry.sum_type_defs.contains_key(&type_name) {
+            if self.is_sum_type_name(&type_name) {
                 return type_name;
             }
         }
         let expected_mir = expected.map(|ty| resolve_type(ty, self.registry));
-        find_type_for_variant(variant, expected_mir.as_ref(), self.registry, None)
+        find_type_for_variant(variant, expected_mir.as_ref(), self.visible_registry, None)
             .unwrap_or_default()
     }
 
@@ -10841,7 +10849,12 @@ impl<'a> Lowerer<'a> {
                     .starts_with(|c: char| c.is_uppercase())
                     .then(|| {
                         let expected_mir = expected.map(|ty| resolve_type(ty, self.registry));
-                        find_type_for_variant(&name, expected_mir.as_ref(), self.registry, None)
+                        find_type_for_variant(
+                            &name,
+                            expected_mir.as_ref(),
+                            self.visible_registry,
+                            None,
+                        )
                     })
                     .flatten();
                 if let Some(type_name) = variant_type {
@@ -11593,6 +11606,57 @@ impl<'a> Lowerer<'a> {
                     .sum_reach
                     .get(inner)
                     .is_some_and(|set| set.contains(owner)))
+    }
+
+    /// The base storage layout of a sum type, whether or not this module
+    /// emits it. Generic payloads and recursive payloads use the same boxed
+    /// representation in emitted definitions and resource destruction plans.
+    fn sum_storage_layout(&self, name: &str) -> MirSumTypeDef {
+        let info = &self.registry.sum_type_defs[name];
+        let generic_params: Vec<_> = info.runtime_generic_params().collect();
+        let variants = info
+            .variants
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let fields = v
+                    .fields
+                    .iter()
+                    .map(|f| {
+                        let ty = match f {
+                            mesh_typeck::VariantFieldInfo::Positional(ty) => ty,
+                            mesh_typeck::VariantFieldInfo::Named(_, ty) => ty,
+                        };
+                        // Type parameters (T, E) use boxed payload storage,
+                        // irrespective of the concrete type at a use site.
+                        if let Ty::Con(con) = ty {
+                            if generic_params.contains(&&con.name) {
+                                return MirType::Ptr;
+                            }
+                        }
+                        match resolve_type(ty, self.registry) {
+                            // A recursive payload is boxed like a generic one;
+                            // a tuple is a pointer already.
+                            MirType::SumType(inner) if self.boxed_payload(name, &inner) => {
+                                MirType::Ptr
+                            }
+                            MirType::Tuple(_) => MirType::Ptr,
+                            other => other,
+                        }
+                    })
+                    .collect();
+                MirVariantDef {
+                    name: v.name.clone(),
+                    fields,
+                    tag: i as u8,
+                }
+            })
+            .collect();
+
+        MirSumTypeDef {
+            name: name.to_string(),
+            variants,
+        }
     }
 
     /// The MIR type a value of `ty` has once bound by a pattern or held in
@@ -16600,7 +16664,14 @@ pub fn imported_specializations(
     pub_fns: &HashSet<String>,
     inferred_fn_usage_types: &HashMap<String, Vec<Ty>>,
 ) -> HashMap<String, Vec<Ty>> {
-    let mut lowerer = Lowerer::new(typeck, parse, module_name, pub_fns, inferred_fn_usage_types);
+    let mut lowerer = Lowerer::new(
+        typeck,
+        parse,
+        module_name,
+        pub_fns,
+        inferred_fn_usage_types,
+        &typeck.type_registry,
+    );
     lowerer.prepare_specializations(&parse.tree());
     lowerer.imported_specializations
 }
@@ -16614,9 +16685,9 @@ struct ForeignDefault<'a> {
     range: TextRange,
 }
 
-/// `lower_to_mir` for one module of a project: `other_modules` are the
-/// project's other modules, whose interfaces' default methods this
-/// module's impls may inherit.
+/// `lower_to_mir` for one module of a project: `other_modules` provide the
+/// project's nominal layouts and interface default methods this module's
+/// impls may inherit.
 pub fn lower_module_to_mir<'a>(
     parse: &'a Parse,
     typeck: &'a TypeckResult,
@@ -16726,6 +16797,68 @@ impl LoweredModule {
     }
 }
 
+/// The declarations of the checked project describe the representation of
+/// any nominal type that can reach this module in an inferred value, through
+/// an imported function signature or as a field of an imported type. They
+/// also describe types at which this module's generics are specialized.
+/// Keep their checked resource classification as well as their definitions:
+/// opaque resources have pointer representation, resource arguments retain
+/// their nominal identity in layout names, and aggregates need that
+/// classification when building destruction plans.
+/// Do not add these definitions to the source-facing registry: its name
+/// resolution is still restricted to the module's own declarations and
+/// direct imports, even when it has semantic containment facts. The frontend
+/// has already checked for conflicting nominal declarations across the project.
+fn nominal_layout_registry(
+    typeck: &TypeckResult,
+    other_modules: &[(&Parse, &TypeckResult)],
+) -> mesh_typeck::TypeRegistry {
+    let mut registry = typeck.type_registry.clone();
+    for &(parse, other) in other_modules {
+        for item in parse.tree().items() {
+            let name = match item {
+                Item::StructDef(def) => {
+                    let Some(name) = def.name().and_then(|n| n.text()) else {
+                        continue;
+                    };
+                    let Some(info) = other.type_registry.struct_defs.get(&name) else {
+                        continue;
+                    };
+                    registry
+                        .struct_defs
+                        .entry(name.clone())
+                        .or_insert_with(|| info.clone());
+                    name
+                }
+                Item::SumTypeDef(def) => {
+                    let Some(name) = def.name().and_then(|n| n.text()) else {
+                        continue;
+                    };
+                    let Some(info) = other.type_registry.sum_type_defs.get(&name) else {
+                        continue;
+                    };
+                    registry
+                        .sum_type_defs
+                        .entry(name.clone())
+                        .or_insert_with(|| info.clone());
+                    name
+                }
+                _ => continue,
+            };
+            // Even if a definition was already present through an import,
+            // retain the resource classification from its declaring module.
+            // Do not copy unrelated imported names into this registry.
+            if other.type_registry.resource_types.contains(&name) {
+                registry.register_resource_type(name);
+            }
+        }
+    }
+    // Definitions and resource classifications can arrive from different
+    // declaring modules. Close containment only after all of them are present.
+    registry.propagate_resource_containment();
+    registry
+}
+
 /// Lower one module and return its diagnostics to the caller for rendering.
 /// `files` holds each source file by `MirSourceId`, which `source_id` assigns.
 pub fn lower_module_with_diagnostics<'a>(
@@ -16759,7 +16892,15 @@ pub fn lower_module_with_diagnostics<'a>(
 
     let source_file = parse.tree();
 
-    let mut lowerer = Lowerer::new(typeck, parse, module_name, pub_fns, inferred_fn_usage_types);
+    let layout_registry = nominal_layout_registry(typeck, other_modules);
+    let mut lowerer = Lowerer::new(
+        typeck,
+        parse,
+        module_name,
+        pub_fns,
+        inferred_fn_usage_types,
+        &layout_registry,
+    );
     lowerer.lowered_signatures = collect_signatures.then(Vec::new);
     lowerer.source_file = source_id(parse);
     lowerer.files = files;
@@ -16779,56 +16920,14 @@ pub fn lower_module_with_diagnostics<'a>(
         }
     }
 
-    // Also register builtin sum types from the registry (Option, Result).
-    // Generic type params (T, E) are resolved to Ptr since all Mesh values
-    // are heap-allocated pointers at the LLVM level.
-    for (name, info) in &typeck.type_registry.sum_type_defs {
-        let generic_params: Vec<_> = info.runtime_generic_params().collect();
-        let variants = info
-            .variants
-            .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                let fields = v
-                    .fields
-                    .iter()
-                    .map(|f| {
-                        let ty = match f {
-                            mesh_typeck::VariantFieldInfo::Positional(ty) => ty,
-                            mesh_typeck::VariantFieldInfo::Named(_, ty) => ty,
-                        };
-                        // Check if this is a generic type parameter.
-                        // Generic params like T, E resolve to MirType::Struct("T")
-                        // because they're not known types. Replace with Ptr since
-                        // all variant payloads are pointer-sized at LLVM level.
-                        if let Ty::Con(con) = ty {
-                            if generic_params.contains(&&con.name) {
-                                return MirType::Ptr;
-                            }
-                        }
-                        match resolve_type(ty, &typeck.type_registry) {
-                            // A recursive payload is boxed like a generic one;
-                            // a tuple is a pointer already.
-                            MirType::SumType(inner) if lowerer.boxed_payload(name, &inner) => {
-                                MirType::Ptr
-                            }
-                            MirType::Tuple(_) => MirType::Ptr,
-                            other => other,
-                        }
-                    })
-                    .collect();
-                MirVariantDef {
-                    name: v.name.clone(),
-                    fields,
-                    tag: i as u8,
-                }
-            })
-            .collect();
-
-        lowerer.sum_types.push(MirSumTypeDef {
-            name: name.clone(),
-            variants,
-        });
+    // Emit local and directly imported sum definitions (including builtins).
+    // Other nominal definitions are only available for layout resolution here;
+    // their own modules emit them. In particular, a payload referencing a
+    // transitive sum type must resolve to the same representation as in the
+    // declaring module, even if its name is not visible here.
+    for name in typeck.type_registry.sum_type_defs.keys() {
+        let layout = lowerer.sum_storage_layout(name);
+        lowerer.sum_types.push(layout);
     }
 
     // `Ordering` is a built-in sum type with no source definition to derive
@@ -16865,7 +16964,7 @@ pub fn lower_module_with_diagnostics<'a>(
                 .map(|(field, ty)| {
                     (
                         field.clone(),
-                        runtime_value_type(resolve_type(ty, &typeck.type_registry)),
+                        runtime_value_type(resolve_type(ty, &layout_registry)),
                     )
                 })
                 .collect(),
@@ -17188,7 +17287,14 @@ mod tests {
     fn unresolved_trait_call_reports_internal_consistency_warning() {
         let parse = mesh_parser::parse("fn main() do nil end");
         let typeck = mesh_typeck::check(&parse);
-        let mut lowerer = Lowerer::new(&typeck, &parse, "", &HashSet::new(), &HashMap::new());
+        let mut lowerer = Lowerer::new(
+            &typeck,
+            &parse,
+            "",
+            &HashSet::new(),
+            &HashMap::new(),
+            &typeck.type_registry,
+        );
 
         lowerer.resolve_trait_callee("missing_trait_method", &MirType::Int);
 
@@ -17467,7 +17573,14 @@ fn examples() = (rebuild(Node([1])), rebuild(Node([true])))
         let parse = mesh_parser::parse("fn value() = 3 + 4\n");
         let checked = mesh_typeck::check(&parse);
         let pub_fns = HashSet::new();
-        let mut lowerer = Lowerer::new(&checked, &parse, "", &pub_fns, &HashMap::new());
+        let mut lowerer = Lowerer::new(
+            &checked,
+            &parse,
+            "",
+            &pub_fns,
+            &HashMap::new(),
+            &checked.type_registry,
+        );
         lowerer.source_file = Some(MirSourceId(0));
         let Item::FnDef(function) = parse.tree().items().next().unwrap() else {
             panic!("expected a function");
@@ -17580,6 +17693,378 @@ fn examples() = (rebuild(Node([1])), rebuild(Node([true])))
             "resource structs must retain their field layout: {:?}",
             mir.structs
         );
+    }
+
+    #[test]
+    fn nominal_layout_registry_keeps_declared_resource_classification() {
+        let owner = mesh_parser::parse(
+            r#"resource HiddenPermit
+
+struct HiddenRecord do
+  permit :: HiddenPermit
+end
+
+type HiddenState do
+  Pending
+  Accepted(HiddenRecord)
+end
+
+struct OrdinaryRecord do
+  value :: Int
+end
+"#,
+        );
+        assert!(owner.ok(), "{:?}", owner.errors());
+        let owner_checked = mesh_typeck::check(&owner);
+        assert!(
+            owner_checked.errors.is_empty(),
+            "{:?}",
+            owner_checked.errors
+        );
+        let consumer = mesh_parser::parse("fn value() -> Int do 1 end");
+        let consumer_checked = mesh_typeck::check(&consumer);
+        assert!(
+            consumer_checked.errors.is_empty(),
+            "{:?}",
+            consumer_checked.errors
+        );
+        let layout = nominal_layout_registry(&consumer_checked, &[(&owner, &owner_checked)]);
+
+        for (name, expected) in [
+            ("HiddenPermit", MirType::Ptr),
+            ("HiddenRecord", MirType::Struct("HiddenRecord".into())),
+            ("HiddenState", MirType::SumType("HiddenState".into())),
+        ] {
+            let ty = Ty::Con(TyCon::new(name));
+            let original = &consumer_checked.type_registry;
+            assert!(!original.struct_defs.contains_key(name));
+            assert!(!original.sum_type_defs.contains_key(name));
+            assert!(!original.is_resource_name(name));
+            assert!(owner_checked.type_registry.is_resource_name(name));
+            assert!(layout.is_resource_name(name));
+            assert_eq!(resolve_type(&ty, &layout), expected);
+            assert_eq!(
+                resolve_type(&ty, &layout),
+                resolve_type(&ty, &owner_checked.type_registry)
+            );
+
+            // A pointer-represented resource must keep its name in generic
+            // layouts, rather than being conflated with an ordinary Ptr.
+            let option = Ty::option(ty);
+            assert_eq!(
+                resolve_type(&option, &layout),
+                MirType::SumType(format!("Option_{name}"))
+            );
+            assert_eq!(
+                resolve_type(&option, &layout),
+                resolve_type(&option, &owner_checked.type_registry)
+            );
+        }
+
+        assert!(!layout.is_resource_name("OrdinaryRecord"));
+        assert_eq!(
+            resolve_type(&Ty::Con(TyCon::new("OrdinaryRecord")), &layout),
+            MirType::Struct("OrdinaryRecord".into())
+        );
+        assert_eq!(
+            resolve_type(&Ty::Con(TyCon::new("PgConn")), &layout),
+            MirType::Int
+        );
+    }
+
+    #[test]
+    fn nested_resource_containment_is_canonical_across_modules() {
+        use mesh_typeck::ExportedSymbols;
+
+        let check = |name: &str, source: &str, dependency: Option<(&str, &ExportedSymbols)>| {
+            let parse = mesh_parser::parse(source);
+            assert!(parse.ok(), "{:?}", parse.errors());
+            let mut imports = ImportContext::empty();
+            imports.current_module = Some(name.into());
+            if let Some((module, exports)) = dependency {
+                imports
+                    .module_exports
+                    .insert(module.into(), ModuleExports::new(module.into(), exports));
+                imports.all_trait_defs = exports.trait_defs.clone();
+                imports.all_trait_impls = exports.trait_impls.clone();
+            }
+            let checked = mesh_typeck::check_with_imports(&parse, &imports);
+            assert!(checked.errors.is_empty(), "{:?}", checked.errors);
+            let exports = mesh_typeck::collect_exports(&parse, &checked);
+            (parse, checked, exports)
+        };
+
+        let (leaf, leaf_checked, leaf_exports) = check(
+            "Receipts",
+            r#"resource ReceiptPermit
+
+pub type ReceiptEntry do
+  ReceiptEmpty
+  ReceiptReady(ReceiptPermit)
+end
+"#,
+            None,
+        );
+        let (middle, middle_checked, middle_exports) = check(
+            "Batches",
+            r#"from Receipts import ReceiptEntry
+
+pub type ReceiptBatch do
+  BatchEmpty
+  BatchReady(ReceiptEntry)
+end
+"#,
+            Some(("Receipts", &leaf_exports)),
+        );
+        let (outer, outer_checked, outer_exports) = check(
+            "Shipments",
+            r#"from Batches import ReceiptBatch
+
+pub type ShipmentState do
+  ShipmentEmpty
+  ShipmentReady(ReceiptBatch)
+end
+
+pub struct ShipmentRecord do
+  state :: ShipmentState
+end
+
+pub struct OrdinaryShipment do
+  count :: Int
+end
+"#,
+            Some(("Batches", &middle_exports)),
+        );
+
+        // Affinity must already be known in each declaring module, before
+        // traits are derived and before the next module is checked.
+        for (checked, exports, names) in [
+            (&leaf_checked, &leaf_exports, &["ReceiptEntry"][..]),
+            (&middle_checked, &middle_exports, &["ReceiptBatch"][..]),
+            (
+                &outer_checked,
+                &outer_exports,
+                &["ShipmentState", "ShipmentRecord"][..],
+            ),
+        ] {
+            for &name in names {
+                assert!(checked.type_registry.is_resource_name(name), "{name}");
+                assert!(exports.resource_types.contains(name), "{name}");
+                assert!(
+                    exports
+                        .trait_impls
+                        .iter()
+                        .all(|implementation| implementation.impl_type_name != name),
+                    "{name} must not receive default value traits"
+                );
+            }
+        }
+        assert!(middle_checked
+            .type_registry
+            .is_resource_name("ReceiptEntry"));
+        assert!(outer_checked.type_registry.is_resource_name("ReceiptBatch"));
+        assert!(!leaf_exports.resource_types.contains("ReceiptPermit"));
+
+        // Direct imports supply classification without making the transitive
+        // declarations (or private resource names) visible to source.
+        for name in ["ReceiptPermit", "ReceiptEntry"] {
+            let visible = &outer_checked.type_registry;
+            assert!(!visible.struct_defs.contains_key(name), "{name}");
+            assert!(!visible.sum_type_defs.contains_key(name), "{name}");
+            assert!(!visible.resource_types.contains(name), "{name}");
+            assert!(visible.is_resource_name(name), "{name}");
+        }
+
+        let layout = nominal_layout_registry(
+            &outer_checked,
+            &[(&leaf, &leaf_checked), (&middle, &middle_checked)],
+        );
+        for (name, expected) in [
+            ("ReceiptPermit", MirType::Ptr),
+            ("ReceiptEntry", MirType::SumType("ReceiptEntry".into())),
+            ("ReceiptBatch", MirType::SumType("ReceiptBatch".into())),
+            ("ShipmentState", MirType::SumType("ShipmentState".into())),
+            ("ShipmentRecord", MirType::Struct("ShipmentRecord".into())),
+        ] {
+            assert!(layout.is_resource_name(name), "{name}");
+            assert_eq!(resolve_type(&Ty::Con(TyCon::new(name)), &layout), expected);
+        }
+        assert!(!outer_checked
+            .type_registry
+            .is_resource_name("OrdinaryShipment"));
+        assert!(!outer_exports.resource_types.contains("OrdinaryShipment"));
+        assert!(!layout.is_resource_name("OrdinaryShipment"));
+        // Layout assembly must not change unrelated classifications.
+        assert_eq!(
+            layout.plaintext_types,
+            outer_checked.type_registry.plaintext_types
+        );
+        let mir = crate::lower_module_to_mir_raw(
+            &outer,
+            &outer_checked,
+            "Shipments",
+            &HashSet::new(),
+            &HashMap::new(),
+            &[(&leaf, &leaf_checked), (&middle, &middle_checked)],
+        )
+        .unwrap();
+        // The expanded layout is used for the nested payload, without
+        // changing which sum definitions this module emits.
+        assert!(!mir.sum_types.iter().any(|def| def.name == "ReceiptEntry"));
+        let batch = mir
+            .sum_types
+            .iter()
+            .find(|def| def.name == "ReceiptBatch")
+            .unwrap();
+        assert_eq!(
+            batch.variants[1].fields,
+            [MirType::SumType("ReceiptEntry".into())]
+        );
+        let shipment = mir
+            .sum_types
+            .iter()
+            .find(|def| def.name == "ShipmentState")
+            .unwrap();
+        assert_eq!(
+            shipment.variants[1].fields,
+            [MirType::SumType("ReceiptBatch".into())]
+        );
+        let record = mir
+            .structs
+            .iter()
+            .find(|def| def.name == "ShipmentRecord")
+            .unwrap();
+        assert_eq!(
+            record.fields,
+            [(
+                "state".to_string(),
+                MirType::SumType("ShipmentState".into())
+            )]
+        );
+    }
+
+    #[test]
+    fn declaration_bound_generic_parameters_are_not_nominal_resources() {
+        let catalog = mesh_parser::parse(
+            r#"resource Item
+resource T
+resource E
+
+pub fn label() -> String do
+  "ready"
+end
+"#,
+        );
+        assert!(catalog.ok(), "{:?}", catalog.errors());
+        let catalog_checked = mesh_typeck::check(&catalog);
+        assert!(
+            catalog_checked.errors.is_empty(),
+            "{:?}",
+            catalog_checked.errors
+        );
+        let exports = mesh_typeck::collect_exports(&catalog, &catalog_checked);
+
+        let source = r#"pub struct Entry<Item> do
+  value :: Option<Item>
+end
+
+pub type Choice<Item> do
+  MissingChoice
+  Chosen(Item)
+end
+
+pub fn sample_entry() -> Entry<Int> do
+  Entry { value: Some(7) }
+end
+
+pub fn sample_choice() -> Choice<Int> do
+  Chosen(7)
+end
+"#;
+        // Check with and without a dependency carrying the same names as
+        // the declaration-bound parameters. Without the dependency, the
+        // unrelated module's definitions enter only the MIR registry.
+        for imported in [false, true] {
+            let mut imports = ImportContext::empty();
+            imports.current_module = Some("Templates".into());
+            let source = if imported {
+                imports.module_exports.insert(
+                    "Catalog".into(),
+                    ModuleExports::new("Catalog".into(), &exports),
+                );
+                format!("from Catalog import label\n{source}")
+            } else {
+                source.to_string()
+            };
+            let templates = mesh_parser::parse(&source);
+            assert!(templates.ok(), "{:?}", templates.errors());
+            let checked = mesh_typeck::check_with_imports(&templates, &imports);
+            assert!(checked.errors.is_empty(), "{:?}", checked.errors);
+            let published = mesh_typeck::collect_exports(&templates, &checked);
+            let layout = nominal_layout_registry(&checked, &[(&catalog, &catalog_checked)]);
+
+            for name in ["Item", "T", "E"] {
+                assert!(layout.is_resource_name(name), "{name}");
+                assert_eq!(checked.type_registry.is_resource_name(name), imported);
+                assert!(!checked.type_registry.resource_types.contains(name));
+            }
+            for name in ["Entry", "Choice", "Option", "Result"] {
+                assert!(!checked.type_registry.is_resource_name(name), "{name}");
+                assert!(!layout.is_resource_name(name), "{name}");
+                assert!(!published.nominal_containment.resource_types.contains(name));
+                let concrete = Ty::App(
+                    Box::new(Ty::Con(TyCon::new(name))),
+                    if name == "Result" {
+                        vec![Ty::int(), Ty::string()]
+                    } else {
+                        vec![Ty::int()]
+                    },
+                );
+                assert!(!layout.is_resource_type(&concrete), "{concrete:?}");
+            }
+            // These generic declarations retain their ordinary value traits.
+            for name in ["Entry", "Choice"] {
+                assert!(
+                    published.trait_impls.iter().any(|implementation| {
+                        implementation.impl_type_name == name && implementation.trait_name == "Eq"
+                    }),
+                    "{name}"
+                );
+                let concrete = Ty::App(
+                    Box::new(Ty::Con(TyCon::new(name))),
+                    vec![Ty::Con(TyCon::new("Item"))],
+                );
+                assert!(layout.is_resource_type(&concrete));
+            }
+            let pub_fns = published.functions.keys().cloned().collect();
+            let mir = crate::lower_module_to_mir_raw(
+                &templates,
+                &checked,
+                "Templates",
+                &pub_fns,
+                &HashMap::new(),
+                &[(&catalog, &catalog_checked)],
+            )
+            .unwrap();
+            let choice = mir
+                .sum_types
+                .iter()
+                .find(|def| def.name == "Choice")
+                .unwrap();
+            assert_eq!(choice.variants[1].fields, [MirType::Ptr]);
+            for name in ["sample_entry", "sample_choice"] {
+                let function = mir.functions.iter().find(|f| f.name == name).unwrap();
+                assert!(
+                    !function.body.descendants().iter().any(|expr| {
+                        matches!(
+                            expr,
+                            MirExpr::ResourceDrop { .. } | MirExpr::ResourceMove { .. }
+                        )
+                    }),
+                    "{name}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -18496,7 +18981,14 @@ fn examples() = (rebuild(Node([1])), rebuild(Node([true])))
     fn a_constructor_pattern_matches_the_instance_it_is_matched_as() {
         let parse = mesh_parser::parse("fn main() do\n  nil\nend\n");
         let typeck = mesh_typeck::check(&parse);
-        let lowerer = Lowerer::new(&typeck, &parse, "", &HashSet::new(), &HashMap::new());
+        let lowerer = Lowerer::new(
+            &typeck,
+            &parse,
+            "",
+            &HashSet::new(),
+            &HashMap::new(),
+            &typeck.type_registry,
+        );
         assert_eq!(
             lowerer.pattern_sum_name(Some(&Ty::option(Ty::int())), "Option".to_string()),
             "Option_Int"

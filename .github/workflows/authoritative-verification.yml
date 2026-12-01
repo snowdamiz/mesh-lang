@@ -288,7 +288,7 @@ jobs:
           cargo test --locked -p meshc --test e2e --test tooling_e2e --test e2e_language_fixes \
             --test e2e_performance --test e2e_library --test e2e_crypto_v2 --test e2e_secret \
             --test catalog_examples --test e2e_lsp --test e2e_fmt --test e2e_plaintext --test e2e_migrate \
-            --test e2e_supervisors
+            --test e2e_supervisors --test e2e_transitive_nominal_layout
           cargo test --locked -p meshc --test e2e_stdlib e2e_http_serve_on
           cargo test --locked -p meshc --test e2e_stdlib e2e_http_serve_tls_on
           cargo test --locked -p meshc --test e2e_stdlib e2e_http_server
