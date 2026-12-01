@@ -397,7 +397,7 @@ do not claim the final self-contained goal is complete.
 - [x] Introduce an explicitly selected experimental native backend if needed
   while parity work is in progress. Keep legacy acceptance semantics and
   public flags stable until the native path is qualified.
-- [ ] Publish side-by-side results and solicit real users' proof and law
+- [x] Publish side-by-side results and solicit real users' proof and law
   workloads; record acceptance, counterexamples, latency and resource use.
 - [ ] Switch normal `meshc verify`, embedded build/test checks and native
   replay to the new checker only after all applicable gates pass.

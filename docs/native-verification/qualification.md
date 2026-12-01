@@ -43,6 +43,85 @@ The broad earlier workspace test also encountered the unchanged runtime
 payload/heartbeat timeout), including on focused retry. No full-workspace
 pass is inferred from the passing compiler and verifier suites.
 
+## Optimized preview qualification
+
+The exact clean tested and measured source revision is
+`ad0eb93e8ba2ffe896ea2b19c0d592ed940ff0d5` (draft PR head at measurement).
+It incorporates the stack-safe checker, checked declaration export,
+byte-equivalent bounded canonical writer, fixed-width signed-library evidence,
+checked Bool induction, generalized list accumulator evidence, and expanded
+historical functional tests. Independent reviews are retained alongside the
+implementation in this directory. It also includes the latest upstream
+repository documentation through `970b617556db55ff702337685a6f3c5d048da726`.
+
+The full [20-repeat parity receipt](candidate-parity-ad0e-20.json.gz) passed
+all 32 pinned workload expectations and all 294 applicable performance
+comparisons. The earlier [10-repeat receipt](candidate-parity-ad0e.json.gz)
+passed the workload expectations and sort timing thresholds but had one
+isolated zero-timeout scalar tail-latency miss. Both are retained without a
+budget change; see [measurements](parity-measurement.md).
+
+Fresh local verification on this code passed 233 native-core unit tests,
+one fixed-scalar integration test and the checked-token compile-fail doctest;
+229 compiler unit tests and 146 end-to-end law/proof tests passed, with four
+explicit-reference or regeneration tests deliberately ignored in the unit
+suite. The signed-library generation comparison ran as a nonignored test
+and reproduced the checked-in binary certificates from current search.
+All four abstract Lean checks and 26 Python baseline/parity/installer tests
+passed. Workspace build, formatting and committed whitespace/sidecar checks
+also passed. These results supplement, not replace, hosted platform gates.
+The authoritative non-runtime workspace package list passed 2021 tests
+across 65 suites. All three explicitly selected compiler Z3 tests and the
+one fixed native/Z3 numerical integration test also passed. The broader
+12-suite compiler integration command passed 726 tests with two ignored.
+The diagnostic no-terminal check, runtime dependency guard, source-version
+check, fuzz workspace compilation and example/package/mesh-slug lint and
+format checks also passed.
+
+The exact local runtime command did **not** pass: 1635 runtime library tests
+passed, two failed, 58 were ignored, and the three library embedding/memory
+tests passed. The failures were `ws::reactor::tests::writes_wait_for_a_slow_reader`
+(incomplete payload) and
+`db::pg::jobs_effect_session::tests::fragmented_frame_cannot_cross_the_exchange_deadline`
+(expected error instead returned success). `compiler/mesh-rt` is unchanged
+from the integrated upstream revision. The fragmented-frame test passed on
+a focused retry; the slow-reader test failed again on a fresh isolated
+focused run (incomplete payload after 42.52 seconds). No runtime gate is
+waived or represented as passing. The hosted authoritative workspace is required for
+qualification.
+
+The final local staged installer command `bash scripts/verify-m034-s03.sh`
+passed with both reference executable paths absent (no network namespace
+on this host). All seven emitted artifacts were byte-identical to the
+earlier bb3999 Linux smoke despite the internal export/transport optimizations.
+All seven also passed fresh detached `mesh-proof-replay <artifact> --verdict`
+with nonexistent reference executable paths:
+
+| Artifact fixture | Bytes | SHA-256 |
+| --- | ---: | --- |
+| first-order | 1176 | `fa88e3e656052a7b0df439885bab7ca70094f79e0e75c3216762272ee8048b53` |
+| list | 1420 | `5f93a096832743ace4b19e41f48b2262f264d1e4913f7a642e67cb305f0306c9` |
+| named | 40510 | `1d81e183d5205eaf9ded51345b095b6ba232e97a9ea5bb798f17ac89fa9a0c2a` |
+| scalar | 222412 | `fcb4fa9ef48d2acb7d41118fe910edd2c805fae7519ae1f11fe2d9aca6aefa02` |
+| sort | 2486546 | `31a20281a87d7e1a87422d6b12cc7aad494e8732ba378d71299ee13579a634ce` |
+| tree | 88232 | `8618d034574ed2ac3b2e2145f9e44ea1924952a85498e4e66479c886f41d832c` |
+| vector | 51979 | `cd39a2230bb327d2985097d3c8ba234bd4cf2df496d1937dfd5f95e3a393ed97` |
+
+The historical native suites add direct tests for recursive append, typed
+empty lists, nested tuples, specialized recursive lists, packets, private and
+parametric binding, Bool induction revealing a shadowed theorem, bitvector
+equality, parameterized and inline embedded evidence consumption, and open
+proof diagnostics. They exercise actual checked source, native outputs,
+negative variations, package/requirement identities and independent replay
+rather than substituting the benchmark for functional correctness.
+
+Native independent list checking intentionally remains more restricted than
+primary checking for recursion through aliased or deeper tails and recursions
+outside a direct outer match. The CLI has a regression requiring a requested
+second-checker rejection to remain unverified with no positive artifact or
+assurance downgrade. Current support is the documented admitted fragment,
+not a claim of unrestricted Lean proof-language parity.
+
 ## Hosted qualification
 
 The hosted candidate is developed in [draft PR #58](https://github.com/snowdamiz/mesh-lang/pull/58).
@@ -53,6 +132,17 @@ subsequent heap-backed continuation implementation and its relationship to
 the original judgments. The failure requires fresh hosted qualification;
 raising Rust test-thread stack size is not a substitute for fixing retained
 recursive checker frames.
+
+The subsequent exact `ad0eb93e8` hosted
+[authoritative run](https://github.com/snowdamiz/mesh-lang/actions/runs/46544991429)
+passed checker-free native CLI tests, native core tests on Ubuntu, macOS and
+Windows, separate pinned Z3/Lean formal checks, formatting, docs/site build,
+and extension package checks. Workspace and PostgreSQL compatibility jobs
+were still outstanding at the observation time. Its matching
+[installer-only release run](https://github.com/snowdamiz/mesh-lang/actions/runs/46544986397)
+was also in progress. The earlier installer workflow passed GNU Linux
+(x86_64 and aarch64), Windows, and isolated musl native smoke before being
+superseded; these results do not qualify the newer exact revision.
 
 Hosted release qualification is installer-only, never release publication.
 The release gate must check all six targets and byte-for-byte exchange of

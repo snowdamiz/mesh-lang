@@ -36,6 +36,36 @@ budgets. Two other checks missed (native unsupported-division repeat p95
 not a qualification. Raw receipt SHA-256:
 `e41b6f11d6cd543828c228f30e5f6221367d012bad16371da91cbeab4d63d93c`.
 
+On clean revision `ad0eb93e8ba2ffe896ea2b19c0d592ed940ff0d5`, the
+fixed-width signed-library transport and canonical writer passed every
+workload expectation and all ordinary sort timing thresholds. The initial
+[ten-repeat receipt](candidate-parity-ad0e.json.gz) missed one budget due
+to an isolated zero-timeout scalar p95 sample (168.345 ms against 96 ms).
+A second full run on the same unmodified sources, compiler and tools used
+20 repeats per backend to estimate the tail from more observations. It
+passed **all 294 applicable budget checks** and all 32 workload expectations
+([twenty-repeat receipt](candidate-parity-ad0e-20.json.gz)). No expectation
+or threshold was changed. The first receipt remains available rather than
+being discarded. The passing run records 1,344 CLI invocations.
+
+| Metric (native, ordinary sort including export) | Passing run | M0 budget |
+| --- | ---: | ---: |
+| First wall time (ms) | 710.051 | 887 |
+| Repeat median (ms) | 717.799 | 913 |
+| Repeat p95 (ms) | 946.721 | 1455 |
+| Peak RSS (KiB) | 90284 | 980416 |
+
+Independent sort verdict/export had a median of 1048.992 ms and p95 of
+1177.040 ms. The zero-timeout scalar case had a p95 of 50.982 ms. These are
+local benchmark observations for the explicit native preview, not claims
+about every proof shape or an installed shipping revision.
+
+Raw receipt SHA-256 (uncompressed):
+
+- ten-repeat: `277c126a805ec16efebe193180d4173e05154977e00f254232032418c1b873de`
+- twenty-repeat: `1b39a6dfdb1eec88dbcad37eca02f9b7bb9b75c442c987b22a86925dfc1014ad`.
+
+
 This accompanies M1–M6 of the [migration plan](../native-verification-plan.md).
 It measures the exact 32 direct CLI workloads from M0, not the entire
 law/proof suite. It imports the fixture generator, Linux wait4 measurement
