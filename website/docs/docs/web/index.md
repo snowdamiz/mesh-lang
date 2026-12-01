@@ -25,6 +25,27 @@ end
 
 Each matching handler receives a `Request` and returns a `Response`.
 
+### Listener Address
+
+`HTTP.serve(router, port)` retains the wildcard listener (`[::]`, with the OS's dual-stack behavior). To listen on a particular local IP, use `HTTP.serve_on(router, address, port)`. For example, a local-only health endpoint can use:
+
+```mesh
+fn health(request) do
+  HTTP.response(200, "ok")
+end
+
+fn main() do
+  Process.install_shutdown_signals()
+  HTTP.router()
+    |> HTTP.on_get("/healthz", health)
+    |> HTTP.serve_on("127.0.0.1", 8080)
+end
+```
+
+The address is a numeric IPv4 or IPv6 literal (for example `"127.0.0.1"` or `"::1"`), without brackets, a scope ID, a hostname, surrounding whitespace, or an embedded port. The separate integer port must be in `0..=65535`; zero asks the OS for an ephemeral port. An unspecified address (`"0.0.0.0"` or `"::"`) is still a wildcard, not a loopback address. Mesh does not resolve hostnames or fall back to a wildcard when the explicit address cannot be bound.
+
+Like `HTTP.serve`, the explicit form blocks until shutdown and returns unit. Invalid address or port arguments, and bind errors, are reported to standard error and return without serving.
+
 ### Creating Responses
 
 `HTTP.response(status, body)` defaults to `application/json; charset=utf-8`, even for plain text. Add headers or override `Content-Type` with `HTTP.response_with_headers`:
@@ -154,7 +175,7 @@ The server limits the request line and full header section to 8 KiB each, header
 
 ### Graceful Shutdown
 
-Call `Process.install_shutdown_signals()` before serving. On `SIGINT`, `SIGTERM`, or a call to `Process.request_shutdown()`, `HTTP.serve` and `HTTP.serve_tls` stop accepting connections and drain existing ones.
+Call `Process.install_shutdown_signals()` before serving. On `SIGINT`, `SIGTERM`, or a call to `Process.request_shutdown()`, `HTTP.serve`, `HTTP.serve_on`, `HTTP.serve_tls`, and `HTTP.serve_tls_on` stop accepting connections and drain existing ones.
 
 ## Middleware
 
@@ -463,6 +484,8 @@ fn main() do
   HTTP.serve_tls(r, 8443, "cert.pem", "key.pem")
 end
 ```
+
+To serve TLS on a specific interface rather than the wildcard, use `HTTP.serve_tls_on(router, address, port, cert_path, key_path)`, for example `HTTP.serve_tls_on(r, "127.0.0.1", 8443, "cert.pem", "key.pem")`. It uses the same numeric-address and port rules as `HTTP.serve_on`. Invalid inputs, bind failures, and certificate-loading failures report an error to standard error and return without serving.
 
 Both servers negotiate TLS with rustls. `Ws.serve_tls(on_connect, on_message, on_close, port, "cert.pem", "key.pem")` serves `wss://`. If it cannot load a certificate, it reports the error and returns without serving.
 

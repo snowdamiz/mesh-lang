@@ -3773,9 +3773,29 @@ impl<'a> Lowerer<'a> {
             MirType::FnPtr(vec![MirType::Ptr, MirType::Int], Box::new(MirType::Unit)),
         );
         self.known_functions.insert(
+            "mesh_http_serve_on".to_string(),
+            MirType::FnPtr(
+                vec![MirType::Ptr, MirType::String, MirType::Int],
+                Box::new(MirType::Unit),
+            ),
+        );
+        self.known_functions.insert(
             "mesh_http_serve_tls".to_string(),
             MirType::FnPtr(
                 vec![MirType::Ptr, MirType::Int, MirType::String, MirType::String],
+                Box::new(MirType::Unit),
+            ),
+        );
+        self.known_functions.insert(
+            "mesh_http_serve_tls_on".to_string(),
+            MirType::FnPtr(
+                vec![
+                    MirType::Ptr,
+                    MirType::String,
+                    MirType::Int,
+                    MirType::String,
+                    MirType::String,
+                ],
                 Box::new(MirType::Unit),
             ),
         );
@@ -15421,7 +15441,9 @@ fn map_builtin_name(name: &str) -> String {
         "http_router" => "mesh_http_router".to_string(),
         "http_route" => "mesh_http_route".to_string(),
         "http_serve" => "mesh_http_serve".to_string(),
+        "http_serve_on" => "mesh_http_serve_on".to_string(),
         "http_serve_tls" => "mesh_http_serve_tls".to_string(),
+        "http_serve_tls_on" => "mesh_http_serve_tls_on".to_string(),
         "http_response" => "mesh_http_response_new".to_string(),
         "http_response_bytes" => "mesh_http_response_bytes_new".to_string(),
         "http_response_bytes_with_headers" => "mesh_http_response_bytes_with_headers".to_string(),
@@ -20198,6 +20220,27 @@ end
             &main.body,
             "mesh_test_install_in_memory_secure_store"
         ));
+    }
+
+    #[test]
+    fn explicit_http_listener_builtins_lower_to_runtime_symbols() {
+        let mir = lower(
+            r#"
+from HTTP import serve_on
+
+fn main() do
+  serve_on(HTTP.router(), "127.0.0.1", 8080)
+  HTTP.router() |> HTTP.serve_tls_on("::1", 8443, "cert.pem", "key.pem")
+end
+"#,
+        );
+        let main = mir
+            .functions
+            .iter()
+            .find(|f| f.name == "mesh_main")
+            .unwrap();
+        assert!(calls(&main.body, "mesh_http_serve_on"));
+        assert!(calls(&main.body, "mesh_http_serve_tls_on"));
     }
 
     #[test]

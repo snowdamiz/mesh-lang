@@ -296,7 +296,7 @@ pub use http::{
     mesh_http_idempotency_key, mesh_http_request_body, mesh_http_request_header,
     mesh_http_request_id, mesh_http_request_method, mesh_http_request_path,
     mesh_http_request_query, mesh_http_response_new, mesh_http_route, mesh_http_router,
-    mesh_http_serve,
+    mesh_http_serve, mesh_http_serve_on, mesh_http_serve_tls_on,
 };
 pub use io::{mesh_io_eprintln, mesh_io_read_line};
 pub use iter::{

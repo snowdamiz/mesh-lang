@@ -2483,11 +2483,31 @@ fn build_stdlib_modules(test_builtins: bool) -> StdlibModules {
             Ty::Tuple(vec![]),
         )),
     );
+    http_mod.insert(
+        "serve_on".to_string(),
+        Scheme::mono(Ty::fun(
+            vec![router_t.clone(), Ty::string(), Ty::int()],
+            Ty::Tuple(vec![]),
+        )),
+    );
     // Phase 56: HTTPS TLS server
     http_mod.insert(
         "serve_tls".to_string(),
         Scheme::mono(Ty::fun(
             vec![router_t.clone(), Ty::int(), Ty::string(), Ty::string()],
+            Ty::Tuple(vec![]),
+        )),
+    );
+    http_mod.insert(
+        "serve_tls_on".to_string(),
+        Scheme::mono(Ty::fun(
+            vec![
+                router_t.clone(),
+                Ty::string(),
+                Ty::int(),
+                Ty::string(),
+                Ty::string(),
+            ],
             Ty::Tuple(vec![]),
         )),
     );
