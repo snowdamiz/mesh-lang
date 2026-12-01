@@ -916,6 +916,8 @@ impl<'a> Correspondence<'a, '_> {
             self.expression(lr, rr, Some(&ty), depth)?;
             return Ok(ty);
         }
+        // Bool comparisons stay Bool-typed in both checked lowerings. The
+        // executable model subsequently normalizes them to logical terms.
         let operand = match (op, ll.ty()) {
             (And | Or | Eq | NotEq | Lt | Gt | LtEq | GtEq, MirType::Bool) => Ty::bool(),
             (Add | Sub | Mul | Eq | NotEq | Lt | Gt | LtEq | GtEq, MirType::Int) => Ty::int(),

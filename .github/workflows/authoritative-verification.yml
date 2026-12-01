@@ -87,6 +87,35 @@ jobs:
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
 
+  native-verification-core:
+    name: Native verification core (no external checkers, ${{ matrix.os }})
+    needs: changes
+    if: >-
+      github.event_name != 'schedule' && needs.changes.outputs.compiler != 'false' &&
+      (github.event_name != 'pull_request' || needs.changes.outputs.tooling_only != 'true' || needs.changes.outputs.deep != 'false')
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: authoritative-native-verification-core-${{ matrix.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+
+      - name: Test native evidence checking and replay
+        run: cargo test --locked -p mesh-verify-core
+
   rust-core:
     name: Rust core build and smoke (${{ matrix.shard }})
     needs: changes
@@ -115,11 +144,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-        with:
-          # The pull request merge commit usually has the trusted base as a parent.
-          fetch-depth: 2
 
-      - name: Restore LLVM
+      - &cache-llvm
+        name: Restore LLVM
         uses: actions/cache/restore@v4
         id: cache-llvm
         with:
@@ -139,7 +166,8 @@ jobs:
           tar xf llvm.tar.xz --strip-components=1 -C "$HOME/llvm"
           rm llvm.tar.xz
 
-      - name: Configure LLVM toolchain (Linux x86_64)
+      - &configure-llvm
+        name: Configure LLVM toolchain (Linux x86_64)
         shell: bash
         run: |
           "$HOME/llvm/bin/llvm-config" --version
@@ -156,83 +184,12 @@ jobs:
           path: ~/llvm
           key: llvm-21.1.8-v4-x86_64-unknown-linux-gnu
 
-      - name: Install Rust
+      - &install-rust-linux
+        name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         timeout-minutes: 10
         with:
           targets: x86_64-unknown-linux-gnu
-
-      - name: Install pinned law verifier solver
-        if: matrix.shard == 'e2e-proof'
-        shell: bash
-        timeout-minutes: 5
-        run: |
-          set -euo pipefail
-          z3_archive=z3-4.15.7-x64-glibc-2.39.zip
-          cd "$RUNNER_TEMP"
-          curl -fsSLO "https://github.com/Z3Prover/z3/releases/download/z3-4.15.7/$z3_archive"
-          printf '%s  %s\n' '4436ab6381f0b9c68075a267ab13a5f3ad25f7c25f7626dec959c76805c9f2cb' "$z3_archive" | sha256sum --check
-          unzip -q "$z3_archive"
-          echo "MESH_VERIFY_Z3=$RUNNER_TEMP/${z3_archive%.zip}/bin/z3" >> "$GITHUB_ENV"
-
-      - name: Install pinned Mesh proof checker
-        if: matrix.shard == 'e2e-proof'
-        shell: bash
-        timeout-minutes: 5
-        run: |
-          set -euo pipefail
-          lean_version=4.36.0
-          lean_archive="lean-$lean_version-linux.tar.zst"
-          curl -fsSL --retry 2 "https://github.com/leanprover/lean4/releases/download/v$lean_version/$lean_archive" -o "$RUNNER_TEMP/$lean_archive"
-          printf '%s  %s\n' '2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb' "$RUNNER_TEMP/$lean_archive" | sha256sum --check
-          tar --zstd -xf "$RUNNER_TEMP/$lean_archive" -C "$RUNNER_TEMP"
-          lean_bin="$RUNNER_TEMP/${lean_archive%.tar.zst}/bin"
-          "$lean_bin/lean" --version
-          test -x "$lean_bin/leanexport"
-          test -x "$lean_bin/con-leche"
-          echo "MESH_VERIFY_LEAN=$lean_bin/lean" >> "$GITHUB_ENV"
-
-      - name: Preserve trusted policy laws
-        if: github.event_name == 'pull_request' && matrix.shard == 'e2e-proof'
-        shell: bash
-        timeout-minutes: 15
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: |
-          set -euo pipefail
-          if ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
-            git fetch --no-tags --depth=1 origin "$BASE_SHA"
-          fi
-          git cat-file -e "$BASE_SHA^{commit}"
-          changed=()
-          for policy in compiler/meshc/tests/fixtures/laws compiler/meshc/tests/fixtures/proofs/sort; do
-            if ! git diff --quiet "$BASE_SHA" HEAD -- "$policy" &&
-                [[ "$(git cat-file -t "$BASE_SHA:$policy" 2>/dev/null)" == tree ]]; then
-              test "$(git cat-file -t "HEAD:$policy")" = tree
-              changed+=("$policy")
-            fi
-          done
-          [[ "${#changed[@]}" -gt 0 ]] || exit 0
-
-          trusted_dir=$(mktemp -d "$RUNNER_TEMP/mesh-policy-laws.XXXXXXXX")
-          trap 'rm -rf -- "$trusted_dir"' EXIT
-          mkdir "$trusted_dir/base"
-          git archive "$BASE_SHA" | tar -xf - -C "$trusted_dir/base"
-          (
-            cd "$trusted_dir/base"
-            export CARGO_TARGET_DIR="$trusted_dir/target"
-            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$PWD/scripts/ci-x86_64-linux-gnu-clang"
-            cargo build --locked -p meshc --bin meshc
-          )
-          verifier="$trusted_dir/target/debug/meshc"
-          for policy in "${changed[@]}"; do
-            "$verifier" verify "$trusted_dir/base/$policy" --list --json > "$trusted_dir/base-laws.json"
-            verdict=()
-            if [[ "$policy" == */proofs/sort ]]; then
-              verdict+=(--verdict)
-            fi
-            "$verifier" verify "$policy" --preserve "$trusted_dir/base-laws.json" "${verdict[@]}"
-          done
 
       - name: Cargo cache
         uses: Swatinem/rust-cache@v2
@@ -240,6 +197,22 @@ jobs:
           key: authoritative-verification-rust-core-x86_64-unknown-linux-gnu-${{ matrix.shard == 'tooling' && 'e2e-proof' || matrix.shard }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
+
+      - &require-checker-free
+        name: Require a checker-free environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          for checker in z3 lean leanexport con-leche; do
+            if command -v "$checker"; then
+              echo "Unexpected external checker on PATH: $checker" >&2
+              exit 1
+            fi
+          done
+          if [[ -v MESH_VERIFY_Z3 || -v MESH_VERIFY_LEAN || -v MESH_VERIFY_BUILD_BACKEND ]]; then
+            echo "Unexpected verification backend or external checker configuration" >&2
+            exit 1
+          fi
 
       - name: Verify formatter, linter and LSP
         if: matrix.shard == 'tooling'
@@ -276,6 +249,12 @@ jobs:
             echo "mesh-rt or mesh-test-rt depends on ariadne" >&2
             exit 1
           fi
+          # Proof evidence is checked at compile time and erased. Neither
+          # runtime library may depend on the native verifier.
+          if grep -q '^mesh-verify-core ' <<<"$runtime_dependencies"; then
+            echo "mesh-rt or mesh-test-rt depends on mesh-verify-core" >&2
+            exit 1
+          fi
           cargo test --locked -p mesh-rt --lib --test library --test library_memory
           bash scripts/tests/meshc-source-version.test.sh
           # The fuzz crate is its own workspace and only runs at release:
@@ -306,17 +285,6 @@ jobs:
             --test catalog_examples --test e2e_lsp --test e2e_fmt --test e2e_plaintext --test e2e_migrate \
             --test e2e_supervisors
 
-      - name: Check skill updates and verify policy laws
-        if: matrix.shard == 'e2e-proof'
-        shell: bash
-        timeout-minutes: 20
-        run: |
-          set -euo pipefail
-          cargo test --locked -p meshc --bin meshc --test e2e_laws --test e2e_test_entry_proofs \
-            --test e2e_law_inventory_audit --test e2e_proof_evidence_audit --test e2e_proof_model_audit \
-            --test e2e_scalar_audit --test e2e_test_proof_packages -- --test-threads=2
-          cargo test --locked -p meshc --bin meshc verify_solver::tests::pinned_z3 -- --ignored
-
       - name: Prove durable jobs on PostgreSQL
         if: matrix.shard == 'e2e-proof'
         timeout-minutes: 15
@@ -332,6 +300,264 @@ jobs:
         run: |
           python3 tools/db-performance/bench.py --self-test
           bash scripts/verify-db-drivers.sh
+
+  native-verification-cli:
+    name: Native verification CLI (no external checkers)
+    needs: changes
+    if: >-
+      github.event_name != 'schedule' && needs.changes.outputs.compiler != 'false' &&
+      (github.event_name != 'pull_request' || needs.changes.outputs.tooling_only != 'true' || needs.changes.outputs.deep != 'false')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - *cache-llvm
+      - *install-llvm
+      - *configure-llvm
+      - *install-rust-linux
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: authoritative-native-verification-cli-x86_64-unknown-linux-gnu
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+
+      - *require-checker-free
+
+      - name: Test native verification harness contracts
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The harness reads the exact frozen M0 fixtures with git show.
+          # An Actions shallow checkout otherwise has no historical tree.
+          baseline=79e4c6e8985deb680aff63eb2e2b3d1288d77df9
+          if ! git cat-file -e "$baseline:compiler/meshc/tests/fixtures/laws/policy.mpl" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$baseline"
+          fi
+          git cat-file -e "$baseline:compiler/meshc/tests/fixtures/laws/policy.mpl"
+          python3 -B scripts/tests/test_native_verification_install_smoke.py
+          python3 -B scripts/tests/test_native_verification_baseline.py
+          python3 -B scripts/tests/test_native_verification_parity.py
+
+      - name: Build runtime static libraries
+        # The CLI links these from target/debug, not the dependency
+        # artifacts in target/debug/deps. The test helpers also refresh them.
+        run: cargo build --locked -p mesh-rt -p mesh-test-rt
+
+      - name: Test the default and explicit native verification CLI
+        run: |
+          cargo test --locked --no-fail-fast -p meshc --test e2e_native_verification \
+            --test e2e_native_verification_upstream \
+            --test e2e_native_historical_models --test e2e_native_historical_binding \
+            --test e2e_native_historical_evidence --test e2e_native_historical_diagnostics -- --test-threads=2
+
+      - name: Test compiler units and the native scalar audit without checkers
+        run: |
+          cargo test --locked -p meshc --bin meshc
+          cargo test --locked -p meshc --test e2e_scalar_audit \
+            native_scalar_laws_and_every_reported_witness_agree_with_compiled_results -- --exact
+
+  # Keep explicit compiler reference audits and trusted-base policy
+  # preservation on pinned tools, independent of the ordinary workspace.
+  reference-compiler-audits:
+    name: Reference compiler audits and trusted policy laws
+    needs: changes
+    if: >-
+      github.event_name != 'schedule' && needs.changes.outputs.compiler != 'false' &&
+      (github.event_name != 'pull_request' || needs.changes.outputs.tooling_only != 'true' || needs.changes.outputs.deep != 'false')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # The pull request merge commit usually has the trusted base as a parent.
+          fetch-depth: 2
+
+      - *cache-llvm
+      - *install-llvm
+      - *configure-llvm
+      - *install-rust-linux
+
+      - &install-reference-z3
+        name: Install pinned law verifier solver
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          z3_archive=z3-4.15.7-x64-glibc-2.39.zip
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "https://github.com/Z3Prover/z3/releases/download/z3-4.15.7/$z3_archive"
+          printf '%s  %s\n' '4436ab6381f0b9c68075a267ab13a5f3ad25f7c25f7626dec959c76805c9f2cb' "$z3_archive" | sha256sum --check
+          unzip -q "$z3_archive"
+          echo "MESH_VERIFY_Z3=$RUNNER_TEMP/${z3_archive%.zip}/bin/z3" >> "$GITHUB_ENV"
+
+      - &install-reference-lean
+        name: Install pinned Mesh proof checker
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          lean_version=4.36.0
+          lean_archive="lean-$lean_version-linux.tar.zst"
+          curl -fsSL --retry 2 "https://github.com/leanprover/lean4/releases/download/v$lean_version/$lean_archive" -o "$RUNNER_TEMP/$lean_archive"
+          printf '%s  %s\n' '2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb' "$RUNNER_TEMP/$lean_archive" | sha256sum --check
+          tar --zstd -xf "$RUNNER_TEMP/$lean_archive" -C "$RUNNER_TEMP"
+          lean_bin="$RUNNER_TEMP/${lean_archive%.tar.zst}/bin"
+          "$lean_bin/lean" --version
+          test -x "$lean_bin/leanexport"
+          test -x "$lean_bin/con-leche"
+          echo "MESH_VERIFY_LEAN=$lean_bin/lean" >> "$GITHUB_ENV"
+
+      # Build the trusted baseline before restoring the candidate target cache.
+      # Only the small, compiler-produced inventories survive this step, so
+      # the two compiler build trees never need to fit on the runner together.
+      - name: Inventory trusted policy laws and retain base reference preservation
+        if: github.event_name == 'pull_request'
+        shell: bash
+        timeout-minutes: 40
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          fi
+          git cat-file -e "$BASE_SHA^{commit}"
+          policies=(compiler/meshc/tests/fixtures/laws compiler/meshc/tests/fixtures/proofs/sort)
+          for policy in "${policies[@]}"; do
+            test "$(git cat-file -t "$BASE_SHA:$policy")" = tree
+            test "$(git cat-file -t "HEAD:$policy")" = tree
+          done
+
+          trusted_dir=$(mktemp -d "$RUNNER_TEMP/mesh-policy-laws.XXXXXXXX")
+          trap 'rm -rf -- "$trusted_dir"' EXIT
+          mkdir "$trusted_dir/base"
+          inventories="$RUNNER_TEMP/mesh-trusted-policy-inventories"
+          mkdir "$inventories"
+          git archive "$BASE_SHA" | tar -xf - -C "$trusted_dir/base"
+          (
+            cd "$trusted_dir/base"
+            export CARGO_TARGET_DIR="$trusted_dir/target"
+            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$PWD/scripts/ci-x86_64-linux-gnu-clang"
+            cargo build --locked -p meshc --bin meshc
+          )
+          verifier="$trusted_dir/target/debug/meshc"
+          # A trusted base may predate backend selection. When supported,
+          # retain explicit reference verification even after the default flips.
+          backend=()
+          help=$("$verifier" verify --help)
+          if grep -q -- '--backend' <<<"$help"; then
+            backend+=(--backend reference)
+          fi
+          for policy in "${policies[@]}"; do
+            inventory="$inventories/${policy##*/}.json"
+            "$verifier" verify "$trusted_dir/base/$policy" "${backend[@]}" --list --json > "$inventory"
+            verdict=()
+            if [[ "$policy" == */proofs/sort ]]; then
+              verdict+=(--verdict)
+            fi
+            # Retain the trusted-base reference check for changed policy trees.
+            if ! git diff --quiet "$BASE_SHA" HEAD -- "$policy"; then
+              "$verifier" verify "$policy" "${backend[@]}" --preserve "$inventory" "${verdict[@]}"
+            fi
+          done
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: authoritative-reference-compiler-audits-x86_64-unknown-linux-gnu
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+
+      - name: Build the candidate compiler for trusted policy preservation
+        if: github.event_name == 'pull_request'
+        timeout-minutes: 30
+        run: cargo build --locked -p meshc --bin meshc
+
+      - name: Preserve trusted policy inventories with the candidate default
+        if: github.event_name == 'pull_request'
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          # Check even compiler-only changes. Pinned external tools remain
+          # available to the explicit reference lane, not to this command.
+          unset MESH_VERIFY_Z3 MESH_VERIFY_LEAN MESH_VERIFY_BUILD_BACKEND
+          for checker in z3 lean leanexport con-leche; do
+            if command -v "$checker"; then
+              echo "Unexpected external checker on PATH: $checker" >&2
+              exit 1
+            fi
+          done
+          inventories="$RUNNER_TEMP/mesh-trusted-policy-inventories"
+          candidate="$GITHUB_WORKSPACE/target/debug/meshc"
+          "$candidate" verify compiler/meshc/tests/fixtures/laws --preserve "$inventories/laws.json"
+          "$candidate" verify compiler/meshc/tests/fixtures/proofs/sort --preserve "$inventories/sort.json" --verdict
+
+      - name: Build runtime static libraries and compile reference audit tests
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p mesh-rt -p mesh-test-rt
+          cargo test --locked -p meshc --bin meshc --test e2e_laws --test e2e_test_entry_proofs \
+            --test e2e_law_inventory_audit --test e2e_proof_evidence_audit --test e2e_proof_model_audit \
+            --test e2e_scalar_audit --test e2e_test_proof_packages --no-run
+
+      - name: Run compiler unit tests and explicit reference audits
+        shell: bash
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          cargo test --locked -p meshc --bin meshc --test e2e_laws --test e2e_test_entry_proofs \
+            --test e2e_law_inventory_audit --test e2e_proof_evidence_audit --test e2e_proof_model_audit \
+            --test e2e_scalar_audit --test e2e_test_proof_packages -- --test-threads=2
+          cargo test --locked -p meshc --bin meshc verify_solver::tests::pinned_z3 -- --ignored
+
+  # Development-time oracles and formal judgments remain authoritative
+  # independently of the checker-free CLI and core jobs. Neither needs LLVM.
+  native-verification-reference:
+    name: Native verification reference and formal checks
+    needs: changes
+    if: >-
+      github.event_name != 'schedule' && needs.changes.outputs.compiler != 'false' &&
+      (github.event_name != 'pull_request' || needs.changes.outputs.tooling_only != 'true' || needs.changes.outputs.deep != 'false')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: authoritative-native-verification-reference
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+
+      - *install-reference-z3
+      - *install-reference-lean
+
+      - name: Check native scalar numerical cases against pinned Z3
+        timeout-minutes: 10
+        run: cargo test --locked -p mesh-verify-core --test scalar_reference pinned_z3_fixed_scalar_reference -- --ignored --exact
+
+      - name: Check native abstract soundness judgments with pinned Lean
+        shell: bash
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          "$MESH_VERIFY_LEAN" --trust=0 -DwarningAsError=true proof/native-verification/ScalarEvidence.lean
+          "$MESH_VERIFY_LEAN" --trust=0 -DwarningAsError=true proof/native-verification/ProofJudgments.lean
+          "$MESH_VERIFY_LEAN" --trust=0 -DwarningAsError=true proof/native-verification/ListJudgments.lean
+          "$MESH_VERIFY_LEAN" --trust=0 -DwarningAsError=true proof/native-verification/DependentJudgments.lean
 
   postgres-compatibility:
     name: PostgreSQL compatibility (${{ matrix.os }})

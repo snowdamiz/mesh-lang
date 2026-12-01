@@ -12,6 +12,10 @@ on:
       - 'scripts/verify-m034-s03.sh'
       - 'scripts/verify-m034-s03.ps1'
       - 'scripts/tests/verify-m034-s03-*'
+      - 'scripts/tests/installer-modes.test.py'
+      - 'scripts/native-verification-install-smoke.py'
+      - 'scripts/native_verification_evidence.py'
+      - 'scripts/tests/test_native_verification_install_smoke.py'
       - 'scripts/fixtures/m034-s03-installer-smoke/**'
       - 'tools/skill/mesh/**'
       - 'scripts/lib/m034_public_surface_contract.py'
@@ -26,7 +30,7 @@ on:
   workflow_dispatch:
     inputs:
       installer_verification_only:
-        description: Build release archives and verify the installers and merged checksums
+        description: Build release archives and verify the installers, native fixture evidence and merged checksums
         type: boolean
         default: false
 
@@ -707,6 +711,8 @@ jobs:
         env:
           M034_S03_PREBUILT_RELEASE_DIR: ${{ github.workspace }}/release-assets
           M034_S03_REQUIRE_SKILLS: '1'
+          M034_S03_NATIVE_NETNS: ${{ runner.os == 'Linux' && '1' || '0' }}
+          M034_S03_NATIVE_ARTIFACT_OUTPUT_DIR: ${{ runner.temp }}/native-proof-evidence
         run: bash scripts/verify-m034-s03.sh
 
       - name: Set up Python for the Windows console proof
@@ -723,6 +729,7 @@ jobs:
         env:
           M034_S03_PREBUILT_RELEASE_DIR: ${{ github.workspace }}\release-assets
           M034_S03_REQUIRE_SKILLS: '1'
+          M034_S03_NATIVE_ARTIFACT_OUTPUT_DIR: ${{ runner.temp }}\native-proof-evidence
         run: |
           $requirements = Join-Path $env:RUNNER_TEMP 'mesh-console-requirements.txt'
           'pywinpty==3.1.2 --hash=sha256:220e30a8cccd7f0be3356d4e3e56fdcda2ae45edc1de526b440c4031fe9308da' |
@@ -730,6 +737,13 @@ jobs:
           python -m pip install --only-binary=:all: --no-deps --require-hashes -r $requirements
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/tests/verify-m034-s03-windows-console.py
+
+      - name: Upload locally replayed native fixture artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-proof-evidence-${{ matrix.target }}
+          path: ${{ runner.temp }}/native-proof-evidence/
+          if-no-files-found: error
 
       - name: Upload release smoke diagnostics
         if: failure()
@@ -739,16 +753,107 @@ jobs:
           path: .tmp/m034-s03/**
           if-no-files-found: warn
 
+  # The Unix installer selects GNU Linux and there is no musl meshpkg asset.
+  # Exercise the exact musl meshc archive under Alpine, separately from the
+  # five installer gates. This is not a musl installer or runtime-link proof.
+  verify-musl-native-binary:
+    name: Verify musl native verification (compiler archive only)
+    needs: assemble-release-manifest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download musl meshc artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: meshc-x86_64-unknown-linux-musl
+          path: release-assets/
+
+      - name: Download shared release manifest
+        uses: actions/download-artifact@v4
+        with:
+          name: release-checksum-manifest
+          path: release-assets/
+
+      - name: Checksum musl archive against the shared manifest
+        shell: bash
+        run: |
+          cd release-assets
+          shopt -s nullglob
+          archives=(meshc-v*-x86_64-unknown-linux-musl.tar.gz)
+          [[ ${#archives[@]} == 1 ]]
+          archive="${archives[0]}"
+          awk -v asset="./$archive" '$2 == asset { print; count++ } END { if (count != 1) exit 1 }' SHA256SUMS > musl.sha256
+          sha256sum --strict -c musl.sha256
+
+      - name: Provision Alpine smoke environment
+        run: |
+          docker build -t mesh-musl-native-smoke - <<'EOF'
+          FROM alpine:3.23
+          RUN apk add --no-cache python3 libstdc++ libgcc zlib zstd-libs libffi libxml2 libssl3 libcrypto3 ncurses-libs
+          EOF
+
+      - name: Verify extracted musl compiler without external network
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/native-proof-exchange"
+          docker run --rm --network none \
+            --user "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE/scripts:/workspace/scripts:ro" \
+            -v "$GITHUB_WORKSPACE/compiler/meshc/tests/fixtures:/workspace/compiler/meshc/tests/fixtures:ro" \
+            -v "$GITHUB_WORKSPACE/release-assets:/workspace/release-assets:ro" \
+            -v "$RUNNER_TEMP/native-proof-exchange:/workspace/native-proof-exchange" \
+            mesh-musl-native-smoke sh -ec '
+              mkdir -p /tmp/native-archive /tmp/native-home
+              tar -xzf /workspace/release-assets/meshc-v*-x86_64-unknown-linux-musl.tar.gz -C /tmp/native-archive
+              python3 /workspace/scripts/native-verification-install-smoke.py \
+                --meshc /tmp/native-archive/meshc --home /tmp/native-home \
+                --binary-only --network-isolated \
+                --artifact-output-dir /workspace/native-proof-exchange/fixtures
+            '
+
+      - name: Upload locally replayed musl native fixture artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-proof-evidence-x86_64-unknown-linux-musl
+          path: ${{ runner.temp }}/native-proof-exchange/fixtures/
+          if-no-files-found: error
+
+  verify-native-proof-evidence:
+    name: Compare native fixture evidence across release targets
+    needs: [verify-release-assets, verify-musl-native-binary]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download per-target native fixture evidence
+        uses: actions/download-artifact@v4
+        with:
+          pattern: native-proof-evidence-*
+          path: native-proof-exchange/
+          merge-multiple: false
+
+      # Each smoke replayed its own original bytes with both native checkers.
+      # Exact equality proves those same fixture bytes were accepted on all
+      # six targets, without extending the musl installer/linker claims.
+      - name: Require identical fixture sets and bytes
+        run: python3 scripts/native_verification_evidence.py native-proof-exchange/
+
   # ── Release ─────────────────────────────────────────────────────────
 
   verify-merged-release-assets:
     name: Verify merged release assets
-    needs: [cryptographic-release-evidence, cryptographic-fuzz, verify-release-assets]
+    needs: [cryptographic-release-evidence, cryptographic-fuzz, verify-release-assets, verify-musl-native-binary, verify-native-proof-evidence]
     # A manual dispatch can check the archive merge even when a separate
     # cryptographic proof fails. Publication still requires both proofs.
     if: >-
       !cancelled() &&
       needs.verify-release-assets.result == 'success' &&
+      needs.verify-musl-native-binary.result == 'success' &&
+      needs.verify-native-proof-evidence.result == 'success' &&
       (github.event_name == 'workflow_dispatch' ||
       !startsWith(github.ref, 'refs/tags/v') ||
       (startsWith(github.ref, 'refs/tags/v') &&
@@ -756,9 +861,10 @@ jobs:
       needs.cryptographic-fuzz.result == 'success'))
     runs-on: ubuntu-latest
     steps:
-      - name: Download all artifacts
+      - name: Download publication artifacts (exclude CI-only native fixtures)
         uses: actions/download-artifact@v4
         with:
+          pattern: '!native-proof-evidence-*'
           path: artifacts/
           merge-multiple: true
 

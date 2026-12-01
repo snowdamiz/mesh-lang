@@ -56,6 +56,13 @@ for path in compiler/mesh-codegen/src/lib.rs compiler/meshc/tests/support/test_a
   tests/e2e/durable_jobs/main.mpl tools/performance/run.py; do
   expect "$path" "compiler deep"
 done
+# Proof kernels, adapters, assurance, and replay packaging require the
+# full compiler/platform gates rather than the focused tooling lane.
+for path in compiler/mesh-verify-core/src/proof.rs compiler/meshc/src/verify.rs \
+  compiler/meshc/tests/e2e_native_verification.rs proof/native-verification/DependentJudgments.lean \
+  scripts/native-verification-install-smoke.py scripts/native_verification_evidence.py; do
+  expect "$path" "compiler deep"
+done
 expect "compiler/meshc/Cargo.toml" "compiler docs_site deep"
 for path in scripts/jobs-parity.py scripts/jobs-parity-profiles.json \
   scripts/lib/jobs_parity_fault.py scripts/tests/test_jobs_parity_fault.py \

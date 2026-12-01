@@ -3,11 +3,15 @@
 use mesh_diagnostics::{Code, Diagnostic, SourceFile};
 use std::{collections::HashSet, fmt::Write as _};
 
+#[path = "verify_logic_dependent.rs"]
+mod dependent;
+#[path = "verify_logic_native.rs"]
+mod native;
 #[path = "verify_logic_render.rs"]
 mod render;
 
 use mesh_codegen::mir::lower::LoweredSignature;
-use mesh_parser::logic::{self, Arm, Binder, Declaration, Pattern, Proof, Term};
+use mesh_parser::logic::{self, Arm, Binary, Binder, Declaration, Pattern, Proof, Term};
 use mesh_typeck::ty::{NatIndex, TyCon, TyVar};
 use mesh_typeck::{TypeRegistry, VariantFieldInfo};
 
@@ -20,6 +24,7 @@ pub(super) struct Program {
     proofs: BTreeMap<String, (Declaration, Location)>,
     embedded_theorem_modules: BTreeMap<String, String>,
     entry_model: Option<std::sync::Arc<NativeModel>>,
+    entry_dependent_model: Option<std::sync::Arc<entry_logic::DependentEntryModel>>,
 }
 
 #[path = "verify_entry_logic.rs"]
@@ -58,6 +63,32 @@ enum ImportBinding {
     },
 }
 
+/// Structural identity of an admitted import, keyed by its source alias.
+/// The definition IDs and nominal identities belong to the prepared model
+/// session; they are not proof evidence or reference-renderer names.
+pub(super) enum CheckedImport {
+    Function(verify_proof::model::DefinitionId),
+    Nominal(verify_proof::model::ModelType),
+    NominalFamily {
+        name: String,
+        origin: Option<String>,
+    },
+}
+
+/// Both adapters consume the same checked import preparation. The reference
+/// strings retain their existing order and spelling; the dependent adapter
+/// resolves the structural identities against the originating ModelSession.
+pub(super) struct PreparedImports {
+    pub(super) compiled: render::NativeImports,
+    pub(super) aliases: String,
+    pub(super) templates: String,
+    pub(super) imports: BTreeMap<String, CheckedImport>,
+    /// Keys are (source import alias, source constructor spelling).
+    /// Concrete indexed types expose only their feasible constructors, with
+    /// original family ordinals rather than renumbered positions.
+    pub(super) constructors: BTreeMap<(String, String), verify_proof::model::ConstructorRef>,
+}
+
 pub(super) struct Theorem {
     pub(super) entry: InventoryEntry,
     pub(super) proof_location: Option<Location>,
@@ -67,6 +98,19 @@ pub(super) struct ProofFailure {
     pub(super) code: Code,
     pub(super) reason: String,
     pub(super) location: Option<Location>,
+}
+
+/// Dependency-ordered, kernel-checked declarations and their source theorem
+/// associations. The IDs are local to this admitted logic program, not
+/// globally authenticated declaration identities.
+pub(super) type NativeEvidence = (
+    Vec<mesh_verify_core::proof::Declaration>,
+    BTreeMap<String, mesh_verify_core::proof::DeclarationId>,
+);
+
+pub(super) enum SelectedNativeEvidence {
+    FirstOrder(NativeEvidence),
+    Dependent(dependent::DependentEvidence, Option<[u8; 32]>),
 }
 
 impl From<String> for ProofFailure {
@@ -125,11 +169,11 @@ impl PackagePrograms {
                 .map(|(root, program)| (Some(root), program)),
         ) {
             let theorems = match owner {
-                None => program.inventory(package, None)?,
+                None => program.inventory_for_package(package, None)?,
                 Some(root) => {
                     let manifest = mesh_pkg::Manifest::from_file(&root.join("mesh.toml"))
                         .map_err(|error| error.message().to_string())?;
-                    program.inventory(&manifest.package.name, Some(root))?
+                    program.inventory_for_package(&manifest.package.name, Some(root))?
                 }
             };
             if !theorems.is_empty() {
@@ -148,7 +192,7 @@ impl PackagePrograms {
         Ok(groups)
     }
 
-    fn programs(&self) -> impl Iterator<Item = &Program> {
+    pub(super) fn programs(&self) -> impl Iterator<Item = &Program> {
         self.dependencies
             .values()
             .chain(std::iter::once(&self.root))
@@ -305,7 +349,16 @@ impl Program {
         Ok(())
     }
 
-    fn inventory(&self, package: &str, dependency: Option<&Path>) -> Result<Vec<Theorem>, String> {
+    #[cfg(test)]
+    fn inventory(&self, package: &str) -> Result<Vec<Theorem>, String> {
+        self.inventory_for_package(package, None)
+    }
+
+    fn inventory_for_package(
+        &self,
+        package: &str,
+        dependency: Option<&Path>,
+    ) -> Result<Vec<Theorem>, String> {
         let scope = self.dependency_scope();
         if self.specifications.values().any(|(declaration, _)| {
             matches!(declaration, Declaration::Theorem { public: true, .. })
@@ -376,6 +429,305 @@ impl Program {
         Ok(theorems)
     }
 
+    /// Elaborate and check the native logic environment.
+    pub(super) fn verify_native(&self) -> Result<(), ProofFailure> {
+        self.native_evidence().map(|_| ())
+    }
+
+    /// Elaborate and check the complete no-import native logic environment.
+    /// No declarations or theorem associations are returned on failure.
+    pub(super) fn native_evidence(&self) -> Result<NativeEvidence, ProofFailure> {
+        native::evidence(self)
+    }
+
+    /// Select the calculus from the declared syntax, never by retrying a
+    /// proof rejected by another checker.
+    pub(super) fn requires_dependent_native(&self) -> bool {
+        fn dependent_term(term: &Term) -> bool {
+            match term {
+                Term::Name(parts) => parts.first().is_some_and(|name| {
+                    matches!(
+                        name.as_str(),
+                        "Type" | "Prop" | "List" | "Unit" | "Empty" | "Prod" | "Sigma" | "Subtype"
+                    )
+                }),
+                Term::Binary(Binary::Arrow, _, _)
+                | Term::Lambda(..)
+                | Term::Pair(..)
+                | Term::Match(..) => true,
+                Term::Binary(_, a, b) | Term::Annotate(a, b) => {
+                    dependent_term(a) || dependent_term(b)
+                }
+                Term::Call(head, args) => dependent_term(head) || args.iter().any(dependent_term),
+                Term::Forall(binder, body) | Term::Exists(binder, body) => {
+                    dependent_term(&binder.ty) || dependent_term(body)
+                }
+                Term::Let(binder, value, body) => {
+                    dependent_term(&binder.ty) || dependent_term(value) || dependent_term(body)
+                }
+                Term::If(c, a, b) => dependent_term(c) || dependent_term(a) || dependent_term(b),
+                Term::Nat(_) | Term::Bool(_) => false,
+            }
+        }
+        fn dependent_proof(proof: &Proof, scope: &SortHints) -> bool {
+            let needs_dependent =
+                |term| dependent_term(term) || scalar_extension(term, None, scope);
+            match proof {
+                Proof::Induction(..) | Proof::Branch(..) | Proof::Unfold(..) => true,
+                Proof::Cases(_, arms) => arms.iter().any(|arm| {
+                    !matches!(arm.pattern, Pattern::Bool(_)) || dependent_proof(&arm.body, scope)
+                }),
+                Proof::Exact(term) => needs_dependent(term),
+                Proof::Intro(name, proof) => {
+                    let mut inner = scope.clone();
+                    inner.remove(name);
+                    dependent_proof(proof, &inner)
+                }
+                Proof::Left(proof) | Proof::Right(proof) => dependent_proof(proof, scope),
+                Proof::Split(a, b) => dependent_proof(a, scope) || dependent_proof(b, scope),
+                Proof::Witness(term, proof)
+                | Proof::Rewrite(term, proof)
+                | Proof::Change(term, proof) => {
+                    needs_dependent(term) || dependent_proof(proof, scope)
+                }
+                Proof::Refl | Proof::Goal => false,
+            }
+        }
+        // The first-order checker has Int arithmetic/ordering, but not
+        // mathematical Nat arithmetic or Bool ordering. Select the dependent
+        // checker from contextual sort hints before checking any proof.
+        type SortHints = BTreeMap<String, &'static str>;
+        fn scalar(ty: &Term) -> Option<&'static str> {
+            match ty {
+                Term::Name(parts) if parts.len() == 1 => match parts[0].as_str() {
+                    "Int" => Some("Int"),
+                    "Nat" => Some("Nat"),
+                    "Bool" => Some("Bool"),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        fn hint(term: &Term, scope: &SortHints) -> Option<&'static str> {
+            match term {
+                Term::Name(parts) if parts.len() == 1 => scope.get(&parts[0]).copied(),
+                Term::Call(head, args) if args.is_empty() => hint(head, scope),
+                Term::Bool(_) => Some("Bool"),
+                Term::Annotate(_, ty) => scalar(ty),
+                Term::Binary(Binary::Add | Binary::Sub | Binary::Mul, a, b) | Term::If(_, a, b) => {
+                    hint(a, scope).or_else(|| hint(b, scope))
+                }
+                Term::Binary(
+                    Binary::Lt
+                    | Binary::Le
+                    | Binary::Gt
+                    | Binary::Ge
+                    | Binary::Eq
+                    | Binary::Ne
+                    | Binary::And
+                    | Binary::Or,
+                    ..,
+                ) => Some("Bool"),
+                _ => None,
+            }
+        }
+        fn bind(scope: &mut SortHints, binder: &Binder) {
+            // Even a non-scalar local shadows a previously declared value.
+            scope.remove(&binder.name);
+            if let Some(sort) = scalar(&binder.ty) {
+                scope.insert(binder.name.clone(), sort);
+            }
+        }
+        fn scalar_extension(
+            term: &Term,
+            expected: Option<&'static str>,
+            scope: &SortHints,
+        ) -> bool {
+            match term {
+                Term::Binary(op, a, b) => {
+                    let hinted = hint(a, scope).or_else(|| hint(b, scope));
+                    let operand = match op {
+                        Binary::Add | Binary::Sub | Binary::Mul => {
+                            let sort = expected.or(hinted);
+                            if sort != Some("Int") {
+                                return true;
+                            }
+                            sort
+                        }
+                        Binary::Lt | Binary::Le | Binary::Gt | Binary::Ge => {
+                            if hinted != Some("Int") {
+                                return true;
+                            }
+                            hinted
+                        }
+                        Binary::Eq | Binary::Ne => hinted,
+                        _ => None,
+                    };
+                    scalar_extension(a, operand, scope) || scalar_extension(b, operand, scope)
+                }
+                Term::If(c, a, b) => {
+                    let branch = expected
+                        .or_else(|| hint(a, scope))
+                        .or_else(|| hint(b, scope));
+                    scalar_extension(c, Some("Bool"), scope)
+                        || scalar_extension(a, branch, scope)
+                        || scalar_extension(b, branch, scope)
+                }
+                Term::Annotate(value, ty) => {
+                    scalar_extension(value, scalar(ty), scope) || scalar_extension(ty, None, scope)
+                }
+                Term::Forall(binder, body)
+                | Term::Exists(binder, body)
+                | Term::Lambda(binder, body) => {
+                    let mut inner = scope.clone();
+                    bind(&mut inner, binder);
+                    scalar_extension(&binder.ty, None, scope)
+                        || scalar_extension(body, None, &inner)
+                }
+                Term::Let(binder, value, body) => {
+                    let mut inner = scope.clone();
+                    bind(&mut inner, binder);
+                    scalar_extension(&binder.ty, None, scope)
+                        || scalar_extension(value, scalar(&binder.ty), scope)
+                        || scalar_extension(body, expected, &inner)
+                }
+                Term::Call(head, args) => {
+                    scalar_extension(head, None, scope)
+                        || args.iter().any(|a| scalar_extension(a, None, scope))
+                }
+                Term::Pair(a, b) => {
+                    scalar_extension(a, None, scope) || scalar_extension(b, None, scope)
+                }
+                _ => false,
+            }
+        }
+        if !self.imports.is_empty()
+            || self
+                .specifications
+                .values()
+                .any(|(declaration, _)| match declaration {
+                    Declaration::Inductive { .. } => true,
+                    Declaration::Definition {
+                        params,
+                        result,
+                        body,
+                        ..
+                    } => !params.is_empty() || dependent_term(result) || dependent_term(body),
+                    Declaration::Theorem {
+                        params,
+                        proposition,
+                        ..
+                    } => {
+                        params.iter().any(|b| dependent_term(&b.ty)) || dependent_term(proposition)
+                    }
+                    Declaration::Proof { .. } => false,
+                })
+        {
+            return true;
+        }
+        let globals: SortHints = self
+            .specifications
+            .values()
+            .filter_map(|(decl, _)| match decl {
+                Declaration::Definition {
+                    name,
+                    params,
+                    result,
+                    ..
+                } if params.is_empty() => scalar(result).map(|sort| (name.clone(), sort)),
+                _ => None,
+            })
+            .collect();
+        self.specifications.iter().any(|(name, (decl, _))| {
+            let (params, body, expected) = match decl {
+                Declaration::Definition { params, result, body, .. } => (params, body, scalar(result)),
+                Declaration::Theorem { params, proposition, .. } => (params, proposition, None),
+                _ => return false,
+            };
+            let mut scope = globals.clone();
+            for binder in params {
+                if scalar_extension(&binder.ty, None, &scope) {
+                    return true;
+                }
+                bind(&mut scope, binder);
+            }
+            scalar_extension(body, expected, &scope)
+                || self.proofs.get(name).is_some_and(|(declaration, _)| {
+                    matches!(declaration, Declaration::Proof { term, .. } if dependent_proof(term, &scope))
+                })
+        }) || self.proofs.iter().any(|(name, (declaration, _))| {
+            !self.specifications.contains_key(name)
+                && matches!(declaration, Declaration::Proof { term, .. } if dependent_proof(term, &globals))
+        })
+    }
+
+    pub(super) fn native_selected_evidence(
+        &self,
+        project: &ProjectData,
+        checked: &CheckedProject,
+        modules: &[MirModule],
+        signatures: &[Vec<LoweredSignature>],
+        package: &str,
+    ) -> Result<SelectedNativeEvidence, ProofFailure> {
+        if !self.imports.is_empty() || self.entry_dependent_model.is_some() {
+            let declarations = verify_proof::nominal_declarations(project, checked);
+            let callees = verify_proof::checked_callees(project, checked, modules, signatures);
+            let mut session = verify_proof::ModelSession::new(modules, &declarations)
+                .with_callees(callees)
+                .with_project_owners(project, package);
+            let prepared =
+                self.prepare_imports(project, checked, modules, signatures, &mut session)?;
+            let roots: Vec<_> = prepared
+                .imports
+                .values()
+                .filter_map(|import| match import {
+                    CheckedImport::Function(id) => Some(*id),
+                    _ => None,
+                })
+                .collect();
+            let source_digest = session.project_model_digest(&roots)?;
+            let mut budget =
+                mesh_verify_core::dependent::Budget::new(mesh_verify_core::dependent::Limits {
+                    steps: 2_000_000,
+                    ..Default::default()
+                })
+                .map_err(|error| format!("dependent model budget: {error:?}"))?;
+            let model = verify_proof::dependent_model::translate(&session, &mut budget).map_err(
+                |error| ProofFailure {
+                    code: error.code,
+                    reason: error.reason,
+                    location: error
+                        .location
+                        .and_then(|span| project_expression_location(project, span)),
+                },
+            )?;
+            if let Some(entry) = &self.entry_dependent_model {
+                return entry
+                    .compose(
+                        self,
+                        project,
+                        checked,
+                        &session,
+                        &prepared,
+                        model,
+                        source_digest,
+                        package,
+                    )
+                    .map_err(|failure| self.with_logic_location(failure));
+            }
+            dependent::evidence_with_imports(self, &prepared, model)
+                .map(|evidence| SelectedNativeEvidence::Dependent(evidence, Some(source_digest)))
+                .map_err(|failure| self.with_logic_location(failure))
+        } else if self.requires_dependent_native() {
+            dependent::evidence(self)
+                .map(|evidence| SelectedNativeEvidence::Dependent(evidence, None))
+                .map_err(|failure| self.with_logic_location(failure))
+        } else {
+            self.native_evidence()
+                .map(SelectedNativeEvidence::FirstOrder)
+        }
+    }
+
     pub(super) fn verify(
         &self,
         project: &ProjectData,
@@ -429,18 +781,49 @@ impl Program {
                 source.push_str(&family.source);
             }
         }
-        let declarations = self.ordered_declarations()?;
-        let rendered = render::render(&declarations, &compiled)?;
+        let declarations = self
+            .ordered_declarations()
+            .map_err(|reason| self.with_logic_location(reason.into()))?;
+        let rendered = render::render(&declarations, &compiled)
+            .map_err(|reason| self.with_logic_location(reason.into()))?;
         source.push_str(&native.source);
         source.push_str(&rendered.source);
         verify_proof::check_artifact(source, &rendered.theorem_symbols, settings)
             .map_err(Into::into)
     }
 
+    /// The shared binder reports declaration-relative parser spans. Multiple
+    /// logic files/inline blocks can have identical spans; only restore an
+    /// exact original location when the association is unique.
+    fn with_logic_location(&self, mut failure: ProofFailure) -> ProofFailure {
+        if failure.location.is_none() {
+            let mut matches = self
+                .specifications
+                .values()
+                .chain(self.proofs.values())
+                .filter_map(|(declaration, location)| {
+                    let (_, span) = name_and_span(declaration);
+                    (failure.reason.starts_with(&format!("{location}:"))
+                        || failure
+                            .reason
+                            .starts_with(&format!("source bytes {}..{}:", span.start, span.end)))
+                    .then_some(location)
+                });
+            if let (Some(location), None) = (matches.next(), matches.next()) {
+                failure.location = Some(location.clone());
+            }
+        }
+        failure
+    }
+
     fn is_entry_import(&self, name: &str) -> bool {
         self.entry_model
             .as_ref()
             .is_some_and(|model| model.symbols.names.contains_key(name))
+            || self
+                .entry_dependent_model
+                .as_ref()
+                .is_some_and(|model| model.contains_import(name))
     }
 
     fn native_model<'a>(
@@ -454,10 +837,81 @@ impl Program {
         let callees = verify_proof::checked_callees(project, checked, modules, signatures);
         let mut model =
             verify_proof::ModelSession::new(modules, &declarations).with_callees(callees);
+        let prepared = Self::prepare_import_subset(
+            project, checked, modules, signatures, &mut model, imports,
+        )?;
+        let source = [
+            prepared.aliases.as_str(),
+            model.helper_definitions(),
+            &prepared.templates,
+        ]
+        .concat();
+        let owners: std::collections::HashMap<_, _> = project
+            .graph
+            .modules
+            .iter()
+            .zip(&checked.typeck)
+            .map(|(module, result)| (std::ptr::from_ref(&result.type_registry), &module.name))
+            .collect();
+        let declared: BTreeMap<_, _> = declarations
+            .iter()
+            .map(|decl| {
+                (
+                    decl.name.as_str(),
+                    owners[&std::ptr::from_ref(decl.registry)],
+                )
+            })
+            .collect();
+        let families = model
+            .into_families()
+            .into_iter()
+            .map(|family| (declared[family.name.as_str()].clone(), family))
+            .collect();
+        Ok(NativeModel {
+            families,
+            source,
+            symbols: prepared.compiled,
+        })
+    }
+
+    /// Prepare the imports in source-alias order, checking executable bodies,
+    /// native layouts and generic specialization correspondence before either
+    /// backend can consume their identities. Use the result only on success;
+    /// the session can retain earlier dependencies after an admission error.
+    pub(super) fn prepare_imports(
+        &self,
+        project: &ProjectData,
+        checked: &CheckedProject,
+        modules: &[MirModule],
+        signatures: &[Vec<LoweredSignature>],
+        model: &mut verify_proof::ModelSession<'_>,
+    ) -> Result<PreparedImports, ProofFailure> {
+        Self::prepare_import_subset(
+            project,
+            checked,
+            modules,
+            signatures,
+            model,
+            self.imports
+                .iter()
+                .filter(|(name, _)| !self.is_entry_import(name)),
+        )
+    }
+
+    fn prepare_import_subset<'a>(
+        project: &ProjectData,
+        checked: &CheckedProject,
+        modules: &[MirModule],
+        signatures: &[Vec<LoweredSignature>],
+        model: &mut verify_proof::ModelSession<'_>,
+        selected: impl Iterator<Item = (&'a String, &'a Import)>,
+    ) -> Result<PreparedImports, ProofFailure> {
         let mut compiled = render::NativeImports::default();
         let mut aliases = String::new();
         let mut templates = String::new();
-        for (name, import) in imports {
+        let mut imports = BTreeMap::new();
+        let mut constructors = BTreeMap::new();
+        for (name, import) in selected {
             let registry = &checked.typeck[import.module_id.0 as usize].type_registry;
             let at_import = |error: verify_solver::EncodingError| ProofFailure {
                 code: error.code,
@@ -495,17 +949,20 @@ impl Program {
                     let function = lowered_function(&modules[idx], &entry.symbol)?;
                     verify_proof::require_unambiguous_definition(modules, function)
                         .map_err(at_import)?;
-                    let emitted = model.import(&entry.symbol).map_err(at_import)?;
+                    let id = model.import_definition(&entry.symbol).map_err(at_import)?;
+                    let emitted = model.definitions()[id.0].display_name.clone();
                     compiled.names.insert(name.clone(), emitted);
+                    imports.insert(name.clone(), CheckedImport::Function(id));
                 }
                 ImportBinding::Nominal { ty, .. } => {
                     let alias = format!("mesh_imported_type_{}", compiled.names.len());
                     let ty_expression = model.source_type(ty, registry).map_err(at_import)?;
                     writeln!(aliases, "abbrev {alias} := {ty_expression}").unwrap();
-                    for (variant, emitted, fields) in model
-                        .nominal_constructors(ty, registry)
-                        .map_err(at_import)?
-                    {
+                    let (model_type, variants) = model
+                        .checked_nominal_constructors(ty, registry)
+                        .map_err(at_import)?;
+                    for (variant, reference, fields) in variants {
+                        let emitted = reference.lean();
                         let term =
                             format!("mesh_imported_constructor_{}", compiled.constructors.len());
                         write!(aliases, "abbrev {term}").unwrap();
@@ -517,8 +974,10 @@ impl Program {
                             write!(aliases, " field{index}").unwrap();
                         }
                         aliases.push('\n');
+                        let key = (name.clone(), variant);
+                        constructors.insert(key.clone(), reference);
                         compiled.constructors.insert(
-                            (name.clone(), variant),
+                            key,
                             render::NativeConstructor {
                                 symbol: emitted,
                                 term_alias: Some(term),
@@ -526,15 +985,26 @@ impl Program {
                         );
                     }
                     compiled.names.insert(name.clone(), alias);
+                    imports.insert(name.clone(), CheckedImport::Nominal(model_type));
                 }
                 ImportBinding::NominalFamily { .. } => {
-                    let (family, constructors) = model
-                        .nominal_family(&import.source_name, registry)
+                    let (family, head, variants) = model
+                        .checked_nominal_family(&import.source_name, registry)
                         .map_err(at_import)?;
                     compiled.names.insert(name.clone(), family);
-                    for (variant, symbol) in constructors {
+                    imports.insert(
+                        name.clone(),
+                        CheckedImport::NominalFamily {
+                            name: head.name,
+                            origin: head.indexed_origin.as_deref().cloned(),
+                        },
+                    );
+                    for (variant, reference) in variants {
+                        let symbol = reference.lean();
+                        let key = (name.clone(), variant);
+                        constructors.insert(key.clone(), reference);
                         compiled.constructors.insert(
-                            (name.clone(), variant),
+                            key,
                             render::NativeConstructor {
                                 symbol,
                                 term_alias: None,
@@ -608,43 +1078,24 @@ impl Program {
                     )
                     })?;
                     let symbol = format!("mesh_generic_{}", compiled.names.len());
-                    templates.push_str(
-                        &model
-                            .parametric_definition_with_recursive_aliases(
-                                function, entry, registry, parameters, &symbol, &aliases,
-                            )
-                            .map_err(at_import)?,
-                    );
+                    let (id, rendered) = model
+                        .checked_parametric_definition_with_recursive_aliases(
+                            function, entry, registry, parameters, &symbol, &aliases,
+                        )
+                        .map_err(at_import)?;
+                    model.bind_parametric_owner(id, import.module_id, &rigid, &native);
+                    templates.push_str(&rendered);
                     compiled.names.insert(name.clone(), symbol);
+                    imports.insert(name.clone(), CheckedImport::Function(id));
                 }
             }
         }
-        let source = [aliases.as_str(), model.helper_definitions(), &templates].concat();
-        let owners: std::collections::HashMap<_, _> = project
-            .graph
-            .modules
-            .iter()
-            .zip(&checked.typeck)
-            .map(|(module, result)| (std::ptr::from_ref(&result.type_registry), &module.name))
-            .collect();
-        let declared: BTreeMap<_, _> = declarations
-            .iter()
-            .map(|decl| {
-                (
-                    decl.name.as_str(),
-                    owners[&std::ptr::from_ref(decl.registry)],
-                )
-            })
-            .collect();
-        let families = model
-            .into_families()
-            .into_iter()
-            .map(|family| (declared[family.name.as_str()].clone(), family))
-            .collect();
-        Ok(NativeModel {
-            families,
-            source,
-            symbols: compiled,
+        Ok(PreparedImports {
+            compiled,
+            aliases,
+            templates,
+            imports,
+            constructors,
         })
     }
 

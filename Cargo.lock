@@ -1758,6 +1758,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mesh-verify-core"
+version = "0.1.11"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "meshc"
 version = "0.1.11"
 dependencies = [
@@ -1777,6 +1786,7 @@ dependencies = [
  "mesh-rt",
  "mesh-test-rt",
  "mesh-typeck",
+ "mesh-verify-core",
  "mimalloc",
  "openssl-sys",
  "rustls",

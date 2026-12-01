@@ -1,0 +1,1835 @@
+#[path = "support/test_artifacts.rs"]
+mod artifacts;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use mesh_verify_core::dependent_replay::DependentArtifact;
+use mesh_verify_core::list_replay::ListArtifact;
+use mesh_verify_core::proof::{Declaration, Evidence};
+use mesh_verify_core::proof_replay::ProofArtifact;
+use mesh_verify_core::replay::Artifact;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+const MANIFEST: &str = "[package]\nname = \"native-law-fixture\"\nversion = \"0.1.0\"\n";
+const POLICY: &str = include_str!("fixtures/laws/policy.mpl");
+const RETRY_LAW: &str = include_str!("fixtures/laws/retry.law");
+const REFLEXIVITY: &str =
+    "logic\ntheorem reflexive(n :: Nat) do n == n end\nproof reflexive do refl end\n";
+const FLAGS: &str = include_str!("fixtures/proofs/flags.mpl");
+const FLAGS_LAW: &str = include_str!("fixtures/proofs/flags.law");
+const NAMED_BATCH: &str = r#"logic
+theorem alpha() do number == 7 end
+proof alpha do exact zeta() end
+fn number() -> Nat do 7 end
+theorem zeta() do number == 7 end
+proof zeta do refl end
+"#;
+const CHOOSE_IMPL: &str = "pub fn choose(flag :: Bool, value :: Int) -> Int do\n  if flag do\n    value\n  else\n    0\n  end\nend\n";
+const CHOOSE_EXPECTATION: &str = r#"from Policy import choose
+law choose(enabled :: Bool, n :: Int) -> Int do
+  if !enabled do
+    0
+  else
+    n
+  end
+end
+"#;
+const CHOOSE_PROOF: &str = r#"proof choose do
+  cases enabled do
+    false -> refl
+    true -> refl
+  end
+end
+"#;
+
+fn write(root: &Path, relative: &str, source: &str) {
+    let path = root.join(relative);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, source).unwrap();
+}
+
+fn project() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "mesh.toml", MANIFEST);
+    write(dir.path(), "main.mpl", "fn main() do nil end\n");
+    dir
+}
+
+fn retry_project() -> tempfile::TempDir {
+    let dir = project();
+    write(dir.path(), "policy.mpl", POLICY);
+    write(dir.path(), "laws/retry.law", RETRY_LAW);
+    dir
+}
+
+/// Native-only tests must run even on machines with neither reference tool.
+/// Explicit nonexistent paths also prevent an accidental fallback on machines
+/// where the parent proof gate has installed the pinned toolchain.
+fn cli(root: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_meshc"));
+    cmd.env_remove("MESH_VERIFY_TIMEOUT_MS")
+        .env_remove("MESH_VERIFY_BUILD_BACKEND")
+        .env("MESH_VERIFY_Z3", root.join("missing-z3"))
+        .env("MESH_VERIFY_LEAN", root.join("missing-lean"));
+    cmd
+}
+
+fn verify_default(root: &Path) -> Command {
+    let mut cmd = cli(root);
+    cmd.arg("verify").arg(root).arg("--json");
+    cmd
+}
+
+fn verify(root: &Path) -> Command {
+    let mut cmd = verify_default(root);
+    cmd.args(["--backend", "native"]);
+    cmd
+}
+
+fn replay(root: &Path, artifact: &Path) -> Command {
+    let mut cmd = cli(root);
+    cmd.arg("replay").arg(artifact).arg("--json");
+    cmd
+}
+
+fn run(cmd: &mut Command) -> Output {
+    cmd.output().unwrap()
+}
+
+fn report(output: &Output, success: bool) -> Value {
+    assert_eq!(
+        output.status.success(),
+        success,
+        "{}",
+        artifacts::command_output_text(output)
+    );
+    serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("{error}: {}", artifacts::command_output_text(output)))
+}
+
+fn only_law(report: &Value) -> &Value {
+    let laws = report["laws"].as_array().unwrap();
+    assert_eq!(laws.len(), 1, "{report}");
+    &laws[0]
+}
+
+fn checked(law: &Value) {
+    assert_eq!(law["status"], "verified", "{law}");
+    assert_eq!(law["backend"], "native", "{law}");
+    assert_eq!(law["assurance"], "native_checked", "{law}");
+}
+
+fn unverified(law: &Value, reason: &str) {
+    assert_eq!(law["status"], "unverified", "{law}");
+    assert_eq!(law["backend"], "native", "{law}");
+    assert!(law.get("assurance").is_none(), "{law}");
+    assert!(law["reason"].as_str().unwrap().contains(reason), "{law}");
+}
+
+fn diagnostic(output: &Output, code: &str) {
+    assert!(
+        !output.status.success(),
+        "{}",
+        artifacts::command_output_text(output)
+    );
+    let diagnostics: Vec<Value> = String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|error| panic!("{error}: {line}")))
+        .collect();
+    assert!(
+        diagnostics.iter().any(|d| d["code"] == code),
+        "{}",
+        artifacts::command_output_text(output)
+    );
+}
+
+fn proof_rejected(output: &Output, reason: &str, path: &str) {
+    let result = report(output, false);
+    let law = only_law(&result);
+    unverified(law, reason);
+    assert_eq!(law["proof_location"]["path"], path);
+    assert_eq!(law["unsupported_at"]["path"], path);
+    diagnostic(output, "V0301");
+}
+
+#[test]
+fn native_retry_and_inventory_without_reference_tools() {
+    let dir = retry_project();
+    let root = dir.path();
+    let listed = report(&run(verify(root).arg("--list")), true);
+    let inventory = only_law(&listed);
+    assert_eq!(
+        inventory["target"],
+        json!({
+            "package": "native-law-fixture", "module": "Policy", "function": "retry",
+            "arity": 2, "signature": "(Int, Int) -> Bool",
+        })
+    );
+    for key in ["status", "backend", "assurance"] {
+        assert!(inventory.get(key).is_none(), "{inventory}");
+    }
+
+    let verified = report(&run(&mut verify(root)), true);
+    let law = only_law(&verified);
+    checked(law);
+    assert_eq!(law["target"], inventory["target"]);
+    assert_eq!(law["requirement_digest"], inventory["requirement_digest"]);
+
+    write(
+        root,
+        "policy.mpl",
+        &POLICY.replace("remaining > 0", "remaining > 0 && remaining <= 8"),
+    );
+    let output = run(&mut verify(root));
+    let falsified = report(&output, false);
+    diagnostic(&output, "V0001");
+    let law = only_law(&falsified);
+    assert_eq!(law["status"], "falsified");
+    assert_eq!(law["backend"], "native");
+    assert!(law.get("assurance").is_none());
+    assert_eq!(law["requirement_digest"], inventory["requirement_digest"]);
+    let status = law["inputs"]["status"].as_i64().unwrap();
+    // The witness uses the law's parameter name, not the implementation's.
+    let left = law["inputs"]["left"].as_i64().unwrap();
+    assert!(matches!(status, 429 | 503) && left > 8, "{law}");
+    assert_eq!(law["expected"], true);
+    assert_eq!(law["actual"], false);
+}
+
+#[test]
+fn native_signed_overflow_is_not_mathematical_integer_arithmetic() {
+    let dir = project();
+    let root = dir.path();
+    write(
+        root,
+        "counter.mpl",
+        "pub fn increases(n :: Int) -> Bool do n + 1 > n end\n",
+    );
+    write(root, "laws/overflow.law", "from Counter import increases\nlaw increases(n :: Int) -> Bool do n < 9223372036854775807 end\n");
+    checked(only_law(&report(&run(&mut verify(root)), true)));
+
+    write(
+        root,
+        "laws/overflow.law",
+        "from Counter import increases\nlaw increases(n :: Int) -> Bool do true end\n",
+    );
+    let output = run(&mut verify(root));
+    let result = report(&output, false);
+    diagnostic(&output, "V0001");
+    let law = only_law(&result);
+    assert_eq!(law["status"], "falsified");
+    assert_eq!(law["inputs"], json!({"n": i64::MAX}));
+    assert_eq!(law["actual"], false);
+    assert_eq!(law["expected"], true);
+}
+
+#[test]
+fn native_integer_result_and_signed_witness() {
+    let dir = project();
+    let root = dir.path();
+    write(
+        root,
+        "policy.mpl",
+        "pub fn charge(credit :: Int) -> Int do credit - 1 end\n",
+    );
+    write(
+        root,
+        "laws/charge.law",
+        "from Policy import charge\nlaw charge(credit :: Int) -> Int do credit + -1 end\n",
+    );
+    checked(only_law(&report(&run(&mut verify(root)), true)));
+
+    write(root, "policy.mpl", "pub fn charge(credit :: Int) -> Int do\n  if credit == 10 do\n    -11\n  else\n    credit - 1\n  end\nend\n");
+    let output = run(&mut verify(root));
+    let result = report(&output, false);
+    diagnostic(&output, "V0001");
+    let law = only_law(&result);
+    assert_eq!(law["status"], "falsified");
+    assert_eq!(law["inputs"], json!({"credit": 10}));
+    assert_eq!(law["expected"], 9);
+    assert_eq!(law["actual"], -11);
+}
+
+#[test]
+fn native_scalar_model_matches_compiled_machine_arithmetic() {
+    use mesh_verify_core::scalar::Value as ScalarValue;
+    use std::fmt::Write as _;
+    artifacts::ensure_mesh_rt_staticlib();
+    let dir = project();
+    let root = dir.path();
+    write(root, "policy.mpl", "pub fn calculate(x :: Int, y :: Int, enabled :: Bool) -> Int do\n  let shifted = x + 3\n  if enabled do shifted * 7 - y else -x + y end\nend\n");
+    write(root, "laws/calculate.law", "from Policy import calculate\nlaw calculate(a :: Int, b :: Int, flag :: Bool) -> Int do\n  if flag do 7 * (3 + a) - b else b - a end\nend\n");
+    let path = emit_scalar(root, &root.join(".proof"));
+    let artifact = Artifact::decode(&fs::read(path).unwrap()).unwrap();
+    let inputs = [
+        (i64::MIN, i64::MAX, true),
+        (i64::MAX, i64::MIN, true),
+        (i64::MIN, 1, false),
+        (i64::MAX, -1, false),
+        (0, 0, true),
+        (0, 0, false),
+        (-429, 503, true),
+        (1, -17, false),
+        (12345, -987654, true),
+    ];
+    let mut main = String::from("from Policy import calculate\nfn main() do\n");
+    let mut expected_output = String::new();
+    let literal = |value: i64| {
+        if value == i64::MIN {
+            "(0 - 9223372036854775807 - 1)".to_owned()
+        } else {
+            format!("({value})")
+        }
+    };
+    for (x, y, enabled) in inputs {
+        let expected = if enabled {
+            x.wrapping_add(3).wrapping_mul(7).wrapping_sub(y)
+        } else {
+            y.wrapping_sub(x)
+        };
+        let values = [
+            ScalarValue::Int(x),
+            ScalarValue::Int(y),
+            ScalarValue::Bool(enabled),
+        ];
+        assert_eq!(
+            artifact.model.evaluate(&values).unwrap(),
+            (ScalarValue::Int(expected), ScalarValue::Int(expected))
+        );
+        writeln!(
+            main,
+            "  println(\"${{calculate({}, {}, {})}}\")",
+            literal(x),
+            literal(y),
+            enabled
+        )
+        .unwrap();
+        writeln!(expected_output, "{expected}").unwrap();
+    }
+    main.push_str("end\n");
+    write(root, "main.mpl", &main);
+    let binary = root.join(if cfg!(windows) {
+        "scalar.exe"
+    } else {
+        "scalar"
+    });
+    let built = run(cli(root)
+        .arg("build")
+        .arg(root)
+        .arg("--output")
+        .arg(&binary));
+    assert!(
+        built.status.success(),
+        "{}",
+        artifacts::command_output_text(&built)
+    );
+    let executed = Command::new(binary).output().unwrap();
+    assert!(
+        executed.status.success(),
+        "{}",
+        artifacts::command_output_text(&executed)
+    );
+    assert_eq!(executed.stdout, expected_output.as_bytes());
+}
+
+#[test]
+fn native_zero_timeout_fails_closed_even_with_verdict() {
+    let dir = retry_project();
+    let root = dir.path();
+    let emit = root.join(".proof-artifacts");
+    for options in [&[][..], &["--verdict"][..]] {
+        let expired = run(verify(root)
+            .env("MESH_VERIFY_TIMEOUT_MS", "0")
+            .args(options)
+            .arg("--emit-proof")
+            .arg(&emit));
+        unverified(only_law(&report(&expired, false)), "time budget");
+        diagnostic(&expired, "V0203");
+        assert!(!emit.exists());
+    }
+}
+
+#[test]
+fn native_automatic_verdict_and_independent_replay_without_reference_tools() {
+    let dir = retry_project();
+    let root = dir.path();
+    let result = report(&run(verify(root).arg("--verdict")), true);
+    let law = only_law(&result);
+    assert_eq!(law["status"], "verified");
+    assert_eq!(law["backend"], "native");
+    assert_eq!(law["assurance"], "native_second_checker");
+
+    let emit = root.join(".proof-artifacts");
+    let result = report(
+        &run(verify(root).args(["--verdict", "--emit-proof"]).arg(&emit)),
+        true,
+    );
+    assert_eq!(only_law(&result), law);
+    let paths: Vec<_> = fs::read_dir(&emit)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(paths.len(), 1, "{paths:?}");
+    let path = &paths[0];
+
+    let same_checker = report(&run(&mut replay(root, path)), true);
+    replay_status(&same_checker, "not_checked", "verified");
+    let detached = report(&run(replay(root, path).arg("--verdict")), true);
+    let matched = report(
+        &run(replay(root, path)
+            .args(["--verdict", "--project"])
+            .arg(root)),
+        true,
+    );
+    for (result, project_match) in [(&detached, "not_checked"), (&matched, "matched")] {
+        assert_eq!(result["format"], "mesh-native-replay-report");
+        assert_eq!(result["status"], "verified");
+        assert_eq!(result["project_match"], project_match);
+        assert_eq!(result["assurance"], "native_second_checker");
+        assert_eq!(result["independent_verdict"], true);
+        assert_eq!(result["requirement"], same_checker["requirement"]);
+        assert_eq!(
+            result["obligation_digest"],
+            same_checker["obligation_digest"]
+        );
+    }
+
+    // Neither successful detached evidence nor the second checker can excuse
+    // a stale project obligation or a falsified current law.
+    write(
+        root,
+        "policy.mpl",
+        &POLICY.replace("remaining > 0", "remaining > 0 && remaining <= 8"),
+    );
+    let stale = run(replay(root, path)
+        .args(["--verdict", "--project"])
+        .arg(root));
+    replay_status(&report(&stale, false), "not_matched", "unverified");
+    diagnostic(&stale, "V0302");
+    let output = run(verify(root).arg("--verdict"));
+    let result = report(&output, false);
+    let law = only_law(&result);
+    assert_eq!(law["status"], "falsified");
+    assert_eq!(law["backend"], "native");
+    assert!(law.get("assurance").is_none());
+    diagnostic(&output, "V0001");
+}
+
+#[test]
+fn native_authored_list_induction_checks_proof_and_implementation() {
+    let dir = project();
+    let root = dir.path();
+    let path = "laws/flags.law";
+    write(root, "flags.mpl", FLAGS);
+    write(root, path, FLAGS_LAW);
+    let result = report(&run(&mut verify(root)), true);
+    let law = only_law(&result);
+    checked(law);
+    assert_eq!(law["proof_location"]["path"], path);
+
+    // Concrete list proofs have their own typed replay format.
+    let emit = root.join(".proof-artifacts");
+    let artifact_path = emit_checked(root, &emit, 1);
+    let bytes = fs::read(&artifact_path).unwrap();
+    let artifact = ListArtifact::decode(&bytes).unwrap();
+    assert_eq!(artifact.encode().unwrap(), bytes);
+    for (project, expected_match) in [(None, "not_checked"), (Some(root), "matched")] {
+        let mut command = replay(root, &artifact_path);
+        if let Some(project) = project {
+            command.arg("--project").arg(project);
+        }
+        let result = report(&run(&mut command), true);
+        replay_status(&result, expected_match, "verified");
+        assert_eq!(
+            result["requirement"],
+            serde_json::to_value(&artifact.requirement).unwrap()
+        );
+        assert_eq!(result["obligation_digest"], artifact.obligation_digest);
+    }
+    assert_fresh_native_verdict(root, &artifact_path, 1);
+    assert_native_replay_independent(root, &artifact_path);
+
+    // The law remains true, but using the induction hypothesis in the wrong
+    // branch must fail rather than silently falling back to an automatic check.
+    write(
+        root,
+        path,
+        &FLAGS_LAW.replace(
+            "false -> exact ih\n        true -> refl",
+            "false -> refl\n        true -> exact ih",
+        ),
+    );
+    proof_rejected(
+        &run(&mut verify(root)),
+        "native list proof did not check",
+        path,
+    );
+    assert!(
+        !run(replay(root, &artifact_path).arg("--project").arg(root))
+            .status
+            .success()
+    );
+
+    write(root, path, FLAGS_LAW);
+    write(
+        root,
+        "flags.mpl",
+        &FLAGS.replace("        xs\n", "        []\n"),
+    );
+    proof_rejected(
+        &run(&mut verify(root)),
+        "native list proof did not check",
+        path,
+    );
+}
+
+#[test]
+fn native_structural_list_accumulator_verdict_and_secondary_limit() {
+    let dir = project();
+    let root = dir.path();
+    let implementation = r#"fn reverse_acc(xs :: List<Int>, acc :: List<Int>) -> List<Int> do
+  case xs do
+    [] -> acc
+    head :: tail -> reverse_acc(tail, List.concat([head], acc))
+  end
+end
+pub fn sample() -> List<Int> do reverse_acc([1, 2], []) end
+"#;
+    write(root, "policy.mpl", implementation);
+    write(root, "laws/sample.law", "from Policy import sample\nlaw sample() -> List<Int> do [2, 1] end\nproof sample do refl end\n");
+    // Generalized list induction validates the changing accumulator through
+    // both checkers, including the exact evidence from standalone replay.
+    let artifact = emit_checked(root, &root.join(".accumulator-artifact"), 1);
+    assert_fresh_native_verdict(root, &artifact, 1);
+    assert_native_replay_independent(root, &artifact);
+
+    // The independent adapter still restricts recursive calls to the direct
+    // matched tail, not an alias. Primary success must not be downgraded to
+    // positive assurance if the separately requested check cannot finish.
+    write(root, "policy.mpl", &implementation.replace(
+        "head :: tail -> reverse_acc(tail, List.concat([head], acc))",
+        "head :: tail ->\n      let rest = tail\n      reverse_acc(rest, List.concat([head], acc))",
+    ));
+    let primary = report(&run(&mut verify(root)), true);
+    checked(only_law(&primary));
+    let emit = root.join(".rejected-verdict");
+    for args in [&[][..], &["--emit-proof", emit.to_str().unwrap()][..]] {
+        let output = run(verify(root).arg("--verdict").args(args));
+        let result = report(&output, false);
+        unverified(only_law(&result), "UnsupportedRecursion");
+        diagnostic(&output, "V0302");
+        assert!(!emit.exists());
+    }
+    let path = emit_checked(root, &root.join(".primary-artifact"), 1);
+    let independent = run(replay(root, &path).arg("--verdict"));
+    diagnostic(&independent, "V0302");
+}
+
+#[test]
+fn native_authored_scalar_bool_cases_check_both_branches_and_evidence() {
+    let dir = project();
+    let root = dir.path();
+    let path = "laws/choose.law";
+    let expectation = CHOOSE_EXPECTATION;
+    let proof = CHOOSE_PROOF;
+    write(root, "policy.mpl", CHOOSE_IMPL);
+    write(root, path, &format!("{expectation}{proof}"));
+    let result = report(&run(&mut verify(root)), true);
+    let law = only_law(&result);
+    checked(law);
+    assert_eq!(law["proof_location"]["path"], path);
+
+    // These terms agree only after the Bool split: Refl alone is not evidence.
+    write(
+        root,
+        path,
+        &format!("{expectation}proof choose do refl end\n"),
+    );
+    proof_rejected(
+        &run(&mut verify(root)),
+        "native result proof did not check",
+        path,
+    );
+
+    for invalid in [
+        expectation.replace("    0\n", "    1\n"),
+        expectation.replace("    n\n", "    n + 1\n"),
+    ] {
+        write(root, path, &format!("{invalid}{proof}"));
+        proof_rejected(
+            &run(&mut verify(root)),
+            "native result proof did not check",
+            path,
+        );
+    }
+}
+
+#[test]
+fn native_authored_scalar_reflexivity_checks_implementation() {
+    let dir = project();
+    let root = dir.path();
+    let path = "laws/shift.law";
+    write(
+        root,
+        "policy.mpl",
+        "pub fn shift(value :: Int) -> Int do value - 1 end\n",
+    );
+    write(
+        root,
+        path,
+        "from Policy import shift\nlaw shift(n :: Int) -> Int do n - 1 end\nproof shift do refl end\n",
+    );
+    let result = report(&run(&mut verify(root)), true);
+    let law = only_law(&result);
+    checked(law);
+    assert_eq!(law["proof_location"]["path"], path);
+
+    write(
+        root,
+        "policy.mpl",
+        "pub fn shift(value :: Int) -> Int do value - 2 end\n",
+    );
+    proof_rejected(
+        &run(&mut verify(root)),
+        "native result proof did not check",
+        path,
+    );
+}
+
+#[test]
+fn native_compiled_generic_tree_proofs_use_checked_imports() {
+    let dir = project();
+    let root = dir.path();
+    let source = include_str!("fixtures/proofs/native_generics/trees.mpl");
+    write(root, "trees.mpl", source);
+    write(
+        root,
+        "main.mpl",
+        include_str!("fixtures/proofs/native_generics/main.mpl"),
+    );
+    write(
+        root,
+        "laws/parametric.law",
+        include_str!("fixtures/proofs/native_generics/parametric.law"),
+    );
+    write(
+        root,
+        "laws/concrete.law",
+        include_str!("fixtures/proofs/native_generics/concrete.law"),
+    );
+    let output = run(&mut verify(root));
+    let result = report(&output, true);
+    let laws = result["laws"].as_array().unwrap();
+    assert_eq!(laws.len(), 4);
+    for law in laws {
+        checked(law);
+    }
+    let proof = include_str!("fixtures/proofs/native_generics/parametric.law");
+    write(
+        root,
+        "laws/parametric.law",
+        &proof.replace(
+            "rewrite ih_left do rewrite ih_right do refl end end",
+            "refl",
+        ),
+    );
+    assert!(!run(&mut verify(root)).status.success());
+}
+
+#[test]
+fn native_compiled_indexed_vectors_use_checked_indices() {
+    let dir = project();
+    let root = dir.path();
+    let source = include_str!("fixtures/proofs/indexed_native/vector.mpl");
+    write(root, "vector.mpl", source);
+    write(
+        root,
+        "main.mpl",
+        include_str!("fixtures/proofs/indexed_native/main.mpl"),
+    );
+    for (name, proof) in [
+        (
+            "laws/first.law",
+            include_str!("fixtures/proofs/indexed_native/first.law"),
+        ),
+        (
+            "laws/parametric.law",
+            include_str!("fixtures/proofs/indexed_native/parametric.law"),
+        ),
+        (
+            "laws/copy.law",
+            include_str!("fixtures/proofs/indexed_native/copy.law"),
+        ),
+    ] {
+        write(root, name, proof);
+    }
+    let result = report(&run(&mut verify(root)), true);
+    let laws = result["laws"].as_array().unwrap();
+    assert_eq!(laws.len(), 3);
+    for law in laws {
+        checked(law);
+    }
+    let proof = include_str!("fixtures/proofs/indexed_native/copy.law");
+    write(
+        root,
+        "laws/copy.law",
+        &proof.replace("exact congr(Vec.Push(head), ih)", "refl"),
+    );
+    assert!(!run(&mut verify(root)).status.success());
+}
+
+#[test]
+fn native_named_theorem_offline_verdict_and_reference_requirement() {
+    let dir = project();
+    let root = dir.path();
+    write(root, "laws/reflexive.law", REFLEXIVITY);
+    let result = report(&run(&mut verify(root)), true);
+    let law = only_law(&result);
+    checked(law);
+    assert_eq!(law["target"]["function"], "reflexive");
+    assert_eq!(law["access"], "theorem");
+
+    // The explicit reference verdict still requires Lean and ConLeche.
+    let missing = run(verify_default(root).args(["--backend", "reference", "--verdict"]));
+    diagnostic(&missing, "V0202");
+
+    // A single named theorem is a batch of one, not an automatic scalar law.
+    let emit = root.join(".proof-artifacts");
+    let path = emit_checked(root, &emit, 1);
+    let artifact = read_proof_artifact(&path);
+    assert_fresh_native_verdict(root, &path, 1);
+    assert_eq!(artifact.requirements.len(), 1);
+    assert_eq!(artifact.requirements[0].requirement.function, "reflexive");
+    assert_proof_replay(
+        &report(&run(&mut replay(root, &path)), true),
+        &artifact,
+        "not_checked",
+        "verified",
+    );
+
+    write(
+        root,
+        "laws/reflexive.law",
+        &REFLEXIVITY.replace("n == n", "n == 0"),
+    );
+    let output = run(&mut verify(root));
+    let rejected = report(&output, false);
+    let law = only_law(&rejected);
+    assert_eq!(law["status"], "unverified");
+    assert_eq!(law["backend"], "native");
+    assert!(law.get("assurance").is_none());
+    assert_eq!(law["unsupported_at"]["path"], "laws/reflexive.law");
+    diagnostic(&output, "V0301");
+}
+
+fn emit_scalar(root: &Path, directory: &Path) -> PathBuf {
+    emit_checked(root, directory, 1)
+}
+
+fn emit_checked(root: &Path, directory: &Path, expected_laws: usize) -> PathBuf {
+    let result = report(&run(verify(root).arg("--emit-proof").arg(directory)), true);
+    let laws = result["laws"].as_array().unwrap();
+    assert_eq!(laws.len(), expected_laws, "{result}");
+    for law in laws {
+        checked(law);
+    }
+    let paths: Vec<_> = fs::read_dir(directory)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(paths.len(), 1, "{paths:?}");
+    paths.into_iter().next().unwrap()
+}
+
+fn replay_status(result: &Value, project_match: &str, status: &str) {
+    assert_eq!(result["format"], "mesh-native-replay-report");
+    assert_eq!(result["status"], status, "{result}");
+    assert_eq!(result["project_match"], project_match, "{result}");
+    assert_eq!(result["assurance"], "native_replay");
+    assert_eq!(result["independent_verdict"], false);
+}
+
+fn read_proof_artifact(path: &Path) -> ProofArtifact {
+    let bytes = fs::read(path).unwrap();
+    let json: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(json["format"], "mesh-native-proof-replay");
+    assert_eq!(
+        path.file_name().unwrap().to_str().unwrap(),
+        format!("Proof_{:x}.mesh-proof.json", Sha256::digest(&bytes))
+    );
+    let artifact = ProofArtifact::decode(&bytes).unwrap();
+    assert_eq!(artifact.encode().unwrap(), bytes);
+    artifact
+}
+
+fn assert_proof_replay(
+    result: &Value,
+    artifact: &ProofArtifact,
+    project_match: &str,
+    status: &str,
+) {
+    replay_status(result, project_match, status);
+    assert!(result.get("requirement").is_none(), "{result}");
+    assert_eq!(
+        result["requirements"],
+        serde_json::to_value(&artifact.requirements).unwrap()
+    );
+    assert_eq!(result["obligation_digest"], artifact.obligation_digest);
+}
+
+fn assert_proof_inventory(artifact: &ProofArtifact, inventory: &Value) {
+    let laws = inventory["laws"].as_array().unwrap();
+    assert_eq!(artifact.requirements.len(), laws.len(), "{inventory}");
+    for (request, law) in artifact.requirements.iter().zip(laws) {
+        let target = &law["target"];
+        assert_eq!(
+            serde_json::to_value(&request.requirement).unwrap(),
+            json!({
+                "package": target["package"], "module": target["module"],
+                "function": target["function"], "arity": target["arity"],
+                "signature": target["signature"], "access": law["access"],
+                "requirement_digest": law["requirement_digest"],
+            })
+        );
+    }
+}
+
+fn assert_fresh_native_verdict(root: &Path, ordinary: &Path, expected_laws: usize) {
+    let report_no_emit = report(&run(verify(root).arg("--verdict")), true);
+    let laws = report_no_emit["laws"].as_array().unwrap();
+    assert_eq!(laws.len(), expected_laws, "{report_no_emit}");
+    for law in laws {
+        assert_eq!(law["status"], "verified", "{law}");
+        assert_eq!(law["backend"], "native", "{law}");
+        assert_eq!(law["assurance"], "native_second_checker", "{law}");
+    }
+    let emit = root.join(".fresh-verdict-artifacts");
+    let report_with_emit = report(
+        &run(verify(root).arg("--verdict").arg("--emit-proof").arg(&emit)),
+        true,
+    );
+    assert_eq!(report_no_emit, report_with_emit);
+    let mut paths = fs::read_dir(&emit).unwrap();
+    let artifact = paths.next().unwrap().unwrap().path();
+    assert!(paths.next().is_none());
+    assert_eq!(artifact.file_name(), ordinary.file_name());
+    assert_eq!(fs::read(artifact).unwrap(), fs::read(ordinary).unwrap());
+}
+
+fn assert_native_replay_independent(root: &Path, path: &Path) {
+    for (project, expected_match) in [(None, "not_checked"), (Some(root), "matched")] {
+        let mut command = replay(root, path);
+        command.arg("--verdict");
+        if let Some(project) = project {
+            command.arg("--project").arg(project);
+        }
+        let result = report(&run(&mut command), true);
+        assert_eq!(result["status"], "verified");
+        assert_eq!(result["project_match"], expected_match);
+        assert_eq!(result["assurance"], "native_second_checker");
+        assert_eq!(result["independent_verdict"], true);
+    }
+}
+
+#[test]
+fn native_named_batch_artifact_replays_exact_full_theorem_coverage() {
+    let dir = project();
+    let root = dir.path();
+    let source = "laws/batch.law";
+    write(root, source, NAMED_BATCH);
+    let emit = root.join(".proof-artifacts");
+    let path = emit_checked(root, &emit, 2);
+    let artifact = read_proof_artifact(&path);
+    assert_proof_inventory(&artifact, &report(&run(verify(root).arg("--list")), true));
+    assert_eq!(
+        artifact
+            .requirements
+            .iter()
+            .map(|r| r.requirement.function.as_str())
+            .collect::<Vec<_>>(),
+        ["alpha", "zeta"]
+    );
+    assert_ne!(
+        artifact.requirements[0].theorem,
+        artifact.requirements[1].theorem
+    );
+    assert_eq!(artifact.declarations.len(), 3);
+    let alpha = artifact.requirements[0].theorem;
+    let zeta = artifact.requirements[1].theorem;
+    assert!(artifact.declarations.iter().any(|declaration| matches!(
+        declaration,
+        Declaration::Theorem { id, evidence: Evidence::Theorem(callee), .. }
+            if *id == alpha && *callee == zeta
+    )));
+    assert!(artifact.declarations.iter().any(|declaration| matches!(
+        declaration,
+        Declaration::Theorem { id, evidence: Evidence::Refl, .. } if *id == zeta
+    )));
+    assert_eq!(emit_checked(root, &emit, 2), path);
+    assert_fresh_native_verdict(root, &path, 2);
+    assert_native_replay_independent(root, &path);
+
+    let matched = || run(replay(root, &path).arg("--project").arg(root));
+    assert_proof_replay(&report(&matched(), true), &artifact, "matched", "verified");
+    assert_proof_replay(
+        &report(&run(&mut replay(root, &path)), true),
+        &artifact,
+        "not_checked",
+        "verified",
+    );
+
+    // Requiring the same theorems with a different, still true proposition,
+    // removing one theorem, or adding one theorem all invalidate this batch.
+    for (candidate, count) in [
+        (NAMED_BATCH.replace("number == 7", "number == number"), 2),
+        (
+            NAMED_BATCH.replace(
+                "theorem alpha() do number == 7 end\nproof alpha do exact zeta() end\n",
+                "",
+            ),
+            1,
+        ),
+        (
+            format!("{NAMED_BATCH}theorem extra() do 0 == 0 end\nproof extra do refl end\n"),
+            3,
+        ),
+    ] {
+        write(root, source, &candidate);
+        let current = report(&run(&mut verify(root)), true);
+        let laws = current["laws"].as_array().unwrap();
+        assert_eq!(laws.len(), count, "{current}");
+        for law in laws {
+            checked(law);
+        }
+        let stale = matched();
+        assert_proof_replay(
+            &report(&stale, false),
+            &artifact,
+            "not_matched",
+            "unverified",
+        );
+        diagnostic(&stale, "V0302");
+        assert!(String::from_utf8_lossy(&stale.stderr)
+            .contains("requirements do not match the checked project"));
+    }
+
+    // A true proposition with a broken current proof must not be accepted
+    // merely because the original artifact supplied valid evidence.
+    write(
+        root,
+        source,
+        &NAMED_BATCH.replace(
+            "proof zeta do refl end",
+            "proof zeta do exact True.intro end",
+        ),
+    );
+    let invalid = matched();
+    assert_proof_replay(
+        &report(&invalid, false),
+        &artifact,
+        "not_matched",
+        "unverified",
+    );
+    diagnostic(&invalid, "V0301");
+    let invalid_emit = root.join(".invalid-artifacts");
+    let rejected = run(verify(root)
+        .arg("--verdict")
+        .arg("--emit-proof")
+        .arg(&invalid_emit));
+    let result = report(&rejected, false);
+    for law in result["laws"].as_array().unwrap() {
+        assert_eq!(law["status"], "unverified", "{law}");
+        assert!(law.get("assurance").is_none(), "{law}");
+    }
+    diagnostic(&rejected, "V0301");
+    assert!(!invalid_emit.exists());
+    assert_proof_replay(
+        &report(&run(&mut replay(root, &path)), true),
+        &artifact,
+        "not_checked",
+        "verified",
+    );
+    write(root, source, NAMED_BATCH);
+    assert_proof_replay(&report(&matched(), true), &artifact, "matched", "verified");
+
+    // Raw serialization deliberately bypasses checked encoding. Detached
+    // replay must reject omitted requirements, missing declarations and
+    // invalid proof evidence independently of the current source files.
+    let altered = root.join(".mutated.mesh-proof.json");
+    let mut omitted = artifact.clone();
+    omitted.requirements.pop().unwrap();
+    let mut missing = artifact.clone();
+    let missing_id = missing.requirements[0].theorem;
+    missing
+        .declarations
+        .retain(|d| !matches!(d, Declaration::Theorem { id, .. } if *id == missing_id));
+    let mut forged = artifact.clone();
+    let Declaration::Theorem { evidence, .. } = forged
+        .declarations
+        .iter_mut()
+        .find(|d| matches!(d, Declaration::Theorem { .. }))
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    *evidence = Evidence::Truth;
+    for (invalid, reason) in [
+        (omitted, "theorem has no requirement"),
+        (missing, "requirement refers to missing theorem"),
+        (forged, "invalid proof replay evidence"),
+    ] {
+        fs::write(&altered, serde_json::to_vec(&invalid).unwrap()).unwrap();
+        let rejected = run(&mut replay(root, &altered));
+        diagnostic(&rejected, "V0302");
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr).contains(reason),
+            "{}",
+            artifacts::command_output_text(&rejected)
+        );
+    }
+}
+
+#[test]
+fn native_dependent_mathematical_proofs_and_replay() {
+    let dir = project();
+    let root = dir.path();
+    let source = include_str!("fixtures/proofs/propositions.law");
+    write(root, "laws/propositions.law", source);
+    write(root, "laws/reuse.law", "logic\ntheorem copying_twice(T :: Type, chain :: Chain<T>) do\n  copy(T, copy(T, chain)) == chain\nend\nproof copying_twice do\n  exact Eq.trans(copy_is_identity(T, copy(T, chain)), copy_is_identity(T, chain))\nend\n");
+    let emit = root.join(".dependent-proof");
+    let path = emit_checked(root, &emit, 4);
+    let bytes = fs::read(&path).unwrap();
+    let artifact = DependentArtifact::decode(&bytes).unwrap();
+    assert_eq!(artifact.encode().unwrap(), bytes);
+    assert_eq!(artifact.requirements.len(), 4);
+    let detached = report(&run(&mut replay(root, &path)), true);
+    replay_status(&detached, "not_checked", "verified");
+    let matched = report(&run(replay(root, &path).arg("--project").arg(root)), true);
+    replay_status(&matched, "matched", "verified");
+    assert_eq!(matched["obligation_digest"], artifact.obligation_digest);
+    assert_fresh_native_verdict(root, &path, 4);
+    assert_native_replay_independent(root, &path);
+
+    write(
+        root,
+        "laws/propositions.law",
+        &source.replace("Chain.Link(head, copy(T, tail))", "Chain.End()"),
+    );
+    assert!(!run(&mut verify(root)).status.success());
+    assert!(!run(replay(root, &path).arg("--project").arg(root))
+        .status
+        .success());
+}
+
+#[test]
+fn native_authored_indexed_pairs_and_impossible_propositions_replay() {
+    let dir = project();
+    let root = dir.path();
+    let source = r#"logic
+inductive Vector(T :: Type) -> Nat -> Type do
+  Empty() -> Vector(T, 0)
+  Push(n :: Nat, head :: T, tail :: Vector<T, n>) -> Vector(T, Nat.succ(n))
+end
+
+fn packed(T :: Type, element :: T) -> Sigma(fn n :: Nat -> Vector(T, n) end) do
+  let vector :: Vector<T, 1> = Vector.Push(0, element, Vector.Empty())
+  (1, vector)
+end
+
+theorem packs_one(T :: Type, element :: T) do
+  Sigma.fst(packed(T, element)) == 1
+end
+proof packs_one do refl end
+
+inductive Even -> Nat -> Prop do
+  Zero() -> Even(0)
+  Step(n :: Nat, h :: Even<n>) -> Even(Nat.succ(Nat.succ(n)))
+end
+
+theorem one_is_odd(impossible :: Even<1>) do False end
+proof one_is_odd do cases impossible do end end
+"#;
+    write(root, "laws/indexed.law", source);
+    let path = emit_checked(root, &root.join(".indexed-artifact"), 2);
+    assert_fresh_native_verdict(root, &path, 2);
+    assert_native_replay_independent(root, &path);
+    write(
+        root,
+        "laws/indexed.law",
+        &source.replace("(1, vector)", "(2, vector)"),
+    );
+    let rejected = run(&mut verify(root));
+    let report = report(&rejected, false);
+    assert!(report["laws"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|law| law["status"] == "unverified"));
+    assert!(!run(replay(root, &path).arg("--project").arg(root))
+        .status
+        .success());
+}
+
+#[test]
+fn native_sort_proof_preservation_artifact_and_execution() {
+    artifacts::ensure_mesh_rt_staticlib();
+    let dir = project();
+    let root = dir.path();
+    let sort = include_str!("fixtures/proofs/sort/sort.mpl");
+    write(root, "sort.mpl", sort);
+    write(
+        root,
+        "main.mpl",
+        include_str!("fixtures/proofs/sort/main.mpl"),
+    );
+    write(
+        root,
+        "laws/requirements.law",
+        include_str!("fixtures/proofs/sort/requirements.law"),
+    );
+    write(
+        root,
+        "laws/proofs.law",
+        include_str!("fixtures/proofs/sort/proofs.law"),
+    );
+    let baseline = root.join(".baseline.json");
+    let inventory = run(verify(root).arg("--list"));
+    report(&inventory, true);
+    fs::write(&baseline, inventory.stdout).unwrap();
+    let emit = root.join(".sort-proof");
+    let verified = report(
+        &run(verify(root)
+            .arg("--preserve")
+            .arg(&baseline)
+            .arg("--emit-proof")
+            .arg(&emit)),
+        true,
+    );
+    assert_eq!(verified["preservation"]["preserved"], true);
+    assert_eq!(verified["laws"].as_array().unwrap().len(), 10);
+    for law in verified["laws"].as_array().unwrap() {
+        checked(law);
+    }
+    let path = fs::read_dir(&emit).unwrap().next().unwrap().unwrap().path();
+    let artifact = DependentArtifact::decode(&fs::read(&path).unwrap()).unwrap();
+    assert!(artifact.source_model_digest.is_some());
+    let matched = report(&run(replay(root, &path).arg("--project").arg(root)), true);
+    replay_status(&matched, "matched", "verified");
+    assert_fresh_native_verdict(root, &path, 10);
+    assert_native_replay_independent(root, &path);
+    let output = root.join(if cfg!(windows) {
+        "sort-native.exe"
+    } else {
+        "sort-native"
+    });
+    let built = run(cli(root)
+        .arg("build")
+        .arg(root)
+        .arg("--output")
+        .arg(&output)
+        .env("MESH_VERIFY_BUILD_BACKEND", "native"));
+    assert!(
+        built.status.success(),
+        "{}",
+        artifacts::command_output_text(&built)
+    );
+    let execution = Command::new(&output).output().unwrap();
+    assert!(
+        execution.status.success(),
+        "{}",
+        artifacts::command_output_text(&execution)
+    );
+    assert_eq!(
+        execution.stdout,
+        include_bytes!("fixtures/proofs/sort/native.expected")
+    );
+    write(
+        root,
+        "sort.mpl",
+        &sort.replace("value <= head", "value >= head"),
+    );
+    let rejected = report(&run(verify(root).arg("--preserve").arg(&baseline)), false);
+    assert_eq!(rejected["preservation"]["preserved"], true);
+    assert!(!run(replay(root, &path).arg("--project").arg(root))
+        .status
+        .success());
+}
+
+#[test]
+fn native_indexed_embedded_evidence_checks_before_execution() {
+    artifacts::ensure_mesh_rt_staticlib();
+    let dir = project();
+    let root = dir.path();
+    let vector = include_str!("fixtures/proofs/evidence_native/vector.mpl");
+    let main = include_str!("fixtures/proofs/evidence_native/main.mpl");
+    write(root, "vector.mpl", vector);
+    write(root, "main.mpl", main);
+    let artifact = emit_checked(root, &root.join(".vector-proof"), 2);
+    assert_fresh_native_verdict(root, &artifact, 2);
+    assert_native_replay_independent(root, &artifact);
+    let binary = root.join(if cfg!(windows) {
+        "evidence.exe"
+    } else {
+        "evidence"
+    });
+    let build = || {
+        run(cli(root)
+            .arg("build")
+            .arg(root)
+            .arg("--output")
+            .arg(&binary)
+            .env("MESH_VERIFY_BUILD_BACKEND", "native"))
+    };
+    let built = build();
+    assert!(
+        built.status.success(),
+        "{}",
+        artifacts::command_output_text(&built)
+    );
+    let executed = Command::new(&binary).output().unwrap();
+    assert!(executed.status.success());
+    assert_eq!(executed.stdout, b"42\n");
+    write(
+        root,
+        "main.mpl",
+        &main.replace("deliver(double,", "deliver(single,"),
+    );
+    assert!(!build().status.success(), "mismatched index was accepted");
+    write(root, "main.mpl", main);
+    write(
+        root,
+        "vector.mpl",
+        &vector.replace("exact fits_when_equal(2, Eq.refl(2))", "goal"),
+    );
+    assert!(!build().status.success(), "open evidence was accepted");
+}
+
+#[test]
+fn default_native_embedded_proof_gate_builds_checked_evidence_and_rejects_open_proof() {
+    artifacts::ensure_mesh_rt_staticlib();
+    let dir = project();
+    let root = dir.path();
+    let source = "logic do\n  pub theorem reflexive(n :: Nat) do n == n end\n  proof reflexive do refl end\nend\n";
+    write(root, "receipt.mpl", source);
+    write(root, "main.mpl", "from Receipt import reflexive\nfn for_two() -> Proof<NatEq<2, 2>> do reflexive(2) end\nfn consume(evidence :: Proof<NatEq<2, 2>>) -> Int = 2\nfn main() do println(\"${consume(for_two())}\") end\n");
+    let binary = root.join(if cfg!(windows) {
+        "checked.exe"
+    } else {
+        "checked"
+    });
+    let mut build = cli(root);
+    build.arg("build").arg(root).arg("--output").arg(&binary);
+    let built = run(&mut build);
+    assert!(
+        built.status.success(),
+        "{}",
+        artifacts::command_output_text(&built)
+    );
+    let executed = Command::new(&binary).output().unwrap();
+    assert!(executed.status.success());
+    assert_eq!(executed.stdout, b"2\n");
+
+    write(root, "tests/evidence.test.mpl", "from Receipt import reflexive\n\nfn checked_value(evidence :: Proof<NatEq<2, 2>>) -> Int = 2\n\ntest(\"checked evidence\") do\n  assert_eq(checked_value(reflexive(2)), 2)\nend\n");
+    let mut test = cli(root);
+    test.arg("test").arg(root.join("tests/evidence.test.mpl"));
+    let checked_test = run(&mut test);
+    assert!(
+        checked_test.status.success(),
+        "{}",
+        artifacts::command_output_text(&checked_test)
+    );
+
+    // Choosing the reference checker explicitly must still require Lean,
+    // even though the same evidence checked natively.
+    let reference_path = root.join(if cfg!(windows) {
+        "reference.exe"
+    } else {
+        "reference"
+    });
+    for (backend, code) in [("reference", "V0202"), ("invalid", "X0001")] {
+        let rejected_build = run(cli(root)
+            .arg("build")
+            .arg(root)
+            .arg("--output")
+            .arg(&reference_path)
+            .arg("--json")
+            .env("MESH_VERIFY_BUILD_BACKEND", backend));
+        diagnostic(&rejected_build, code);
+        assert!(!reference_path.exists());
+
+        let rejected_test = run(cli(root)
+            .arg("test")
+            .arg(root.join("tests/evidence.test.mpl"))
+            .arg("--json")
+            .env("MESH_VERIFY_BUILD_BACKEND", backend));
+        diagnostic(&rejected_test, code);
+        if backend == "invalid" {
+            for output in [&rejected_build, &rejected_test] {
+                assert!(String::from_utf8_lossy(&output.stderr)
+                    .contains("MESH_VERIFY_BUILD_BACKEND must be `reference` or `native`"));
+            }
+        }
+    }
+
+    // An open proof is syntactically valid but cannot authorize a native build.
+    write(
+        root,
+        "receipt.mpl",
+        &source.replace("do refl end", "do goal end"),
+    );
+    let rejected_path = root.join(if cfg!(windows) {
+        "rejected.exe"
+    } else {
+        "rejected"
+    });
+    let mut build = cli(root);
+    build
+        .arg("build")
+        .arg(root)
+        .arg("--output")
+        .arg(&rejected_path)
+        .arg("--json");
+    let rejected = run(&mut build);
+    diagnostic(&rejected, "V0003");
+    assert!(!rejected_path.exists());
+    let mut test = cli(root);
+    test.arg("test")
+        .arg(root.join("tests/evidence.test.mpl"))
+        .arg("--json");
+    diagnostic(&run(&mut test), "V0003");
+}
+
+#[test]
+fn default_native_test_checks_original_entry_proofs() {
+    artifacts::ensure_mesh_rt_staticlib();
+    let dir = project();
+    let root = dir.path();
+    let entry = r#"from App import answer
+pub fn entry_answer() -> Int = answer()
+fn main() do println("original entry") end
+
+logic do
+  from Main import entry_answer
+  theorem entry_value() do entry_answer() == 42 end
+  proof entry_value do refl end
+end
+"#;
+    write(root, "app.mpl", "pub fn answer() -> Int = 42\n");
+    write(root, "main.mpl", entry);
+    write(
+        root,
+        "tests/answer.test.mpl",
+        "from App import answer\ntest(\"answer\") do\n  assert(answer() == 42)\nend\n",
+    );
+    let test = || run(cli(root).arg("test").arg(root).arg("--json"));
+    let passed = test();
+    assert!(
+        passed.status.success(),
+        "{}",
+        artifacts::command_output_text(&passed)
+    );
+    let stdout = String::from_utf8_lossy(&passed.stdout);
+    assert!(stdout.contains("1 test file passed"), "{stdout}");
+    assert!(!stdout.contains("original entry"));
+
+    write(root, "main.mpl", &entry.replace("== 42", "== 43"));
+    let rejected = test();
+    diagnostic(&rejected, "V0301");
+    assert!(!String::from_utf8_lossy(&rejected.stdout).contains("1 test file passed"));
+}
+
+#[test]
+fn native_authored_result_artifact_replays_only_checked_current_proof() {
+    let dir = project();
+    let root = dir.path();
+    let source = "laws/choose.law";
+    let law = format!("{CHOOSE_EXPECTATION}{CHOOSE_PROOF}");
+    write(root, "policy.mpl", CHOOSE_IMPL);
+    write(root, source, &law);
+    let missing = run(verify_default(root).args(["--backend", "reference", "--verdict"]));
+    diagnostic(&missing, "V0202");
+
+    let emit = root.join(".proof-artifacts");
+    let path = emit_checked(root, &emit, 1);
+    let artifact = read_proof_artifact(&path);
+    assert_proof_inventory(&artifact, &report(&run(verify(root).arg("--list")), true));
+    assert_eq!(artifact.requirements[0].requirement.access, "public");
+    assert_eq!(artifact.requirements[0].requirement.function, "choose");
+    assert_eq!(artifact.declarations.len(), 1);
+    assert!(artifact.source_model_digest.is_some());
+    assert_eq!(emit_checked(root, &emit, 1), path);
+    assert_fresh_native_verdict(root, &path, 1);
+    assert_native_replay_independent(root, &path);
+
+    let matched = || run(replay(root, &path).arg("--project").arg(root));
+    assert_proof_replay(&report(&matched(), true), &artifact, "matched", "verified");
+    assert_proof_replay(
+        &report(&run(&mut replay(root, &path)), true),
+        &artifact,
+        "not_checked",
+        "verified",
+    );
+
+    // Swapping branches and negating the condition preserves the result
+    // and the current authored proof, but changes the exported proposition.
+    write(root, "policy.mpl", "pub fn choose(flag :: Bool, value :: Int) -> Int do\n  if !flag do\n    0\n  else\n    value\n  end\nend\n");
+    checked(only_law(&report(&run(&mut verify(root)), true)));
+    let stale = matched();
+    assert_proof_replay(
+        &report(&stale, false),
+        &artifact,
+        "not_matched",
+        "unverified",
+    );
+    diagnostic(&stale, "V0302");
+    assert!(String::from_utf8_lossy(&stale.stderr)
+        .contains("source model digest does not match the checked project"));
+    write(root, "policy.mpl", CHOOSE_IMPL);
+
+    // A different, equivalent expectation must not match the saved law.
+    write(root, source, &format!("from Policy import choose\nlaw choose(enabled :: Bool, n :: Int) -> Int do\n  if enabled do\n    n\n  else\n    0\n  end\nend\n{CHOOSE_PROOF}"));
+    checked(only_law(&report(&run(&mut verify(root)), true)));
+    let stale = matched();
+    assert_proof_replay(
+        &report(&stale, false),
+        &artifact,
+        "not_matched",
+        "unverified",
+    );
+    diagnostic(&stale, "V0302");
+    assert!(String::from_utf8_lossy(&stale.stderr)
+        .contains("source model digest does not match the checked project"));
+
+    // The exact obligation is still true, but the replacement proof is bad.
+    write(
+        root,
+        source,
+        &format!("{CHOOSE_EXPECTATION}proof choose do refl end\n"),
+    );
+    let invalid = matched();
+    assert_proof_replay(
+        &report(&invalid, false),
+        &artifact,
+        "not_matched",
+        "unverified",
+    );
+    diagnostic(&invalid, "V0301");
+    let invalid_emit = root.join(".invalid-artifacts");
+    proof_rejected(
+        &run(verify(root).arg("--emit-proof").arg(&invalid_emit)),
+        "native result proof did not check",
+        source,
+    );
+    assert!(!invalid_emit.exists());
+
+    // An authored proof artifact cannot authorize a now-automatic law.
+    write(root, source, CHOOSE_EXPECTATION);
+    checked(only_law(&report(&run(&mut verify(root)), true)));
+    let automatic = matched();
+    assert_proof_replay(
+        &report(&automatic, false),
+        &artifact,
+        "not_matched",
+        "unverified",
+    );
+    diagnostic(&automatic, "V0302");
+    assert!(String::from_utf8_lossy(&automatic.stderr)
+        .contains("authored proof artifact cannot replace an automatic scalar law"));
+    assert_proof_replay(
+        &report(&run(&mut replay(root, &path)), true),
+        &artifact,
+        "not_checked",
+        "verified",
+    );
+    write(root, source, &law);
+    assert_proof_replay(&report(&matched(), true), &artifact, "matched", "verified");
+}
+
+#[test]
+fn native_named_replay_preservation_covers_unrelated_result_law() {
+    let dir = project();
+    let root = dir.path();
+    write(root, "laws/batch.law", NAMED_BATCH);
+    let path = emit_checked(root, &root.join(".proof-artifacts"), 2);
+    let artifact = read_proof_artifact(&path);
+    write(
+        root,
+        "another.mpl",
+        "pub fn allowed() -> Bool do true end\n",
+    );
+    write(
+        root,
+        "laws/allowed.law",
+        "from Another import allowed\nlaw allowed() -> Bool do true end\n",
+    );
+    let inventory = run(verify(root).arg("--list"));
+    assert_eq!(
+        report(&inventory, true)["laws"].as_array().unwrap().len(),
+        3
+    );
+    let snapshot = root.join(".baseline.json");
+    fs::write(&snapshot, &inventory.stdout).unwrap();
+    let preserved = || {
+        run(replay(root, &path)
+            .arg("--project")
+            .arg(root)
+            .arg("--preserve")
+            .arg(&snapshot))
+    };
+    let result = report(&preserved(), true);
+    assert_proof_replay(&result, &artifact, "matched", "verified");
+    assert_eq!(result["preservation"]["preserved"], true);
+
+    fs::rename(root.join("laws/batch.law"), root.join("laws/moved.law")).unwrap();
+    let moved = report(&preserved(), true);
+    assert_proof_replay(&moved, &artifact, "matched", "verified");
+    assert_eq!(moved["preservation"]["preserved"], true);
+
+    write(
+        root,
+        "another.mpl",
+        "pub fn allowed() -> Bool do false end\n",
+    );
+    write(
+        root,
+        "laws/allowed.law",
+        "from Another import allowed\nlaw allowed() -> Bool do false end\n",
+    );
+    let current = report(&run(verify(root).arg("--preserve").arg(&snapshot)), false);
+    for law in current["laws"].as_array().unwrap() {
+        checked(law);
+    }
+    let stale = preserved();
+    let result = report(&stale, false);
+    assert_proof_replay(&result, &artifact, "matched", "unverified");
+    assert_eq!(result["preservation"], current["preservation"]);
+    assert_eq!(result["preservation"]["preserved"], false);
+    assert_eq!(
+        result["preservation"]["changes"][0]["target"]["function"],
+        "allowed"
+    );
+    diagnostic(&stale, "V0002");
+    assert_eq!(fs::read(&snapshot).unwrap(), inventory.stdout);
+}
+
+fn assert_default_native_and_reference_requires_tools(root: &Path, code: &str) {
+    let inventory = report(&run(verify_default(root).arg("--list")), true);
+    let listed = only_law(&inventory);
+    for key in ["status", "backend", "assurance"] {
+        assert!(listed.get(key).is_none(), "{listed}");
+    }
+    // Inventory is backend-independent and never needs either external tool.
+    assert_eq!(inventory, report(&run(verify(root).arg("--list")), true));
+    assert_eq!(
+        inventory,
+        report(
+            &run(verify_default(root).args(["--backend", "reference", "--list"])),
+            true,
+        )
+    );
+
+    let verified = report(&run(&mut verify_default(root)), true);
+    let law = only_law(&verified);
+    checked(law);
+    assert_eq!(law["target"], listed["target"]);
+    assert_eq!(law["requirement_digest"], listed["requirement_digest"]);
+
+    let reference = run(verify_default(root).args(["--backend", "reference"]));
+    let result = report(&reference, false);
+    let law = only_law(&result);
+    assert_eq!(law["status"], "unverified");
+    assert!(law.get("backend").is_none(), "{law}");
+    assert!(law.get("assurance").is_none(), "{law}");
+    diagnostic(&reference, code);
+}
+
+#[test]
+fn verify_default_native_without_reference_tools() {
+    let dir = retry_project();
+    let root = dir.path();
+    assert_default_native_and_reference_requires_tools(root, "V0201");
+
+    // A default invocation must fail closed on a false automatic law.
+    write(
+        root,
+        "policy.mpl",
+        &POLICY.replace("remaining > 0", "remaining > 0 && remaining <= 8"),
+    );
+    let output = run(&mut verify_default(root));
+    let result = report(&output, false);
+    let law = only_law(&result);
+    assert_eq!(law["status"], "falsified");
+    assert_eq!(law["backend"], "native");
+    assert!(law.get("assurance").is_none());
+    diagnostic(&output, "V0001");
+
+    let dir = project();
+    let root = dir.path();
+    write(root, "laws/reflexive.law", REFLEXIVITY);
+    assert_default_native_and_reference_requires_tools(root, "V0202");
+
+    let dir = project();
+    let root = dir.path();
+    write(root, "policy.mpl", CHOOSE_IMPL);
+    write(
+        root,
+        "laws/choose.law",
+        &format!("{CHOOSE_EXPECTATION}{CHOOSE_PROOF}"),
+    );
+    assert_default_native_and_reference_requires_tools(root, "V0202");
+
+    let dir = project();
+    let root = dir.path();
+    write(root, "flags.mpl", FLAGS);
+    write(root, "laws/flags.law", FLAGS_LAW);
+    assert_default_native_and_reference_requires_tools(root, "V0202");
+}
+
+#[test]
+fn native_scalar_artifact_is_canonical_and_replays_only_the_exact_project_obligation() {
+    let dir = retry_project();
+    let root = dir.path();
+    let emit = root.join(".proof-artifacts");
+    let path = emit_scalar(root, &emit);
+    let bytes = fs::read(&path).unwrap();
+    assert_eq!(
+        path.file_name().unwrap().to_str().unwrap(),
+        format!("Proof_{:x}.mesh-proof.json", Sha256::digest(&bytes))
+    );
+    let artifact = Artifact::decode(&bytes).unwrap();
+    assert!(artifact.bindings.is_some());
+    assert_eq!(artifact.encode().unwrap(), bytes);
+    assert_eq!(emit_scalar(root, &emit), path);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+
+    let listed = report(&run(verify(root).arg("--list")), true);
+    let law = only_law(&listed);
+    let target = &law["target"];
+    let requirement = json!({
+        "package": target["package"], "module": target["module"],
+        "function": target["function"], "arity": target["arity"],
+        "signature": target["signature"], "access": law["access"],
+        "requirement_digest": law["requirement_digest"],
+    });
+    assert_eq!(
+        serde_json::to_value(&artifact.requirement).unwrap(),
+        requirement
+    );
+
+    let detached = report(&run(&mut replay(root, &path)), true);
+    replay_status(&detached, "not_checked", "verified");
+    assert_eq!(detached["requirement"], requirement);
+    assert_eq!(detached["obligation_digest"], artifact.obligation_digest);
+    let matched = report(&run(replay(root, &path).arg("--project").arg(root)), true);
+    replay_status(&matched, "matched", "verified");
+    assert_eq!(matched["requirement"], detached["requirement"]);
+    assert_eq!(matched["obligation_digest"], detached["obligation_digest"]);
+
+    // Even an equivalent implementation change alters the modeled obligation.
+    write(
+        root,
+        "policy.mpl",
+        &POLICY.replace("remaining > 0", "remaining >= 1"),
+    );
+    checked(only_law(&report(&run(&mut verify(root)), true)));
+    let stale = run(replay(root, &path).arg("--project").arg(root));
+    replay_status(&report(&stale, false), "not_matched", "unverified");
+    diagnostic(&stale, "V0302");
+    assert!(
+        String::from_utf8_lossy(&stale.stderr).contains("model does not match the checked project")
+    );
+    write(root, "policy.mpl", POLICY);
+
+    // Changing only the requirement is stale too, even if it remains true.
+    write(
+        root,
+        "laws/retry.law",
+        &RETRY_LAW.replace("left > 0", "left >= 1"),
+    );
+    checked(only_law(&report(&run(&mut verify(root)), true)));
+    let stale = run(replay(root, &path).arg("--project").arg(root));
+    replay_status(&report(&stale, false), "not_matched", "unverified");
+    diagnostic(&stale, "V0302");
+    assert!(String::from_utf8_lossy(&stale.stderr)
+        .contains("requirement does not match the checked project"));
+
+    // Detached replay still checks the stated model, not the current files.
+    replay_status(
+        &report(&run(&mut replay(root, &path)), true),
+        "not_checked",
+        "verified",
+    );
+    write(root, "laws/retry.law", RETRY_LAW);
+
+    // Both noncanonical bytes and a canonical-shaped but forged certificate
+    // must be rejected. Keep the original path for the export no-clobber test.
+    let altered = root.join(".mutated.mesh-proof.json");
+    let mut noncanonical = bytes.clone();
+    noncanonical.push(b'\n');
+    fs::write(&altered, &noncanonical).unwrap();
+    diagnostic(&run(&mut replay(root, &altered)), "V0302");
+
+    let mut forged = artifact;
+    *forged.certificate.gate_roots.last_mut().unwrap() = 1;
+    fs::write(&altered, serde_json::to_vec(&forged).unwrap()).unwrap();
+    diagnostic(&run(&mut replay(root, &altered)), "V0302");
+
+    fs::write(&path, &noncanonical).unwrap();
+    let output = run(verify(root).arg("--emit-proof").arg(&emit));
+    unverified(only_law(&report(&output, false)), "proof artifact differs");
+    assert_eq!(fs::read(&path).unwrap(), noncanonical);
+}
+
+#[test]
+fn native_authored_replay_binds_resolved_helpers_even_when_proposition_is_equal() {
+    let dir = project();
+    let root = dir.path();
+    let source = "fn first(x :: Int) -> Int = x + 1\nfn second(x :: Int) -> Int = x + 1\npub fn value(x :: Int) -> Int = first(x)\n";
+    write(root, "policy.mpl", source);
+    write(root, "laws/value.law", "from Policy import value\nlaw value(x :: Int) -> Int do x + 1 end\nproof value do refl end\n");
+    let before = emit_checked(root, &root.join(".before"), 1);
+    let old = read_proof_artifact(&before);
+    write(
+        root,
+        "policy.mpl",
+        &source.replace("= first(x)", "= second(x)"),
+    );
+    let after = emit_checked(root, &root.join(".after"), 1);
+    let new = read_proof_artifact(&after);
+    assert_eq!(old.requirements, new.requirements);
+    assert_eq!(old.declarations, new.declarations);
+    assert_ne!(old.source_model_digest, new.source_model_digest);
+    assert_ne!(old.obligation_digest, new.obligation_digest);
+    let rejected = run(replay(root, &before).arg("--project").arg(root));
+    replay_status(&report(&rejected, false), "not_matched", "unverified");
+    diagnostic(&rejected, "V0302");
+    assert_native_replay_independent(root, &after);
+}
+
+#[test]
+fn native_scalar_replay_binds_resolved_helpers_even_when_inlined_dag_is_equal() {
+    let dir = project();
+    let root = dir.path();
+    let source = "fn first(x :: Int) -> Int = x + 1\nfn second(x :: Int) -> Int = x + 1\npub fn value(x :: Int) -> Int = first(x)\n";
+    write(root, "policy.mpl", source);
+    write(
+        root,
+        "laws/value.law",
+        "from Policy import value\nlaw value(x :: Int) -> Int do x + 1 end\n",
+    );
+    let before = emit_scalar(root, &root.join(".before"));
+    let old = Artifact::decode(&fs::read(&before).unwrap()).unwrap();
+    write(
+        root,
+        "policy.mpl",
+        &source.replace("= first(x)", "= second(x)"),
+    );
+    let after = emit_scalar(root, &root.join(".after"));
+    let new = Artifact::decode(&fs::read(&after).unwrap()).unwrap();
+    assert_eq!(old.requirement, new.requirement);
+    assert_eq!(old.model, new.model);
+    assert_ne!(old.bindings, new.bindings);
+    assert_ne!(old.obligation_digest, new.obligation_digest);
+    let rejected = run(replay(root, &before).arg("--project").arg(root));
+    replay_status(&report(&rejected, false), "not_matched", "unverified");
+    diagnostic(&rejected, "V0302");
+    let matched = report(&run(replay(root, &after).arg("--project").arg(root)), true);
+    replay_status(&matched, "matched", "verified");
+}
+
+#[test]
+fn native_verify_and_project_replay_preserve_full_inventory() {
+    let dir = retry_project();
+    let root = dir.path();
+    write(
+        root,
+        "another.mpl",
+        "pub fn allowed() -> Bool do true end\n",
+    );
+    write(
+        root,
+        "laws/allowed.law",
+        "from Another import allowed\nlaw allowed() -> Bool do true end\n",
+    );
+    let snapshot = root.join(".baseline.json");
+    let inventory = run(verify(root).arg("--list"));
+    assert_eq!(
+        report(&inventory, true)["laws"].as_array().unwrap().len(),
+        2
+    );
+    fs::write(&snapshot, &inventory.stdout).unwrap();
+
+    let emit = root.join(".proof-artifacts");
+    let output = run(verify(root)
+        .arg("--preserve")
+        .arg(&snapshot)
+        .arg("--emit-proof")
+        .arg(&emit));
+    let result = report(&output, true);
+    assert_eq!(result["preservation"]["preserved"], true);
+    for law in result["laws"].as_array().unwrap() {
+        checked(law);
+    }
+    let path = fs::read_dir(&emit)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            Artifact::decode(&fs::read(p).unwrap())
+                .unwrap()
+                .requirement
+                .function
+                == "retry"
+        })
+        .unwrap();
+    let replay_preserve = || {
+        run(replay(root, &path)
+            .arg("--project")
+            .arg(root)
+            .arg("--preserve")
+            .arg(&snapshot))
+    };
+    let matched = report(&replay_preserve(), true);
+    replay_status(&matched, "matched", "verified");
+    assert_eq!(matched["preservation"]["preserved"], true);
+
+    // A law move preserves identity and its exact obligation.
+    fs::rename(root.join("laws/retry.law"), root.join("laws/moved.law")).unwrap();
+    let moved = report(&replay_preserve(), true);
+    replay_status(&moved, "matched", "verified");
+    assert_eq!(moved["preservation"]["preserved"], true);
+
+    // Keep the replayed law unchanged while weakening a different requirement.
+    // Both new laws are verifiable, but preservation must still fail.
+    write(
+        root,
+        "another.mpl",
+        "pub fn allowed() -> Bool do false end\n",
+    );
+    write(
+        root,
+        "laws/allowed.law",
+        "from Another import allowed\nlaw allowed() -> Bool do false end\n",
+    );
+    let changed = report(&run(verify(root).arg("--preserve").arg(&snapshot)), false);
+    for law in changed["laws"].as_array().unwrap() {
+        checked(law);
+    }
+    assert_eq!(changed["preservation"]["preserved"], false);
+    assert_eq!(changed["preservation"]["changes"][0]["change"], "changed");
+    assert_eq!(
+        changed["preservation"]["changes"][0]["target"]["function"],
+        "allowed"
+    );
+    let rejected = report(&replay_preserve(), false);
+    replay_status(&rejected, "matched", "unverified");
+    assert_eq!(rejected["preservation"], changed["preservation"]);
+    assert_eq!(fs::read(&snapshot).unwrap(), inventory.stdout);
+
+    // A baseline cannot be checked by detached replay.
+    assert!(!run(replay(root, &path).arg("--preserve").arg(&snapshot))
+        .status
+        .success());
+}
