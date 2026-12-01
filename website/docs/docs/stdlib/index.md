@@ -382,7 +382,7 @@ fn streamed(first :: Bytes, second :: Bytes) -> Bytes ! String do
   let a = CodecDecoder.push(decoder, first) ?
   let b = CodecDecoder.push(decoder, second) ?
   case CodecDecoder.finish(decoder) do
-    Err(error) -> Err(error)
+    Err(error)
     Ok(_) -> Bytes.concat(a, b)
   end
 end
