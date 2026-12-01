@@ -1173,6 +1173,138 @@ end
     }
 
     #[test]
+    fn lowering_transitive_resource_payloads_uses_declared_representation() {
+        use crate::mir::MirResourceDestructor;
+        use mesh_typeck::{ImportContext, ModuleExports};
+
+        let imports =
+            |module: &str, parse: &mesh_parser::Parse, checked: &mesh_typeck::TypeckResult| {
+                let exports = mesh_typeck::collect_exports(parse, checked);
+                let mut ctx = ImportContext::empty();
+                ctx.module_exports
+                    .insert(module.into(), ModuleExports::new(module.into(), &exports));
+                ctx.all_trait_defs = exports.trait_defs;
+                ctx.all_trait_impls = exports.trait_impls;
+                ctx
+            };
+
+        let receipts = mesh_parser::parse(
+            r#"resource ReceiptToken
+
+pub type Receipt do
+  Absent
+  Available(ReceiptToken)
+end
+"#,
+        );
+        assert!(receipts.ok(), "{:?}", receipts.errors());
+        let receipts_checked = mesh_typeck::check(&receipts);
+        assert!(
+            receipts_checked.errors.is_empty(),
+            "{:?}",
+            receipts_checked.errors
+        );
+        assert!(receipts_checked.type_registry.is_resource_name("Receipt"));
+        assert!(receipts_checked
+            .type_registry
+            .is_resource_name("ReceiptToken"));
+
+        let bridge = mesh_parser::parse(
+            r#"from Receipts import Receipt
+
+pub fn empty_receipt() -> Receipt do
+  Absent
+end
+"#,
+        );
+        assert!(bridge.ok(), "{:?}", bridge.errors());
+        let bridge_checked = mesh_typeck::check_with_imports(
+            &bridge,
+            &imports("Receipts", &receipts, &receipts_checked),
+        );
+        assert!(
+            bridge_checked.errors.is_empty(),
+            "{:?}",
+            bridge_checked.errors
+        );
+
+        // Exercise both a directly imported sum definition whose payload
+        // is private, and a transitive sum inferred from a function call.
+        // Neither program constructs or names the opaque resource.
+        for (source, context, visible_sum) in [
+            (
+                "from Receipts import Receipt\nfn discard(pending :: Receipt) -> Int do 1 end",
+                imports("Receipts", &receipts, &receipts_checked),
+                true,
+            ),
+            (
+                "from Bridge import empty_receipt\nfn discard() -> Int do\n  let pending = empty_receipt()\n  1\nend",
+                imports("Bridge", &bridge, &bridge_checked),
+                false,
+            ),
+        ] {
+            let main = mesh_parser::parse(source);
+            assert!(main.ok(), "{:?}", main.errors());
+            let main_checked = mesh_typeck::check_with_imports(&main, &context);
+            assert!(main_checked.errors.is_empty(), "{:?}", main_checked.errors);
+            assert!(!main_checked.type_registry.struct_defs.contains_key("ReceiptToken"));
+            assert!(!main_checked.type_registry.is_resource_name("ReceiptToken"));
+            assert_eq!(
+                main_checked.type_registry.sum_type_defs.contains_key("Receipt"),
+                visible_sum
+            );
+
+            let mir = lower_module_to_mir_raw(
+                &main,
+                &main_checked,
+                "Main",
+                &HashSet::new(),
+                &HashMap::new(),
+                &[(&receipts, &receipts_checked), (&bridge, &bridge_checked)],
+            )
+            .unwrap();
+            assert!(!mir.structs.iter().any(|def| def.name == "ReceiptToken"));
+            let receipt = mir.sum_types.iter().find(|def| def.name == "Receipt");
+            if visible_sum {
+                assert_eq!(receipt.unwrap().variants[1].fields, [MirType::Ptr]);
+            } else {
+                assert!(receipt.is_none());
+            }
+
+            let discard = mir
+                .functions
+                .iter()
+                .find(|function| function.name == "Main__discard")
+                .unwrap();
+            let drops: Vec<_> = discard
+                .body
+                .descendants()
+                .into_iter()
+                .filter_map(|expr| match expr {
+                    MirExpr::ResourceDrop {
+                        value, resource_ty, destructor,
+                    } if value.var_name() == Some("pending") => Some((resource_ty, destructor)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(drops.len(), 1, "{:?}", discard.body);
+            let (resource_ty, destructor) = drops[0];
+            assert_eq!(*resource_ty, MirType::SumType("Receipt".into()));
+            assert!(matches!(
+                destructor,
+                MirResourceDestructor::SumVariants(variants)
+                    if matches!(variants.as_slice(), [variant]
+                        if variant.tag == 1
+                            && variant.field_types == [MirType::Ptr]
+                            && matches!(variant.resource_fields.as_slice(), [field]
+                                if field.index == 0
+                                    && field.ty == MirType::Ptr
+                                    && matches!(field.destructor, MirResourceDestructor::Opaque)))
+            ), "{destructor:?}");
+        }
+    }
+
+    #[test]
     fn merge_mir_modules_prefers_dependency_layouts_over_importer_copies() {
         use crate::mir::{MirStructDef, MirSumTypeDef, MirVariantDef};
 

@@ -16779,6 +16779,10 @@ impl LoweredModule {
 /// any nominal type that can reach this module in an inferred value, through
 /// an imported function signature or as a field of an imported type. They
 /// also describe types at which this module's generics are specialized.
+/// Keep their checked resource classification as well as their definitions:
+/// opaque resources have pointer representation, resource arguments retain
+/// their nominal identity in layout names, and aggregates need that
+/// classification when building destruction plans.
 /// Do not add these names to the source-facing registry: it is still only
 /// the module's own declarations and direct imports. The frontend has
 /// already checked for conflicting nominal declarations across the project.
@@ -16789,30 +16793,40 @@ fn nominal_layout_registry(
     let mut registry = typeck.type_registry.clone();
     for &(parse, other) in other_modules {
         for item in parse.tree().items() {
-            match item {
+            let name = match item {
                 Item::StructDef(def) => {
                     let Some(name) = def.name().and_then(|n| n.text()) else {
                         continue;
                     };
-                    if let Some(info) = other.type_registry.struct_defs.get(&name) {
-                        registry
-                            .struct_defs
-                            .entry(name)
-                            .or_insert_with(|| info.clone());
-                    }
+                    let Some(info) = other.type_registry.struct_defs.get(&name) else {
+                        continue;
+                    };
+                    registry
+                        .struct_defs
+                        .entry(name.clone())
+                        .or_insert_with(|| info.clone());
+                    name
                 }
                 Item::SumTypeDef(def) => {
                     let Some(name) = def.name().and_then(|n| n.text()) else {
                         continue;
                     };
-                    if let Some(info) = other.type_registry.sum_type_defs.get(&name) {
-                        registry
-                            .sum_type_defs
-                            .entry(name)
-                            .or_insert_with(|| info.clone());
-                    }
+                    let Some(info) = other.type_registry.sum_type_defs.get(&name) else {
+                        continue;
+                    };
+                    registry
+                        .sum_type_defs
+                        .entry(name.clone())
+                        .or_insert_with(|| info.clone());
+                    name
                 }
-                _ => {}
+                _ => continue,
+            };
+            // Even if a definition was already present through an import,
+            // retain the resource classification from its declaring module.
+            // Do not copy unrelated imported names into this registry.
+            if other.type_registry.resource_types.contains(&name) {
+                registry.register_resource_type(name);
             }
         }
     }
@@ -17652,6 +17666,83 @@ fn examples() = (rebuild(Node([1])), rebuild(Node([true])))
             }),
             "resource structs must retain their field layout: {:?}",
             mir.structs
+        );
+    }
+
+    #[test]
+    fn nominal_layout_registry_keeps_declared_resource_classification() {
+        let owner = mesh_parser::parse(
+            r#"resource HiddenPermit
+
+struct HiddenRecord do
+  permit :: HiddenPermit
+end
+
+type HiddenState do
+  Pending
+  Accepted(HiddenRecord)
+end
+
+struct OrdinaryRecord do
+  value :: Int
+end
+"#,
+        );
+        assert!(owner.ok(), "{:?}", owner.errors());
+        let owner_checked = mesh_typeck::check(&owner);
+        assert!(
+            owner_checked.errors.is_empty(),
+            "{:?}",
+            owner_checked.errors
+        );
+        let consumer = mesh_parser::parse("fn value() -> Int do 1 end");
+        let consumer_checked = mesh_typeck::check(&consumer);
+        assert!(
+            consumer_checked.errors.is_empty(),
+            "{:?}",
+            consumer_checked.errors
+        );
+        let layout = nominal_layout_registry(&consumer_checked, &[(&owner, &owner_checked)]);
+
+        for (name, expected) in [
+            ("HiddenPermit", MirType::Ptr),
+            ("HiddenRecord", MirType::Struct("HiddenRecord".into())),
+            ("HiddenState", MirType::SumType("HiddenState".into())),
+        ] {
+            let ty = Ty::Con(TyCon::new(name));
+            let original = &consumer_checked.type_registry;
+            assert!(!original.struct_defs.contains_key(name));
+            assert!(!original.sum_type_defs.contains_key(name));
+            assert!(!original.is_resource_name(name));
+            assert!(owner_checked.type_registry.is_resource_name(name));
+            assert!(layout.is_resource_name(name));
+            assert_eq!(resolve_type(&ty, &layout), expected);
+            assert_eq!(
+                resolve_type(&ty, &layout),
+                resolve_type(&ty, &owner_checked.type_registry)
+            );
+
+            // A pointer-represented resource must keep its name in generic
+            // layouts, rather than being conflated with an ordinary Ptr.
+            let option = Ty::option(ty);
+            assert_eq!(
+                resolve_type(&option, &layout),
+                MirType::SumType(format!("Option_{name}"))
+            );
+            assert_eq!(
+                resolve_type(&option, &layout),
+                resolve_type(&option, &owner_checked.type_registry)
+            );
+        }
+
+        assert!(!layout.is_resource_name("OrdinaryRecord"));
+        assert_eq!(
+            resolve_type(&Ty::Con(TyCon::new("OrdinaryRecord")), &layout),
+            MirType::Struct("OrdinaryRecord".into())
+        );
+        assert_eq!(
+            resolve_type(&Ty::Con(TyCon::new("PgConn")), &layout),
+            MirType::Int
         );
     }
 
