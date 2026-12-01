@@ -74,7 +74,9 @@ activate an unreviewed fallback to preserve availability.
 
 ## Current Crypto V2 provider set
 
-The lockfile resolves this selected and license-reviewed Profile A set:
+The workspace `Cargo.lock` resolves this selected and license-reviewed
+Profile A set. The separate fuzz lockfile can resolve different transitive
+versions; it is not the production dependency inventory.
 
 | Capability | Direct dependency | Relevant resolved dependencies | License |
 |---|---|---|---|

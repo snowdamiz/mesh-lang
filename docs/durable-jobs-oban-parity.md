@@ -1,5 +1,10 @@
 # Durable Jobs and Oban parity plan
 
+Planning record started on 2026-11-19. The checklist defines the qualification
+work, not the current release status. For application code and operations, use
+the [Jobs guide](../website/docs/docs/concurrency/index.md#durable-jobs) and
+[operations guide](../website/docs/docs/concurrency/jobs-operations.md).
+
 Bring Mesh Jobs up to Oban 2.24.2 Core for PostgreSQL-backed applications. Preserve transactional enqueue, retries within the attempt budget, renewable claim fencing, isolated worker termination, and database-wide admission limits.
 
 PRs #37 and #38 are the starting implementation on main. J1 through J7 compare Mesh Jobs with pinned main and Oban Basic. Track other database engines and Oban Pro features as separate targets.

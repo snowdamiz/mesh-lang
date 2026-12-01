@@ -13,6 +13,8 @@ cargo fuzz run byte_operations
 
 `bash scripts/fuzz-smoke.sh OUTPUT_DIRECTORY [SECONDS_PER_TARGET]` runs the
 release smoke set and writes machine-readable evidence plus one log per target.
+Choose an output directory that does not exist yet. The default is 60 seconds
+per target; accepted durations are 1 through 3,600 seconds.
 It covers GC-backed byte operations, the production crypto provider, runtime
 protocol/routing/WebSocket decoders, and the lexer/parser. The crypto target
 (`crypto_provider`) also covers blind RSA: every input is parsed as an SPKI,

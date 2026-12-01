@@ -1,5 +1,10 @@
 # Database driver fixes plan
 
+Planning record from 2026-11-20. The checklist and prototype evidence describe
+the proposed work, not the current implementation or merge status. For the
+supported database API, see the
+[database guide](../website/docs/docs/databases/index.md).
+
 This plan removes known waste from the PostgreSQL and SQLite drivers in `compiler/mesh-rt/src/db/`. It serves people who write Mesh services that query a database. It adds one connection URL option and no other public API. It adds no new database, no replication, and no durable actor.
 
 The program enforces one rule. A fix lands only when the benchmark from D1 shows its gain on the base branch and on the PR head, with the same results returned.

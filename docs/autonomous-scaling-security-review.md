@@ -2,6 +2,9 @@
 
 Review date: 2026-07-16
 
+This is a historical review. Its findings and verification status refer to
+the reviewed implementation, not a new audit of the current release.
+
 Scope: protocol-two node identity and transport, operator control, external Docker driver service, Process/Docker capacity drivers, credential handling, replay protection, and audit redaction. The PostgreSQL application schema and unrelated website code are out of scope.
 
 ## Summary

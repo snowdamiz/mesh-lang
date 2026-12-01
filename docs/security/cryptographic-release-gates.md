@@ -165,8 +165,8 @@ audit/SBOM/reproducibility results, known limitations, and required review.
 
 Run `bash scripts/generate-crypto-release-evidence.sh OUTPUT_DIRECTORY` from a
 clean release revision to produce the audit JSON, CycloneDX 1.5 SBOM,
-secure-equality timing record, reproducibility comparison, release record,
-published ML-KEM vector, public-Mesh vector test log, logs, and checksums. The
-output record explicitly lists the remaining vector, fuzzing, target-matrix,
-secret-leak evidence that this command does not provide. Independent review
-is recorded separately and is not an approval credential.
+timing record, reproducibility comparison, release record, published ML-KEM
+and blind RSA vectors, known-answer test log, upstream dependency audit reports,
+and checksums. The output record lists the remaining vector, fuzzing,
+target-matrix, and secret-leak evidence that this command does not provide.
+Independent review is recorded separately and is not an approval credential.

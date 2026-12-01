@@ -1,5 +1,9 @@
 # Moving meshlang.dev and its services onto Cloudflare
 
+Historical migration notes from September 2026. Service state, permissions,
+DNS records, and remaining steps describe that migration, not current
+deployment instructions. Revalidate them before making any changes.
+
 The services run on Cloudflare. Workers custom domains only work
 when the zone is on Cloudflare, so `meshlang.dev` has to move off Vercel DNS
 (`ns1/ns2.vercel-dns.com`) for `packages.meshlang.dev` and

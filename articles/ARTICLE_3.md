@@ -2,6 +2,8 @@
 
 # The blog is live. Here’s what it’s for.
 
+> Historical launch note. It records the blog launch and editorial plans at the time of writing, not the current site structure.
+
 We finally shipped the blog section.
 
 Not because the internet needs more filler. The opposite.

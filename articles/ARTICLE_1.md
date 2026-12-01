@@ -3,6 +3,8 @@
 
 # The Sentry replacement that required inventing a language.
 
+> Historical product essay. It describes the Hyperpush and Mesh plans at the time of writing, not current product capabilities.
+
 Most error tracking tools force the same bad choice.
 
 Pay SaaS tax forever or self-host something that feels like punishment.
