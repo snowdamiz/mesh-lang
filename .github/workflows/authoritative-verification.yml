@@ -101,7 +101,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.compiler == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 100
     services:
       postgres:
         image: postgres:17
@@ -162,8 +162,8 @@ jobs:
         with:
           targets: x86_64-unknown-linux-gnu
 
-      # The ordinary workspace, reference audits and trusted policy check
-      # still need these pinned tools until the production backend flips.
+      # The ordinary workspace still uses the reference default during preview.
+      # The separate explicit-reference and formal jobs reuse these setup steps.
       - &install-reference-z3
         name: Install pinned law verifier solver
         shell: bash
@@ -193,48 +193,6 @@ jobs:
           test -x "$lean_bin/leanexport"
           test -x "$lean_bin/con-leche"
           echo "MESH_VERIFY_LEAN=$lean_bin/lean" >> "$GITHUB_ENV"
-
-      - name: Preserve trusted policy laws
-        if: github.event_name == 'pull_request'
-        shell: bash
-        timeout-minutes: 15
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: |
-          set -euo pipefail
-          if ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
-            git fetch --no-tags --depth=1 origin "$BASE_SHA"
-          fi
-          git cat-file -e "$BASE_SHA^{commit}"
-          changed=()
-          for policy in compiler/meshc/tests/fixtures/laws compiler/meshc/tests/fixtures/proofs/sort; do
-            if ! git diff --quiet "$BASE_SHA" HEAD -- "$policy" &&
-                [[ "$(git cat-file -t "$BASE_SHA:$policy" 2>/dev/null)" == tree ]]; then
-              test "$(git cat-file -t "HEAD:$policy")" = tree
-              changed+=("$policy")
-            fi
-          done
-          [[ "${#changed[@]}" -gt 0 ]] || exit 0
-
-          trusted_dir=$(mktemp -d "$RUNNER_TEMP/mesh-policy-laws.XXXXXXXX")
-          trap 'rm -rf -- "$trusted_dir"' EXIT
-          mkdir "$trusted_dir/base"
-          git archive "$BASE_SHA" | tar -xf - -C "$trusted_dir/base"
-          (
-            cd "$trusted_dir/base"
-            export CARGO_TARGET_DIR="$trusted_dir/target"
-            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$PWD/scripts/ci-x86_64-linux-gnu-clang"
-            cargo build --locked -p meshc --bin meshc
-          )
-          verifier="$trusted_dir/target/debug/meshc"
-          for policy in "${changed[@]}"; do
-            "$verifier" verify "$trusted_dir/base/$policy" --list --json > "$trusted_dir/base-laws.json"
-            verdict=()
-            if [[ "$policy" == */proofs/sort ]]; then
-              verdict+=(--verdict)
-            fi
-            "$verifier" verify "$policy" --preserve "$trusted_dir/base-laws.json" "${verdict[@]}"
-          done
 
       - name: Cargo cache
         uses: Swatinem/rust-cache@v2
@@ -282,16 +240,6 @@ jobs:
             --test e2e_performance --test e2e_library --test e2e_crypto_v2 --test e2e_secret \
             --test catalog_examples --test e2e_lsp --test e2e_plaintext --test e2e_migrate \
             --test e2e_supervisors
-
-      - name: Check skill updates and verify policy laws
-        shell: bash
-        timeout-minutes: 10
-        run: |
-          set -euo pipefail
-          cargo test --locked -p meshc --bin meshc --test e2e_laws --test e2e_test_entry_proofs \
-            --test e2e_law_inventory_audit --test e2e_proof_evidence_audit --test e2e_proof_model_audit \
-            --test e2e_scalar_audit --test e2e_test_proof_packages -- --test-threads=2
-          cargo test --locked -p meshc --bin meshc verify_solver::tests::pinned_z3 -- --ignored
 
       - name: Prove durable jobs on PostgreSQL
         timeout-minutes: 10
@@ -353,6 +301,103 @@ jobs:
             --test e2e_native_verification_upstream \
             --test e2e_native_historical_models --test e2e_native_historical_binding \
             --test e2e_native_historical_evidence --test e2e_native_historical_diagnostics -- --test-threads=2
+
+  # Keep explicit compiler reference audits and trusted-base policy
+  # preservation on pinned tools, independent of the ordinary workspace.
+  reference-compiler-audits:
+    name: Reference compiler audits and trusted policy laws
+    needs: changes
+    if: needs.changes.outputs.compiler == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # The pull request merge commit usually has the trusted base as a parent.
+          fetch-depth: 2
+
+      - *cache-llvm
+      - *install-llvm
+      - *configure-llvm
+      - *install-rust-linux
+
+      - *install-reference-z3
+      - *install-reference-lean
+
+      - name: Preserve trusted policy laws
+        if: github.event_name == 'pull_request'
+        shell: bash
+        timeout-minutes: 40
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          fi
+          git cat-file -e "$BASE_SHA^{commit}"
+          changed=()
+          for policy in compiler/meshc/tests/fixtures/laws compiler/meshc/tests/fixtures/proofs/sort; do
+            if ! git diff --quiet "$BASE_SHA" HEAD -- "$policy" &&
+                [[ "$(git cat-file -t "$BASE_SHA:$policy" 2>/dev/null)" == tree ]]; then
+              test "$(git cat-file -t "HEAD:$policy")" = tree
+              changed+=("$policy")
+            fi
+          done
+          [[ "${#changed[@]}" -gt 0 ]] || exit 0
+
+          trusted_dir=$(mktemp -d "$RUNNER_TEMP/mesh-policy-laws.XXXXXXXX")
+          trap 'rm -rf -- "$trusted_dir"' EXIT
+          mkdir "$trusted_dir/base"
+          git archive "$BASE_SHA" | tar -xf - -C "$trusted_dir/base"
+          (
+            cd "$trusted_dir/base"
+            export CARGO_TARGET_DIR="$trusted_dir/target"
+            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$PWD/scripts/ci-x86_64-linux-gnu-clang"
+            cargo build --locked -p meshc --bin meshc
+          )
+          verifier="$trusted_dir/target/debug/meshc"
+          # A trusted base may predate backend selection. When supported,
+          # retain explicit reference verification even after the default flips.
+          backend=()
+          help=$("$verifier" verify --help)
+          if grep -q -- '--backend' <<<"$help"; then
+            backend+=(--backend reference)
+          fi
+          for policy in "${changed[@]}"; do
+            "$verifier" verify "$trusted_dir/base/$policy" "${backend[@]}" --list --json > "$trusted_dir/base-laws.json"
+            verdict=()
+            if [[ "$policy" == */proofs/sort ]]; then
+              verdict+=(--verdict)
+            fi
+            "$verifier" verify "$policy" "${backend[@]}" --preserve "$trusted_dir/base-laws.json" "${verdict[@]}"
+          done
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: authoritative-reference-compiler-audits-x86_64-unknown-linux-gnu
+
+      - name: Build runtime static libraries and compile reference audit tests
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p mesh-rt -p mesh-test-rt
+          cargo test --locked -p meshc --bin meshc --test e2e_laws --test e2e_test_entry_proofs \
+            --test e2e_law_inventory_audit --test e2e_proof_evidence_audit --test e2e_proof_model_audit \
+            --test e2e_scalar_audit --test e2e_test_proof_packages --no-run
+
+      - name: Run compiler unit tests and explicit reference audits
+        shell: bash
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          cargo test --locked -p meshc --bin meshc --test e2e_laws --test e2e_test_entry_proofs \
+            --test e2e_law_inventory_audit --test e2e_proof_evidence_audit --test e2e_proof_model_audit \
+            --test e2e_scalar_audit --test e2e_test_proof_packages -- --test-threads=2
+          cargo test --locked -p meshc --bin meshc verify_solver::tests::pinned_z3 -- --ignored
 
   # Development-time oracles and formal judgments remain authoritative
   # independently of the checker-free CLI and core jobs. Neither needs LLVM.

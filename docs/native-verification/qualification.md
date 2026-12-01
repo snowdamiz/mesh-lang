@@ -154,8 +154,20 @@ workflows for this exact head also passed.
 This qualifies explicit native preview installation and native replay on
 those targets, not a change to default command selection. Hosted release
 qualification was installer-only; no release has been published or merged.
-The broader authoritative workspace check remained in progress at this
-observation. Its exact result is needed before the production default switch.
+The broader authoritative run subsequently completed with all PostgreSQL
+compatibility jobs and the `Run core workspace tests` step passing, including
+the runtime suite. The next step, `Check skill updates and verify policy laws`,
+timed out on its ten-minute watchdog on 2026-12-01 while Cargo/Rustc/LLD were
+still compiling and linking the compiler audit binaries; no failing test was
+reported by that step. The final two database proof steps of that particular
+job did not run. This is an incomplete authoritative gate, not a pass.
+
+The reference compiler audits and trusted-base preservation have therefore
+been moved to their own authoritative job, with separately bounded compilation
+and execution steps. The broad workspace keeps its reference tools until the
+rollout gate is satisfied. No tests or preservation requirements are removed.
+The revised opt-in preview must pass the authoritative workflow before the
+production default is changed.
 
 ## Assurance boundary
 
