@@ -67,11 +67,23 @@ to preview them on ports 5173 and 5174. Override their cross-site links with
 
 Pull requests and pushes to `main` run the authoritative verification,
 cross-platform compatibility, and performance smoke checks for the affected
-parts of the repository. New pull request commits cancel older runs of those
-workflows. A newer push does not cancel a running main-branch workflow.
-The authoritative workflow runs workspace and compiler integration tests in
-parallel. Its two PostgreSQL jobs each cover versions 17.11, 18.7, and 19.0,
-on Linux and macOS respectively, with separate proof artifacts per version.
+parts of the repository. New commits cancel superseded pull request and main
+runs of those workflows. Manual dispatches and nightly runs are independent.
+Release and deployment workflows retain their own concurrency policies.
+
+| Compiler change | Pull request verification |
+| --- | --- |
+| Only formatter, linter or LSP source/tests | All three tooling crates, tooling and LSP integration tests, and lint/format checks |
+| Lexer, parser or type checker source/tests | Workspace, compiler integration and proofs, Linux PostgreSQL 17.11, and performance smoke |
+| Other compiler inputs, build configuration, scripts or unknown paths | Full verification, including all six release-build targets and all six PostgreSQL version/OS combinations |
+
+Mixed changes do not qualify for the focused tooling shard. Compiler changes
+on `main` and manual dispatches retain full verification. The grouped
+PostgreSQL jobs build versions 17.11, 18.7 and 19.0 on Linux and macOS.
+Version 17.11 also runs version-independent unit tests; later versions run
+the live tests and effect fence. Each version has separate proof artifacts.
+The pinned Mesh/Oban baseline runs nightly on Linux with PostgreSQL 17.11,
+on manual dispatch, and when its harness inputs change.
 
 The [release asset workflow](.github/workflows/release.yml) builds and tests
 the installers when their inputs change on `main`, weekly, and on release

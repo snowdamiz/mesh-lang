@@ -25,6 +25,12 @@ on:
         value: ${{ jobs.changes.outputs.registry }}
       editors:
         value: ${{ jobs.changes.outputs.editors }}
+      tooling_only:
+        value: ${{ jobs.changes.outputs.tooling_only }}
+      deep:
+        value: ${{ jobs.changes.outputs.deep }}
+      parity_baseline:
+        value: ${{ jobs.changes.outputs.parity_baseline }}
 
 jobs:
   changes:
@@ -37,6 +43,9 @@ jobs:
       packages_site: ${{ steps.areas.outputs.packages_site }}
       registry: ${{ steps.areas.outputs.registry }}
       editors: ${{ steps.areas.outputs.editors }}
+      tooling_only: ${{ steps.areas.outputs.tooling_only }}
+      deep: ${{ steps.areas.outputs.deep }}
+      parity_baseline: ${{ steps.areas.outputs.parity_baseline }}
     steps:
       # Full history to find the base commit; the diff only needs trees.
       - uses: actions/checkout@v4
@@ -63,17 +72,24 @@ jobs:
           elif [[ "$EVENT" == push && "$GITHUB_REF" == refs/heads/* ]]; then
             workflow="${WORKFLOW_REF%@*}"
             workflow="${workflow##*/}"
+            # The nightly baseline does not verify compiler changes. It must
+            # never advance authoritative verification's push comparison.
+            event_filter=()
+            if [[ "$workflow" == authoritative-verification.yml ]]; then
+              event_filter=(--event push)
+            fi
             # Excluding this run keeps "Re-run all jobs" on a green run from
             # comparing the commit with itself.
             base="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$workflow" \
-              --branch "$GITHUB_REF_NAME" --status success --limit 20 --json databaseId,headSha \
+              --branch "$GITHUB_REF_NAME" "${event_filter[@]}" --status success --limit 20 --json databaseId,headSha \
               --jq "map(select(.databaseId != $GITHUB_RUN_ID))[0].headSha // \"\"")" || base=""
           fi
 
           if [[ -n "$base" ]] && git cat-file -e "$base^{commit}" 2>/dev/null; then
             echo "changes since $base:"
-            git diff --name-only --no-renames "$base" HEAD | tee changed-paths.txt
-            bash scripts/ci-changed-areas.sh <changed-paths.txt | tee -a "$GITHUB_OUTPUT"
+            git diff --name-only --no-renames -z "$base" HEAD >changed-paths.txt
+            git diff --name-only --no-renames "$base" HEAD
+            bash scripts/ci-changed-areas.sh --null <changed-paths.txt | tee -a "$GITHUB_OUTPUT"
           else
             echo "nothing to compare with ($EVENT): everything runs"
             bash scripts/ci-changed-areas.sh --all | tee -a "$GITHUB_OUTPUT"
