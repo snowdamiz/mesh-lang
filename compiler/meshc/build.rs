@@ -1,3 +1,6 @@
+#[path = "skill_validation.rs"]
+mod skill_validation;
+
 use std::collections::HashSet;
 use std::fmt::Write;
 use std::fs;
@@ -18,9 +21,24 @@ fn main() {
     let root = manifest_dir.join(guide);
     println!("cargo:rerun-if-changed={guide}");
 
+    for entry in fs::read_dir(&root).expect("read the Mesh skill root") {
+        let entry = entry.expect("read skill root entry");
+        let name = entry.file_name();
+        let file_type = entry.file_type().unwrap();
+        match name.to_str() {
+            Some("SKILL.md") => assert!(file_type.is_file(), "SKILL.md must be a file"),
+            Some("references") => assert!(file_type.is_dir(), "references must be a directory"),
+            _ => panic!(
+                "unexpected entry in Mesh skill root: {}",
+                name.to_string_lossy()
+            ),
+        }
+    }
+
     let index = fs::read_to_string(root.join("SKILL.md")).expect("read the Mesh skill index");
-    assert!(index.starts_with("---\nname: mesh\ndescription: "));
+    let index_body = skill_validation::parse_frontmatter(&index);
     let mut files = vec!["SKILL.md".to_owned()];
+    let mut bodies = Vec::new();
     for entry in fs::read_dir(root.join("references")).expect("read the Mesh guide topics") {
         let entry = entry.expect("read guide directory entry");
         assert!(entry.file_type().unwrap().is_file());
@@ -28,20 +46,18 @@ fn main() {
         let slug = name.strip_suffix(".md").expect("Markdown topic");
         assert!(!slug.is_empty() && slug.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'));
         let path = format!("references/{name}");
-        assert!(
-            index.contains(&format!("]({path})")),
-            "unlisted topic {path}"
-        );
         let body = fs::read_to_string(entry.path()).expect("read the Mesh guide topic");
         assert!(body.starts_with("# "), "expected a topic heading in {path}");
-        files.push(path);
+        files.push(path.clone());
+        bodies.push((path, body));
     }
-    for (offset, _) in index.match_indices("](references/") {
-        let path = index[offset + 2..].split(')').next().unwrap();
+    let indexed_targets = skill_validation::validate_markdown_links("SKILL.md", index_body, &files);
+    for (path, body) in &bodies {
         assert!(
-            files.iter().any(|file| file == path),
-            "missing topic {path}"
+            indexed_targets.contains(path.as_str()),
+            "unlisted topic {path}"
         );
+        skill_validation::validate_markdown_links(path, body, &files);
     }
     files.sort_unstable();
 

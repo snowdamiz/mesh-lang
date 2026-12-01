@@ -4,9 +4,9 @@
 
 ## Handling and propagation
 
-A `case` handles the variants explicitly. Postfix `?` unwraps `Ok` or `Some`, or exits the enclosing function or closure immediately with `Err` or `None`. The enclosing return type must be the corresponding `Result` or `Option`, and can be inferred. Handle failures explicitly in `main`, which returns unit.
+A `case` handles the variants explicitly. Postfix `?` unwraps `Ok` or `Some`, or exits the enclosing function or closure immediately with `Err` or `None`. The enclosing return type must be the corresponding `Result` or `Option`, and can be inferred when the error type does not change. Handle failures explicitly in `main`, which returns unit.
 
-Multiple `?` operations stop at the first failure or absence. After a pipe, `x |> parse()?` means `(x |> parse())?`. If the error type changes during propagation, the compiler uses a matching `From<SourceError>` implementation for the destination error type. `Result.map_err` can supply a conversion or add context before propagation.
+Multiple `?` operations stop at the first failure or absence. After a pipe, `x |> parse()?` means `(x |> parse())?`. Converting errors via `From<SourceError>` during `?` requires an explicit return type annotation (`-> Result<T, TargetErr>`); without one, `?` unifies error types directly and fails with E0036. `Result.map_err` can supply a conversion or add context before propagation.
 
 ```mesh
 struct InputError do
@@ -55,7 +55,7 @@ The program prints `42`, `expected an integer`, `-5: expected a positive number`
 
 ## Option and Result helpers
 
-Each helper takes the option or result first and can be called by module, through a pipe, or as a method.
+Each helper takes the option or result first and can be called by module, through a pipe, or as a method. `Option` and `Result` do not define `unwrap`, `expect`, `unwrap_or_else`, `ok_or_else`, or `filter`; use the helpers below, `case`, or `?`.
 
 | Helper | Behavior |
 | --- | --- |
