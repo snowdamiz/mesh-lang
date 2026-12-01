@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 unset MESH_JOBS_DISPOSABLE_ROLE_PROOF MESH_JOBS_TEST_ROLE_PASSWORD
 postgres_version=
+live_only=false
 parity_driver_check=false
 j6_roles=false
 sql_proof=
@@ -16,6 +17,14 @@ while (( $# > 0 )); do
       fi
       postgres_version="$2"
       shift 2
+      ;;
+    --live-only)
+      if "$live_only"; then
+        echo "Select --live-only at most once." >&2
+        exit 2
+      fi
+      live_only=true
+      shift
       ;;
     --parity-driver-check)
       parity_driver_check=true
@@ -34,11 +43,15 @@ while (( $# > 0 )); do
       shift
       ;;
     *)
-      printf 'Usage: %s [--compatibility VERSION] [--parity-driver-check] [--j6-roles] | --effect-transaction | --effect-fence | --effect-compiled\n' "$0" >&2
+      printf 'Usage: %s [--compatibility VERSION [--live-only]] [--parity-driver-check] [--j6-roles] | --effect-transaction | --effect-fence | --effect-compiled\n' "$0" >&2
       exit 2
       ;;
   esac
 done
+if "$live_only" && [[ -z "$postgres_version" ]]; then
+  echo "--live-only requires --compatibility VERSION." >&2
+  exit 2
+fi
 if [[ -n "$sql_proof" ]] && { [[ -n "$postgres_version" ]] || "$parity_driver_check" || "$j6_roles"; }; then
   echo "--$sql_proof runs on its own." >&2
   exit 2
@@ -61,7 +74,9 @@ if revision=$(git rev-parse --verify HEAD 2>/dev/null); then
 fi
 printf 'Jobs proof host: %s\n' "$(uname -sm)"
 
-if "$parity_driver_check"; then
+# These harness checks use synthetic data and peers, not the PostgreSQL server.
+# The full 17.11 compatibility lane runs them once per OS.
+if "$parity_driver_check" && ! "$live_only"; then
   python3 scripts/jobs-parity.py --self-check
   PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/tests -p test_jobs_parity_fault.py
 fi
@@ -75,8 +90,14 @@ verify() {
     cargo test --locked -p meshc --test e2e_pg_conn_ownership --test e2e_db_values \
       --test e2e_migrate -- --ignored --test-threads=1
   fi
-  cargo test --locked -p mesh-rt --lib db::pg::tests
-  cargo test --locked -p mesh-rt --lib jobs:: -- --include-ignored --test-threads=1
+  if "$live_only"; then
+    # Live Jobs lib tests are #[ignore]; the full 17.11 lane covers the
+    # ordinary lib tests (including the driver's synthetic wire peers).
+    cargo test --locked -p mesh-rt --lib jobs:: -- --ignored --test-threads=1
+  else
+    cargo test --locked -p mesh-rt --lib db::pg::tests
+    cargo test --locked -p mesh-rt --lib jobs:: -- --include-ignored --test-threads=1
+  fi
   cargo test --locked -p meshc --test e2e_durable_jobs -- --nocapture
 }
 
