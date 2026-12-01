@@ -52,7 +52,8 @@ variables to `install.sh` or `install.ps1`. See
 | `MESH_INSTALL_STRICT_PROOF` | Installers | `1`, `true`, `yes`, `on` | Off | Missing `SHA256SUMS`, missing entries, and malformed checksums fail the install rather than warn. `install.sh` also accepts `TRUE`, `YES`, and `ON`. `install.ps1` ignores case. |
 | `MESH_UPDATE_INSTALLER_URL` | `meshc update`, `meshpkg update` | URL | `https://meshlang.dev/install.sh` (`install.ps1` on Windows) | Downloads and executes whatever installer script this URL serves. |
 | `HOME`, `USERPROFILE` | `install.sh`, `install.ps1` | Directory | None | Install root: `~/.mesh` for shell, `%USERPROFILE%\.mesh` for PowerShell. |
-| `SHELL` | `install.sh` | Shell path | None | For `zsh`, adds the `PATH` line to `~/.zshrc`, creating the file if needed. |
+| `SHELL` | `install.sh` | Shell path | None | For `zsh`, adds the `PATH` line to `~/.zshenv`, creating the file if needed. zsh reads that file in every shell, including non-interactive ones. |
+| `ZDOTDIR` | `install.sh` | Directory | Unset | Without a `~/.zshenv`, the zsh `PATH` line goes to `$ZDOTDIR/.zshenv` instead. |
 | `NO_COLOR` | Installers | Any non-empty value | Unset | Turns off colored installer messages. |
 
 ## Cluster CLI and proofs
