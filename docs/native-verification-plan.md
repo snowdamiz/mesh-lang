@@ -384,7 +384,7 @@ Neither a timeout nor a sampled pass counts as evidence.
   native backend.
 - [x] Complete independent review and formal specification; publish
   evidence supporting the kernel's stated guarantees.
-- [ ] Verify reproducibility on clean checkouts and supported platforms.
+- [x] Verify reproducibility on clean checkouts and supported platforms.
 
 **Gate:** checked native replay is reproducible, rejects mismatched
 obligations, and preserves requirement inventories. An independent

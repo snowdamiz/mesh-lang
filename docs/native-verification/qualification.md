@@ -140,14 +140,22 @@ Windows, separate pinned Z3/Lean formal checks, formatting, docs/site build,
 and extension package checks. Workspace and PostgreSQL compatibility jobs
 were still outstanding at the observation time. Its matching
 [installer-only release run](https://github.com/snowdamiz/mesh-lang/actions/runs/46544986397)
-was also in progress. The earlier installer workflow passed GNU Linux
-(x86_64 and aarch64), Windows, and isolated musl native smoke before being
-superseded; these results do not qualify the newer exact revision.
+completed successfully on the same exact commit (2026-12-01). All six
+build targets and native smoke gates passed: Linux GNU x86_64 and aarch64,
+Windows x86_64, macOS x86_64 and aarch64, and the Linux musl archive-only
+smoke. GNU Linux and musl verification used checked network isolation;
+Windows and macOS explicitly configured absent reference tools without
+claiming network isolation. The [artifact exchange comparison job](https://github.com/snowdamiz/mesh-lang/actions/runs/46544986397/job/142312298230)
+passed, confirming all 42 artifacts (seven fixtures times six targets) were
+byte-for-byte equal for each fixture, with the SHA-256 values in the local
+artifact table above. The performance smoke and cross-platform compatibility
+workflows for this exact head also passed.
 
-Hosted release qualification is installer-only, never release publication.
-The release gate must check all six targets and byte-for-byte exchange of
-native artifacts, with network isolation on Linux. Local runs with missing
-checker paths do not establish network isolation or a hosted platform pass.
+This qualifies explicit native preview installation and native replay on
+those targets, not a change to default command selection. Hosted release
+qualification was installer-only; no release has been published or merged.
+The broader authoritative workspace check remained in progress at this
+observation. Its exact result is needed before the production default switch.
 
 ## Assurance boundary
 
