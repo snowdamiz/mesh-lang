@@ -1802,6 +1802,82 @@ fn runtime_symbols() -> Vec<(&'static str, *const ())> {
             mesh_rt::actor::mesh_process_whereis as *const (),
         ),
         (
+            "mesh_protobuf_encode_bytes",
+            mesh_rt::protobuf::mesh_protobuf_encode_bytes as *const (),
+        ),
+        (
+            "mesh_protobuf_encode_double",
+            mesh_rt::protobuf::mesh_protobuf_encode_double as *const (),
+        ),
+        (
+            "mesh_protobuf_encode_fixed32",
+            mesh_rt::protobuf::mesh_protobuf_encode_fixed32 as *const (),
+        ),
+        (
+            "mesh_protobuf_encode_fixed64",
+            mesh_rt::protobuf::mesh_protobuf_encode_fixed64 as *const (),
+        ),
+        (
+            "mesh_protobuf_encode_float",
+            mesh_rt::protobuf::mesh_protobuf_encode_float as *const (),
+        ),
+        (
+            "mesh_protobuf_encode_int64",
+            mesh_rt::protobuf::mesh_protobuf_encode_int64 as *const (),
+        ),
+        (
+            "mesh_protobuf_encode_sint64",
+            mesh_rt::protobuf::mesh_protobuf_encode_sint64 as *const (),
+        ),
+        (
+            "mesh_protobuf_encode_varint",
+            mesh_rt::protobuf::mesh_protobuf_encode_varint as *const (),
+        ),
+        (
+            "mesh_protobuf_encode_varint_value",
+            mesh_rt::protobuf::mesh_protobuf_encode_varint_value as *const (),
+        ),
+        (
+            "mesh_protobuf_next_field",
+            mesh_rt::protobuf::mesh_protobuf_next_field as *const (),
+        ),
+        (
+            "mesh_protobuf_read_double",
+            mesh_rt::protobuf::mesh_protobuf_read_double as *const (),
+        ),
+        (
+            "mesh_protobuf_read_fixed32",
+            mesh_rt::protobuf::mesh_protobuf_read_fixed32 as *const (),
+        ),
+        (
+            "mesh_protobuf_read_fixed64",
+            mesh_rt::protobuf::mesh_protobuf_read_fixed64 as *const (),
+        ),
+        (
+            "mesh_protobuf_read_float",
+            mesh_rt::protobuf::mesh_protobuf_read_float as *const (),
+        ),
+        (
+            "mesh_protobuf_read_int64",
+            mesh_rt::protobuf::mesh_protobuf_read_int64 as *const (),
+        ),
+        (
+            "mesh_protobuf_read_sint64",
+            mesh_rt::protobuf::mesh_protobuf_read_sint64 as *const (),
+        ),
+        (
+            "mesh_protobuf_read_varint",
+            mesh_rt::protobuf::mesh_protobuf_read_varint as *const (),
+        ),
+        (
+            "mesh_protobuf_validate",
+            mesh_rt::protobuf::mesh_protobuf_validate as *const (),
+        ),
+        (
+            "mesh_protobuf_varint_end",
+            mesh_rt::protobuf::mesh_protobuf_varint_end as *const (),
+        ),
+        (
             "mesh_query_fragment",
             mesh_rt::mesh_query_fragment as *const (),
         ),
