@@ -39,7 +39,6 @@ fn check_error_limits() -> Unit!String do
   expect_error(parse(source, 0, 16, 32, 100, 1, 10000), "output_limit")
   let bad = Bytes.from_hex("ff")?
   expect_error(parse(bad, 0, 1, 32, 100, 8192, 10000), "invalid_utf8")
-
   let empty = parse(Bytes.from_utf8(""), 0, 0, 1, 1, 4096, 10000)?
   let value = Json.parse(Bytes.to_utf8(empty)?)?
   assert_eq(Json.array_length(Json.object_get(value, "nodes")?)?, 1)

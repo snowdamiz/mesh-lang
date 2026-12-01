@@ -2148,11 +2148,33 @@ pub fn register_builtins(
             Ty::Tuple(vec![]),
         )),
     );
+    // HTTP.serve_on(Router, String, Int) -> ()
+    env.insert(
+        "http_serve_on".into(),
+        Scheme::mono(Ty::fun(
+            vec![router_t.clone(), Ty::string(), Ty::int()],
+            Ty::Tuple(vec![]),
+        )),
+    );
     // HTTP.serve_tls(Router, Int, String, String) -> () (Phase 56)
     env.insert(
         "http_serve_tls".into(),
         Scheme::mono(Ty::fun(
             vec![router_t.clone(), Ty::int(), Ty::string(), Ty::string()],
+            Ty::Tuple(vec![]),
+        )),
+    );
+    // HTTP.serve_tls_on(Router, String, Int, String, String) -> ()
+    env.insert(
+        "http_serve_tls_on".into(),
+        Scheme::mono(Ty::fun(
+            vec![
+                router_t.clone(),
+                Ty::string(),
+                Ty::int(),
+                Ty::string(),
+                Ty::string(),
+            ],
             Ty::Tuple(vec![]),
         )),
     );
@@ -3953,6 +3975,8 @@ mod tests {
         assert!(env.lookup("http_router").is_some());
         assert!(env.lookup("http_route").is_some());
         assert!(env.lookup("http_serve").is_some());
+        assert!(env.lookup("http_serve_on").is_some());
+        assert!(env.lookup("http_serve_tls_on").is_some());
         assert!(env.lookup("http_response").is_some());
 
         // Request accessors
