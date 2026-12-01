@@ -160,6 +160,26 @@ pub enum VariantFieldInfo {
     Named(String, Ty),
 }
 
+/// Semantic facts that follow checked types across module boundaries. A
+/// signature can name a private or transitively imported nominal type
+/// without making that declaration available to source name resolution.
+#[derive(Clone, Debug, Default)]
+pub struct NominalContainment {
+    /// Nominal struct and sum layouts known to the declaring modules.
+    pub nominal_types: FxHashSet<String>,
+    /// Nominal types whose values unconditionally have affine ownership.
+    pub resource_types: FxHashSet<String>,
+}
+
+impl NominalContainment {
+    fn extend(&mut self, other: &Self) {
+        self.nominal_types
+            .extend(other.nominal_types.iter().cloned());
+        self.resource_types
+            .extend(other.resource_types.iter().cloned());
+    }
+}
+
 /// Registry for struct definitions, type aliases, and sum type definitions.
 ///
 /// This is the central store of all type definitions in a Mesh program.
@@ -174,8 +194,11 @@ pub struct TypeRegistry {
     pub sum_type_defs: FxHashMap<String, SumTypeDefInfo>,
     indexed_type_qualifiers: FxHashMap<String, (String, String)>,
     proof_predicates: crate::proof_values::ProofPredicates,
-    /// Nominal types whose values have affine resource ownership.
+    /// Source-visible nominal types whose values have affine resource
+    /// ownership. Used for name resolution, not the full semantic query.
     pub resource_types: FxHashSet<String>,
+    /// Facts from dependencies, including names that are not in scope.
+    imported_containment: NominalContainment,
     /// Structs and sum types that hold a `Plaintext` value, directly or
     /// through another such type: plaintext themselves (see `plaintext.rs`).
     pub plaintext_types: FxHashSet<String>,
@@ -229,16 +252,55 @@ impl TypeRegistry {
         self.resource_types.insert(name.into());
     }
 
+    /// Semantic query only. Source visibility uses the registered local
+    /// and directly imported declarations and `resource_types`.
     pub fn is_resource_name(&self, name: &str) -> bool {
-        name == "SecretBytes" || self.resource_types.contains(name)
+        name == "SecretBytes"
+            || self.resource_types.contains(name)
+            || self.imported_containment.resource_types.contains(name)
     }
 
     pub fn is_resource_type(&self, ty: &Ty) -> bool {
+        self.is_resource_type_with_params(ty, &[])
+    }
+
+    /// Field templates store their own type parameters as named
+    /// constructors. A parameter is not a nominal reference, even when a
+    /// declaration of that name exists elsewhere in the checked project.
+    fn is_resource_type_with_params(&self, ty: &Ty, params: &[String]) -> bool {
         match ty {
-            Ty::Con(con) => self.is_resource_name(&con.name),
+            Ty::Con(con) => {
+                (con.indexed_origin.is_some() || !params.contains(&con.name))
+                    && self.is_resource_name(&con.name)
+            }
             Ty::Fun(..) => false,
-            _ => ty.parts().any(|part| self.is_resource_type(part)),
+            _ => ty
+                .parts()
+                .any(|part| self.is_resource_type_with_params(part, params)),
         }
+    }
+
+    /// Whether a checked type has a nominal layout, including a hidden
+    /// generic wrapper instantiated with a resource argument. This query
+    /// must not be used to resolve annotations, constructors or members.
+    pub(crate) fn has_nominal_layout(&self, name: &str) -> bool {
+        self.struct_defs.contains_key(name)
+            || self.sum_type_defs.contains_key(name)
+            || self.imported_containment.nominal_types.contains(name)
+    }
+
+    /// Forward the semantic facts from dependencies along with local
+    /// classifications. No source-facing definition is exported here.
+    pub(crate) fn nominal_containment(&self) -> NominalContainment {
+        let mut facts = self.imported_containment.clone();
+        facts.nominal_types.extend(self.struct_defs.keys().cloned());
+        facts
+            .nominal_types
+            .extend(self.sum_type_defs.keys().cloned());
+        facts
+            .resource_types
+            .extend(self.resource_types.iter().cloned());
+        facts
     }
 
     /// Whether a value of `ty` is or holds `Plaintext`. A function's type
@@ -303,10 +365,9 @@ impl TypeRegistry {
                 .iter()
                 .filter(|(name, definition)| {
                     !self.resource_types.contains(*name)
-                        && definition
-                            .fields
-                            .iter()
-                            .any(|(_, field_ty)| self.is_resource_type(field_ty))
+                        && definition.fields.iter().any(|(_, field_ty)| {
+                            self.is_resource_type_with_params(field_ty, &definition.generic_params)
+                        })
                 })
                 .map(|(name, _)| name.clone())
                 .collect();
@@ -321,7 +382,10 @@ impl TypeRegistry {
                                         VariantFieldInfo::Positional(ty)
                                         | VariantFieldInfo::Named(_, ty) => ty,
                                     };
-                                    self.is_resource_type(ty)
+                                    self.is_resource_type_with_params(
+                                        ty,
+                                        &definition.generic_params,
+                                    )
                                 })
                             })
                     })
@@ -4776,6 +4840,11 @@ pub fn infer_with_imports(parse: &Parse, import_ctx: &ImportContext) -> TypeckRe
         for resource_type in &mod_exports.resource_types {
             type_registry.register_resource_type(resource_type.clone());
         }
+        // Keep semantic metadata separate from source-visible names and
+        // definitions. Inferred types can mention hidden nominal types.
+        type_registry
+            .imported_containment
+            .extend(&mod_exports.nominal_containment);
         type_registry
             .plaintext_types
             .extend(mod_exports.plaintext_types.iter().cloned());
@@ -6933,9 +7002,9 @@ fn register_struct_def(
     // No deriving clause = backward compat (derive all default traits).
     // Explicit deriving(...) = only derive listed traits.
     let is_affine_resource = struct_def.is_declared_resource()
-        || fields
-            .iter()
-            .any(|(_, field_ty)| type_registry.is_resource_type(field_ty));
+        || fields.iter().any(|(_, field_ty)| {
+            type_registry.is_resource_type_with_params(field_ty, &generic_params)
+        });
     if is_affine_resource {
         type_registry.register_resource_type(name.clone());
     }
@@ -7334,7 +7403,9 @@ fn file_items(
     })
 }
 
-/// Check whether a type name is known: a primitive, struct, sum type, or alias.
+/// Check whether a type name is known to source: a primitive, struct,
+/// sum type, alias or visible resource. Do not consult semantic containment
+/// facts here, which can name declarations outside the module's imports.
 fn is_known_type(name: &str, type_registry: &TypeRegistry) -> bool {
     // Known primitive and builtin types
     matches!(
@@ -7440,6 +7511,7 @@ fn builtin_type_names(
     names.into_iter().collect()
 }
 
+/// Names available for source diagnostics, not hidden semantic facts.
 fn declared_type_names(registry: &TypeRegistry) -> impl Iterator<Item = &str> {
     registry
         .struct_defs

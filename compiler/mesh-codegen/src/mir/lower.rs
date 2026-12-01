@@ -16783,9 +16783,10 @@ impl LoweredModule {
 /// opaque resources have pointer representation, resource arguments retain
 /// their nominal identity in layout names, and aggregates need that
 /// classification when building destruction plans.
-/// Do not add these names to the source-facing registry: it is still only
-/// the module's own declarations and direct imports. The frontend has
-/// already checked for conflicting nominal declarations across the project.
+/// Do not add these definitions to the source-facing registry: its name
+/// resolution is still restricted to the module's own declarations and
+/// direct imports, even when it has semantic containment facts. The frontend
+/// has already checked for conflicting nominal declarations across the project.
 fn nominal_layout_registry(
     typeck: &TypeckResult,
     other_modules: &[(&Parse, &TypeckResult)],
@@ -17848,7 +17849,8 @@ end
             let visible = &outer_checked.type_registry;
             assert!(!visible.struct_defs.contains_key(name), "{name}");
             assert!(!visible.sum_type_defs.contains_key(name), "{name}");
-            assert!(!visible.is_resource_name(name), "{name}");
+            assert!(!visible.resource_types.contains(name), "{name}");
+            assert!(visible.is_resource_name(name), "{name}");
         }
 
         let layout = nominal_layout_registry(
@@ -17917,6 +17919,130 @@ end
                 MirType::SumType("ShipmentState".into())
             )]
         );
+    }
+
+    #[test]
+    fn declaration_bound_generic_parameters_are_not_nominal_resources() {
+        let catalog = mesh_parser::parse(
+            r#"resource Item
+resource T
+resource E
+
+pub fn label() -> String do
+  "ready"
+end
+"#,
+        );
+        assert!(catalog.ok(), "{:?}", catalog.errors());
+        let catalog_checked = mesh_typeck::check(&catalog);
+        assert!(
+            catalog_checked.errors.is_empty(),
+            "{:?}",
+            catalog_checked.errors
+        );
+        let exports = mesh_typeck::collect_exports(&catalog, &catalog_checked);
+
+        let source = r#"pub struct Entry<Item> do
+  value :: Option<Item>
+end
+
+pub type Choice<Item> do
+  MissingChoice
+  Chosen(Item)
+end
+
+pub fn sample_entry() -> Entry<Int> do
+  Entry { value: Some(7) }
+end
+
+pub fn sample_choice() -> Choice<Int> do
+  Chosen(7)
+end
+"#;
+        // Check with and without a dependency carrying the same names as
+        // the declaration-bound parameters. Without the dependency, the
+        // unrelated module's definitions enter only the MIR registry.
+        for imported in [false, true] {
+            let mut imports = ImportContext::empty();
+            imports.current_module = Some("Templates".into());
+            let source = if imported {
+                imports.module_exports.insert(
+                    "Catalog".into(),
+                    ModuleExports::new("Catalog".into(), &exports),
+                );
+                format!("from Catalog import label\n{source}")
+            } else {
+                source.to_string()
+            };
+            let templates = mesh_parser::parse(&source);
+            assert!(templates.ok(), "{:?}", templates.errors());
+            let checked = mesh_typeck::check_with_imports(&templates, &imports);
+            assert!(checked.errors.is_empty(), "{:?}", checked.errors);
+            let published = mesh_typeck::collect_exports(&templates, &checked);
+            let layout = nominal_layout_registry(&checked, &[(&catalog, &catalog_checked)]);
+
+            for name in ["Item", "T", "E"] {
+                assert!(layout.is_resource_name(name), "{name}");
+                assert_eq!(checked.type_registry.is_resource_name(name), imported);
+                assert!(!checked.type_registry.resource_types.contains(name));
+            }
+            for name in ["Entry", "Choice", "Option", "Result"] {
+                assert!(!checked.type_registry.is_resource_name(name), "{name}");
+                assert!(!layout.is_resource_name(name), "{name}");
+                assert!(!published.nominal_containment.resource_types.contains(name));
+                let concrete = Ty::App(
+                    Box::new(Ty::Con(TyCon::new(name))),
+                    if name == "Result" {
+                        vec![Ty::int(), Ty::string()]
+                    } else {
+                        vec![Ty::int()]
+                    },
+                );
+                assert!(!layout.is_resource_type(&concrete), "{concrete:?}");
+            }
+            // These generic declarations retain their ordinary value traits.
+            for name in ["Entry", "Choice"] {
+                assert!(
+                    published.trait_impls.iter().any(|implementation| {
+                        implementation.impl_type_name == name && implementation.trait_name == "Eq"
+                    }),
+                    "{name}"
+                );
+                let concrete = Ty::App(
+                    Box::new(Ty::Con(TyCon::new(name))),
+                    vec![Ty::Con(TyCon::new("Item"))],
+                );
+                assert!(layout.is_resource_type(&concrete));
+            }
+            let pub_fns = published.functions.keys().cloned().collect();
+            let mir = crate::lower_module_to_mir_raw(
+                &templates,
+                &checked,
+                "Templates",
+                &pub_fns,
+                &HashMap::new(),
+                &[(&catalog, &catalog_checked)],
+            )
+            .unwrap();
+            let choice = mir
+                .sum_types
+                .iter()
+                .find(|def| def.name == "Choice")
+                .unwrap();
+            assert_eq!(choice.variants[1].fields, [MirType::Ptr]);
+            for name in ["sample_entry", "sample_choice"] {
+                let function = mir.functions.iter().find(|f| f.name == name).unwrap();
+                assert!(
+                    !function.body.descendants().iter().any(|expr| {
+                        matches!(
+                            expr,
+                            MirExpr::ResourceDrop { .. } | MirExpr::ResourceMove { .. }
+                        )
+                    }),
+                    "{name}"
+                );
+            }
+        }
     }
 
     #[test]

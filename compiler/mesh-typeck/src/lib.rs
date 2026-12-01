@@ -49,8 +49,8 @@ use crate::ty::{Scheme, Ty};
 // Re-export type registry types for downstream crate consumption (codegen).
 pub use crate::infer::{
     default_schema_table, register_variant_constructors, FnConstraints, IndexedSumTypeInfo,
-    IndexedVariantInfo, SchemaInfo, StructDefInfo, SumTypeDefInfo, TypeAliasInfo, TypeRegistry,
-    VariantFieldInfo, VariantInfo,
+    IndexedVariantInfo, NominalContainment, SchemaInfo, StructDefInfo, SumTypeDefInfo,
+    TypeAliasInfo, TypeRegistry, VariantFieldInfo, VariantInfo,
 };
 // Re-export trait registry for downstream trait resolution (codegen dispatch).
 pub use crate::traits::TraitRegistry;
@@ -146,8 +146,11 @@ pub struct ModuleExports {
     /// Type aliases exported by this module (pub type only).
     pub type_aliases: FxHashMap<String, TypeAliasInfo>,
 
-    /// Affine resource type names exported by this module.
+    /// Source-visible affine resource type names exported by this module.
     pub resource_types: FxHashSet<String>,
+
+    /// Semantic layout and resource facts, not additional source exports.
+    pub nominal_containment: NominalContainment,
 
     /// Exported structs and sum types that hold plaintext.
     pub plaintext_types: FxHashSet<String>,
@@ -179,6 +182,7 @@ impl ModuleExports {
             private_names: exports.private_names.clone(),
             type_aliases: exports.type_aliases.clone(),
             resource_types: exports.resource_types.clone(),
+            nominal_containment: exports.nominal_containment.clone(),
             plaintext_types: exports.plaintext_types.clone(),
             pure_functions: exports.pure_functions.clone(),
             function_ownership: exports.function_ownership.clone(),
@@ -259,8 +263,10 @@ pub struct ExportedSymbols {
     pub private_names: FxHashSet<String>,
     /// Type alias definitions exported by this module (pub type only).
     pub type_aliases: FxHashMap<String, TypeAliasInfo>,
-    /// Affine resource type names exported by this module.
+    /// Source-visible affine resource type names exported by this module.
     pub resource_types: FxHashSet<String>,
+    /// Semantic layout and resource facts, not additional source exports.
+    pub nominal_containment: NominalContainment,
     /// Exported structs and sum types that hold plaintext.
     pub plaintext_types: FxHashSet<String>,
     /// Exported functions with no exits, which `Plaintext.map` may apply.
@@ -467,7 +473,10 @@ pub fn collect_exports(parse: &mesh_parser::Parse, typeck: &TypeckResult) -> Exp
     use mesh_parser::ast::item::Item;
 
     let tree = parse.tree();
-    let mut exports = ExportedSymbols::default();
+    let mut exports = ExportedSymbols {
+        nominal_containment: typeck.type_registry.nominal_containment(),
+        ..ExportedSymbols::default()
+    };
     exports.functions.extend(
         typeck
             .proof_values

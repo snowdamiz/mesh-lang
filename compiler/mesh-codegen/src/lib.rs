@@ -1248,7 +1248,9 @@ end
             let main_checked = mesh_typeck::check_with_imports(&main, &context);
             assert!(main_checked.errors.is_empty(), "{:?}", main_checked.errors);
             assert!(!main_checked.type_registry.struct_defs.contains_key("ReceiptToken"));
-            assert!(!main_checked.type_registry.is_resource_name("ReceiptToken"));
+            assert!(!main_checked.type_registry.resource_types.contains("ReceiptToken"));
+            assert!(main_checked.type_registry.is_resource_name("ReceiptToken"));
+            assert!(main_checked.type_registry.is_resource_name("Receipt"));
             assert_eq!(
                 main_checked.type_registry.sum_type_defs.contains_key("Receipt"),
                 visible_sum
@@ -1301,6 +1303,170 @@ end
                                     && field.ty == MirType::Ptr
                                     && matches!(field.destructor, MirResourceDestructor::Opaque)))
             ), "{destructor:?}");
+        }
+    }
+
+    #[test]
+    fn inferred_private_nominal_resource_types_keep_semantic_metadata() {
+        use mesh_typeck::{ExportedSymbols, ImportContext, ModuleExports};
+
+        let check = |name: &str, source: &str, dependency: Option<(&str, &ExportedSymbols)>| {
+            let parse = mesh_parser::parse(source);
+            assert!(parse.ok(), "{:?}", parse.errors());
+            let mut imports = ImportContext::empty();
+            imports.current_module = Some(name.into());
+            if let Some((module, exports)) = dependency {
+                imports
+                    .module_exports
+                    .insert(module.into(), ModuleExports::new(module.into(), exports));
+                imports.all_trait_defs = exports.trait_defs.clone();
+                imports.all_trait_impls = exports.trait_impls.clone();
+            }
+            let checked = mesh_typeck::check_with_imports(&parse, &imports);
+            assert!(checked.errors.is_empty(), "{:?}", checked.errors);
+            let exports = mesh_typeck::collect_exports(&parse, &checked);
+            (parse, checked, exports, imports)
+        };
+
+        // An ordinary API can return an empty state without exporting its
+        // implementation types. No opaque handle is constructed here.
+        let (badges, badges_checked, badges_exports, _) = check(
+            "Badges",
+            r#"resource BadgePermit
+
+type BadgeState do
+  Waiting
+  Issued(BadgePermit)
+end
+
+type BadgeEnvelope<T> do
+  EmptyEnvelope
+  Delivered(T)
+end
+
+pub fn waiting_badge() do
+  Waiting
+end
+
+pub fn empty_envelope() -> BadgeEnvelope<BadgeState> do
+  EmptyEnvelope
+end
+"#,
+            None,
+        );
+        let (bridge, bridge_checked, bridge_exports, _) = check(
+            "Bridge",
+            r#"from Badges import waiting_badge, empty_envelope
+
+pub fn pending_badge() do
+  waiting_badge()
+end
+
+pub fn pending_envelope() do
+  empty_envelope()
+end
+"#,
+            Some(("Badges", &badges_exports)),
+        );
+        let (main, main_checked, _, imports) = check(
+            "Main",
+            r#"from Bridge import pending_badge, pending_envelope
+
+fn routine() -> Int do
+  let pending = pending_badge()
+  let envelope = pending_envelope()
+  1
+end
+"#,
+            Some(("Bridge", &bridge_exports)),
+        );
+
+        for (exports, function, expected) in [
+            (&badges_exports, "waiting_badge", "BadgeState"),
+            (&badges_exports, "empty_envelope", "BadgeEnvelope"),
+            (&bridge_exports, "pending_badge", "BadgeState"),
+            (&bridge_exports, "pending_envelope", "BadgeEnvelope"),
+        ] {
+            let Ty::Fun(_, result) = &exports.functions[function].ty else {
+                panic!("expected exported function scheme");
+            };
+            assert_eq!(result.con_name(), Some(expected));
+            assert!(main_checked.type_registry.is_resource_type(result));
+        }
+
+        for name in ["BadgePermit", "BadgeState", "BadgeEnvelope"] {
+            assert!(!badges_exports.struct_defs.contains_key(name));
+            assert!(!badges_exports.sum_type_defs.contains_key(name));
+            assert!(!badges_exports.resource_types.contains(name));
+            assert!(!bridge_exports.struct_defs.contains_key(name));
+            assert!(!bridge_exports.sum_type_defs.contains_key(name));
+            assert!(!bridge_exports.resource_types.contains(name));
+            let registry = &main_checked.type_registry;
+            assert!(!registry.struct_defs.contains_key(name));
+            assert!(!registry.sum_type_defs.contains_key(name));
+            assert!(!registry.resource_types.contains(name));
+        }
+        assert!(main_checked.type_registry.is_resource_name("BadgePermit"));
+        assert!(main_checked.type_registry.is_resource_name("BadgeState"));
+        assert!(!main_checked.type_registry.is_resource_name("BadgeEnvelope"));
+        for name in ["BadgeState", "BadgeEnvelope"] {
+            assert!(main_checked.types.values().any(|ty| {
+                ty.con_name() == Some(name) && main_checked.type_registry.is_resource_type(ty)
+            }));
+        }
+
+        // Semantic facts must not make these names available in annotations
+        // or register their constructors in the importer's environment.
+        for name in ["BadgePermit", "BadgeState", "BadgeEnvelope"] {
+            let invisible = mesh_parser::parse(&format!(
+                "from Bridge import pending_badge\nfn sample(value :: {name}) do nil end"
+            ));
+            assert!(invisible.ok(), "{:?}", invisible.errors());
+            let checked = mesh_typeck::check_with_imports(&invisible, &imports);
+            assert!(
+                checked.errors.iter().any(|error| {
+                    matches!(error, mesh_typeck::error::TypeError::UnknownType { name: unknown, .. }
+                    if unknown == name)
+                }),
+                "{:?}",
+                checked.errors
+            );
+        }
+        let invisible =
+            mesh_parser::parse("from Bridge import pending_badge\nfn sample() do Waiting end");
+        assert!(invisible.ok(), "{:?}", invisible.errors());
+        let checked = mesh_typeck::check_with_imports(&invisible, &imports);
+        assert!(
+            !checked.errors.is_empty(),
+            "private constructor was resolved"
+        );
+
+        let mir = lower_module_to_mir_raw(
+            &main,
+            &main_checked,
+            "Main",
+            &HashSet::new(),
+            &HashMap::new(),
+            &[(&badges, &badges_checked), (&bridge, &bridge_checked)],
+        )
+        .unwrap();
+        assert!(!mir
+            .sum_types
+            .iter()
+            .any(|def| { matches!(def.name.as_str(), "BadgeState" | "BadgeEnvelope") }));
+        let routine = mir
+            .functions
+            .iter()
+            .find(|f| f.name == "Main__routine")
+            .unwrap();
+        for name in ["pending", "envelope"] {
+            assert!(
+                routine.body.descendants().iter().any(|expr| {
+                    matches!(expr, MirExpr::ResourceDrop { value, .. }
+                    if value.var_name() == Some(name))
+                }),
+                "missing ordinary scoped cleanup for {name}"
+            );
         }
     }
 
