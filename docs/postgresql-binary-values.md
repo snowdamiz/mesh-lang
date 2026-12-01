@@ -1,6 +1,7 @@
 # PostgreSQL Binary Values
 
-`DbValue` distinguishes database text, binary, and null values:
+`DbValue` distinguishes database text, binary, and null values. This example
+assumes `query` selects a column named `ciphertext`.
 
 ```mesh
 let params = [Binary(ciphertext), Text("pending"), Null]

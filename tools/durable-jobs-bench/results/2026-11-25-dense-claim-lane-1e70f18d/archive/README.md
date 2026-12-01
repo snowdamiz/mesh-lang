@@ -32,7 +32,7 @@ python3 -B campaign.py replay
 
 ## Related evidence
 
-- [Historical asynchronous writer and held-receipt proof](../../../tools/durable-jobs-bench/results/2026-11-23-ordinary-completion-writer/README.md)
-- [Historical same-ELF writer timing and terminal XID change](../../../tools/durable-jobs-bench/results/2026-11-23-ordinary-completion-writer-native-repair/README.md)
-- [Earlier strict admission and separate-worker pipeline](../../../tools/durable-jobs-bench/results/2026-11-23-admission-v3/README.md)
-- [Public native hot baseline and independent claim-to-entry audit](../../../tools/durable-jobs-bench/results/2026-11-25-dense-claim-to-entry/README.md)
+- [Historical asynchronous writer and held-receipt proof](../../2026-11-23-ordinary-completion-writer/README.md)
+- [Historical same-ELF writer timing and terminal XID change](../../2026-11-23-ordinary-completion-writer-native-repair/README.md)
+- [Earlier strict admission and separate-worker pipeline](../../2026-11-23-admission-v3/README.md)
+- [Public native hot baseline and independent claim-to-entry audit](../../2026-11-25-dense-claim-to-entry/README.md)
