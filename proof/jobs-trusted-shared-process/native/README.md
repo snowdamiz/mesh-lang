@@ -2,7 +2,9 @@
 
 The controller request is `target/linode-jobs-stepchange/requests/ordinary-trusted-product-db5937e7.json`. It pins the product source at `db5937e7e8988f935e9be16b68a2561c2250cc27`. The archive's SHA-256 is `5520b50b8a16535dd413c1135860f46264f768ab2b9f372a5313567555944c94`. The request SHA-256 is `7db062f8276b3380a401be2c717528e96aef675da0f11ebbc624c7b707abdc54`.
 
-Check the request's local pins from the checkout root.
+The request and source archive are workstation-local artifacts, not tracked
+files. On the original measurement workstation, check the retained request's
+pins from the checkout root.
 
 ```sh
 request=target/linode-jobs-stepchange/requests/ordinary-trusted-product-db5937e7.json

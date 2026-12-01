@@ -1,5 +1,12 @@
 # Make Mesh easier to develop with an agent
 
+Historical plan and trial record from November 2026. The baseline and
+proposals below describe the versions tested at the time. For current usage,
+see the [offline guide and skill setup](website/docs/docs/tooling/index.md#read-the-offline-guide-and-install-the-mesh-skill)
+and [laws and proofs](website/docs/docs/laws-and-proofs/index.md). The
+[native verification plan](docs/native-verification-plan.md) covers the
+proposed move away from external proof checkers.
+
 **Decision, 2026-11-20.** On small tasks with clear requirements, Mesh agents completed the write, build, and repair loop unattended after setup. A fresh Codex session completed each of the three tasks below without a developer fixing its code. The biggest avoidable cost was finding the language rule for a specific compiler version. An agent actually searched the compiler executable for syntax. The biggest correctness risk was different: two retry policies could both compile and implement different business rules.
 
 **Build first.** Ship one validated, offline guide with the compiler. Offer to install its skill for the developer’s selected coding tools during interactive CLI installation. Use the same picker later through `meshc skills setup`. Fix the reproducible nested-test panic before promoting the intent recipe. Fix the installer checksum mismatch on the release path in parallel. Then improve the one diagnostic that sent the agent looking through the binary. Reserve language work for demonstrated correctness gaps.

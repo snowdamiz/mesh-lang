@@ -5,7 +5,8 @@ For installed toolchains, see the [install and update guide](https://meshlang.de
 The [environment-variable reference](https://meshlang.dev/docs/environment-variables/)
 covers compiler, runtime, registry, and checker settings.
 Run `meshc skills setup --yes --target <agent>` to install the skill for
-a coding tool in the current project without prompts.
+a coding tool in the current project without prompts. Run
+`meshc skills setup --help` for target names.
 
 ## Build, run, and diagnose
 
@@ -75,5 +76,5 @@ package exports, checksums, publishing, and official packages such as
   generated headers, lifecycle, host callbacks, and the `@display` boundary.
 
 For tests use `meshc guide testing`. For pure policy laws and proof-bearing
-code use `meshc guide verification`. `meshc proof` runs repository-owned
-[distributed proof scenarios](https://meshlang.dev/docs/distributed-proof/).
+code use `meshc guide verification`. Run `meshc proof` commands from a Mesh
+source checkout for [distributed proof scenarios](https://meshlang.dev/docs/distributed-proof/).

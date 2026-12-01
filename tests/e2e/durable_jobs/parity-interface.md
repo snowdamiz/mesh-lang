@@ -4,11 +4,15 @@
 
 Stage the hidden `.parity` project in a scratch directory inside the checkout.
 `meshc build tests/e2e/durable_jobs` skips hidden sources and builds the
-existing proof. From a source build, provide both `meshc` and its matching
-`mesh-rt` static library.
+existing proof. Set `meshc` and `runtime` to the absolute paths of a compiler
+and its matching `libmesh_rt.a`. From the checkout root, choose a fresh
+scratch project.
 
 ```bash
-mkdir -p "$project"
+repo="$PWD"
+mkdir -p "$repo/target"
+project=$(mktemp -d "$repo/target/parity-fixture.XXXXXX")
+binary="$project/jobs-parity-mesh"
 cp -R "$repo/tests/e2e/durable_jobs/.parity/." "$project/"
 target=$(rustc -vV | sed -n 's/^host: //p')
 cc -std=c11 -O2 -c "$project/worker_identity.c" -o "$project/worker_identity.o"
@@ -16,7 +20,7 @@ ar rcs "$project/libworker_identity.a" "$project/worker_identity.o"
 digest=$(shasum -a 256 "$project/libworker_identity.a" | cut -d ' ' -f 1)
 sed -e "s/@TARGET@/$target/" -e "s/@SHA256@/$digest/" \
 	"$project/mesh.toml.in" > "$project/mesh.toml"
-"$meshc" build "$project" --target "$target" --output "$binary"
+MESH_RT_LIB_PATH="$runtime" "$meshc" build "$project" --target "$target" --output "$binary"
 ```
 
 Use `sha256sum` in place of `shasum -a 256` when needed. The fixture's
@@ -29,7 +33,7 @@ Each action requires `JOBS_PARITY_DB_URL` and `JOBS_PARITY_NAMESPACE`.
 Use namespaces that match `[a-z][a-z0-9_]{0,62}`.
 
 - `migrate` runs `Jobs.migrate` and configures the default queue's database-wide
-  limit from `JOBS_PARITY_TOTAL_SLOTS`.
+  limit from `JOBS_PARITY_TOTAL_SLOTS` (1 through 1024).
 - `enqueue` reads the absolute path in `JOBS_PARITY_INPUT`. A single
   PostgreSQL transaction writes the business row and enqueues the jobs.
   Larger manifests split across calls of up to 128 specs and 1 MiB within
@@ -47,12 +51,16 @@ Use namespaces that match `[a-z][a-z0-9_]{0,62}`.
   succeeds, it prints `READY` to standard output. Send `SIGTERM` for shutdown.
   The process prints the final `Jobs.join` report after a graceful stop.
 
-`JOBS_PARITY_MODE` accepts `dense`, `sparse`, or `fault`. The runner uses a
-30,000 ms lease in dense and sparse modes and a 1,500 ms lease in fault mode.
+`JOBS_PARITY_MODE` accepts `dense`, `sparse`, `fault`, or `final_attempt`.
+The runner uses a 30,000 ms lease for dense and sparse, 1,500 ms for fault,
+and 10,000 ms for final_attempt. Enqueue in final_attempt mode limits each
+job to one attempt rather than three.
 Every runner has a 15,000 ms shutdown grace and a pool of one to four
 connections. Each child opens one connection to write its attempt and effect.
 The driver controls the enqueue schedule. The run action requires a
-`JOBS_PARITY_RUNNER` label for error messages.
+`JOBS_PARITY_RUNNER` label for error messages. Set `JOBS_PARITY_MESH_BATCH=1`
+to opt in to batch claims or `JOBS_PARITY_MESH_LISTEN=1` to enable notification
+pickup and publish enqueue wakeups.
 
 ```json
 {"jobs":[{"key":"job-1","payload":"sample","hold_ms":0,"fail_first":false}],"rollback":false,"request_id":"batch-1"}
@@ -72,11 +80,14 @@ compiled fixture.
   PostgreSQL. The worker PID identifies the isolated Mesh process.
 - `mesh_jobs_parity_effects(engine, namespace, job_key, effect_key, effected_at)`
   stores the idempotent write. Give `(engine, namespace, effect_key)` a unique
-  constraint. The Mesh engine value is `mesh`.
+  constraint. The Mesh engine value is `mesh`. Both writes use the
+  `effect_key` from the claimed Jobs context, not the input request key.
 
 With `fail_first: false`, the handler records the attempt, sleeps for
 `hold_ms`, writes the effect, and completes. With `fail_first: true`, the
 first attempt records the attempt and writes the effect before sleeping.
 It then requests a retry in 1,000 ms. Later attempts skip the hold and try the
-same effect key again. Each hold starts after its barrier row commits.
+same effect key again. If `JOBS_PARITY_RETRY_GATE` names a nonempty
+path, the retry waits for that file before reporting completion. Each hold
+starts after its barrier row commits.
 The driver can wait on that row before signaling the worker.

@@ -2,7 +2,9 @@
 
 Build the same Mesh fixture against each revision's release runtime. Run the
 commands below from the checkout containing this fixture. Set
-`BASE_CHECKOUT` and `CANDIDATE_CHECKOUT` to the two source trees.
+`BASE_CHECKOUT` and `CANDIDATE_CHECKOUT` to the absolute paths of the
+two source trees. These commands assume Cargo's default `target/`
+directory in each checkout.
 
 ```sh
 mkdir -p target/db-performance
@@ -20,7 +22,8 @@ MESH_RT_LIB_PATH="$CANDIDATE_CHECKOUT/target/release/libmesh_rt.a" \
 
 python3 tools/db-performance/bench.py \
   --baseline target/db-performance/baseline \
-  --candidate target/db-performance/candidate
+  --candidate target/db-performance/candidate \
+  --out target/db-performance/first-comparison
 ```
 
 The runner needs Python 3.11 or later. For PostgreSQL modes it uses `psql`,
@@ -54,7 +57,8 @@ trips and counts `Parse` separately. The runner excludes warmup traffic.
 
 `run.json` holds individual samples, trial failures, workload settings, and
 both executables' SHA-256 digests. `comparison.csv` has the median and range
-of each per-trial metric. Use `--out` to keep runs in separate directories.
+of each per-trial metric. Use a fresh `--out` directory for each comparison.
+The runner overwrites existing `run.json` and `comparison.csv`.
 On macOS and Linux, the runner also records each fixture process's peak resident
 memory in bytes, including setup and warmup.
 The runner exits nonzero if a scenario has fewer than five valid blocks for

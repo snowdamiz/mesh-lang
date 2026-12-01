@@ -5,6 +5,9 @@ for each phase. The comparison driver uses the Mesh executable built from a
 Git commit and the pinned Oban 2.24.2 Basic fixture. Commit changes to the
 driver and fixtures before running comparisons. The driver archives them
 from the current Git head, independently of the selected Mesh runtime.
+The commands below include pinned comparison references. For a new candidate,
+use its committed SHA as `--mesh-ref`. Recorded results and compiled receipts
+describe only the revisions, platforms, and workloads named in each record.
 
 ## Run correctness checks
 
@@ -21,9 +24,9 @@ python3 scripts/jobs-parity.py --faults --mesh-ref 59f6a7b3
 The correctness script runs the runtime tests and compiled process proof.
 The compiled proof uses both poll-only and `listen: true` runners. A loopback
 relay pauses a listener reconnect while leaving the claim and handler sessions
-available. Run with `--compatibility` to cover the same paths over verified TLS
-and SCRAM. To compare sparse pickup behavior with a pinned reference, build
-the `mesh-rt` static library from `7c162056` and set
+available. Run with `--compatibility VERSION` (for example, `18.7`) to cover
+the same paths over verified TLS and SCRAM. To compare sparse pickup behavior
+with a pinned reference, build the `mesh-rt` static library from `7c162056` and set
 `MESH_JOBS_REFERENCE_RT_LIB_PATH` to its absolute path before running the
 verifier. It builds the reference fixture from the same pinned revision and
 checks the same committed job with polling on the reference and notifications
@@ -94,7 +97,8 @@ PG_BIN_DIR="$(pg_config --bindir)" bash scripts/verify-jobs-guide.sh "$release"
 ```
 
 The proof checks both artifact hashes and compares the pinned production
-compiler and runtime sources with the current checkout. It runs the
+compiler and runtime sources with the current checkout. Use a checkout whose
+production sources and Cargo inputs match the release artifacts. It runs the
 operations walkthrough from Markdown on a disposable cluster, then compiles
 and runs the concurrency guide's transactional enqueue and worker examples.
 The receipt covers Mesh

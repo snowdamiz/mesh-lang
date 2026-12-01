@@ -7,9 +7,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for taking the time to file a bug report.
-
-        Please use this form for reproducible defects in Mesh itself, its compiler/runtime/tooling, starter templates, examples, installers, or documentation.
+        Use this form for reproducible defects. For a suspected vulnerability, [report it privately](https://github.com/snowdamiz/mesh-lang/security/advisories/new).
   - type: checkboxes
     id: checks
     attributes:
@@ -42,7 +40,7 @@ body:
     attributes:
       label: Version / commit
       description: Paste the output of `meshc --version`, `meshpkg --version`, or the commit SHA you tested.
-      placeholder: meshc 12.0.0 / meshpkg 12.0.0 / abc1234
+      placeholder: Paste the version output or Git commit here.
     validations:
       required: true
   - type: dropdown
@@ -66,7 +64,7 @@ body:
     id: steps
     attributes:
       label: Reproduction steps
-      description: Give the smallest truthful sequence that reproduces the problem.
+      description: List the shortest steps that reproduce the problem.
       placeholder: |
         1. Run ...
         2. Open ...
@@ -91,7 +89,7 @@ body:
     id: logs
     attributes:
       label: Logs, errors, or screenshots
-      description: Paste terminal output, stack traces, diagnostics, or screenshots if they help.
+      description: Include relevant output with credentials and private data removed.
       render: shell
   - type: textarea
     id: context

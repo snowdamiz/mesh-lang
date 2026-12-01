@@ -1,8 +1,8 @@
 # Run the Go River durable jobs benchmark
 
 Use Go 1.26.4, Python 3.11 or later, and a dedicated PostgreSQL 17.11 cluster.
-The Go module pins the open-source River client and pgx driver at v0.51.2
-and pgx at v5.13.0. `go.sum` verifies the module contents.
+The Go module pins River and its River pgx adapter at v0.51.2, and pgx at
+v5.13.0. `go.sum` verifies the module contents.
 
 ## Prepare the binary and inputs
 
@@ -60,9 +60,9 @@ use `GOMAXPROCS=2`. Use a fresh evidence directory for every attempt.
 
 For a setup smoke, add `-smoke` and choose a fresh output directory.
 That adds a separate rolled-back enqueue and a one-retry job with a
-deduplicated effect. The no-op, slow, and large profiles run one full
-unmeasured warmup before the measured arm. Every arm migrates a fresh
-schema and drops it after evidence capture. Each arm also has a
+deduplicated effect. Without `-single`, the no-op, slow, and large profiles
+run one full unmeasured warmup before the measured arm. Every arm migrates
+a fresh schema and drops it after evidence capture. Each arm also has a
 three-second idle window before enqueue.
 
 River uses its stock PostgreSQL listener, 250 ms fallback polling,
@@ -114,6 +114,9 @@ Use the adapter entry point when the matrix provides PostgreSQL 17.11,
 the CPU mask, and a fresh output directory. Run under an unprivileged
 user that can write the output and scratch directories. PostgreSQL needs
 `pg_stat_statements` available for the shared fixture cluster.
+
+The example uses the November 23 build path. Substitute the approved build
+for your series.
 
 ```sh
 build=/var/lib/durable-jobs-bench/river/builds/river-0.51.2-submit-5db25a75-140547e8

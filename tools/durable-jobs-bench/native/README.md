@@ -1,14 +1,14 @@
 # Native Mesh and Oban Jobs adapters
 
-## Matrix handoff
+## November 23 matrix handoff
 
 Both adapters passed the five frozen profiles and the dense diagnostic on
 the Linode. The matrix verifier reconciled 5,552 completed jobs and 11,104
 ordered application commits across the 12 SETUP arms. Each trial and its
 PostgreSQL postmaster used CPUs 0 and 1 of the four-CPU Ubuntu 24.04.5 host.
-Use `target/linode-jobs-native/READY.json` for the two inventory entries.
-The inventory includes the adapter and shared proof file digests verified
-on the host.
+The original inventory entries were in the owner's local
+`target/linode-jobs-native/READY.json`. They included the adapter and
+shared proof file digests verified on the host.
 
 | Engine | Build | Version | Build manifest SHA-256 |
 | --- | --- | --- | --- |
@@ -22,17 +22,18 @@ the original frozen fixture. The builder verified the port proof's
 compiler digest, rebuilt the release runtime, and compiled the fixture
 at optimization level 2.
 
-Official timing is the matrix owner's next phase. The port owner has the
-next SETUP lock window for its follow-up proof. Matched-submit timing also
-requires the superseding River handoff. The original predecoded River
-READY remains SETUP-only.
+The [reversed controls](../results/2026-11-23-controls/README.md) and
+[four-engine baseline](../results/2026-11-23-baseline/README.md) followed
+this handoff. Matched-submit timing used the superseding River handoff.
+The original predecoded River READY remains SETUP-only.
 
 ## Run one arm
 
 The matrix controller starts this wrapper as root with both CPUs pinned
-and passes an absolute empty evidence directory. The wrapper starts
-outside the root home and drops privileges before the adapter starts
-PostgreSQL. The phase is supplied in `DURABLE_JOBS_PHASE`.
+and passes an absolute empty evidence directory. The paths and build IDs
+below identify the original handoff. Use the approved artifacts for your
+series. The wrapper starts outside the root home and drops privileges
+before the adapter starts PostgreSQL. The phase is supplied in `DURABLE_JOBS_PHASE`.
 
 ```sh
 base=/var/lib/durable-jobs-bench/native
@@ -97,8 +98,9 @@ It uses the diagnostic phase, so the result stays outside timed scoring.
 
 ## Evidence
 
-The versioned archive is `target/linode-jobs-native/2026-11-23/native-raw.tar.gz`.
-It preserves the setup failures and retries as well as the 12 successful
+The owner's local archive was stored at
+`target/linode-jobs-native/2026-11-23/native-raw.tar.gz`. It is not tracked in
+Git. It preserves the setup failures and retries as well as the 12 successful
 native arms. The same directory holds the archive checksum, job-count
 rows, build identities, and wrapper verification. The first Oban
 short attempt caught a broker startup failure from the SSH working

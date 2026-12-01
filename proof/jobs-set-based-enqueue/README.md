@@ -20,7 +20,8 @@ server function locks the four Jobs tables and fingerprints them: storage,
 columns, constraints, indexes, triggers, rules, row security, and the
 fingerprinted function definitions. `EXTERNAL` and the default `EXTENDED`
 storage on `mesh_jobs.jobs.args` fingerprint alike, from the qualified
-[EXTERNAL compatibility hunk](../../tools/durable-jobs-bench/results/2026-11-23-slow-external-compat/frozen/ce5e551d-external-layout.patch).
+[EXTERNAL compatibility experiment](../../tools/durable-jobs-bench/results/2026-11-23-slow-external-compat/README.md)
+(`ce5e551d-external-layout.patch`).
 The fingerprint excludes ACLs. It answers
 `stock` before any write for any other layout and for existing or repeated
 request keys. The client then runs the ordered statements in the same
@@ -46,23 +47,26 @@ retries through the ordered writer after a batch was sent.
 
 ```bash
 cargo test --workspace --locked
-PG_BIN_DIR=/path/to/postgres/bin bash scripts/verify-postgres-jobs.sh \
+env -u MESH_TEST_DATABASE_URL PG_BIN_DIR=/path/to/postgres/bin \
+  bash scripts/verify-postgres-jobs.sh \
   --compatibility 17.11 --parity-driver-check --j6-roles
 ```
 
-Repeat the database command with PostgreSQL 18.7 and 19.0. Those versions
-keep the ordered writer, and the relay proof reports that it skipped.
+Repeat the database command with PostgreSQL 18.7 and 19.0, substituting
+the version and matching tool directory. Those versions keep the ordered
+writer, and the relay proof reports that it skipped.
 
-## Native evidence
+## Recorded native evidence
 
 These runs used the pre-integration source `ce5e551d079e83bfab5e6ba1d52b47892bf35319`
 (local branch `t3/set-based-enqueue-v2`) from
-[bulk-enqueue-ce5e551d079e.tar.gz](../../tools/durable-jobs-bench/results/2026-11-23-set-based-enqueue/native/bulk-enqueue-ce5e551d079e.tar.gz)
-(SHA-256 `542925005370032c71db1a2aa488c2d35d16f14f9fdc8f54ee0afbb81f80fc82`).
+`bulk-enqueue-ce5e551d079e.tar.gz` (the measurement owner's local source
+archive; see the [run report](../../tools/durable-jobs-bench/results/2026-11-23-set-based-enqueue/README.md)).
+The archive SHA-256 is `542925005370032c71db1a2aa488c2d35d16f14f9fdc8f54ee0afbb81f80fc82`.
 That source was gated locally on PostgreSQL 17.11 and 16, then qualified in
-native SETUP `3b09dc3d0e23`. The integrated product source adds tests,
-proofs, docs, and an internal parameter. It has not run on the Linode host.
-Its native ELF identity is pending a new correctness run.
+native SETUP `3b09dc3d0e23`. The integrated product source added tests, proofs, docs, and an internal
+parameter. At the time of this receipt, it had not run on the Linode host.
+It still required a separate native correctness run.
 
 | Series, Linode, PostgreSQL 17.11 | Bulk/scalar submit, same ELF | Bulk/scalar commit | Medians, submit jobs/s |
 |---|---|---|---|

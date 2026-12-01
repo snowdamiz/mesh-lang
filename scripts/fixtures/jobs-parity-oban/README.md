@@ -61,7 +61,9 @@ identity. Fixture writes use `engine = 'oban'`.
   the attempt row. With `fail_first: false`, it sleeps for `hold_ms` before
   committing the effect and completing. With `fail_first: true`, it commits
   the effect before sleeping and returning an error on the first attempt.
-  Later attempts skip that hold and try the same effect again.
+  Later attempts skip that hold and try the same effect again. If
+  `JOBS_PARITY_RETRY_GATE` names a file, the retry waits for that file
+  before returning success.
   Effects use `ON CONFLICT DO NOTHING`, and both tables use the input job key
   as the stable effect key. `JOBS_PARITY_HOLD_MS` is an enqueue-time fallback
   when a job omits `hold_ms`. The job has three attempts total. Oban schedules

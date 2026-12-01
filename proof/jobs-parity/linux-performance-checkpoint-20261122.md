@@ -1,5 +1,9 @@
 # Linux durable Jobs performance checkpoint · 2026-11-22
 
+This checkpoint records the November 22 builds. Its `target/` links refer to
+artifacts on the original benchmark workstation. For the reports included in
+a clone, see the [durable Jobs comparison](../../tools/durable-jobs-bench/README.md).
+
 The 25-pair follow-up at `c7212bed` used the pinned emulator flags with
 `ERL_INETRC` unset. The table below preserves the measurements at the pause.
 [Resolver-unset comparison](../../docs/durable-jobs-parity-evidence.md#complete-the-canonical-linux-comparison)

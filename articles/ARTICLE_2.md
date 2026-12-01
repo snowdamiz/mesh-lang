@@ -2,6 +2,8 @@
 
 # How Hyperpush + Bags.fm turns error tracking into an OSS revenue engine.
 
+> Historical product essay. The integration, pricing, and funding mechanics describe the proposal at the time of writing, not a current offer.
+
 Open-source maintainers don't have a talent problem. They have a money problem.
 
 The code gets written. The bugs get filed. The PRs sit open. Not because nobody knows how to fix them — because nobody's getting paid to. The people who maintain the software the internet runs on do it between jobs, after hours, on goodwill that burns out.

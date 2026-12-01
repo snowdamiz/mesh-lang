@@ -6,15 +6,20 @@ plaintext files through a string or host-language bridge:
 ```mesh
 let size = File.size(path) ?
 let chunk = File.read_bytes(path, offset, length) ?
-File.write_bytes(destination, offset, chunk, offset == 0) ?
+if Bytes.length(chunk) > 0 do
+  File.write_bytes(destination, offset, chunk, offset == 0) ?
+end
 ```
 
 `File.read_bytes` reads at most 65,536 bytes and may return fewer bytes at end
-of file. `File.write_bytes` accepts at most 65,536 bytes. Both reject negative
-offsets and ranges beyond 16 MiB. A truncating write is valid only at offset
-zero, making the first sequential write explicitly replace an old destination.
-`File.size` rejects missing paths, directories, and sizes that do not fit in a
-Mesh `Int`.
+of file, including zero bytes. `File.write_bytes` accepts at most 65,536 bytes
+and rejects empty chunks. Both reject negative offsets, zero or oversized
+lengths, and ranges beyond 16 MiB. A truncating write is valid only at offset
+zero. To replace the destination with an empty file, use
+`File.write(destination, "")`.
+`File.size` returns the size of a regular file and rejects missing paths,
+non-regular files, and sizes that do not fit in a Mesh `Int`. It does not impose
+the 16 MiB range limit on the reported size.
 
 The 16 MiB ceiling is the reviewed messenger attachment and backup profile.
 Larger files require a versioned quota API rather than silently raising this

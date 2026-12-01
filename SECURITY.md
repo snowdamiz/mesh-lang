@@ -12,9 +12,9 @@ This project moves quickly. Security fixes are prioritized for:
 
 ## Reporting a vulnerability
 
-Please **do not** open public GitHub issues for security vulnerabilities.
-
-Use GitHub's private vulnerability reporting for this repository when it is available. If private reporting is not available in your environment, contact the repository maintainers through a private channel before disclosing details publicly.
+[Report a vulnerability privately](https://github.com/snowdamiz/mesh-lang/security/advisories/new).
+Use a private channel to contact the repository maintainers if you cannot
+access the form. Keep sensitive details out of public issues and pull requests.
 
 When you report an issue, include as much of the following as you can:
 

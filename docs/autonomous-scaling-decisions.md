@@ -1,6 +1,11 @@
 # Autonomous scaling decision log
 
-This log records the decisions required to operate and reverse the autonomous clustering architecture.
+This design log records decisions made during the 2026 autonomous-clustering
+work. It is not a current deployment runbook or release qualification.
+
+For current configuration and operations, see the
+[cluster operations guide](../website/docs/docs/cluster-operations/index.md)
+and [capacity driver guide](../website/docs/docs/capacity-drivers/index.md).
 
 ## Embedded consensus
 

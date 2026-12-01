@@ -3,11 +3,11 @@
 The candidate supports compiled GNU/Linux ARM64 and x86-64 programs with one queue of
 1 to 64 runner slots, batch claims, and a Jobs pool capped at one connection.
 LISTEN defaults to off. To enable it, set `"listen":true` on a non-drain runner.
-With one slot and one application session, claims and lifecycle work share a
-connection. With 2 to 64 slots, the batch claim thread and the lifecycle
-dispatcher each have a dedicated connection. LISTEN uses a separate connection
-in both cases. Local controls can pause, resume, stop, restart, or scale the
-configured queue within its initial slot limit.
+In polling mode, claims and lifecycle work use separate connections. With
+LISTEN enabled and one slot, they share a connection. With 2 to 64 slots,
+they use separate connections. LISTEN adds its own connection. Local
+controls can pause, resume, stop, restart, or scale the configured queue
+within its initial slot limit.
 Use `Jobs.start_effects(pool, config, handler, app_url, operations)` to opt in.
 Pass a named top-level `fn(String) -> String` as the third argument. The REPL
 and other targets return an unsupported error.
@@ -151,10 +151,12 @@ cargo test --locked -p mesh-rt --lib effect_pool
 cargo test --locked -p mesh-rt --lib effect_config
 ```
 
-Record the exact executable's `posix_spawn` and exec events with the Linux
-launch probe in `scripts/fixtures/jobs-effect-transaction/README.md` at
-`0ee8756a`. The prior `linux_fresh_worker_startup_phases` receipt indexes the
-terminal `wait4` witness (`exact-child-rusage.json`). The
+The historical Linux launch probe was documented in
+`scripts/fixtures/jobs-effect-transaction/README.md` at `0ee8756a`, not in
+the current checkout. See the
+[launch-prefix evidence](../../../docs/durable-jobs-parity-evidence.md#measure-the-worker-launch-prefix)
+for the recorded procedure. The prior `linux_fresh_worker_startup_phases`
+receipt indexes the terminal `wait4` witness (`exact-child-rusage.json`). The
 `linux_warm_short_causal_trace` receipt records the order of reap and
 settlement submission. For the exact executable, require a successful
 consuming wait that reports the exact child's terminal status. Record the

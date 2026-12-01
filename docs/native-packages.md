@@ -21,7 +21,8 @@ Each target may name one `.a` archive (`.lib` for Windows MSVC). Paths must be
 package-relative and cannot be linker flags. `meshc` verifies the artifact
 hash before every link. Registry tarballs remain pinned by `mesh.lock`; git
 dependencies must match the locked commit; path packages rely on the
-per-archive hash.
+per-archive hash. Replace the example checksum with the archive's actual
+64-character lowercase SHA-256 digest.
 
 Bindings are generated or hand-written Mesh source:
 
@@ -46,6 +47,9 @@ ABI 1 uses the target C ABI:
 | `Bool` | `uint8_t` (`0` or `1`) |
 | `String`, `Bytes`, `U64`, `U128`, `I128` | opaque pointer |
 | `Result<T, E>`, `Option<T>` return | `{ uint8_t tag; void *value; }` |
+
+Parameters must be scalar or opaque-pointer types from the table. Tagged
+returns support only those types as payloads, not nested sums or collections.
 
 Pointer parameters are borrowed for the call and must not be retained or
 freed. Pointer returns become Mesh-owned and must use a Mesh constructor or

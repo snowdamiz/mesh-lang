@@ -1,6 +1,16 @@
-# Resume the Linode durable Jobs comparison
+# Linode durable Jobs campaign notes (November 2026)
 
-Open the existing Mesh worktree on branch `t3/9a80aabe` on the workstation that owns the benchmark. Its path is `/Users/andreyyurlov/.t3/worktrees/mesh-lang/t3-9a80aabe`. The Git history, local controller journal, staged binaries, and SSH configuration are available there. Other owners have changes in the Git index and working tree.
+This is the historical November 25 handoff, not a live booking or controller
+status. The [landing-page summary](results/2026-11-26-landing-summary/README.md)
+records later selected results. Worktree paths, controller journals, raw
+receipts, and the replay program referenced below belong to the original
+measurement workstation. They are not all present in a clean checkout.
+Confirm the controller state and holds with the matrix owner before resuming.
+
+The original handoff used branch `t3/9a80aabe` in
+`/Users/andreyyurlov/.t3/worktrees/mesh-lang/t3-9a80aabe`. At the time, that
+worktree contained the controller journal, staged binaries, and SSH
+configuration. Other owners had changes in the index and working tree.
 
 ## November 25 after the LARGE streaming wire proof
 
@@ -130,7 +140,7 @@ The controller has registered the four-engine group-commit sensitivity and the s
 
 **Paused November 24, 2026 at 05:51 UTC.** The final symmetric large-payload rotation released at 05:50:33 UTC. On the original Linode boot the controller acquired all three locks together, checked the pinned PostgreSQL and Mesh binaries, and found the host idle. The Linode remains powered on and the nine later bookings are parked. The public score update is local Git commit `2957ea5a`, and the final raw-series archive is `5074b78d`. [Controller receipt](results/2026-11-24-public-campaign-pause/restart.json) · [Host readback](results/2026-11-24-public-campaign-pause/host.txt)
 
-**Prompt for a new session**
+**Original prompt for a new session**
 
 > Resume the Linode durable Jobs comparison from `tools/durable-jobs-bench/RESUME.md` in this worktree. Continue the booked work through the existing controller. Run all performance measurements on Linode and keep the separate slow cap-71 fused-refill pilot on hold.
 
@@ -143,9 +153,10 @@ The public comparison uses Mesh source `b3557273`, Linux AMD64 executable SHA-25
 - **Slow.** Under the canonical 68-session cap, Mesh beat Oban in all five pairs, River in two, and Apalis in zero on both clocks. An earlier 2×32 run with a 71-session cap and the V1 runner beat River in six of eight pairs from submit and seven from commit. Keep those distinct comparisons when interpreting deployment gains. [Cap-71 results](results/2026-11-24-ordinary-slow-equal-topology-cap71/NATIVE-RESULTS.md)
 - **Large.** With default storage, Mesh beat River in all five pairs on both clocks. It beat Oban four times from submit, while Oban won all five drains. Apalis led both windows. When every engine used EXTERNAL storage, Mesh reached 36.24 jobs/s from submit versus 27.13 for River, 36.76 for Oban, and 72.61 for Apalis. Mesh finished ahead of Oban in three of five individual submit pairs. [Producer budgets](results/2026-11-23-iteration-comparison/producer-budgets.md)
 
-## Replay on the workstation
+## Replay on the original workstation
 
-Run this from the checkout root to reconstruct the public results from saved Linode receipts. It needs no SSH connection. The comparison directory also contains the standalone chart and the per-rotation machine-readable scores.
+With the retained replay script and raw receipts, run this from the original
+checkout root to reconstruct the public results. It needs no SSH connection. The comparison directory also contains the standalone chart and the per-rotation machine-readable scores.
 
 ```sh
 python3 -B tools/durable-jobs-bench/results/2026-11-23-iteration-comparison/refresh.py \
