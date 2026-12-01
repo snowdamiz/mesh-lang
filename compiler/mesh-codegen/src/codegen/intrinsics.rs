@@ -1138,6 +1138,37 @@ pub fn declare_intrinsics<'ctx>(module: &Module<'ctx>) {
             Some(inkwell::module::Linkage::External),
         );
     }
+    for name in [
+        "mesh_gzip_encode",
+        "mesh_zstd_encode",
+        "mesh_codec_decoder_finish",
+    ] {
+        module.add_function(
+            name,
+            ptr_type.fn_type(&[ptr_type.into()], false),
+            Some(inkwell::module::Linkage::External),
+        );
+    }
+    for name in ["mesh_gzip_decode", "mesh_zstd_decode"] {
+        module.add_function(
+            name,
+            ptr_type.fn_type(&[ptr_type.into(), i64_type.into()], false),
+            Some(inkwell::module::Linkage::External),
+        );
+    }
+    for name in ["mesh_gzip_decoder", "mesh_zstd_decoder"] {
+        module.add_function(
+            name,
+            ptr_type.fn_type(&[i64_type.into()], false),
+            Some(inkwell::module::Linkage::External),
+        );
+    }
+    module.add_function(
+        "mesh_codec_decoder_push",
+        ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false),
+        Some(inkwell::module::Linkage::External),
+    );
+
     module.add_function(
         "mesh_bytes_builder_new",
         ptr_type.fn_type(&[i64_type.into()], false),

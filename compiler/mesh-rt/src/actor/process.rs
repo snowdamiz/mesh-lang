@@ -322,6 +322,8 @@ pub struct Process {
     /// Each actor has its own heap to avoid global arena contention
     /// and enable per-actor memory reclamation.
     pub heap: ActorHeap,
+    /// Native decoder state belongs exclusively to this actor.
+    pub(crate) codec_decoders: crate::codec::DecoderSlots,
 
     /// Embedded calls have no coroutine GC and release their heap on return.
     pub(crate) library_call: bool,
@@ -436,6 +438,7 @@ impl Process {
             monitored_by: FxHashMap::default(),
             mailbox: Mailbox::for_process(pid.local_id(), mailbox_shard),
             heap: ActorHeap::new(),
+            codec_decoders: crate::codec::DecoderSlots::default(),
             library_call: false,
             collects_at_safepoints: false,
             worker: None,
@@ -482,6 +485,7 @@ impl Process {
             self.state = ProcessState::Exited(reason);
             true
         };
+        self.codec_decoders.clear();
         crate::secret::destroy_owned(self.pid);
         transitioned
     }
@@ -503,6 +507,7 @@ impl Process {
             }
         };
         self.exit_finalization_started = true;
+        self.codec_decoders.clear();
         Some(reason)
     }
 }

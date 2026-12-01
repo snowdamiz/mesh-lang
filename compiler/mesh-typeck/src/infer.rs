@@ -1120,6 +1120,43 @@ fn build_stdlib_modules(test_builtins: bool) -> StdlibModules {
     }
     modules.insert("Host".to_string(), host_mod);
 
+    let codec_result = |value| Ty::result(value, Ty::string());
+    for name in ["Gzip", "Zstd"] {
+        let mut module = HashMap::new();
+        module.insert(
+            "encode".to_string(),
+            Scheme::mono(Ty::fun(vec![Ty::bytes()], codec_result(Ty::bytes()))),
+        );
+        module.insert(
+            "decode".to_string(),
+            Scheme::mono(Ty::fun(
+                vec![Ty::bytes(), Ty::int()],
+                codec_result(Ty::bytes()),
+            )),
+        );
+        module.insert(
+            "decoder".to_string(),
+            Scheme::mono(Ty::fun(vec![Ty::int()], codec_result(Ty::codec_decoder()))),
+        );
+        modules.insert(name.to_string(), module);
+    }
+    let mut codec_decoder_mod = HashMap::new();
+    codec_decoder_mod.insert(
+        "push".to_string(),
+        Scheme::mono(Ty::fun(
+            vec![Ty::codec_decoder(), Ty::bytes()],
+            codec_result(Ty::bytes()),
+        )),
+    );
+    codec_decoder_mod.insert(
+        "finish".to_string(),
+        Scheme::mono(Ty::fun(
+            vec![Ty::codec_decoder()],
+            codec_result(Ty::Tuple(vec![])),
+        )),
+    );
+    modules.insert("CodecDecoder".to_string(), codec_decoder_mod);
+
     let bytes_builder = Ty::bytes_builder();
     let builder_result = |value| Ty::result(value, Ty::binary_error());
     let mut builder_mod = HashMap::new();
@@ -5479,6 +5516,7 @@ pub fn infer_with_imports(parse: &Parse, import_ctx: &ImportContext) -> TypeckRe
 fn register_crypto_v2_types(type_registry: &mut TypeRegistry) {
     for resource in [
         "BytesBuilder",
+        "CodecDecoder",
         "SecretMap",
         "StorageKey",
         "X25519PrivateKey",
