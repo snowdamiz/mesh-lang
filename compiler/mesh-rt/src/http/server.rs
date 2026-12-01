@@ -19,7 +19,7 @@
 //! to BEAM NIFs) since each actor runs on a scheduler worker thread.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1178,7 +1178,39 @@ fn drain_accepted_connections() {
 /// - If handler_env is non-null: `fn(handler_env, request_ptr) -> response_ptr`
 #[no_mangle]
 pub extern "C" fn mesh_http_serve(router: *mut u8, port: i64) {
-    serve(router, port, None);
+    serve(router, format!("[::]:{port}"), None);
+}
+
+/// Serve HTTP on one explicitly chosen numeric IP address and port.
+/// Invalid input is reported before creating a listener. There is no hostname
+/// resolution or wildcard fallback; only an explicit wildcard binds one.
+#[no_mangle]
+pub extern "C" fn mesh_http_serve_on(router: *mut u8, address: *const MeshString, port: i64) {
+    let address = unsafe { (*address).as_str() };
+    if let Some(addr) = checked_listener_address(address, port, "HTTP") {
+        serve(router, addr, None);
+    }
+}
+
+/// A numeric IP literal (without brackets, a scope ID, or a port) and a port
+/// in the socket's representable range. Keep the port separate, including for
+/// IPv6, and never truncate the caller's Int.
+fn explicit_listener_address(address: &str, port: i64) -> Result<SocketAddr, &'static str> {
+    let ip = address
+        .parse::<IpAddr>()
+        .map_err(|_| "address must be a numeric IPv4 or IPv6 literal")?;
+    let port = u16::try_from(port).map_err(|_| "port must be in 0..=65535")?;
+    Ok(SocketAddr::new(ip, port))
+}
+
+fn checked_listener_address(address: &str, port: i64, scheme: &str) -> Option<SocketAddr> {
+    match explicit_listener_address(address, port) {
+        Ok(addr) => Some(addr),
+        Err(error) => {
+            eprintln!("[mesh-rt] Failed to start {scheme} server: {error}");
+            None
+        }
+    }
 }
 
 // ── HTTPS Server ────────────────────────────────────────────────────────
@@ -1200,9 +1232,34 @@ pub extern "C" fn mesh_http_serve_tls(
     cert_path: *const MeshString,
     key_path: *const MeshString,
 ) {
+    serve_tls(router, format!("[::]:{port}"), cert_path, key_path);
+}
+
+/// Serve HTTPS on an explicit numeric IP address, under the same listener
+/// address rules as mesh_http_serve_on, with the existing PEM configuration.
+#[no_mangle]
+pub extern "C" fn mesh_http_serve_tls_on(
+    router: *mut u8,
+    address: *const MeshString,
+    port: i64,
+    cert_path: *const MeshString,
+    key_path: *const MeshString,
+) {
+    let address = unsafe { (*address).as_str() };
+    if let Some(addr) = checked_listener_address(address, port, "HTTPS") {
+        serve_tls(router, addr, cert_path, key_path);
+    }
+}
+
+fn serve_tls(
+    router: *mut u8,
+    addr: impl ToSocketAddrs + std::fmt::Display,
+    cert_path: *const MeshString,
+    key_path: *const MeshString,
+) {
     let (cert_path, key_path) = unsafe { ((*cert_path).as_str(), (*key_path).as_str()) };
     match build_server_config(cert_path, key_path) {
-        Ok(tls) => serve(router, port, Some(tls)),
+        Ok(tls) => serve(router, addr, Some(tls)),
         Err(error) => eprintln!("[mesh-rt] Failed to load TLS certificates: {error}"),
     }
 }
@@ -1215,15 +1272,21 @@ pub(crate) const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(25);
 /// A readable listener wakes the poll immediately.
 const SHUTDOWN_CHECK_INTERVAL: Duration = Duration::from_millis(25);
 
-/// The accept loop HTTP.serve and HTTP.serve_tls share, until a shutdown is
-/// requested: each accepted connection (in TLS when `tls` is given) is
+/// The accept loop all four HTTP serving functions share, until a shutdown
+/// is requested: each accepted connection (in TLS when `tls` is given) is
 /// admitted and handled on an actor of its own, or refused.
-fn serve(router: *mut u8, port: i64, tls: Option<Arc<ServerConfig>>) {
+///
+/// The legacy entry points retain their original wildcard string; explicit
+/// entry points pass a validated SocketAddr directly (no DNS resolution).
+fn serve(
+    router: *mut u8,
+    addr: impl ToSocketAddrs + std::fmt::Display,
+    tls: Option<Arc<ServerConfig>>,
+) {
     // Ensure the actor scheduler is initialized (idempotent).
     crate::actor::mesh_rt_init_actor(0);
     let scheme = if tls.is_some() { "HTTPS" } else { "HTTP" };
 
-    let addr = format!("[::]:{}", port);
     let (listener, mut poll) = match http_listener(&addr) {
         Ok(ready) => ready,
         Err(e) => {
@@ -1268,7 +1331,7 @@ fn serve(router: *mut u8, port: i64, tls: Option<Arc<ServerConfig>>) {
     eprintln!("[mesh-rt] {scheme} server stopped");
 }
 
-fn http_listener(addr: &str) -> std::io::Result<(mio::net::TcpListener, mio::Poll)> {
+fn http_listener(addr: impl ToSocketAddrs) -> std::io::Result<(mio::net::TcpListener, mio::Poll)> {
     let listener = std::net::TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
     let mut listener = mio::net::TcpListener::from_std(listener);
@@ -2830,6 +2893,59 @@ pub(crate) mod tests {
         assert!(configure_accepted_stream(&stream).is_err());
         let admission = Arc::new(AdmissionController::new(Default::default()));
         admit(stream, mesh_http_router() as usize, None, &admission);
+    }
+
+    #[test]
+    fn explicit_listener_address_requires_a_numeric_ip_and_valid_port() {
+        for (address, port, expected) in [
+            ("127.0.0.1", 8080, "127.0.0.1:8080"),
+            ("::1", 0, "[::1]:0"),
+            ("0.0.0.0", 65535, "0.0.0.0:65535"),
+            ("::", 443, "[::]:443"),
+        ] {
+            assert_eq!(
+                explicit_listener_address(address, port).unwrap(),
+                expected.parse::<SocketAddr>().unwrap(),
+            );
+        }
+        for address in [
+            "",
+            "localhost",
+            " 127.0.0.1",
+            "127.0.0.1 ",
+            "127.0.0.1:80",
+            "[::1]",
+            "127.1",
+            "999.0.0.1",
+            "::1%lo",
+        ] {
+            assert!(
+                explicit_listener_address(address, 0).is_err(),
+                "{address:?}"
+            );
+        }
+        for port in [-1, 65536, i64::MIN, i64::MAX] {
+            assert!(
+                explicit_listener_address("127.0.0.1", port).is_err(),
+                "{port}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_listener_binds_only_the_requested_loopback_address() {
+        for ip in ["127.0.0.1", "::1"] {
+            let address = explicit_listener_address(ip, 0).unwrap();
+            let (listener, _poll) = http_listener(address).unwrap();
+            let bound = listener.local_addr().unwrap();
+            assert_eq!(bound.ip(), address.ip());
+            assert_ne!(bound.port(), 0);
+            let _client = TcpStream::connect(bound).unwrap();
+            assert!(
+                http_listener(bound).is_err(),
+                "an occupied address must not be rebound"
+            );
+        }
     }
 
     /// HTTP.serve on a port another socket holds says so and returns.

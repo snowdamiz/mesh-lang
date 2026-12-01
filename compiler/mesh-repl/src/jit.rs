@@ -1041,8 +1041,16 @@ fn runtime_symbols() -> Vec<(&'static str, *const ())> {
         ),
         ("mesh_http_serve", mesh_rt::mesh_http_serve as *const ()),
         (
+            "mesh_http_serve_on",
+            mesh_rt::mesh_http_serve_on as *const (),
+        ),
+        (
             "mesh_http_serve_tls",
             mesh_rt::http::server::mesh_http_serve_tls as *const (),
+        ),
+        (
+            "mesh_http_serve_tls_on",
+            mesh_rt::mesh_http_serve_tls_on as *const (),
         ),
         (
             "mesh_http_stage_timeout",
