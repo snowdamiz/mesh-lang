@@ -10,7 +10,7 @@
 #   registry       the registry service, deployed to Cloudflare
 #   editors        the VS Code extension and the Neovim syntax
 #
-#   tooling_only   exclusively formatter, linter or LSP source/test paths
+#   tooling_only   compiler inputs only affect the formatter, linter or LSP
 #   deep           a compiler input outside the narrow source/test classes
 #   parity_baseline the pinned Jobs baseline harness or CI configuration
 #
@@ -49,7 +49,7 @@ else
       # CI itself: run everything once, so the change is exercised.
       .github/* | scripts/ci-changed-areas.sh) all ;;
       # The docs site serves the installers; the release smoke tests them.
-      website/docs/public/install.*) docs_site=true compiler=true deep=true ;;
+      website/docs/public/install.*) docs_site=true compiler=true deep=true non_tooling=true ;;
       # The extension's packaging check reads the tooling page.
       website/docs/docs/tooling/*) docs_site=true editors=true ;;
       website/*) docs_site=true ;;
@@ -61,26 +61,26 @@ else
       # The docs site shows meshc's version and checks its build with the
       # public-surface contract.
       compiler/meshc/Cargo.toml | scripts/lib/m034_public_surface_contract.py | scripts/lib/repo-identity.json)
-        compiler=true docs_site=true deep=true ;;
+        compiler=true docs_site=true deep=true non_tooling=true ;;
       # Prose nothing builds or tests.
       docs/* | articles/* | README.md | CONTRIBUTING.md | CODE_OF_CONDUCT.md | SECURITY.md | SUPPORT.md | LICENSE | AGENTS.md | mesh-ai-readiness-plan.md) ;;
       compiler/*/Cargo.toml | compiler/*/Cargo.lock | compiler/*/build.rs | compiler/*/.cargo/* | \
       compiler/*.c | compiler/*.cc | compiler/*.cpp | compiler/*.h | compiler/*.hpp | \
       compiler/*.s | compiler/*.S | compiler/*.asm | compiler/*.a | compiler/*.so | compiler/*.dylib | compiler/*.dll | \
       compiler/*.sh | compiler/*.ps1 | compiler/*.py | compiler/*.cmake | compiler/*/CMakeLists.txt)
-        compiler=true deep=true ;;
+        compiler=true deep=true non_tooling=true ;;
       compiler/mesh-fmt/src/* | compiler/mesh-fmt/tests/* | \
       compiler/mesh-lint/src/* | compiler/mesh-lint/tests/* | \
-      compiler/mesh-lsp/src/* | compiler/mesh-lsp/tests/*)
-        tooling_only=true; compiler=true; continue ;;
+      compiler/mesh-lsp/src/* | compiler/mesh-lsp/tests/* | \
+      compiler/meshc/tests/tooling_e2e.rs | compiler/meshc/tests/e2e_lsp.rs | compiler/meshc/tests/e2e_fmt.rs)
+        tooling_only=true; compiler=true ;;
       compiler/mesh-lexer/src/* | compiler/mesh-lexer/tests/* | \
       compiler/mesh-parser/src/* | compiler/mesh-parser/tests/* | \
-      compiler/mesh-typeck/src/* | compiler/mesh-typeck/tests/*)
-        compiler=true ;;
+      compiler/mesh-typeck/src/* | compiler/mesh-typeck/tests/* | compiler/meshc/tests/e2e_language_fixes.rs)
+        compiler=true non_tooling=true ;;
       # The Rust suites read examples/, tests/, packages/, scripts/ and more.
-      *) compiler=true deep=true ;;
+      *) compiler=true deep=true non_tooling=true ;;
     esac
-    non_tooling=true
   done
 fi
 

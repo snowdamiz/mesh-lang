@@ -42,10 +42,13 @@ expect "scripts/ci-changed-areas.sh" "compiler docs_site packages_site registry 
 expect $'compiler/mesh-fmt/src/lib.rs\ncompiler/mesh-lint/tests/corpus.rs\ncompiler/mesh-lsp/src/lib.rs' "compiler tooling_only"
 expect "compiler/mesh-fmt/tests/snapshots/a.snap" "compiler tooling_only"
 expect $'compiler/mesh-lsp/tests/a.rs\ncompiler/mesh-typeck/src/infer.rs' "compiler"
-expect $'compiler/mesh-lint/src/lib.rs\nREADME.md' "compiler"
+expect $'compiler/mesh-lint/src/lib.rs\nREADME.md' "compiler tooling_only"
+expect $'compiler/mesh-lsp/src/lib.rs\nwebsite/docs/index.md' "compiler docs_site tooling_only"
+expect $'compiler/mesh-fmt/src/lib.rs\ncompiler/meshc/tests/e2e_fmt.rs' "compiler tooling_only"
+expect $'compiler/mesh-typeck/src/lib.rs\ncompiler/meshc/tests/e2e_language_fixes.rs' "compiler"
 expect $'compiler/mesh-fmt/src/lib.rs\ncompiler/mesh-rt/src/lib.rs' "compiler deep"
 expect $'compiler/mesh-rt/src/lib.rs\ncompiler/mesh-fmt/src/lib.rs' "compiler deep"
-for path in compiler/mesh-codegen/src/lib.rs compiler/meshc/tests/tooling_e2e.rs \
+for path in compiler/mesh-codegen/src/lib.rs compiler/meshc/tests/support/test_artifacts.rs \
   compiler/mesh-fmt/Cargo.toml compiler/mesh-lsp/tests/nested/Cargo.toml \
   compiler/mesh-parser/build.rs compiler/mesh-lexer/tests/helper.c \
   compiler/mesh-lsp/src/script.sh Cargo.toml Cargo.lock scripts/verify-postgres-jobs.sh \

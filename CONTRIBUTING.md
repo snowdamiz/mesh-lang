@@ -77,7 +77,7 @@ Release and deployment workflows retain their own concurrency policies.
 | Lexer, parser or type checker source/tests | Workspace, compiler integration and proofs, Linux PostgreSQL 17.11, and performance smoke |
 | Other compiler inputs, build configuration, scripts or unknown paths | Full verification, including all six release-build targets and all six PostgreSQL version/OS combinations |
 
-Mixed changes do not qualify for the focused tooling shard. Compiler changes
+Mixed compiler changes do not qualify for the focused tooling shard. Compiler changes
 on `main` and manual dispatches retain full verification. The grouped
 PostgreSQL jobs build versions 17.11, 18.7 and 19.0 on Linux and macOS.
 Version 17.11 also runs version-independent unit tests; later versions run
@@ -90,6 +90,16 @@ the installers when their inputs change on `main`, weekly, and on release
 tags. To check the installers before merging a change, run the workflow
 against your branch with `installer_verification_only` enabled. Tagged
 releases still require the full release proof.
+
+Authoritative CI uses line-table debug information for dev and test builds.
+This keeps source locations in backtraces without full variable debug data.
+Release builds are unchanged.
+
+The [build cache experiment](.github/workflows/build-cache-experiment.yml)
+is manual only. It compares the existing Cargo caching policy with a
+1 GiB sccache trial, using the same compiler build. Cache writes are off
+by default. To test warm restores, enable trial cache writes on main,
+then rerun at the same revision and at a changed revision.
 
 The public repository uses standard GitHub-hosted runners. Shared compiler
 and LLVM caches are populated by main-branch CI. Pull requests restore those

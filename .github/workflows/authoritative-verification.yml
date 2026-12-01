@@ -12,6 +12,10 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+
 concurrency:
   group: authoritative-verification-${{ (github.event_name == 'pull_request' || github.event_name == 'push') && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
@@ -86,7 +90,7 @@ jobs:
         shard: ${{ fromJSON(github.event_name == 'pull_request' && needs.changes.outputs.tooling_only == 'true' && needs.changes.outputs.deep == 'false' && '["tooling"]' || '["workspace","e2e-proof"]') }}
     services:
       postgres:
-        image: ${{ matrix.shard != 'tooling' && 'postgres:17' || '' }}
+        image: ${{ matrix.shard == 'e2e-proof' && 'postgres:17' || '' }}
         env:
           POSTGRES_USER: mesh_jobs_ci
           POSTGRES_DB: mesh_jobs_ci
@@ -150,7 +154,7 @@ jobs:
           targets: x86_64-unknown-linux-gnu
 
       - name: Install pinned law verifier solver
-        if: matrix.shard != 'tooling'
+        if: matrix.shard == 'e2e-proof'
         shell: bash
         timeout-minutes: 5
         run: |
@@ -163,7 +167,7 @@ jobs:
           echo "MESH_VERIFY_Z3=$RUNNER_TEMP/${z3_archive%.zip}/bin/z3" >> "$GITHUB_ENV"
 
       - name: Install pinned Mesh proof checker
-        if: matrix.shard != 'tooling'
+        if: matrix.shard == 'e2e-proof'
         shell: bash
         timeout-minutes: 5
         run: |
@@ -235,7 +239,7 @@ jobs:
         run: |
           cargo test --locked -p mesh-fmt -p mesh-lint -p mesh-lsp
           cargo build --locked -p meshc -p mesh-rt -p mesh-test-rt
-          cargo test --locked -p meshc --test tooling_e2e --test e2e_lsp
+          cargo test --locked -p meshc --test tooling_e2e --test e2e_lsp --test e2e_fmt
           for path in examples packages mesh-slug; do
             ./target/debug/meshc lint "$path"
             ./target/debug/meshc fmt --check "$path"
@@ -246,6 +250,7 @@ jobs:
         shell: bash
         timeout-minutes: 60
         run: |
+          bash scripts/tests/verify-postgres-jobs.test.sh
           # Whole crates, not only --lib: the parser, type checker and formatter
           # keep their integration and snapshot tests beside the library, and
           # the runtime's own suite covers the distribution transport. The

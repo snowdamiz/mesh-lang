@@ -26,6 +26,7 @@ require_text() {
 main() {
   local workflows=(
     ".github/workflows/changes.yml"
+    ".github/workflows/build-cache-experiment.yml"
     ".github/workflows/autonomous-cluster-proof.yml"
     ".github/workflows/authoritative-verification.yml"
     ".github/workflows/compatibility-matrix.yml"
@@ -141,14 +142,14 @@ assert_expression(core.fetch("strategy").fetch("matrix").fetch("shard"),
                   %q[fromJSON(github.event_name == 'pull_request' && needs.changes.outputs.tooling_only == 'true' && needs.changes.outputs.deep == 'false' && '["tooling"]' || '["workspace","e2e-proof"]')],
                   "full core matrix must be the fallback, including main and dispatch")
 assert_expression(core.fetch("services").fetch("postgres").fetch("image"),
-                  "matrix.shard != 'tooling' && 'postgres:17' || ''", "tooling must not provision PostgreSQL")
+                  "matrix.shard == 'e2e-proof' && 'postgres:17' || ''", "only E2E must provision PostgreSQL")
 core_steps = core.fetch("steps").to_h { |step| [step["name"], step] }
 tooling = core_steps.fetch("Verify formatter, linter and LSP")
 assert_expression(tooling.fetch("if"), "matrix.shard == 'tooling'", "tooling shard gate changed")
 [
   "cargo test --locked -p mesh-fmt -p mesh-lint -p mesh-lsp",
   "cargo build --locked -p meshc -p mesh-rt -p mesh-test-rt",
-  "cargo test --locked -p meshc --test tooling_e2e --test e2e_lsp",
+  "cargo test --locked -p meshc --test tooling_e2e --test e2e_lsp --test e2e_fmt",
   './target/debug/meshc lint "$path"', './target/debug/meshc fmt --check "$path"'
 ].each { |command| assert_policy(tooling.fetch("run").include?(command), "tooling shard missing #{command}") }
 %w[workspace e2e-proof].zip(["Run core workspace tests", "Run compiler E2E tests"]).each do |shard, name|
@@ -158,7 +159,7 @@ end
   assert_expression(core_steps.fetch(name).fetch("if"), "matrix.shard == 'e2e-proof'", "#{name} shard changed")
 end
 ["Install pinned law verifier solver", "Install pinned Mesh proof checker"].each do |name|
-  assert_expression(core_steps.fetch(name).fetch("if"), "matrix.shard != 'tooling'", "#{name} must be skipped only for tooling")
+  assert_expression(core_steps.fetch(name).fetch("if"), "matrix.shard == 'e2e-proof'", "#{name} must run for E2E proof tests")
 end
 
 postgres = authoritative.fetch("postgres-compatibility")
@@ -219,6 +220,25 @@ assert_policy(receipt.dig("with", "name") == "jobs-parity-baseline-linux-17.11",
   assert_policy(receipt.dig("with", "path").lines.map(&:strip).include?("target/jobs-parity/*/j1-fault-*/#{artifact}"),
                 "baseline receipt missing #{artifact}")
 end
+
+profiles = authoritative_workflow.fetch("env")
+%w[CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG].each do |profile|
+  assert_policy(profiles.fetch(profile) == "line-tables-only", "CI #{profile} must retain line tables")
+end
+
+experiment = load_workflow.call("build-cache-experiment")
+assert_policy(events(experiment).keys == ["workflow_dispatch"], "build-cache trial must remain manual only")
+assert_policy(events(experiment).fetch("workflow_dispatch").fetch("inputs").fetch("persist_trial_caches").fetch("default") == false,
+              "build-cache trial must be restore-only by default")
+compare = experiment.fetch("jobs").fetch("compare")
+assert_policy(compare.fetch("strategy").fetch("matrix").fetch("cache") == %w[cargo sccache],
+              "build-cache trial must compare both cache modes")
+assert_policy(compare.fetch("env").fetch("SCCACHE_CACHE_SIZE") == "1G", "trial compiler cache must stay bounded")
+experiment_steps = compare.fetch("steps").to_h { |step| [step["name"], step] }
+assert_expression(experiment_steps.fetch("Restore Cargo cache").dig("with", "save-if"),
+                  "github.ref == 'refs/heads/main' && inputs.persist_trial_caches", "trial Cargo cache writes must be explicit and main-only")
+assert_policy(experiment_steps.fetch("Save bounded trial compiler cache").fetch("if").include?("github.ref == 'refs/heads/main' && inputs.persist_trial_caches"),
+              "trial compiler cache writes must be explicit and main-only")
 
 release = load_workflow.call("release")
 events = release.fetch("on") { release.fetch(true) }
