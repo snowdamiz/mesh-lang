@@ -12,6 +12,9 @@ Install Mesh and build a program that prints `Hello, World!`.
 Use the documented installer scripts to install both `meshc` and `meshpkg`.
 Run the guided installer to choose options before installing. If the installer
 has no usable interactive terminal, it installs with default options.
+Choose the default installation or customize the release version, PATH
+configuration, and optional coding-tool setup. Review the plan and confirm it
+before the installer changes any files.
 
 **macOS and Linux** (x86_64 or arm64, GNU libc on Linux)
 
@@ -22,7 +25,7 @@ curl -sSf https://meshlang.dev/install.sh | sh
 **Windows** (x86_64, PowerShell)
 
 ```powershell
-irm https://meshlang.dev/install.ps1 | iex
+& ([scriptblock]::Create((irm -UseBasicParsing -ErrorAction Stop https://meshlang.dev/install.ps1)))
 ```
 
 The installers put executables in `~/.mesh/bin` and runtime libraries in
@@ -38,13 +41,13 @@ does not set up new Mesh skills automatically.
 **macOS and Linux**
 
 ```bash
-curl -sSf https://meshlang.dev/install.sh | sh -s -- --agent
+sh -c 'script=$(curl -fsSL https://meshlang.dev/install.sh) && test -n "$script" && sh -c "$script" mesh-install --agent "$@"' --
 ```
 
 **Windows (PowerShell)**
 
 ```powershell
-& ([scriptblock]::Create((irm https://meshlang.dev/install.ps1))) -Agent
+& ([scriptblock]::Create((irm -UseBasicParsing -ErrorAction Stop https://meshlang.dev/install.ps1))) -Agent
 ```
 
 See the [machine-readable Mesh guide](/llms.txt) for links to the language
@@ -67,6 +70,7 @@ If you are continuing in the same shell after installation, refresh its
 ```bash
 "$HOME/.mesh/bin/meshc" --version
 "$HOME/.mesh/bin/meshpkg" --version
+export PATH="$HOME/.mesh/bin:$PATH"
 ```
 
 **Windows (PowerShell)**
@@ -74,6 +78,7 @@ If you are continuing in the same shell after installation, refresh its
 ```powershell
 & "$env:USERPROFILE\.mesh\bin\meshc.exe" --version
 & "$env:USERPROFILE\.mesh\bin\meshpkg.exe" --version
+$env:Path = "$env:USERPROFILE\.mesh\bin;$env:Path"
 ```
 
 ### Read the guide and set up your coding tools

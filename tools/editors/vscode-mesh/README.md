@@ -32,7 +32,7 @@ curl -sSf https://meshlang.dev/install.sh | sh
 **Windows x86_64 (PowerShell)**
 
 ```powershell
-irm https://meshlang.dev/install.ps1 | iex
+& ([scriptblock]::Create((irm -UseBasicParsing -ErrorAction Stop https://meshlang.dev/install.ps1)))
 ```
 
 Verify the installed binaries with `meshc --version` and `meshpkg --version`. Install [Mesh Language from the VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=OpenWorthTechnologies.mesh-lang), then open a Mesh source file.

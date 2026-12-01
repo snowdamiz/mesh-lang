@@ -11,6 +11,7 @@ const selected = ref(props.options[0].id)
 const mode = ref<InstallMode>('human')
 const option = computed(() => props.options.find((o) => o.id === selected.value)!)
 const command = computed(() => option.value.commands[mode.value])
+const projectCommands = computed(() => [option.value.pathCommand, ...(props.firstRun ?? [])])
 const onTabKey = useRovingTabs((i) => { selected.value = props.options[i].id })
 
 onMounted(() => {
@@ -49,10 +50,10 @@ onMounted(() => {
     <p v-if="note" class="install-note">{{ option.note }}</p>
     <div v-if="firstRun" class="install-then">
       <div class="install-then-head">
-        <p>Then create a project</p>
-        <CopyButton :text="firstRun.join('\n')" action="Copy project commands" />
+        <p>Then create a project in this terminal</p>
+        <CopyButton :key="selected" :text="projectCommands.join('\n')" action="Copy project commands" />
       </div>
-      <pre class="steps"><template v-for="(line, i) in firstRun" :key="line"><span class="pr" aria-hidden="true">$ </span>{{ line }}{{ i < firstRun.length - 1 ? '\n' : '' }}</template></pre>
+      <pre class="steps"><template v-for="(line, i) in projectCommands" :key="line"><span class="pr" aria-hidden="true">{{ selected === 'win' ? 'PS> ' : '$ ' }}</span>{{ line }}{{ i < projectCommands.length - 1 ? '\n' : '' }}</template></pre>
     </div>
   </div>
 </template>

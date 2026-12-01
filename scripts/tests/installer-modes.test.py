@@ -10,6 +10,7 @@ import platform
 import pty
 import select
 import shlex
+import shutil
 import signal
 import subprocess
 import tarfile
@@ -20,6 +21,8 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "website/docs/public/install.sh"
 VERSION = "9.8.7"
+
+
 def target():
     machine = platform.machine()
     if platform.system() == "Darwin" and machine == "x86_64":
@@ -113,6 +116,48 @@ def run_pipe(env, *args):
     return result.returncode, result.stdout
 
 
+def bootstrap_command():
+    index = (ROOT / "website/docs/public/llms.txt").read_text()
+    return next(line for line in index.splitlines()
+                if line.startswith("sh -c ") and "--agent" in line)
+
+
+def test_bootstrap(root, url):
+    curl = shutil.which("curl")
+    assert curl, "the published bootstrap command requires curl"
+    bin_dir = root / "bootstrap-bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "curl"
+    fake.write_text("""#!/bin/sh
+case "$*" in
+    *https://meshlang.dev/install.sh*)
+        cat "$MESH_BOOTSTRAP_FIXTURE_SCRIPT"
+        exit "$MESH_BOOTSTRAP_FIXTURE_STATUS"
+        ;;
+esac
+exec "$MESH_BOOTSTRAP_REAL_CURL" "$@"
+""")
+    fake.chmod(0o755)
+    for name, status, payload in (("failed", 22, SCRIPT),
+                                  ("empty", 0, Path(os.devnull)),
+                                  ("ok", 0, SCRIPT)):
+        home = root / f"bootstrap-{name}"
+        env = environment(home, url, PATH=str(bin_dir) + os.pathsep + os.environ["PATH"],
+                          MESH_BOOTSTRAP_FIXTURE_SCRIPT=str(payload),
+                          MESH_BOOTSTRAP_FIXTURE_STATUS=str(status),
+                          MESH_BOOTSTRAP_REAL_CURL=curl)
+        result = subprocess.run(["sh", "-c", bootstrap_command() + " --no-modify-path"],
+                                env=env, capture_output=True, timeout=15)
+        if name != "ok":
+            assert result.returncode != 0, result
+            if status:
+                assert result.returncode == status, result
+            unchanged(home)
+        else:
+            success((result.returncode, result.stdout + result.stderr), agent=True)
+            installed(home, path=False)
+
+
 def run_terminal(env, args=(), dialogue=()):
     command = f"cat {shlex.quote(str(SCRIPT))} | sh -s -- {shlex.join(args)}"
     pid, fd = pty.fork()
@@ -189,6 +234,8 @@ def test(root, url):
         assert (ROOT / f"tools/install/install.{ext}").read_bytes() == (
             ROOT / f"website/docs/public/install.{ext}").read_bytes()
 
+    test_bootstrap(root, url)
+
     home = root / "agent-pipe"
     env = environment(home, url)
     output = success(run_pipe(env, "--agent"), agent=True)
@@ -226,6 +273,8 @@ def test(root, url):
     output = success(run_terminal(environment(home, url, NO_COLOR="1"), dialogue=(
         (b"Select [1]:", b"\n"), (b"Confirm [2]:", b"1\n"),
     )))
+    for stage in (b"[01/04]", b"[02/04]", b"[03/04]", b"[04/04]"):
+        assert stage in output
     assert b"Review installation" in output and b"\x1b" not in output
     installed(home)
 
@@ -291,7 +340,7 @@ def test(root, url):
     home = root / "help"
     env = environment(home, url)
     output = success(run_pipe(env, "--help"))
-    assert b"| sh -s -- --agent" in output
+    assert ("Agent: " + bootstrap_command()).encode() in output
     unchanged(home)
 
 

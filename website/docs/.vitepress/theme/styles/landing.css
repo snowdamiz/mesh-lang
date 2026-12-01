@@ -14,7 +14,7 @@
 .install-then { margin-top: 18px; padding: 0 4px; display: grid; gap: 8px; }
 .install-then-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .install-then-head p { margin: 0; font-size: 13.5px; font-weight: 500; color: var(--ink-2); }
-.steps { margin: 0; font-size: 13.5px; line-height: 1.9; color: var(--ink); white-space: pre; overflow-x: auto; }
+.steps { margin: 0; font-size: 13.5px; line-height: 1.9; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* product window */
 .demo-sec { padding-bottom: var(--section-y); }

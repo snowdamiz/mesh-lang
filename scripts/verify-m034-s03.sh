@@ -503,6 +503,32 @@ if [[ -z "$PREBUILT_RELEASE_DIR" || "${M034_S03_REQUIRE_SKILLS:-0}" == 1 ]]; the
   assert_log_contains install "Optional: run 'meshc skills setup'" "$LAST_LOG_PATH"
 fi
 
+AGENT_HOME="$HOME_ROOT/agent"
+mkdir -p "$AGENT_HOME"
+printf '# Original profile\n' >"$AGENT_HOME/.bashrc"
+run_command install 06b-install-agent "sh website/docs/public/install.sh --agent --no-modify-path against staged release" \
+  env \
+    HOME="$AGENT_HOME" \
+    SHELL="/bin/bash" \
+    MESH_INSTALL_RELEASE_API_URL="$GOOD_API_URL" \
+    MESH_INSTALL_RELEASE_BASE_URL="$GOOD_BASE_URL" \
+    MESH_INSTALL_STRICT_PROOF=1 \
+    MESH_INSTALL_DOWNLOAD_TIMEOUT_SEC=20 \
+    sh "$INSTALL_SCRIPT" --agent --no-modify-path
+assert_log_contains install "result: success" "$LAST_LOG_PATH"
+[[ "$(cat "$AGENT_HOME/.mesh/version")" == "$VERSION" ]] || fail_phase install "agent install recorded the wrong version" "$LAST_LOG_PATH"
+[[ ! -e "$AGENT_HOME/.mesh/env" && "$(cat "$AGENT_HOME/.bashrc")" == "# Original profile" ]] || fail_phase install "agent install modified shell PATH despite opt-out" "$LAST_LOG_PATH"
+for host_dir in .agents .claude .cursor .gemini .copilot; do
+  [[ ! -e "$AGENT_HOME/$host_dir" ]] || fail_phase install "agent install wrote to $AGENT_HOME/$host_dir" "$LAST_LOG_PATH"
+done
+if [[ -z "$PREBUILT_RELEASE_DIR" || "${M034_S03_REQUIRE_SKILLS:-0}" == 1 ]]; then
+  assert_log_contains install "meshc skills setup --yes --target <agent>" "$LAST_LOG_PATH"
+fi
+run_command version 06c-agent-meshc-version "agent-installed meshc -V" "$AGENT_HOME/.mesh/bin/meshc" -V
+[[ "$(cat "$LAST_STDOUT_PATH")" == "meshc ${VERSION}" ]] || fail_phase version "agent-installed meshc version did not match ${VERSION}" "$LAST_LOG_PATH"
+run_command version 06d-agent-meshpkg-version "agent-installed meshpkg --version" "$AGENT_HOME/.mesh/bin/meshpkg" --version
+[[ "$(cat "$LAST_STDOUT_PATH")" == "meshpkg ${VERSION}" ]] || fail_phase version "agent-installed meshpkg version did not match ${VERSION}" "$LAST_LOG_PATH"
+
 run_command version 07-meshc-version "installed meshc -V" "$GOOD_HOME/.mesh/bin/meshc" -V
 [[ "$(cat "$LAST_STDOUT_PATH")" == "meshc ${VERSION}" ]] || fail_phase version "installed meshc version did not match ${VERSION}" "$LAST_LOG_PATH"
 run_command version 08-meshpkg-version "installed meshpkg --version" "$GOOD_HOME/.mesh/bin/meshpkg" --version

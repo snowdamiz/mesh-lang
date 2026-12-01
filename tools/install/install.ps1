@@ -1,6 +1,6 @@
 # Install script for meshc and meshpkg - the Mesh CLI tools (Windows)
-# Usage: powershell -ExecutionPolicy ByPass -c "irm https://meshlang.dev/install.ps1 | iex"
-# Agent: & ([scriptblock]::Create((irm https://meshlang.dev/install.ps1))) -Agent
+# Usage: powershell -ExecutionPolicy ByPass -c "& ([scriptblock]::Create((irm -UseBasicParsing -ErrorAction Stop https://meshlang.dev/install.ps1)))"
+# Agent: & ([scriptblock]::Create((irm -UseBasicParsing -ErrorAction Stop https://meshlang.dev/install.ps1))) -Agent
 
 param(
     [string]$Version = "",
@@ -36,6 +36,24 @@ function Say-Green {
         Write-Host $Message -ForegroundColor Green
     } else {
         Write-Host $Message
+    }
+}
+
+function Say-Accent {
+    param([string]$Message)
+    if (Use-Color) {
+        Write-Host $Message -ForegroundColor Yellow
+    } else {
+        Write-Host $Message
+    }
+}
+
+function Show-Stage {
+    param([string]$Step, [string]$Title)
+    if ($InstallRequest.Mode -eq 'interactive') {
+        Say ''
+        Say-Accent "  [$Step]  $Title"
+        Say ''
     }
 }
 
@@ -121,7 +139,7 @@ function Detect-Architecture {
 function Get-LatestVersion {
     $releaseApiUrl = Get-ReleaseApiUrl
     try {
-        $release = Invoke-RestMethod -Uri $releaseApiUrl -Headers (Get-RequestHeaders) -TimeoutSec (Get-DownloadTimeoutSec)
+        $release = Invoke-RestMethod -UseBasicParsing -Uri $releaseApiUrl -Headers (Get-RequestHeaders) -TimeoutSec (Get-DownloadTimeoutSec)
     } catch {
         Fail-Installer "error: Failed to fetch release metadata.`n  URL: $releaseApiUrl"
     }
@@ -162,7 +180,7 @@ function Verify-Checksum {
     if ($actual -ne $Expected.ToLowerInvariant()) {
         Fail-Installer "error: Checksum verification failed.`n  archive:  $FilePath`n  expected: $Expected`n  actual:   $actual"
     }
-    Say "Verified SHA-256: $([System.IO.Path]::GetFileName($FilePath))"
+    Say-Green "Verified SHA-256: $([System.IO.Path]::GetFileName($FilePath))"
 }
 
 function Get-ExpectedChecksum {
@@ -193,7 +211,7 @@ function Invoke-MeshDownload {
     )
 
     try {
-        Invoke-WebRequest -Uri $Url -OutFile $OutFile -Headers (Get-RequestHeaders) -TimeoutSec (Get-DownloadTimeoutSec) | Out-Null
+        Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $OutFile -Headers (Get-RequestHeaders) -TimeoutSec (Get-DownloadTimeoutSec) | Out-Null
     } catch {
         Fail-Installer "$FailureMessage`n  URL: $Url`n  timeout: $(Get-DownloadTimeoutSec)s"
     }
@@ -240,7 +258,7 @@ function Install-Binary {
         Invoke-MeshDownload -Url $url -OutFile $archivePath -FailureMessage "error: Failed to download $BinaryName v$RequestedVersion."
 
         try {
-            Invoke-WebRequest -Uri $checksumUrl -OutFile $checksumPath -Headers (Get-RequestHeaders) -TimeoutSec (Get-DownloadTimeoutSec) | Out-Null
+            Invoke-WebRequest -UseBasicParsing -Uri $checksumUrl -OutFile $checksumPath -Headers (Get-RequestHeaders) -TimeoutSec (Get-DownloadTimeoutSec) | Out-Null
         } catch {
             if (Test-StrictProofMode) {
                 Fail-Installer "error: Could not download SHA256SUMS in staged-proof mode.`n  URL: $checksumUrl`n  timeout: $(Get-DownloadTimeoutSec)s"
@@ -342,6 +360,7 @@ function Invoke-SkillConfiguration {
 function Invoke-Install {
     param([string]$RequestedVersion, [string]$Target)
 
+    Show-Stage '03/04' 'Install toolchain'
     if (Check-UpdateNeeded -TargetVersion $RequestedVersion) {
         Install-Binary -BinaryName 'meshc' -RequestedVersion $RequestedVersion -Target $Target
         Install-Binary -BinaryName 'meshpkg' -RequestedVersion $RequestedVersion -Target $Target
@@ -366,8 +385,9 @@ function Invoke-Install {
         Say 'Skipping user PATH changes.'
     }
     Invoke-SkillConfiguration
+    Show-Stage '04/04' 'Mesh is ready'
+    Say 'Current terminal: $env:Path = "$env:USERPROFILE\.mesh\bin;$env:Path"'
     Say "Next: run 'meshc --version' and 'meshpkg --version' to verify."
-    Say "If needed, add $BinDir to PATH or restart your terminal."
 }
 
 # --- Install request ---
@@ -415,9 +435,9 @@ function Read-Choice {
 }
 
 function Show-Wizard {
-    Say-Green '  +--------------------------------------+'
-    Say-Green '  |  M E S H   /   Toolchain installer   |'
-    Say-Green '  +--------------------------------------+'
+    Say-Accent '  +--------------------------------------+'
+    Say-Accent '  |  M E S H   /   Toolchain installer   |'
+    Say-Accent '  +--------------------------------------+'
     Say '  Compiler, package manager, and runtime'
     Say ''
     if ($InstallRequest.Action -eq 'uninstall') {
@@ -427,6 +447,7 @@ function Show-Wizard {
         return
     }
 
+    Show-Stage '01/04' 'Configure installation'
     Say '  1) Install with requested defaults'
     Say '  2) Customize installation'
     Say '  0) Cancel'
@@ -450,8 +471,7 @@ function Show-Wizard {
 }
 
 function Confirm-Install {
-    Say ''
-    Say-Green '  Review installation'
+    Show-Stage '02/04' 'Review installation'
     Say "  Platform     $($InstallRequest.Platform)"
     Say "  Version      v$($InstallRequest.Version)"
     Say "  Destination  $BinDir"
@@ -486,7 +506,7 @@ function Show-Usage {
     Say ''
     Say 'The wizard requires a usable console. Otherwise, use defaults.'
     Say ''
-    Say 'Agent: & ([scriptblock]::Create((irm https://meshlang.dev/install.ps1))) -Agent'
+    Say 'Agent: & ([scriptblock]::Create((irm -UseBasicParsing -ErrorAction Stop https://meshlang.dev/install.ps1))) -Agent'
 }
 
 # --- Main ---
@@ -553,7 +573,11 @@ try {
 } catch {
     Show-ErrorMessage $_.Exception.Message
     if ($Agent) { Say 'result: failed' }
-    exit 1
+    $global:LASTEXITCODE = 1
+    if ($MyInvocation.MyCommand.CommandType -eq [System.Management.Automation.CommandTypes]::ExternalScript) {
+        exit 1
+    }
+    throw
 } finally {
     $ProgressPreference = $previousProgressPreference
     if ($Agent) { $env:NO_COLOR = $previousNoColor }

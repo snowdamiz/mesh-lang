@@ -1,7 +1,7 @@
 # Run on Windows x64 with PowerShell 7 and Python. Prebuilt releases also need the native Mesh linker.
 # Set M034_S03_PREBUILT_RELEASE_DIR to the directory containing both Windows ZIPs and the shared SHA256SUMS.
 # Set M034_S03_REQUIRE_SKILLS=1 for prebuilt candidates that include the skill picker.
-# Add -InteractiveSkills in a console to exercise the documented irm | iex entry point with real input.
+# Add -InteractiveSkills in a console to exercise the downloaded-script entry point with real input.
 param([switch]$InteractiveSkills)
 
 $ErrorActionPreference = 'Stop'
@@ -513,17 +513,19 @@ function Test-InteractiveSkills {
     Copy-Item -LiteralPath $InstallScript -Destination (Join-Path $GoodRoot 'install.txt')
     Push-Location -LiteralPath $Project
     try {
-        foreach ($choice in @('cancel', 'decline', 'accept', 'agent')) {
+        foreach ($choice in @('cancel', 'decline', 'accept', 'agent', 'fail')) {
             $env:USERPROFILE = Join-Path $HomeRoot "interactive-$choice"
             New-Item -ItemType Directory -Path $env:USERPROFILE -Force | Out-Null
             $transcript = Join-Path $RunDir "12-interactive-$choice.log"
             $env:M034_S03_TRANSCRIPT = $transcript
             $env:M034_S03_INSTALL_MODE = $choice
+            $beforePath = [Environment]::GetEnvironmentVariable('Path', 'User')
             switch ($choice) {
                 'cancel' { Write-Host 'At the installer menu, enter 0.' }
                 'decline' { Write-Host 'Choose defaults (1), then confirm (1).' }
                 'accept' { Write-Host 'Choose customization (2), latest, skip PATH (2), open skills (2), confirm (1), then choose Codex account setup.' }
                 'agent' { Write-Host 'The agent installation must not prompt.' }
+                'fail' { Write-Host 'The agent installation must report a catchable download failure.' }
             }
             powershell.exe -NoProfile -ExecutionPolicy Bypass -Command '
                 $ErrorActionPreference = [System.Management.Automation.ActionPreference]::Stop
@@ -531,23 +533,50 @@ function Test-InteractiveSkills {
                 Start-Transcript -LiteralPath $env:M034_S03_TRANSCRIPT | Out-Null
                 Remove-Item Env:CI -ErrorAction SilentlyContinue
                 try {
-                    if ($env:M034_S03_INSTALL_MODE -eq "agent") {
-                        & ([scriptblock]::Create((irm $env:M034_S03_INSTALLER_URL))) -Agent -NoModifyPath
+                    $installer = [scriptblock]::Create((irm -UseBasicParsing -ErrorAction Stop $env:M034_S03_INSTALLER_URL))
+                    $ErrorActionPreference = [System.Management.Automation.ActionPreference]::Continue
+                    if ($env:M034_S03_INSTALL_MODE -eq "fail") {
+                        $caught = $false
+                        try { & $installer -Agent -NoModifyPath -Version "0.0.0-proof-missing" }
+                        catch { $caught = $true }
+                        if (-not $caught -or $LASTEXITCODE -ne 1) { throw "Installer failure was not catchable." }
+                        Write-Host "Installer failure was catchable."
+                    } elseif ($env:M034_S03_INSTALL_MODE -eq "agent") {
+                        & $installer -Agent -NoModifyPath
                     } else {
-                        irm $env:M034_S03_INSTALLER_URL | iex
+                        & $installer
                     }
-                    if ($LASTEXITCODE -ne 0) { throw "Installer returned a nonzero exit status." }
+                    if ($env:M034_S03_INSTALL_MODE -ne "fail" -and $LASTEXITCODE -ne 0) {
+                        throw "Installer returned a nonzero exit status."
+                    }
+                    if ($ErrorActionPreference -ne [System.Management.Automation.ActionPreference]::Continue -or
+                        (Get-Command Read-Choice -ErrorAction SilentlyContinue)) {
+                        throw "Installer changed the caller scope."
+                    }
                     Write-Host "Installer caller still running."
+                    $global:LASTEXITCODE = 0
                 } finally { Stop-Transcript | Out-Null }
             '
             $versionExists = Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.mesh/version')
-            if ($LASTEXITCODE -ne 0 -or ($versionExists -ne ($choice -ne 'cancel'))) {
+            if ($LASTEXITCODE -ne 0 -or ($versionExists -ne ($choice -in @('decline', 'accept', 'agent')))) {
                 Fail-Phase 'skills' "interactive $choice installation failed" $transcript
             }
             Assert-LogContains -Phase 'skills' -Needle 'Installer caller still running.' -LogPath $transcript
             Assert-NoSkillWrites -Root $Project -LogPath $transcript
-            if ($choice -eq 'cancel') {
-                Assert-LogContains -Phase 'skills' -Needle 'cancelled. No changes made.' -LogPath $transcript
+            if ($choice -in @('cancel', 'accept', 'agent', 'fail') -and
+                [Environment]::GetEnvironmentVariable('Path', 'User') -cne $beforePath) {
+                Fail-Phase 'skills' "interactive $choice changed user PATH" $transcript
+            }
+            if ($choice -in @('cancel', 'fail')) {
+                if (Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.mesh')) {
+                    Fail-Phase 'skills' "$choice created the Mesh install directory" $transcript
+                }
+                if ($choice -eq 'cancel') {
+                    Assert-LogContains -Phase 'skills' -Needle 'cancelled. No changes made.' -LogPath $transcript
+                } else {
+                    Assert-LogContains -Phase 'skills' -Needle 'result: failed' -LogPath $transcript
+                    Assert-LogContains -Phase 'skills' -Needle 'Installer failure was catchable.' -LogPath $transcript
+                }
                 Assert-NoSkillWrites -Root $env:USERPROFILE -LogPath $transcript
             } elseif ($choice -eq 'agent') {
                 Assert-LogContains -Phase 'skills' -Needle 'result: success' -LogPath $transcript

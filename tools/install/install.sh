@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install script for meshc and meshpkg - the Mesh CLI tools
 # Usage: curl -sSf https://meshlang.dev/install.sh | sh
-# Agent: curl -sSf https://meshlang.dev/install.sh | sh -s -- --agent
+# Agent: sh -c 'script=$(curl -fsSL https://meshlang.dev/install.sh) && test -n "$script" && sh -c "$script" mesh-install --agent "$@"' --
 set -eu
 
 REPO="hyperpush-org/mesh-lang"
@@ -51,6 +51,22 @@ say_green() {
         printf '\033[32m%s\033[0m\n' "$1"
     else
         printf '%s\n' "$1"
+    fi
+}
+
+say_accent() {
+    if _use_color; then
+        printf '\033[1;33m%s\033[0m\n' "$1"
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
+show_stage() {
+    if [ "$request_mode" = interactive ]; then
+        say ""
+        say_accent "  [$1]  $2"
+        say ""
     fi
 }
 
@@ -120,7 +136,7 @@ detect_platform() {
             ;;
         MINGW* | MSYS* | CYGWIN*)
             say_red "error: Windows detected. Please use install.ps1 instead:"
-            say_red "  powershell -ExecutionPolicy ByPass -c \"irm https://meshlang.dev/install.ps1 | iex\""
+            say_red "  powershell -ExecutionPolicy ByPass -c \"& ([scriptblock]::Create((irm -UseBasicParsing -ErrorAction Stop https://meshlang.dev/install.ps1)))\""
             return 1
             ;;
         *)
@@ -235,7 +251,7 @@ verify_checksum() {
         say_red "  actual:   $_actual"
         return 1
     fi
-    say "Verified SHA-256: $(basename "$_file")"
+    say_green "Verified SHA-256: $(basename "$_file")"
 }
 
 # --- PATH configuration ---
@@ -439,6 +455,7 @@ install() {
     local _version="$1"
     local _platform="$2"
 
+    show_stage "03/04" "Install toolchain"
     if check_update_needed "$_version"; then
         install_binary "meshc" "$_version" "$_platform"
         install_binary "meshpkg" "$_version" "$_platform"
@@ -456,8 +473,9 @@ install() {
         say "Skipping shell PATH changes."
     fi
     configure_skills
+    show_stage "04/04" "Mesh is ready"
+    say "Current shell: export PATH=\"\$HOME/.mesh/bin:\$PATH\""
     say "Next: run 'meshc --version' and 'meshpkg --version' to verify."
-    say "If needed, add $INSTALL_DIR to PATH or restart your shell."
 }
 
 # --- Install request ---
@@ -499,9 +517,9 @@ choose() {
 }
 
 wizard() {
-    say_green "  +--------------------------------------+"
-    say_green "  |  M E S H   /   Toolchain installer   |"
-    say_green "  +--------------------------------------+"
+    say_accent "  +--------------------------------------+"
+    say_accent "  |  M E S H   /   Toolchain installer   |"
+    say_accent "  +--------------------------------------+"
     say "  Compiler, package manager, and runtime"
     say ""
     if [ "$request_action" = uninstall ]; then
@@ -512,6 +530,7 @@ wizard() {
         return
     fi
 
+    show_stage "01/04" "Configure installation"
     say "  1) Install with requested defaults"
     say "  2) Customize installation"
     say "  0) Cancel"
@@ -544,8 +563,7 @@ wizard() {
 }
 
 confirm_install() {
-    say ""
-    say_green "  Review installation"
+    show_stage "02/04" "Review installation"
     say "  Platform     $request_platform"
     say "  Version      v$request_version"
     say "  Destination  $INSTALL_DIR"
@@ -581,7 +599,9 @@ usage() {
     say ""
     say "The wizard requires a foreground terminal. Otherwise, use defaults."
     say ""
-    say "Agent: curl -sSf https://meshlang.dev/install.sh | sh -s -- --agent"
+    cat <<'AGENTEOF'
+Agent: sh -c 'script=$(curl -fsSL https://meshlang.dev/install.sh) && test -n "$script" && sh -c "$script" mesh-install --agent "$@"' --
+AGENTEOF
 }
 
 main() {

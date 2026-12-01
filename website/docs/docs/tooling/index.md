@@ -15,6 +15,9 @@ The installers support macOS and GNU libc Linux
 
 Run the guided installer to choose options before installing. If the installer
 has no usable interactive terminal, it installs with default options.
+Choose the default installation or customize the release version, PATH
+configuration, and optional coding-tool setup. Review and confirm the plan before
+the installer changes any files.
 
 **macOS and Linux:**
 
@@ -25,7 +28,7 @@ curl -sSf https://meshlang.dev/install.sh | sh
 **Windows x86_64 (PowerShell):**
 
 ```powershell
-irm https://meshlang.dev/install.ps1 | iex
+& ([scriptblock]::Create((irm -UseBasicParsing -ErrorAction Stop https://meshlang.dev/install.ps1)))
 ```
 
 ### Install for agents and CI
@@ -38,13 +41,13 @@ does not set up new Mesh skills automatically.
 **macOS and Linux**
 
 ```bash
-curl -sSf https://meshlang.dev/install.sh | sh -s -- --agent
+sh -c 'script=$(curl -fsSL https://meshlang.dev/install.sh) && test -n "$script" && sh -c "$script" mesh-install --agent "$@"' --
 ```
 
 **Windows (PowerShell)**
 
 ```powershell
-& ([scriptblock]::Create((irm https://meshlang.dev/install.ps1))) -Agent
+& ([scriptblock]::Create((irm -UseBasicParsing -ErrorAction Stop https://meshlang.dev/install.ps1))) -Agent
 ```
 
 ### Verify the install
@@ -64,6 +67,7 @@ If you are continuing in the same shell after installation, refresh its
 ```bash
 "$HOME/.mesh/bin/meshc" --version
 "$HOME/.mesh/bin/meshpkg" --version
+export PATH="$HOME/.mesh/bin:$PATH"
 ```
 
 **Windows (PowerShell)**
@@ -71,6 +75,7 @@ If you are continuing in the same shell after installation, refresh its
 ```powershell
 & "$env:USERPROFILE\.mesh\bin\meshc.exe" --version
 & "$env:USERPROFILE\.mesh\bin\meshpkg.exe" --version
+$env:Path = "$env:USERPROFILE\.mesh\bin;$env:Path"
 ```
 
 When built from a Git checkout, `meshc --version` includes the commit if the
@@ -114,9 +119,11 @@ sh /tmp/mesh-install.sh --uninstall
 ```
 
 Use `--agent` for plain, unattended installation or `--yes` to accept
-default choices without prompts. Use `--help` for options.
+default choices without prompts. Pass `--no-modify-path` to leave existing PATH
+configuration unchanged. Use `--help` for options.
+Append installer options after the final `--` in the Unix agent command.
 On Windows, invoke the downloaded PowerShell script with `-Version`,
-`-Uninstall`, `-Agent`, `-Yes`, or `-Help`. Uninstall removes the whole `~/.mesh`
+`-Uninstall`, `-Agent`, `-Yes`, `-NoModifyPath`, or `-Help`. Uninstall removes the whole `~/.mesh`
 directory (both commands, the runtime libraries, and the `meshpkg` registry
 credentials) and the PATH changes managed by the installer.
 

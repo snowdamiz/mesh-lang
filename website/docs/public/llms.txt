@@ -11,20 +11,22 @@ Use agent mode even in an interactive terminal. It installs the default version 
 macOS and GNU libc Linux (x86_64 and arm64):
 
 ```bash
-curl -sSf https://meshlang.dev/install.sh | sh -s -- --agent
+sh -c 'script=$(curl -fsSL https://meshlang.dev/install.sh) && test -n "$script" && sh -c "$script" mesh-install --agent "$@"' --
 "$HOME/.mesh/bin/meshc" --version
 "$HOME/.mesh/bin/meshpkg" --version
+export PATH="$HOME/.mesh/bin:$PATH"
 ```
 
 Windows x86_64 (PowerShell):
 
 ```powershell
-& ([scriptblock]::Create((irm https://meshlang.dev/install.ps1))) -Agent
+& ([scriptblock]::Create((irm -UseBasicParsing -ErrorAction Stop https://meshlang.dev/install.ps1))) -Agent
 & "$env:USERPROFILE\.mesh\bin\meshc.exe" --version
 & "$env:USERPROFILE\.mesh\bin\meshpkg.exe" --version
+$env:Path = "$env:USERPROFILE\.mesh\bin;$env:Path"
 ```
 
-Refresh PATH in the current shell to use the installed commands by name. For a specific version, pass `--version VERSION` (Unix) or `-Version VERSION` (Windows).
+Refresh PATH in the current shell to use the installed commands by name. For a specific version, pass `--version VERSION` (Unix) or `-Version VERSION` (Windows). To leave PATH configuration unchanged, pass `--no-modify-path` (Unix) or `-NoModifyPath` (Windows).
 
 From your project directory, optionally install the Mesh skill for your coding tool. This example selects Codex. Run `meshc skills setup --help` for supported target IDs.
 
