@@ -257,8 +257,8 @@ pub fn lower_to_mir_module(
 }
 
 /// Lower one module of a project to MIR without monomorphization, which
-/// needs the merged program's entry point; the project's other modules are
-/// there for the default methods its impls may inherit.
+/// needs the merged program's entry point; the project's other modules
+/// supply nominal layouts and default methods its impls may inherit.
 pub fn lower_module_to_mir_raw<'a>(
     parse: &'a mesh_parser::Parse,
     typeck: &'a mesh_typeck::TypeckResult,
@@ -449,10 +449,11 @@ pub fn compile_mir_to_llvm_ir(
 
 /// Merge multiple MIR modules into a single module.
 ///
-/// Functions, struct definitions, and sum type definitions from all modules
-/// are combined. The entry function is taken from the designated entry module.
-/// Duplicate struct/sum type definitions (e.g., builtins registered in every
-/// module) are deduplicated by name.
+/// `modules` must be in compilation order (dependencies before importers).
+/// Struct and sum type definitions are deduplicated in that order, so the
+/// defining module's layout wins over a copy emitted by an importer.
+/// Functions and other executable metadata retain entry-first precedence;
+/// the designated entry module supplies the entry function.
 ///
 /// After merging, runs the monomorphization pass to eliminate unreachable
 /// functions (which requires the entry point from the merged module).
@@ -479,6 +480,22 @@ pub fn merge_mir_modules(
     let mut seen_structs: HashSet<String> = HashSet::new();
     let mut seen_sum_types: HashSet<String> = HashSet::new();
 
+    // Layouts belong to the declaring modules, not to the entry module.
+    // Importers can also emit layouts (including generic specializations);
+    // keep the first definition in dependency order.
+    for module in &modules {
+        for s in &module.structs {
+            if seen_structs.insert(s.name.clone()) {
+                merged.structs.push(s.clone());
+            }
+        }
+        for st in &module.sum_types {
+            if seen_sum_types.insert(st.name.clone()) {
+                merged.sum_types.push(st.clone());
+            }
+        }
+    }
+
     // Process entry module first so its lowered `mesh_main` wins if multiple
     // modules define a source-level `fn main()`.
     if let Some(entry) = modules.get(entry_module_idx) {
@@ -494,16 +511,6 @@ pub fn merge_mir_modules(
         for function in &module.native_functions {
             if seen_native_functions.insert(function.name.clone()) {
                 merged.native_functions.push(function.clone());
-            }
-        }
-        for s in &module.structs {
-            if seen_structs.insert(s.name.clone()) {
-                merged.structs.push(s.clone());
-            }
-        }
-        for st in &module.sum_types {
-            if seen_sum_types.insert(st.name.clone()) {
-                merged.sum_types.push(st.clone());
             }
         }
         for (key, value) in &module.service_dispatch {
@@ -957,6 +964,152 @@ end
         let key = jobs_handler_key(&first, "handler");
         assert_eq!(jobs_handler_key(&repeated, "handler"), key);
         assert_ne!(jobs_handler_key(&changed, "handler"), key);
+    }
+
+    #[test]
+    fn lowering_transitive_nominal_payloads_uses_the_declared_representation() {
+        use mesh_typeck::{ImportContext, ModuleExports};
+
+        let imports =
+            |module: &str, parse: &mesh_parser::Parse, checked: &mesh_typeck::TypeckResult| {
+                let exports = mesh_typeck::collect_exports(parse, checked);
+                let mut ctx = ImportContext::empty();
+                ctx.module_exports
+                    .insert(module.into(), ModuleExports::new(module.into(), &exports));
+                ctx.all_trait_defs = exports.trait_defs;
+                ctx.all_trait_impls = exports.trait_impls;
+                ctx
+            };
+        let shades = mesh_parser::parse("pub type Shade do\n  Pale\n  Deep(Int)\nend");
+        assert!(shades.ok(), "{:?}", shades.errors());
+        let shades_checked = mesh_typeck::check(&shades);
+        assert!(
+            shades_checked.errors.is_empty(),
+            "{:?}",
+            shades_checked.errors
+        );
+        let swatches = mesh_parser::parse(
+            "from Shades import Shade\npub type Swatch do\n  Painted(Shade)\n  Blank\nend",
+        );
+        assert!(swatches.ok(), "{:?}", swatches.errors());
+        let swatches_checked = mesh_typeck::check_with_imports(
+            &swatches,
+            &imports("Shades", &shades, &shades_checked),
+        );
+        assert!(
+            swatches_checked.errors.is_empty(),
+            "{:?}",
+            swatches_checked.errors
+        );
+        let main = mesh_parser::parse(
+            r#"from Swatches import Swatch
+fn choose(swatch :: Swatch) do
+  case swatch do
+    Painted(shade) -> Some(shade)
+    Blank -> None
+  end
+end
+"#,
+        );
+        assert!(main.ok(), "{:?}", main.errors());
+        let main_checked = mesh_typeck::check_with_imports(
+            &main,
+            &imports("Swatches", &swatches, &swatches_checked),
+        );
+        assert!(main_checked.errors.is_empty(), "{:?}", main_checked.errors);
+        assert!(!main_checked
+            .type_registry
+            .sum_type_defs
+            .contains_key("Shade"));
+
+        let mir = lower_module_to_mir_raw(
+            &main,
+            &main_checked,
+            "Main",
+            &HashSet::new(),
+            &HashMap::new(),
+            &[(&shades, &shades_checked), (&swatches, &swatches_checked)],
+        )
+        .unwrap();
+        let shade_type = MirType::SumType("Shade".into());
+        let swatch = mir
+            .sum_types
+            .iter()
+            .find(|def| def.name == "Swatch")
+            .unwrap();
+        assert_eq!(swatch.variants[0].fields, vec![shade_type.clone()]);
+        assert!(!mir.sum_types.iter().any(|def| def.name == "Shade"));
+        let choose = mir
+            .functions
+            .iter()
+            .find(|f| f.name == "Main__choose")
+            .unwrap();
+        assert!(choose.body.descendants().iter().any(|expr| {
+            matches!(
+                expr,
+                MirExpr::Var(name, ty) if name == "shade" && ty == &shade_type
+            )
+        }));
+    }
+
+    #[test]
+    fn merge_mir_modules_prefers_dependency_layouts_over_importer_copies() {
+        use crate::mir::{MirStructDef, MirSumTypeDef, MirVariantDef};
+
+        let module = |field_ty: MirType, value| MirModule {
+            functions: vec![MirFunction {
+                name: "mesh_main".into(),
+                params: vec![],
+                return_type: MirType::Int,
+                body: MirExpr::IntLit(value, MirType::Int),
+                is_closure_fn: false,
+                captures: vec![],
+                has_tail_calls: false,
+            }],
+            native_functions: vec![],
+            structs: vec![MirStructDef {
+                name: "Frame".into(),
+                fields: vec![("shade".into(), field_ty.clone())],
+            }],
+            sum_types: vec![MirSumTypeDef {
+                name: "Swatch".into(),
+                variants: vec![
+                    MirVariantDef {
+                        name: "Painted".into(),
+                        fields: vec![field_ty],
+                        tag: 0,
+                    },
+                    MirVariantDef {
+                        name: "Blank".into(),
+                        fields: vec![],
+                        tag: 1,
+                    },
+                ],
+            }],
+            entry_function: Some("mesh_main".into()),
+            service_dispatch: Default::default(),
+            actors: vec![],
+            symbols: Default::default(),
+        };
+        let expected = MirType::SumType("Shade".into());
+        let merged = merge_mir_modules(
+            vec![
+                module(expected.clone(), 1),
+                module(MirType::Struct("Shade".into()), 2),
+            ],
+            1,
+            &[],
+        );
+
+        assert_eq!(merged.structs.len(), 1);
+        assert_eq!(merged.structs[0].fields[0].1, expected);
+        assert_eq!(merged.sum_types.len(), 1);
+        assert_eq!(merged.sum_types[0].variants[0].fields, vec![expected]);
+        assert_eq!(merged.entry_function.as_deref(), Some("mesh_main"));
+        assert!(matches!(
+            &merged.functions[0].body,
+            MirExpr::IntLit(2, MirType::Int)
+        ));
     }
 
     #[test]

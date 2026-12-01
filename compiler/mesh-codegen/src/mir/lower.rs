@@ -270,8 +270,11 @@ struct Lowerer<'a> {
     /// type; without this, an inner expression typed by one of its variables
     /// (`Tuple.first(p)` in `fn head(p)`) had no concrete type to lower with.
     spec_types: FxHashMap<TextRange, Ty>,
-    /// Type registry for struct/sum type lookups.
+    /// Nominal layout registry, including declarations outside the module's
+    /// import scope. Use only for the representation of checked types.
     registry: &'a mesh_typeck::TypeRegistry,
+    /// The module's original registry for recognizing source-level names.
+    visible_registry: &'a mesh_typeck::TypeRegistry,
     /// Which sum types each sum type reaches through by-value payloads; a
     /// payload naming a type on a cycle with its owner is stored boxed.
     sum_reach: HashMap<String, HashSet<String>>,
@@ -646,6 +649,7 @@ impl<'a> Lowerer<'a> {
         module_name: &str,
         pub_fns: &HashSet<String>,
         inferred_fn_usage_types: &HashMap<String, Vec<Ty>>,
+        registry: &'a mesh_typeck::TypeRegistry,
     ) -> Self {
         let mut ownership_signatures: HashMap<String, Vec<ParamOwnership>> = typeck
             .function_ownership
@@ -771,8 +775,9 @@ impl<'a> Lowerer<'a> {
             types: &typeck.types,
             assoc_projections: &typeck.assoc_projections,
             spec_types: FxHashMap::default(),
-            registry: &typeck.type_registry,
-            sum_reach: sum_type_reach(&typeck.type_registry),
+            registry,
+            visible_registry: &typeck.type_registry,
+            sum_reach: sum_type_reach(registry),
             trait_registry: &typeck.trait_registry,
             default_method_bodies: &typeck.default_method_bodies,
             parse,
@@ -5010,7 +5015,7 @@ impl<'a> Lowerer<'a> {
         );
 
         // Also register variant constructors as known functions.
-        for sum_info in self.registry.sum_type_defs.values() {
+        for sum_info in self.visible_registry.sum_type_defs.values() {
             for variant in &sum_info.variants {
                 if !variant.fields.is_empty() {
                     // Variant constructor is a function
@@ -6635,9 +6640,9 @@ impl<'a> Lowerer<'a> {
         // Returns List<String> where each string is
         // "kind:name:target:fk:target_table:key:owner", `key` being the primary key
         // the foreign key refers to: the owner's for has_many and has_one, the
-        // target's for belongs_to. The target's table and key are what its own
-        // deriving(Schema) declares, wherever it is declared. `owner` is this
-        // struct: Repo.preload reads a nested path's next association from
+        // target's for belongs_to. Use the target's deriving(Schema) table and
+        // key when visible in this module, otherwise use the conventional defaults.
+        // `owner` is this struct: Repo.preload reads a nested path's next association from
         // the struct the previous one loads, where two may share a name.
         let meta_elements: Vec<MirExpr> = relationships
             .iter()
@@ -6646,7 +6651,7 @@ impl<'a> Lowerer<'a> {
                 let assoc = rel.assoc_name()?;
                 let target = rel.target_type()?;
                 let target_schema = self
-                    .registry
+                    .visible_registry
                     .struct_defs
                     .get(&target)
                     .and_then(|info| info.schema.as_ref());
@@ -8202,7 +8207,9 @@ impl<'a> Lowerer<'a> {
         // These are NameRef nodes that refer to sum type variants with no fields.
         // The type checker types a constructor as the instance of its sum
         // type it builds (`Option_Int`).
-        if find_type_for_variant(&name, Some(&resolved_ty), self.registry, Some(0)).is_some() {
+        if find_type_for_variant(&name, Some(&resolved_ty), self.visible_registry, Some(0))
+            .is_some()
+        {
             let concrete_name = mir_type_to_impl_name(&resolved_ty);
             return MirExpr::ConstructVariant {
                 source_span: None,
@@ -8424,13 +8431,13 @@ impl<'a> Lowerer<'a> {
     /// Check if a name refers to a sum type (e.g., Shape, Option).
     /// Used to prevent intercepting variant constructor calls like Shape.Circle(5.0).
     fn is_sum_type_name(&self, name: &str) -> bool {
-        self.registry.sum_type_defs.contains_key(name)
+        self.visible_registry.sum_type_defs.contains_key(name)
     }
 
     /// Check if a name refers to a struct type (e.g., Point).
     /// Used to prevent intercepting module-style qualified calls on struct names.
     fn is_struct_type_name(&self, name: &str) -> bool {
-        self.registry.struct_defs.contains_key(name)
+        self.visible_registry.struct_defs.contains_key(name)
     }
 
     /// Resolve a trait method callee: given a method name and the first argument's type,
@@ -9240,7 +9247,9 @@ impl<'a> Lowerer<'a> {
 
         // Check if this is a variant constructor call (e.g., Circle(5.0)).
         if let Some(name) = callee.var_name() {
-            if find_type_for_variant(name, Some(&ty), self.registry, Some(args.len())).is_some() {
+            if find_type_for_variant(name, Some(&ty), self.visible_registry, Some(args.len()))
+                .is_some()
+            {
                 let concrete_name = mir_type_to_impl_name(&ty);
                 return MirExpr::ConstructVariant {
                     source_span: None,
@@ -10076,12 +10085,16 @@ impl<'a> Lowerer<'a> {
             } else {
                 base_name.clone()
             };
-            let variant_arity = self.registry.sum_type_defs.get(&owner).and_then(|info| {
-                info.variants
-                    .iter()
-                    .find(|v| v.name == field)
-                    .map(|v| v.fields.len())
-            });
+            let variant_arity = self
+                .visible_registry
+                .sum_type_defs
+                .get(&owner)
+                .and_then(|info| {
+                    info.variants
+                        .iter()
+                        .find(|v| v.name == field)
+                        .map(|v| v.fields.len())
+                });
             if let Some(arity) = variant_arity {
                 let ty = self.resolve_range(range);
                 if arity > 0 {
@@ -10106,8 +10119,8 @@ impl<'a> Lowerer<'a> {
             }
 
             // `Type.name` of a struct or sum type: a function of the type.
-            let is_struct = self.registry.struct_defs.contains_key(&base_name);
-            if is_struct || self.registry.sum_type_defs.contains_key(&base_name) {
+            let is_struct = self.is_struct_type_name(&base_name);
+            if is_struct || self.is_sum_type_name(&base_name) {
                 return self.type_function(fa, &base_name, &field, is_struct);
             }
         }
@@ -10707,12 +10720,12 @@ impl<'a> Lowerer<'a> {
         // A qualifier that is not a type is the module exporting it (`Geo.Dot`).
         if let Some(type_name) = ctor.type_name() {
             let type_name = type_name.text().to_string();
-            if self.registry.sum_type_defs.contains_key(&type_name) {
+            if self.is_sum_type_name(&type_name) {
                 return type_name;
             }
         }
         let expected_mir = expected.map(|ty| resolve_type(ty, self.registry));
-        find_type_for_variant(variant, expected_mir.as_ref(), self.registry, None)
+        find_type_for_variant(variant, expected_mir.as_ref(), self.visible_registry, None)
             .unwrap_or_default()
     }
 
@@ -10821,7 +10834,12 @@ impl<'a> Lowerer<'a> {
                     .starts_with(|c: char| c.is_uppercase())
                     .then(|| {
                         let expected_mir = expected.map(|ty| resolve_type(ty, self.registry));
-                        find_type_for_variant(&name, expected_mir.as_ref(), self.registry, None)
+                        find_type_for_variant(
+                            &name,
+                            expected_mir.as_ref(),
+                            self.visible_registry,
+                            None,
+                        )
                     })
                     .flatten();
                 if let Some(type_name) = variant_type {
@@ -16578,7 +16596,14 @@ pub fn imported_specializations(
     pub_fns: &HashSet<String>,
     inferred_fn_usage_types: &HashMap<String, Vec<Ty>>,
 ) -> HashMap<String, Vec<Ty>> {
-    let mut lowerer = Lowerer::new(typeck, parse, module_name, pub_fns, inferred_fn_usage_types);
+    let mut lowerer = Lowerer::new(
+        typeck,
+        parse,
+        module_name,
+        pub_fns,
+        inferred_fn_usage_types,
+        &typeck.type_registry,
+    );
     lowerer.prepare_specializations(&parse.tree());
     lowerer.imported_specializations
 }
@@ -16592,9 +16617,9 @@ struct ForeignDefault<'a> {
     range: TextRange,
 }
 
-/// `lower_to_mir` for one module of a project: `other_modules` are the
-/// project's other modules, whose interfaces' default methods this
-/// module's impls may inherit.
+/// `lower_to_mir` for one module of a project: `other_modules` provide the
+/// project's nominal layouts and interface default methods this module's
+/// impls may inherit.
 pub fn lower_module_to_mir<'a>(
     parse: &'a Parse,
     typeck: &'a TypeckResult,
@@ -16704,6 +16729,50 @@ impl LoweredModule {
     }
 }
 
+/// The declarations of the checked project describe the representation of
+/// any nominal type that can reach this module in an inferred value, through
+/// an imported function signature or as a field of an imported type. They
+/// also describe types at which this module's generics are specialized.
+/// Do not add these names to the source-facing registry: it is still only
+/// the module's own declarations and direct imports. The frontend has
+/// already checked for conflicting nominal declarations across the project.
+fn nominal_layout_registry(
+    typeck: &TypeckResult,
+    other_modules: &[(&Parse, &TypeckResult)],
+) -> mesh_typeck::TypeRegistry {
+    let mut registry = typeck.type_registry.clone();
+    for &(parse, other) in other_modules {
+        for item in parse.tree().items() {
+            match item {
+                Item::StructDef(def) => {
+                    let Some(name) = def.name().and_then(|n| n.text()) else {
+                        continue;
+                    };
+                    if let Some(info) = other.type_registry.struct_defs.get(&name) {
+                        registry
+                            .struct_defs
+                            .entry(name)
+                            .or_insert_with(|| info.clone());
+                    }
+                }
+                Item::SumTypeDef(def) => {
+                    let Some(name) = def.name().and_then(|n| n.text()) else {
+                        continue;
+                    };
+                    if let Some(info) = other.type_registry.sum_type_defs.get(&name) {
+                        registry
+                            .sum_type_defs
+                            .entry(name)
+                            .or_insert_with(|| info.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    registry
+}
+
 /// Lower one module and return its diagnostics to the caller for rendering.
 /// `files` holds each source file by `MirSourceId`, which `source_id` assigns.
 pub fn lower_module_with_diagnostics<'a>(
@@ -16737,7 +16806,15 @@ pub fn lower_module_with_diagnostics<'a>(
 
     let source_file = parse.tree();
 
-    let mut lowerer = Lowerer::new(typeck, parse, module_name, pub_fns, inferred_fn_usage_types);
+    let layout_registry = nominal_layout_registry(typeck, other_modules);
+    let mut lowerer = Lowerer::new(
+        typeck,
+        parse,
+        module_name,
+        pub_fns,
+        inferred_fn_usage_types,
+        &layout_registry,
+    );
     lowerer.lowered_signatures = collect_signatures.then(Vec::new);
     lowerer.source_file = source_id(parse);
     lowerer.files = files;
@@ -16757,7 +16834,11 @@ pub fn lower_module_with_diagnostics<'a>(
         }
     }
 
-    // Also register builtin sum types from the registry (Option, Result).
+    // Emit local and directly imported sum definitions (including builtins).
+    // Other nominal definitions are only available for layout resolution here;
+    // their own modules emit them. In particular, a payload referencing a
+    // transitive sum type must resolve to the same representation as in the
+    // declaring module, even if its name is not visible here.
     // Generic type params (T, E) are resolved to Ptr since all Mesh values
     // are heap-allocated pointers at the LLVM level.
     for (name, info) in &typeck.type_registry.sum_type_defs {
@@ -16784,7 +16865,7 @@ pub fn lower_module_with_diagnostics<'a>(
                                 return MirType::Ptr;
                             }
                         }
-                        match resolve_type(ty, &typeck.type_registry) {
+                        match resolve_type(ty, &layout_registry) {
                             // A recursive payload is boxed like a generic one;
                             // a tuple is a pointer already.
                             MirType::SumType(inner) if lowerer.boxed_payload(name, &inner) => {
@@ -16843,7 +16924,7 @@ pub fn lower_module_with_diagnostics<'a>(
                 .map(|(field, ty)| {
                     (
                         field.clone(),
-                        runtime_value_type(resolve_type(ty, &typeck.type_registry)),
+                        runtime_value_type(resolve_type(ty, &layout_registry)),
                     )
                 })
                 .collect(),
@@ -17166,7 +17247,14 @@ mod tests {
     fn unresolved_trait_call_reports_internal_consistency_warning() {
         let parse = mesh_parser::parse("fn main() do nil end");
         let typeck = mesh_typeck::check(&parse);
-        let mut lowerer = Lowerer::new(&typeck, &parse, "", &HashSet::new(), &HashMap::new());
+        let mut lowerer = Lowerer::new(
+            &typeck,
+            &parse,
+            "",
+            &HashSet::new(),
+            &HashMap::new(),
+            &typeck.type_registry,
+        );
 
         lowerer.resolve_trait_callee("missing_trait_method", &MirType::Int);
 
@@ -17445,7 +17533,14 @@ fn examples() = (rebuild(Node([1])), rebuild(Node([true])))
         let parse = mesh_parser::parse("fn value() = 3 + 4\n");
         let checked = mesh_typeck::check(&parse);
         let pub_fns = HashSet::new();
-        let mut lowerer = Lowerer::new(&checked, &parse, "", &pub_fns, &HashMap::new());
+        let mut lowerer = Lowerer::new(
+            &checked,
+            &parse,
+            "",
+            &pub_fns,
+            &HashMap::new(),
+            &checked.type_registry,
+        );
         lowerer.source_file = Some(MirSourceId(0));
         let Item::FnDef(function) = parse.tree().items().next().unwrap() else {
             panic!("expected a function");
@@ -18474,7 +18569,14 @@ fn examples() = (rebuild(Node([1])), rebuild(Node([true])))
     fn a_constructor_pattern_matches_the_instance_it_is_matched_as() {
         let parse = mesh_parser::parse("fn main() do\n  nil\nend\n");
         let typeck = mesh_typeck::check(&parse);
-        let lowerer = Lowerer::new(&typeck, &parse, "", &HashSet::new(), &HashMap::new());
+        let lowerer = Lowerer::new(
+            &typeck,
+            &parse,
+            "",
+            &HashSet::new(),
+            &HashMap::new(),
+            &typeck.type_registry,
+        );
         assert_eq!(
             lowerer.pattern_sum_name(Some(&Ty::option(Ty::int())), "Option".to_string()),
             "Option_Int"
