@@ -26,11 +26,11 @@ jobs:
         run: test -f scripts/verify-m034-s01.sh
 
       - name: Cache LLVM
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         id: cache-llvm
         with:
           path: ~/llvm
-          key: llvm-21.1.8-v3-x86_64-unknown-linux-gnu
+          key: llvm-21.1.8-v4-x86_64-unknown-linux-gnu
 
       - name: Install LLVM 21 (Linux x86_64)
         if: steps.cache-llvm.outputs.cache-hit != 'true'
@@ -63,6 +63,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: authoritative-live-proof-x86_64-unknown-linux-gnu
+          save-if: false
 
       - name: Initialize live proof diagnostics
         shell: bash

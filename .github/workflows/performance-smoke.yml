@@ -21,6 +21,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: performance-smoke-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   smoke:
     runs-on: ubuntu-24.04
@@ -33,7 +37,7 @@ jobs:
         shell: bash
         run: cat tools/performance/versions.env >> "$GITHUB_OUTPUT"
 
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         id: llvm
         with:
           path: ~/llvm
@@ -52,6 +56,14 @@ jobs:
           printf '%s  %s\n' "$LLVM_SHA256" "$RUNNER_TEMP/$archive" | sha256sum -c -
           mkdir -p "$HOME/llvm"
           tar -xJf "$RUNNER_TEMP/$archive" --strip-components=1 -C "$HOME/llvm"
+
+      - name: Save LLVM on main
+        if: github.ref == 'refs/heads/main' && steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: ~/llvm
+          key: ${{ steps.llvm.outputs.cache-primary-key }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -73,6 +85,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: performance-suite-ubuntu-x86_64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install k6
         env:

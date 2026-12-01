@@ -12,7 +12,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   changes:
@@ -72,11 +72,15 @@ jobs:
         run: cargo fmt --all -- --check
 
   rust-core:
-    name: Rust core build and smoke
+    name: Rust core build and smoke (${{ matrix.shard }})
     needs: changes
     if: needs.changes.outputs.compiler == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [workspace, e2e-proof]
     services:
       postgres:
         image: postgres:17
@@ -99,8 +103,8 @@ jobs:
           # The pull request merge commit usually has the trusted base as a parent.
           fetch-depth: 2
 
-      - name: Cache LLVM
-        uses: actions/cache@v4
+      - name: Restore LLVM
+        uses: actions/cache/restore@v4
         id: cache-llvm
         with:
           path: ~/llvm
@@ -127,6 +131,14 @@ jobs:
           "$HOME/llvm/bin/ld.lld" --version
           echo "LLVM_SYS_211_PREFIX=$HOME/llvm" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=$GITHUB_WORKSPACE/scripts/ci-x86_64-linux-gnu-clang" >> "$GITHUB_ENV"
+
+      - name: Save LLVM on main
+        if: github.ref == 'refs/heads/main' && matrix.shard == 'workspace' && steps.cache-llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: ~/llvm
+          key: llvm-21.1.8-v4-x86_64-unknown-linux-gnu
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -163,7 +175,7 @@ jobs:
           echo "MESH_VERIFY_LEAN=$lean_bin/lean" >> "$GITHUB_ENV"
 
       - name: Preserve trusted policy laws
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && matrix.shard == 'e2e-proof'
         shell: bash
         timeout-minutes: 15
         env:
@@ -207,9 +219,12 @@ jobs:
       - name: Cargo cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: authoritative-verification-rust-core-x86_64-unknown-linux-gnu
+          key: authoritative-verification-rust-core-x86_64-unknown-linux-gnu-${{ matrix.shard }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
 
       - name: Run core workspace tests
+        if: matrix.shard == 'workspace'
         shell: bash
         timeout-minutes: 60
         run: |
@@ -217,7 +232,6 @@ jobs:
           # keep their integration and snapshot tests beside the library, and
           # the runtime's own suite covers the distribution transport. The
           # catalog's structural and generated-artifact tests run here.
-          # The meshc catalog_examples suite runs each example through the CLI.
           cargo test --locked -p mesh-common -p mesh-diagnostics -p mesh-lexer -p mesh-parser \
             -p mesh-typeck -p mesh-pkg -p mesh-codegen -p mesh-fmt -p mesh-lint \
             -p mesh-lsp -p mesh-repl -p mesh-test-rt -p meshpkg
@@ -231,17 +245,25 @@ jobs:
           fi
           cargo test --locked -p mesh-rt --lib --test library --test library_memory
           bash scripts/tests/meshc-source-version.test.sh
-          cargo build --workspace --locked
-          sh scripts/verify-meshc-source-version.sh target/debug/meshc
           # The fuzz crate is its own workspace and only runs at release:
           # compile its targets here, or a runtime rename breaks the release.
           cargo check --locked --manifest-path fuzz/Cargo.toml --bins
+
+      - name: Run compiler E2E tests
+        if: matrix.shard == 'e2e-proof'
+        shell: bash
+        timeout-minutes: 60
+        run: |
+          cargo build --workspace --locked
+          sh scripts/verify-meshc-source-version.sh target/debug/meshc
           # The examples and official packages are what users copy from: lint
           # them and keep them formatted.
           for path in examples packages mesh-slug; do
             ./target/debug/meshc lint "$path"
             ./target/debug/meshc fmt --check "$path"
           done
+
+          # The meshc catalog_examples suite runs each example through the CLI.
           # e2e_library builds static and dynamic libraries and runs a C host.
           # e2e_crypto_v2 and e2e_secret run the published crypto vectors
           # (ML-KEM, RFC 9578 blind RSA), the OpenSSL differential and the
@@ -252,8 +274,9 @@ jobs:
             --test e2e_supervisors
 
       - name: Check skill updates and verify policy laws
+        if: matrix.shard == 'e2e-proof'
         shell: bash
-        timeout-minutes: 10
+        timeout-minutes: 20
         run: |
           set -euo pipefail
           cargo test --locked -p meshc --bin meshc --test e2e_laws --test e2e_test_entry_proofs \
@@ -262,13 +285,15 @@ jobs:
           cargo test --locked -p meshc --bin meshc verify_solver::tests::pinned_z3 -- --ignored
 
       - name: Prove durable jobs on PostgreSQL
-        timeout-minutes: 10
+        if: matrix.shard == 'e2e-proof'
+        timeout-minutes: 15
         env:
           MESH_TEST_DATABASE_URL: postgresql://mesh_jobs_ci@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/mesh_jobs_ci?sslmode=disable
         run: bash scripts/verify-postgres-jobs.sh
 
       - name: Prove PostgreSQL and SQLite drivers
-        timeout-minutes: 15
+        if: matrix.shard == 'e2e-proof'
+        timeout-minutes: 20
         env:
           MESH_TEST_DATABASE_URL: postgresql://mesh_jobs_ci@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/mesh_jobs_ci?sslmode=disable
         run: |
@@ -276,30 +301,22 @@ jobs:
           bash scripts/verify-db-drivers.sh
 
   postgres-compatibility:
-    name: PostgreSQL ${{ matrix.version }} compatibility (${{ matrix.os }})
+    name: PostgreSQL compatibility (${{ matrix.os }})
     needs: changes
     if: needs.changes.outputs.compiler == 'true'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-15]
-        version: ['17.11', '18.7', '19.0']
-        include:
-          - version: '17.11'
-            sha256: dd27f2b3c59e73ed14aa3324901242bf69a032a6347805f274e6260322d42979
-          - version: '18.7'
-            sha256: 441dfae4280cae3e0425e5f876f80559fb0731c140f1aae22b3e5a54d0411bfd
-          - version: '19.0'
-            sha256: a89fd70efbad6a08c7dbed8d4872e3af30170d9e5ca9dc7906523be95b4e692d
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         if: runner.os == 'Linux'
         id: cache-llvm
         with:
@@ -329,17 +346,22 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cargo cache
+        id: pg-cache
         uses: Swatinem/rust-cache@v2
         with:
           key: authoritative-verification-postgres-compatibility
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
 
-      - name: Build the pinned PostgreSQL release with TLS
+      - name: Build PostgreSQL 17.11 with TLS
+        id: pg-build-17
+        if: ${{ !cancelled() && steps.pg-cache.outcome == 'success' }}
         timeout-minutes: 20
         shell: bash
         env:
-          POSTGRES_VERSION: ${{ matrix.version }}
-          POSTGRES_SHA256: ${{ matrix.sha256 }}
-        run: |
+          POSTGRES_VERSION: '17.11'
+          POSTGRES_SHA256: dd27f2b3c59e73ed14aa3324901242bf69a032a6347805f274e6260322d42979
+        run: &build-postgres |
           if [[ "$RUNNER_OS" == macOS ]]; then
             export CPPFLAGS="-I$POSTGRES_OPENSSL_PREFIX/include"
             export LDFLAGS="-L$POSTGRES_OPENSSL_PREFIX/lib"
@@ -353,45 +375,69 @@ jobs:
           printf '%s  %s\n' "$POSTGRES_SHA256" "$archive" | shasum -a 256 -c
           tar xjf "$archive"
           cd "postgresql-$POSTGRES_VERSION"
-          ./configure --prefix="$RUNNER_TEMP/postgres" --with-ssl=openssl --without-icu --without-readline --without-zlib
+          ./configure --prefix="$RUNNER_TEMP/postgres-$POSTGRES_VERSION" --with-ssl=openssl --without-icu --without-readline --without-zlib
           make -s -j "$jobs"
           make -s install
           for extension in pgcrypto pg_trgm; do
             make -s -C "contrib/$extension" -j "$jobs" install
           done
-          echo "PG_BIN_DIR=$RUNNER_TEMP/postgres/bin" >> "$GITHUB_ENV"
 
-      - name: Prove the driver, database APIs, and durable Jobs
+      - name: Prove the driver, database APIs, and durable Jobs (17.11)
+        id: pg-proof-17
+        if: ${{ !cancelled() && steps.pg-build-17.outcome == 'success' }}
+        timeout-minutes: 30
         shell: bash
         env:
-          POSTGRES_VERSION: ${{ matrix.version }}
-        run: |
+          POSTGRES_VERSION: '17.11'
+          PG_BIN_DIR: ${{ runner.temp }}/postgres-17.11/bin
+        run: &postgres-proof |
           mkdir -p target/jobs-postgres-proof
           bash scripts/verify-postgres-jobs.sh --compatibility "$POSTGRES_VERSION" --parity-driver-check --j6-roles \
             2>&1 | tee "target/jobs-postgres-proof/postgres-$POSTGRES_VERSION.log"
 
-      - name: Prove the scoped Jobs effect fence
+      - name: Prove the scoped Jobs effect fence (17.11)
+        id: pg-fence-17
+        if: ${{ !cancelled() && steps.pg-build-17.outcome == 'success' }}
+        timeout-minutes: 10
         shell: bash
         env:
-          POSTGRES_VERSION: ${{ matrix.version }}
-        run: |
+          POSTGRES_VERSION: '17.11'
+          PG_BIN_DIR: ${{ runner.temp }}/postgres-17.11/bin
+        run: &postgres-fence |
+          mkdir -p target/jobs-postgres-proof
           bash scripts/verify-postgres-jobs.sh --effect-fence \
             2>&1 | tee "target/jobs-postgres-proof/effect-fence-$POSTGRES_VERSION.log"
 
-      - name: Save PostgreSQL proof
+      - name: Record PostgreSQL 17.11 results
+        if: always()
+        shell: bash
+        env:
+          POSTGRES_VERSION: '17.11'
+          BUILD_RESULT: ${{ steps.pg-build-17.outcome }}
+          PROOF_RESULT: ${{ steps.pg-proof-17.outcome }}
+          FENCE_RESULT: ${{ steps.pg-fence-17.outcome }}
+        run: &postgres-results |
+          mkdir -p target/jobs-postgres-proof
+          printf 'build=%s\ncompatibility=%s\neffect-fence=%s\n' \
+            "$BUILD_RESULT" "$PROOF_RESULT" "$FENCE_RESULT" \
+            > "target/jobs-postgres-proof/results-$POSTGRES_VERSION.log"
+
+      - name: Save PostgreSQL 17.11 proof
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: jobs-postgres-${{ matrix.version }}-${{ matrix.os }}
-          path: target/jobs-postgres-proof/*.log
+          name: jobs-postgres-17.11-${{ matrix.os }}
+          path: target/jobs-postgres-proof/*-17.11.log
+          if-no-files-found: error
 
       - name: Read Jobs baseline BEAM versions
-        if: runner.os == 'Linux' && matrix.version == '17.11'
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.pg-build-17.outcome == 'success' }}
         id: jobs-beam-versions
         run: cat tools/performance/versions.env >> "$GITHUB_OUTPUT"
 
       - name: Install BEAM for the Jobs baseline
-        if: runner.os == 'Linux' && matrix.version == '17.11'
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.jobs-beam-versions.outcome == 'success' }}
+        id: jobs-beam
         uses: erlef/setup-beam@v1.24.1
         with:
           otp-version: ${{ steps.jobs-beam-versions.outputs.PERF_OTP_VERSION }}
@@ -401,11 +447,12 @@ jobs:
           install-rebar: false
 
       - name: Prove paired Mesh and Oban recovery on Linux
-        if: runner.os == 'Linux' && matrix.version == '17.11'
-        timeout-minutes: 25
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.jobs-beam.outcome == 'success' }}
+        timeout-minutes: 30
         shell: bash
         env:
-          POSTGRES_VERSION: ${{ matrix.version }}
+          POSTGRES_VERSION: '17.11'
+          PG_BIN_DIR: ${{ runner.temp }}/postgres-17.11/bin
           MIX_HOME: ${{ github.workspace }}/target/jobs-parity/build/oban/mix
           HEX_HOME: ${{ github.workspace }}/target/jobs-parity/build/oban/hex
         run: |
@@ -418,7 +465,7 @@ jobs:
             --postgres-version "$POSTGRES_VERSION"
 
       - name: Save paired Jobs baseline receipts
-        if: always() && runner.os == 'Linux' && matrix.version == '17.11'
+        if: always() && runner.os == 'Linux'
         uses: actions/upload-artifact@v4
         with:
           name: jobs-parity-baseline-linux-17.11
@@ -428,6 +475,102 @@ jobs:
             target/jobs-parity/*/j1-fault-*/mesh-toolchain.json
             target/jobs-parity/*/j1-fault-*/result.json
             target/jobs-parity/*/j1-fault-*/*/fault.json
+
+      - name: Build PostgreSQL 18.7 with TLS
+        id: pg-build-18
+        if: ${{ !cancelled() && steps.pg-cache.outcome == 'success' }}
+        timeout-minutes: 20
+        shell: bash
+        env:
+          POSTGRES_VERSION: '18.7'
+          POSTGRES_SHA256: 441dfae4280cae3e0425e5f876f80559fb0731c140f1aae22b3e5a54d0411bfd
+        run: *build-postgres
+
+      - name: Prove the driver, database APIs, and durable Jobs (18.7)
+        id: pg-proof-18
+        if: ${{ !cancelled() && steps.pg-build-18.outcome == 'success' }}
+        timeout-minutes: 30
+        shell: bash
+        env:
+          POSTGRES_VERSION: '18.7'
+          PG_BIN_DIR: ${{ runner.temp }}/postgres-18.7/bin
+        run: *postgres-proof
+
+      - name: Prove the scoped Jobs effect fence (18.7)
+        id: pg-fence-18
+        if: ${{ !cancelled() && steps.pg-build-18.outcome == 'success' }}
+        timeout-minutes: 10
+        shell: bash
+        env:
+          POSTGRES_VERSION: '18.7'
+          PG_BIN_DIR: ${{ runner.temp }}/postgres-18.7/bin
+        run: *postgres-fence
+
+      - name: Record PostgreSQL 18.7 results
+        if: always()
+        shell: bash
+        env:
+          POSTGRES_VERSION: '18.7'
+          BUILD_RESULT: ${{ steps.pg-build-18.outcome }}
+          PROOF_RESULT: ${{ steps.pg-proof-18.outcome }}
+          FENCE_RESULT: ${{ steps.pg-fence-18.outcome }}
+        run: *postgres-results
+
+      - name: Save PostgreSQL 18.7 proof
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jobs-postgres-18.7-${{ matrix.os }}
+          path: target/jobs-postgres-proof/*-18.7.log
+          if-no-files-found: error
+
+      - name: Build PostgreSQL 19.0 with TLS
+        id: pg-build-19
+        if: ${{ !cancelled() && steps.pg-cache.outcome == 'success' }}
+        timeout-minutes: 20
+        shell: bash
+        env:
+          POSTGRES_VERSION: '19.0'
+          POSTGRES_SHA256: a89fd70efbad6a08c7dbed8d4872e3af30170d9e5ca9dc7906523be95b4e692d
+        run: *build-postgres
+
+      - name: Prove the driver, database APIs, and durable Jobs (19.0)
+        id: pg-proof-19
+        if: ${{ !cancelled() && steps.pg-build-19.outcome == 'success' }}
+        timeout-minutes: 30
+        shell: bash
+        env:
+          POSTGRES_VERSION: '19.0'
+          PG_BIN_DIR: ${{ runner.temp }}/postgres-19.0/bin
+        run: *postgres-proof
+
+      - name: Prove the scoped Jobs effect fence (19.0)
+        id: pg-fence-19
+        if: ${{ !cancelled() && steps.pg-build-19.outcome == 'success' }}
+        timeout-minutes: 10
+        shell: bash
+        env:
+          POSTGRES_VERSION: '19.0'
+          PG_BIN_DIR: ${{ runner.temp }}/postgres-19.0/bin
+        run: *postgres-fence
+
+      - name: Record PostgreSQL 19.0 results
+        if: always()
+        shell: bash
+        env:
+          POSTGRES_VERSION: '19.0'
+          BUILD_RESULT: ${{ steps.pg-build-19.outcome }}
+          PROOF_RESULT: ${{ steps.pg-proof-19.outcome }}
+          FENCE_RESULT: ${{ steps.pg-fence-19.outcome }}
+        run: *postgres-results
+
+      - name: Save PostgreSQL 19.0 proof
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jobs-postgres-19.0-${{ matrix.os }}
+          path: target/jobs-postgres-proof/*-19.0.log
+          if-no-files-found: error
 
   # The ```mesh examples on the docs site must parse, lint and format cleanly.
   # rust-core runs these tests with the rest of the mesh-lint and mesh-fmt
@@ -449,6 +592,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: authoritative-verification-docs-examples
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Lint and format the docs examples
         run: |
