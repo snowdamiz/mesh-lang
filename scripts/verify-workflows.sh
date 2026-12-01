@@ -370,6 +370,20 @@ assert_policy(jobs.fetch("release").fetch("if") == "startsWith(github.ref, 'refs
                 llvm.include?("LLVM_SYS_211_PREFIX=$(brew --prefix llvm@21)"),
                 "macOS LLVM must use its own prefix without global linking")
 end
+# The Windows libxml2 archive must use Rust's dynamic CRT, and caches made
+# with the old static CRT must never be restored by any Windows consumer.
+[compat, jobs.fetch("build")].each do |job|
+  steps = job.fetch("steps")
+  libxml = steps.find { |step| step["name"] == "Provide libxml2 for Windows LLVM link" }.fetch("run")
+  cache_key = steps.find { |step| step["name"] == "Cache LLVM" }.fetch("with").fetch("key")
+  assert_policy(libxml.include?("vcpkg install libxml2:x64-windows-static-md\n") &&
+                libxml.include?('installed\\x64-windows-static-md\\lib') &&
+                cache_key.include?("matrix.target == 'x86_64-pc-windows-msvc' && 'v5' || 'v4'"),
+                "Windows LLVM must use the dynamic-CRT libxml2 cache")
+end
+windows_smoke = jobs.values.flat_map { |job| job.fetch("steps", []) }.find { |step| step["name"] == "Restore LLVM for Windows smoke verifier" }
+assert_policy(windows_smoke.fetch("with").fetch("key") == "llvm-21.1.8-v5-x86_64-pc-windows-msvc",
+              "Windows smoke verifier must restore the corrected LLVM cache")
 pg_brew = pg_steps.fetch("Configure compiler and PostgreSQL dependencies").fetch("run")
 assert_policy(pg_brew.include?("for dependency in llvm@21 bison flex openssl@3; do") &&
               pg_brew.include?('brew list --formula --versions "$dependency"') &&

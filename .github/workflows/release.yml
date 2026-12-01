@@ -102,7 +102,7 @@ jobs:
         id: cache-llvm
         with:
           path: ~/llvm
-          key: llvm-${{ matrix.target == 'aarch64-unknown-linux-gnu' && '21.1.3' || '21.1.8' }}-v4-${{ matrix.target }}
+          key: llvm-${{ matrix.target == 'aarch64-unknown-linux-gnu' && '21.1.3' || '21.1.8' }}-${{ matrix.target == 'x86_64-pc-windows-msvc' && 'v5' || 'v4' }}-${{ matrix.target }}
 
       - name: Install LLVM 21 (Homebrew)
         if: matrix.llvm_method == 'brew'
@@ -232,8 +232,10 @@ jobs:
           # a global LIB override (which previously caused duplicate symbols).
           $dest = "$env:USERPROFILE\llvm\lib\libxml2s.lib"
           if (Test-Path $dest) { exit 0 }
-          vcpkg install libxml2:x64-windows-static
-          $vcpkgLib = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows-static\lib"
+          # Keep libxml2 static but match Rust's dynamic MSVC runtime.
+          vcpkg install libxml2:x64-windows-static-md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $vcpkgLib = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows-static-md\lib"
           # vcpkg names it libxml2.lib; LLVM expects libxml2s.lib
           $candidates = @("$vcpkgLib\libxml2s.lib", "$vcpkgLib\libxml2.lib", "$vcpkgLib\xml2s.lib", "$vcpkgLib\xml2.lib")
           Write-Host "Scanning for libxml2 in $vcpkgLib ..."
@@ -647,7 +649,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ~/llvm
-          key: llvm-21.1.8-v4-x86_64-pc-windows-msvc
+          key: llvm-21.1.8-v5-x86_64-pc-windows-msvc
 
       - name: Install LLVM 21 for Windows smoke verifier
         if: runner.os == 'Windows'
