@@ -79,7 +79,7 @@ pub(super) enum CheckedImport {
 /// strings retain their existing order and spelling; the dependent adapter
 /// resolves the structural identities against the originating ModelSession.
 pub(super) struct PreparedImports {
-    pub(super) compiled: render::NativeImports,
+    compiled: render::NativeImports,
     pub(super) aliases: String,
     pub(super) templates: String,
     pub(super) imports: BTreeMap<String, CheckedImport>,
@@ -430,6 +430,7 @@ impl Program {
     }
 
     /// Elaborate and check the native logic environment.
+    #[cfg(test)]
     pub(super) fn verify_native(&self) -> Result<(), ProofFailure> {
         self.native_evidence().map(|_| ())
     }

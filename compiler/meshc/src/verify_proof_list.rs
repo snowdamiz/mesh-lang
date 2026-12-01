@@ -3,12 +3,14 @@
 //! the reference rendering. No Lean spelling or structural-origin annotation
 //! is interpreted as proof evidence.
 
+#[cfg(test)]
+use super::Verdict;
 use super::{
     model::{
         self, BinaryOperator, DefinitionId, DefinitionScope, LocalId, ModelType, Pattern,
         PatternKind, TermKind,
     },
-    Code, EncodingError, MirFunction, ProofTerm, Verdict,
+    Code, EncodingError, MirFunction, ProofTerm,
 };
 use mesh_codegen::mir::{MirSourceSpan, UnaryOp as MirUnaryOp};
 use mesh_verify_core::{
@@ -711,6 +713,7 @@ fn evidence<'a>(
     })
 }
 
+#[cfg(test)]
 pub(super) fn check(
     definitions: &[model::Definition],
     model: &model::KernelModel,
