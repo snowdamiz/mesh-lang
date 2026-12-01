@@ -406,6 +406,40 @@ and workflow; future CI-only changes are separately qualified by their
 own workflow runs and must not be described as having run on the earlier
 measurement's SHA.
 
+### Follow-up CI-routing qualification
+
+The subsequent CI-routing/evidence-only revision
+`620bdde7ed15ed1831cfe36bc52c5e167fc924c5` again passed
+[all staged release targets and archive checksums](https://github.com/snowdamiz/mesh-lang/actions/runs/46578057740),
+including the [42-artifact exchange](https://github.com/snowdamiz/mesh-lang/actions/runs/46578057740/job/142415206265).
+It also passed its [compatibility](https://github.com/snowdamiz/mesh-lang/actions/runs/46578066219)
+and [performance](https://github.com/snowdamiz/mesh-lang/actions/runs/46578066132)
+workflows. Its
+[authoritative workflow](https://github.com/snowdamiz/mesh-lang/actions/runs/46578066236)
+passed native CLI, native core, formal/reference, preservation, workspace,
+and the broad compiler E2E suites. The split E2E shard subsequently failed
+the separate durable Jobs PostgreSQL runner test
+`postgres_runner_executes_schedules_and_settles_renewed_timed_out_and_cancelled_attempts`:
+the stop report counted three finished attempts instead of the expected
+four. This unchanged runtime test had passed the full `2ef6588b5` gate.
+The failure is retained, not waived or attributed to a verified native
+checker defect; the split workflow is not an all-green authoritative
+receipt.
+
+Upstream PR #62 (`15c8ee8f5`) further optimizes CI routing. The integration
+keeps both ordinary workspace shards checker-free and retains the
+pinned native-reference/formal and trusted inventory lanes for all
+non-tooling compiler changes (including unknown paths), all main compiler
+changes and manual qualification. Only the newly classified pure tooling
+PRs and the dedicated Jobs nightly skip these duplicate proof lanes.
+The classifier regressions explicitly require proof-core, compiler
+verification, formal-assurance and release-smoke changes to select deep
+coverage. Local workflow routing, whitespace-base, Jobs command contract
+and tooling dependency-closure checks passed. No verifier source,
+release workflow, installed smoke or proof artifact changes are made
+by this routing integration. The complete final branch workflow must
+verify the routing and unchanged runtime tests again.
+
 ## Assurance boundary
 
 The reviewed native evidence checkers, formal specifications and reference

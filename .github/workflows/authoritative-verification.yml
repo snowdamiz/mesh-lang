@@ -6,13 +6,19 @@ on:
     branches:
       - main
   workflow_dispatch:
+  schedule:
+    - cron: '23 4 * * *'
 
 permissions:
   contents: read
 
+env:
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: authoritative-verification-${{ (github.event_name == 'pull_request' || github.event_name == 'push') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 jobs:
   changes:
@@ -24,30 +30,40 @@ jobs:
 
   whitespace-guard:
     name: Whitespace guard
+    needs: changes
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
+      - name: Test guard comparison contract
+        shell: bash
+        run: bash scripts/tests/ci-whitespace-base.test.sh
+
       - name: Verify incoming diff is whitespace-clean
         shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          DIFF_BASE: ${{ needs.changes.outputs.base_sha }}
         run: |
           set -euo pipefail
 
-          case "${{ github.event_name }}" in
-            pull_request)
-              range="${{ github.event.pull_request.base.sha }}...HEAD"
-              ;;
-            push)
-              if [[ "${{ github.event.before }}" == "0000000000000000000000000000000000000000" ]]; then
-                range="HEAD^..HEAD"
+          case "$EVENT" in
+            pull_request|push)
+              if [[ -n "$DIFF_BASE" ]] && git cat-file -e "$DIFF_BASE^{commit}" 2>/dev/null; then
+                range="$DIFF_BASE..HEAD"
               else
-                range="${{ github.event.before }}..HEAD"
+                range="$(git mktree </dev/null)..HEAD"
               fi
               ;;
             *)
-              range="HEAD^..HEAD"
+              if git cat-file -e 'HEAD^' 2>/dev/null; then
+                range="HEAD^..HEAD"
+              else
+                range="$(git mktree </dev/null)..HEAD"
+              fi
               ;;
           esac
 
@@ -57,7 +73,7 @@ jobs:
   formatting:
     name: Formatting
     needs: changes
-    if: needs.changes.outputs.compiler == 'true'
+    if: github.event_name != 'schedule' && needs.changes.outputs.compiler != 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -74,7 +90,9 @@ jobs:
   native-verification-core:
     name: Native verification core (no external checkers, ${{ matrix.os }})
     needs: changes
-    if: needs.changes.outputs.compiler == 'true'
+    if: >-
+      github.event_name != 'schedule' && needs.changes.outputs.compiler != 'false' &&
+      (github.event_name != 'pull_request' || needs.changes.outputs.tooling_only != 'true' || needs.changes.outputs.deep != 'false')
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -101,16 +119,16 @@ jobs:
   rust-core:
     name: Rust core build and smoke (${{ matrix.shard }})
     needs: changes
-    if: needs.changes.outputs.compiler == 'true'
+    if: github.event_name != 'schedule' && needs.changes.outputs.compiler != 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        shard: [workspace, e2e-proof]
+        shard: ${{ fromJSON(github.event_name == 'pull_request' && needs.changes.outputs.tooling_only == 'true' && needs.changes.outputs.deep == 'false' && '["tooling"]' || '["workspace","e2e-proof"]') }}
     services:
       postgres:
-        image: postgres:17
+        image: ${{ matrix.shard == 'e2e-proof' && 'postgres:17' || '' }}
         env:
           POSTGRES_USER: mesh_jobs_ci
           POSTGRES_DB: mesh_jobs_ci
@@ -176,7 +194,7 @@ jobs:
       - name: Cargo cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: authoritative-verification-rust-core-x86_64-unknown-linux-gnu-${{ matrix.shard }}
+          key: authoritative-verification-rust-core-x86_64-unknown-linux-gnu-${{ matrix.shard == 'tooling' && 'e2e-proof' || matrix.shard }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
 
@@ -196,11 +214,26 @@ jobs:
             exit 1
           fi
 
+      - name: Verify formatter, linter and LSP
+        if: matrix.shard == 'tooling'
+        shell: bash
+        timeout-minutes: 60
+        run: |
+          cargo metadata --locked --offline --no-deps --format-version 1 | python3 scripts/tests/ci-tooling-dependencies.test.py
+          cargo test --locked -p mesh-fmt -p mesh-lint -p mesh-lsp -p mesh-pkg -p meshpkg
+          cargo build --locked -p meshc -p mesh-rt -p mesh-test-rt
+          cargo test --locked -p meshc --test tooling_e2e --test e2e_lsp --test e2e_fmt
+          for path in examples packages mesh-slug; do
+            ./target/debug/meshc lint "$path"
+            ./target/debug/meshc fmt --check "$path"
+          done
+
       - name: Run core workspace tests
         if: matrix.shard == 'workspace'
         shell: bash
         timeout-minutes: 60
         run: |
+          bash scripts/tests/verify-postgres-jobs.test.sh
           # Whole crates, not only --lib: the parser, type checker and formatter
           # keep their integration and snapshot tests beside the library, and
           # the runtime's own suite covers the distribution transport. The
@@ -249,7 +282,7 @@ jobs:
           # secret-resource contract through compiled Mesh.
           cargo test --locked -p meshc --test e2e --test tooling_e2e --test e2e_language_fixes \
             --test e2e_performance --test e2e_library --test e2e_crypto_v2 --test e2e_secret \
-            --test catalog_examples --test e2e_lsp --test e2e_plaintext --test e2e_migrate \
+            --test catalog_examples --test e2e_lsp --test e2e_fmt --test e2e_plaintext --test e2e_migrate \
             --test e2e_supervisors
 
       - name: Prove durable jobs on PostgreSQL
@@ -271,7 +304,9 @@ jobs:
   native-verification-cli:
     name: Native verification CLI (no external checkers)
     needs: changes
-    if: needs.changes.outputs.compiler == 'true'
+    if: >-
+      github.event_name != 'schedule' && needs.changes.outputs.compiler != 'false' &&
+      (github.event_name != 'pull_request' || needs.changes.outputs.tooling_only != 'true' || needs.changes.outputs.deep != 'false')
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
@@ -330,7 +365,9 @@ jobs:
   reference-compiler-audits:
     name: Reference compiler audits and trusted policy laws
     needs: changes
-    if: needs.changes.outputs.compiler == 'true'
+    if: >-
+      github.event_name != 'schedule' && needs.changes.outputs.compiler != 'false' &&
+      (github.event_name != 'pull_request' || needs.changes.outputs.tooling_only != 'true' || needs.changes.outputs.deep != 'false')
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -486,7 +523,9 @@ jobs:
   native-verification-reference:
     name: Native verification reference and formal checks
     needs: changes
-    if: needs.changes.outputs.compiler == 'true'
+    if: >-
+      github.event_name != 'schedule' && needs.changes.outputs.compiler != 'false' &&
+      (github.event_name != 'pull_request' || needs.changes.outputs.tooling_only != 'true' || needs.changes.outputs.deep != 'false')
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -523,13 +562,16 @@ jobs:
   postgres-compatibility:
     name: PostgreSQL compatibility (${{ matrix.os }})
     needs: changes
-    if: needs.changes.outputs.compiler == 'true'
+    if: >-
+      github.event_name == 'schedule' ||
+      (needs.changes.outputs.compiler != 'false' &&
+       (github.event_name != 'pull_request' || needs.changes.outputs.tooling_only != 'true' || needs.changes.outputs.deep != 'false'))
     runs-on: ${{ matrix.os }}
     timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: ${{ fromJSON((github.event_name == 'schedule' || (github.event_name == 'pull_request' && needs.changes.outputs.deep == 'false')) && '["ubuntu-24.04"]' || '["ubuntu-24.04","macos-15"]') }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -604,20 +646,20 @@ jobs:
 
       - name: Prove the driver, database APIs, and durable Jobs (17.11)
         id: pg-proof-17
-        if: ${{ !cancelled() && steps.pg-build-17.outcome == 'success' }}
+        if: ${{ github.event_name != 'schedule' && !cancelled() && steps.pg-build-17.outcome == 'success' }}
         timeout-minutes: 30
         shell: bash
         env:
           POSTGRES_VERSION: '17.11'
           PG_BIN_DIR: ${{ runner.temp }}/postgres-17.11/bin
-        run: &postgres-proof |
+        run: |
           mkdir -p target/jobs-postgres-proof
           bash scripts/verify-postgres-jobs.sh --compatibility "$POSTGRES_VERSION" --parity-driver-check --j6-roles \
             2>&1 | tee "target/jobs-postgres-proof/postgres-$POSTGRES_VERSION.log"
 
       - name: Prove the scoped Jobs effect fence (17.11)
         id: pg-fence-17
-        if: ${{ !cancelled() && steps.pg-build-17.outcome == 'success' }}
+        if: ${{ github.event_name != 'schedule' && !cancelled() && steps.pg-build-17.outcome == 'success' }}
         timeout-minutes: 10
         shell: bash
         env:
@@ -629,7 +671,7 @@ jobs:
             2>&1 | tee "target/jobs-postgres-proof/effect-fence-$POSTGRES_VERSION.log"
 
       - name: Record PostgreSQL 17.11 results
-        if: always()
+        if: always() && github.event_name != 'schedule'
         shell: bash
         env:
           POSTGRES_VERSION: '17.11'
@@ -643,7 +685,7 @@ jobs:
             > "target/jobs-postgres-proof/results-$POSTGRES_VERSION.log"
 
       - name: Save PostgreSQL 17.11 proof
-        if: always()
+        if: always() && github.event_name != 'schedule'
         uses: actions/upload-artifact@v4
         with:
           name: jobs-postgres-17.11-${{ matrix.os }}
@@ -651,7 +693,7 @@ jobs:
           if-no-files-found: error
 
       - name: Read Jobs baseline BEAM versions
-        if: ${{ !cancelled() && runner.os == 'Linux' && steps.pg-build-17.outcome == 'success' }}
+        if: ${{ !cancelled() && runner.os == 'Linux' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.parity_baseline != 'false') && steps.pg-build-17.outcome == 'success' }}
         id: jobs-beam-versions
         run: cat tools/performance/versions.env >> "$GITHUB_OUTPUT"
 
@@ -685,7 +727,7 @@ jobs:
             --postgres-version "$POSTGRES_VERSION"
 
       - name: Save paired Jobs baseline receipts
-        if: always() && runner.os == 'Linux'
+        if: always() && runner.os == 'Linux' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.parity_baseline != 'false')
         uses: actions/upload-artifact@v4
         with:
           name: jobs-parity-baseline-linux-17.11
@@ -698,7 +740,7 @@ jobs:
 
       - name: Build PostgreSQL 18.7 with TLS
         id: pg-build-18
-        if: ${{ !cancelled() && steps.pg-cache.outcome == 'success' }}
+        if: ${{ github.event_name != 'schedule' && (github.event_name != 'pull_request' || needs.changes.outputs.deep != 'false') && !cancelled() && steps.pg-cache.outcome == 'success' }}
         timeout-minutes: 20
         shell: bash
         env:
@@ -708,17 +750,20 @@ jobs:
 
       - name: Prove the driver, database APIs, and durable Jobs (18.7)
         id: pg-proof-18
-        if: ${{ !cancelled() && steps.pg-build-18.outcome == 'success' }}
+        if: ${{ github.event_name != 'schedule' && (github.event_name != 'pull_request' || needs.changes.outputs.deep != 'false') && !cancelled() && steps.pg-build-18.outcome == 'success' }}
         timeout-minutes: 30
         shell: bash
         env:
           POSTGRES_VERSION: '18.7'
           PG_BIN_DIR: ${{ runner.temp }}/postgres-18.7/bin
-        run: *postgres-proof
+        run: &postgres-live-proof |
+          mkdir -p target/jobs-postgres-proof
+          bash scripts/verify-postgres-jobs.sh --compatibility "$POSTGRES_VERSION" --parity-driver-check --j6-roles --live-only \
+            2>&1 | tee "target/jobs-postgres-proof/postgres-$POSTGRES_VERSION.log"
 
       - name: Prove the scoped Jobs effect fence (18.7)
         id: pg-fence-18
-        if: ${{ !cancelled() && steps.pg-build-18.outcome == 'success' }}
+        if: ${{ github.event_name != 'schedule' && (github.event_name != 'pull_request' || needs.changes.outputs.deep != 'false') && !cancelled() && steps.pg-build-18.outcome == 'success' }}
         timeout-minutes: 10
         shell: bash
         env:
@@ -727,7 +772,7 @@ jobs:
         run: *postgres-fence
 
       - name: Record PostgreSQL 18.7 results
-        if: always()
+        if: always() && github.event_name != 'schedule' && (github.event_name != 'pull_request' || needs.changes.outputs.deep != 'false')
         shell: bash
         env:
           POSTGRES_VERSION: '18.7'
@@ -737,7 +782,7 @@ jobs:
         run: *postgres-results
 
       - name: Save PostgreSQL 18.7 proof
-        if: always()
+        if: always() && github.event_name != 'schedule' && (github.event_name != 'pull_request' || needs.changes.outputs.deep != 'false')
         uses: actions/upload-artifact@v4
         with:
           name: jobs-postgres-18.7-${{ matrix.os }}
@@ -746,7 +791,7 @@ jobs:
 
       - name: Build PostgreSQL 19.0 with TLS
         id: pg-build-19
-        if: ${{ !cancelled() && steps.pg-cache.outcome == 'success' }}
+        if: ${{ github.event_name != 'schedule' && (github.event_name != 'pull_request' || needs.changes.outputs.deep != 'false') && !cancelled() && steps.pg-cache.outcome == 'success' }}
         timeout-minutes: 20
         shell: bash
         env:
@@ -756,17 +801,17 @@ jobs:
 
       - name: Prove the driver, database APIs, and durable Jobs (19.0)
         id: pg-proof-19
-        if: ${{ !cancelled() && steps.pg-build-19.outcome == 'success' }}
+        if: ${{ github.event_name != 'schedule' && (github.event_name != 'pull_request' || needs.changes.outputs.deep != 'false') && !cancelled() && steps.pg-build-19.outcome == 'success' }}
         timeout-minutes: 30
         shell: bash
         env:
           POSTGRES_VERSION: '19.0'
           PG_BIN_DIR: ${{ runner.temp }}/postgres-19.0/bin
-        run: *postgres-proof
+        run: *postgres-live-proof
 
       - name: Prove the scoped Jobs effect fence (19.0)
         id: pg-fence-19
-        if: ${{ !cancelled() && steps.pg-build-19.outcome == 'success' }}
+        if: ${{ github.event_name != 'schedule' && (github.event_name != 'pull_request' || needs.changes.outputs.deep != 'false') && !cancelled() && steps.pg-build-19.outcome == 'success' }}
         timeout-minutes: 10
         shell: bash
         env:
@@ -775,7 +820,7 @@ jobs:
         run: *postgres-fence
 
       - name: Record PostgreSQL 19.0 results
-        if: always()
+        if: always() && github.event_name != 'schedule' && (github.event_name != 'pull_request' || needs.changes.outputs.deep != 'false')
         shell: bash
         env:
           POSTGRES_VERSION: '19.0'
@@ -785,7 +830,7 @@ jobs:
         run: *postgres-results
 
       - name: Save PostgreSQL 19.0 proof
-        if: always()
+        if: always() && github.event_name != 'schedule' && (github.event_name != 'pull_request' || needs.changes.outputs.deep != 'false')
         uses: actions/upload-artifact@v4
         with:
           name: jobs-postgres-19.0-${{ matrix.os }}
@@ -798,7 +843,7 @@ jobs:
   docs-examples:
     name: Docs examples
     needs: changes
-    if: needs.changes.outputs.docs_site == 'true' && needs.changes.outputs.compiler != 'true'
+    if: github.event_name != 'schedule' && needs.changes.outputs.docs_site == 'true' && needs.changes.outputs.compiler == 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -825,10 +870,11 @@ jobs:
     # The docs build's prebuild tests check the VS Code grammar against
     # examples/ and the test fixtures, hence editors and compiler.
     if: >-
-      needs.changes.outputs.docs_site == 'true' ||
-      needs.changes.outputs.packages_site == 'true' ||
-      needs.changes.outputs.editors == 'true' ||
-      needs.changes.outputs.compiler == 'true'
+      github.event_name != 'schedule' &&
+      (needs.changes.outputs.docs_site == 'true' ||
+       needs.changes.outputs.packages_site == 'true' ||
+       needs.changes.outputs.editors == 'true' ||
+       needs.changes.outputs.compiler != 'false')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -845,13 +891,13 @@ jobs:
             packages-website/package-lock.json
 
       - name: Build website docs
-        if: needs.changes.outputs.docs_site == 'true' || needs.changes.outputs.editors == 'true' || needs.changes.outputs.compiler == 'true'
+        if: needs.changes.outputs.docs_site == 'true' || needs.changes.outputs.editors == 'true' || needs.changes.outputs.compiler != 'false'
         run: |
           npm --prefix website ci
           npm --prefix website run build
 
       - name: Verify Neovim syntax parity
-        if: needs.changes.outputs.editors == 'true' || needs.changes.outputs.compiler == 'true'
+        if: needs.changes.outputs.editors == 'true' || needs.changes.outputs.compiler != 'false'
         shell: bash
         env:
           NVIM_SHA256: ab757a1fd9ad307d53d2df4045698906a7ca3993d92260dd8fe49108712d57d0
@@ -870,7 +916,7 @@ jobs:
   vscode-extension:
     name: VS Code extension package
     needs: changes
-    if: needs.changes.outputs.editors == 'true'
+    if: github.event_name != 'schedule' && needs.changes.outputs.editors == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

@@ -2,31 +2,28 @@ name: Performance suite smoke
 
 on:
   pull_request:
-    paths:
-      - 'compiler/**'
-      - 'Cargo.lock'
-      - 'Cargo.toml'
-      - 'tools/performance/**'
-      - '.github/workflows/performance-smoke.yml'
   push:
     branches: [main]
-    paths:
-      - 'compiler/**'
-      - 'Cargo.lock'
-      - 'Cargo.toml'
-      - 'tools/performance/**'
-      - '.github/workflows/performance-smoke.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: performance-smoke-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: performance-smoke-${{ (github.event_name == 'pull_request' || github.event_name == 'push') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 jobs:
+  changes:
+    name: Changed areas
+    uses: ./.github/workflows/changes.yml
+    permissions:
+      contents: read
+      actions: read
+
   smoke:
+    needs: changes
+    if: needs.changes.outputs.compiler != 'false' && (github.event_name != 'pull_request' || needs.changes.outputs.tooling_only != 'true' || needs.changes.outputs.deep != 'false')
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
