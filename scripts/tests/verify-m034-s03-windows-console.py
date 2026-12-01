@@ -8,10 +8,16 @@ from winpty import Backend, PtyProcess
 
 
 def main():
-    offer = "Set up the Mesh skill for your coding tools? [y/N]"
     answers = iter([
-        (offer, "n"),
-        (offer, "y"),
+        ("Select [1]:", "0"),
+        ("Select [1]:", "1"),
+        ("Confirm [2]:", "1"),
+        ("Select [1]:", "bad"),
+        ("Select [1]:", "2"),
+        ("Version (latest or a pinned version)", "latest"),
+        ("PATH [1]:", "2"),
+        ("Skills [1]:", "2"),
+        ("Confirm [2]:", "1"),
         ("Tools (Enter to cancel):", "1"),
         ("Scope (Enter to cancel):", "1"),
         ("Install the Mesh skill? [y/N]", "y"),

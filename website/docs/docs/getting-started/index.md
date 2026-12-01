@@ -10,21 +10,48 @@ Install Mesh and build a program that prints `Hello, World!`.
 ## Installation
 
 Use the documented installer scripts to install both `meshc` and `meshpkg`.
+Run the guided installer to choose options before installing. If the installer
+has no usable interactive terminal, it installs with default options.
+Choose the default installation or customize the release version, PATH
+configuration, and optional coding-tool setup. Review the plan and confirm it
+before the installer changes any files.
 
 **macOS and Linux** (x86_64 or arm64, GNU libc on Linux)
 
 ```bash
-curl -sSf https://meshlang.dev/install.sh | sh
+sh -c 'script=$(curl -fsSL https://meshlang.dev/install.sh) && test -n "$script" && sh -c "$script" mesh-install "$@"' --
 ```
 
 **Windows** (x86_64, PowerShell)
 
 ```powershell
-irm https://meshlang.dev/install.ps1 | iex
+& ([scriptblock]::Create((irm -UseBasicParsing -ErrorAction Stop https://meshlang.dev/install.ps1)))
 ```
 
 The installers put executables in `~/.mesh/bin` and runtime libraries in
 `~/.mesh/lib`. On Windows, both directories are under `%USERPROFILE%\.mesh`.
+
+### Install for agents and CI
+
+For coding agents, CI, and other automation, use the explicit agent mode.
+It never prompts, requires no arrow keys, and prints plain, line-oriented
+status without ANSI escapes. It installs the default toolchain version and
+does not set up new Mesh skills automatically.
+
+**macOS and Linux**
+
+```bash
+sh -c 'script=$(curl -fsSL https://meshlang.dev/install.sh) && test -n "$script" && sh -c "$script" mesh-install --agent "$@"' --
+```
+
+**Windows (PowerShell)**
+
+```powershell
+& ([scriptblock]::Create((irm -UseBasicParsing -ErrorAction Stop https://meshlang.dev/install.ps1))) -Agent
+```
+
+See the [machine-readable Mesh guide](/llms.txt) for links to the language
+and tool references.
 
 ### Verify the install
 
@@ -35,6 +62,25 @@ meshc --version
 meshpkg --version
 ```
 
+If you are continuing in the same shell after installation, refresh its
+`PATH` or verify the binaries by their absolute paths instead.
+
+**macOS and Linux**
+
+```bash
+"$HOME/.mesh/bin/meshc" --version
+"$HOME/.mesh/bin/meshpkg" --version
+export PATH="$HOME/.mesh/bin:$PATH"
+```
+
+**Windows (PowerShell)**
+
+```powershell
+& "$env:USERPROFILE\.mesh\bin\meshc.exe" --version
+& "$env:USERPROFILE\.mesh\bin\meshpkg.exe" --version
+$env:Path = "$env:USERPROFILE\.mesh\bin;$env:Path"
+```
+
 ### Read the guide and set up your coding tools
 
 Run `meshc guide` to browse the offline guide, or open a topic with
@@ -43,6 +89,15 @@ recognize `guide`, [build from source](#alternative-build-from-source).
 
 To install the Mesh skill later, run `meshc skills setup`, choose your tools
 and account or project scope, then confirm the directories.
+
+For an optional unattended project skill setup, run the following from your
+project directory. Use `codex` or another supported target from
+`meshc skills setup --help`.
+
+```bash
+meshc skills setup --yes --target codex
+```
+
 [Skill setup and upgrades](/docs/tooling/#read-the-offline-guide-and-install-the-mesh-skill)
 
 ### Alternative: Build from source

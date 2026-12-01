@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install script for meshc and meshpkg - the Mesh CLI tools
-# Usage: curl -sSf https://meshlang.dev/install.sh | sh
-# Or: sh install.sh [--version VERSION] [--uninstall] [--yes] [--help]
+# Usage: sh -c 'script=$(curl -fsSL https://meshlang.dev/install.sh) && test -n "$script" && sh -c "$script" mesh-install "$@"' --
+# Agent: sh -c 'script=$(curl -fsSL https://meshlang.dev/install.sh) && test -n "$script" && sh -c "$script" mesh-install --agent "$@"' --
 set -eu
 
 REPO="hyperpush-org/mesh-lang"
@@ -22,7 +22,7 @@ STRICT_PROOF_MODE="${MESH_INSTALL_STRICT_PROOF:-0}"
 # --- Color output ---
 
 _use_color() {
-    if [ -n "${NO_COLOR:-}" ]; then
+    if [ "${request_mode:-unattended}" != interactive ] || [ -n "${NO_COLOR:-}" ] || [ "${TERM:-}" = dumb ]; then
         return 1
     fi
     if [ -t 1 ]; then
@@ -51,6 +51,22 @@ say_green() {
         printf '\033[32m%s\033[0m\n' "$1"
     else
         printf '%s\n' "$1"
+    fi
+}
+
+say_accent() {
+    if _use_color; then
+        printf '\033[1;33m%s\033[0m\n' "$1"
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
+show_stage() {
+    if [ "$request_mode" = interactive ]; then
+        say ""
+        say_accent "  [$1]  $2"
+        say ""
     fi
 }
 
@@ -120,7 +136,7 @@ detect_platform() {
             ;;
         MINGW* | MSYS* | CYGWIN*)
             say_red "error: Windows detected. Please use install.ps1 instead:"
-            say_red "  powershell -ExecutionPolicy ByPass -c \"irm https://meshlang.dev/install.ps1 | iex\""
+            say_red "  powershell -ExecutionPolicy ByPass -c \"& ([scriptblock]::Create((irm -UseBasicParsing -ErrorAction Stop https://meshlang.dev/install.ps1)))\""
             return 1
             ;;
         *)
@@ -235,6 +251,7 @@ verify_checksum() {
         say_red "  actual:   $_actual"
         return 1
     fi
+    say_green "Verified SHA-256: $(basename "$_file")"
 }
 
 # --- PATH configuration ---
@@ -316,9 +333,9 @@ install_binary() (
     local _bin_version="$2"
     local _platform _archive _url _tmpdir _checksum_file _checksum_url _expected_hash _extract_status
 
-    _platform="$(detect_platform)"
+    _platform="$3"
 
-    say "Installing ${_bin_name} v${_bin_version} (${_platform})..."
+    say "Downloading ${_bin_name} v${_bin_version} (${_platform})..."
 
     _archive="${_bin_name}-v${_bin_version}-${_platform}.tar.gz"
     _url="${RELEASE_BASE_URL}/v${_bin_version}/${_archive}"
@@ -378,12 +395,14 @@ install_binary() (
         return 1
     fi
 
+    say "Installing ${_bin_name}..."
     mkdir -p "$INSTALL_DIR"
     mv "$_tmpdir/${_bin_name}" "$INSTALL_DIR/${_bin_name}"
     chmod +x "$INSTALL_DIR/${_bin_name}"
 
     # meshc links programs against the runtime libraries shipped beside it.
     if [ "$_bin_name" = "meshc" ]; then
+        say "Installing Mesh runtime libraries..."
         for _lib in libmesh_rt.a libmesh_test_rt.a; do
             if [ ! -f "$_tmpdir/$_lib" ]; then
                 say_red "error: $_lib was not found after extracting ${_archive}."
@@ -403,10 +422,10 @@ install_binary() (
 )
 
 configure_skills() {
-    local _accept_defaults="$1"
     local _meshc="$INSTALL_DIR/meshc"
-    local _output _status _answer
+    local _output _status
 
+    say "Refreshing existing Mesh skills..."
     if _output="$("$_meshc" skills refresh </dev/null 2>&1)"; then
         if [ -n "$_output" ]; then
             say "$_output"
@@ -421,53 +440,149 @@ configure_skills() {
         return "$_status"
     fi
 
-    # The installer's stdin may still be carrying the script itself.
-    if [ "$_accept_defaults" = 0 ] && ( : </dev/tty ) 2>/dev/null; then
-        printf '%s' 'Set up the Mesh skill for your coding tools? [y/N] ' >/dev/tty
-        if IFS= read -r _answer </dev/tty; then
-            case "$_answer" in
-                [yY] | [yY][eE][sS])
-                    "$_meshc" skills setup </dev/tty
-                    return $?
-                    ;;
-            esac
-        fi
+    if [ "$request_skills" = setup ]; then
+        "$_meshc" skills setup </dev/tty
+    elif [ "$request_mode" = agent ]; then
+        say "Optional: run 'meshc skills setup --yes --target <agent>' separately."
+    else
+        say "Optional: run 'meshc skills setup' to set up the Mesh skill for your coding tools."
     fi
-    say "Optional: run 'meshc skills setup' to set up the Mesh skill for your coding tools."
 }
 
 # --- Install ---
 
 install() {
     local _version="$1"
-    local _accept_defaults="$2"
+    local _platform="$2"
 
-    detect_downloader
+    show_stage "03/04" "Install toolchain"
+    if check_update_needed "$_version"; then
+        install_binary "meshc" "$_version" "$_platform"
+        install_binary "meshpkg" "$_version" "$_platform"
 
-    if [ -z "$_version" ]; then
-        say "Fetching latest version..."
-        _version="$(get_latest_version)"
+        mkdir -p "$(dirname "$VERSION_FILE")"
+        printf '%s\n' "$_version" > "$VERSION_FILE"
+
+        say_green "Installed meshc and meshpkg v${_version} to ~/.mesh/bin/"
     fi
 
-    if ! check_update_needed "$_version"; then
-        configure_skills "$_accept_defaults"
-        return 0
+    if [ "$request_path" = modify ]; then
+        say "Configuring shell PATH..."
+        configure_path
+    else
+        say "Skipping shell PATH changes."
     fi
-
-    install_binary "meshc" "$_version"
-    install_binary "meshpkg" "$_version"
-
-    mkdir -p "$(dirname "$VERSION_FILE")"
-    printf '%s\n' "$_version" > "$VERSION_FILE"
-
-    configure_path
-
-    say_green "Installed meshc and meshpkg v${_version} to ~/.mesh/bin/"
-    say "Run 'meshc --version' and 'meshpkg --version' to verify, or restart your shell."
-    configure_skills "$_accept_defaults"
+    configure_skills
+    show_stage "04/04" "Mesh is ready"
+    say "Current shell: export PATH=\"\$HOME/.mesh/bin:\$PATH\""
+    say "Next: run 'meshc --version' and 'meshpkg --version' to verify."
 }
 
-# --- Usage ---
+# --- Install request ---
+
+has_terminal() {
+    [ -t 1 ] && [ "${TERM:-}" != dumb ] && [ -z "${CI:-}" ] && ( : </dev/tty ) 2>/dev/null || return 1
+    case "$(ps -o stat= -p $$ 2>/dev/null)" in
+        *+*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+valid_version() {
+    case "$1" in
+        '' | [!a-zA-Z0-9]* | *[!a-zA-Z0-9.+_-]*) return 1 ;;
+    esac
+}
+
+cancel() {
+    say "Installation cancelled. No changes made."
+    exit 0
+}
+
+ask() {
+    printf '%s' "$1"
+    IFS= read -r wizard_answer </dev/tty || cancel
+}
+
+choose() {
+    while :; do
+        ask "$1"
+        case "$wizard_answer" in
+            '') wizard_answer="$2"; return ;;
+            1 | 2) return ;;
+            0) cancel ;;
+            *) say "Choose 1, 2, or 0 to cancel." ;;
+        esac
+    done
+}
+
+wizard() {
+    say_accent "  +--------------------------------------+"
+    say_accent "  |  M E S H   /   Toolchain installer   |"
+    say_accent "  +--------------------------------------+"
+    say "  Compiler, package manager, and runtime"
+    say ""
+    if [ "$request_action" = uninstall ]; then
+        say "Remove $HOME/.mesh and its shell PATH integration."
+        say "  1) Keep Mesh (default)   2) Uninstall   0) Cancel"
+        choose "Select [1]: " 1
+        [ "$wizard_answer" = 2 ] || cancel
+        return
+    fi
+
+    show_stage "01/04" "Configure installation"
+    say "  1) Install with requested defaults"
+    say "  2) Customize installation"
+    say "  0) Cancel"
+    choose "Select [1]: " 1
+    if [ "$wizard_answer" = 2 ]; then
+        while :; do
+            ask "Version (latest or a pinned version) [${request_version:-latest}]: "
+            case "$wizard_answer" in
+                '') break ;;
+                latest) request_version=""; break ;;
+                0) cancel ;;
+                *)
+                    if valid_version "$wizard_answer"; then
+                        request_version="$wizard_answer"
+                        break
+                    fi
+                    say "Enter a valid release version or latest."
+                    ;;
+            esac
+        done
+        if [ "$request_path" = modify ]; then
+            say "  1) Add Mesh to shell PATH (default)   2) Skip   0) Cancel"
+            choose "PATH [1]: " 1
+            if [ "$wizard_answer" = 2 ]; then request_path=skip; fi
+        fi
+        say "  1) Refresh existing skills only (default)   2) Also open skill setup   0) Cancel"
+        choose "Skills [1]: " 1
+        if [ "$wizard_answer" = 2 ]; then request_skills=setup; fi
+    fi
+}
+
+confirm_install() {
+    show_stage "02/04" "Review installation"
+    say "  Platform     $request_platform"
+    say "  Version      v$request_version"
+    say "  Destination  $INSTALL_DIR"
+    say "  Runtime      $LIB_DIR"
+    if [ "$request_path" = modify ]; then
+        say "  Shell PATH   Configure"
+    else
+        say "  Shell PATH   Leave unchanged"
+    fi
+    if [ "$request_skills" = setup ]; then
+        say "  Skills       Refresh and open optional setup"
+    else
+        say "  Skills       Refresh existing Mesh skills only"
+    fi
+    say ""
+    say "  1) Install   2) Cancel (default)   0) Cancel"
+    choose "Confirm [2]: " 2
+    [ "$wizard_answer" = 1 ] || cancel
+}
 
 usage() {
     say "Mesh installer"
@@ -477,16 +592,25 @@ usage() {
     say "Options:"
     say "  --version VERSION  Install a specific version (default: latest)"
     say "  --uninstall        Remove meshc and meshpkg and clean up PATH changes"
-    say "  --yes              Accept defaults and skip interactive prompts"
+    say "  --yes, -y          Accept defaults and skip interactive prompts"
+    say "  --agent            Same defaults as --yes; plain output, no prompts"
+    say "  --no-modify-path   Install without changing shell PATH configuration"
     say "  --help             Show this help message"
+    say ""
+    say "The wizard requires a foreground terminal. Otherwise, use defaults."
+    say ""
+    cat <<'COMMANDSEOF'
+Guided: sh -c 'script=$(curl -fsSL https://meshlang.dev/install.sh) && test -n "$script" && sh -c "$script" mesh-install "$@"' --
+Agent: sh -c 'script=$(curl -fsSL https://meshlang.dev/install.sh) && test -n "$script" && sh -c "$script" mesh-install --agent "$@"' --
+COMMANDSEOF
 }
 
-# --- Main ---
-
 main() {
-    local _version=""
-    local _do_uninstall=0
-    local _accept_defaults=0
+    request_action=install
+    request_version=""
+    request_mode=auto
+    request_path=modify
+    request_skills=refresh
 
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -495,15 +619,27 @@ main() {
                     say_red "error: --version requires a value"
                     return 1
                 fi
-                _version="$2"
+                if [ -n "$2" ] && ! valid_version "$2"; then
+                    say_red "error: --version requires a valid release version"
+                    return 1
+                fi
+                request_version="$2"
                 shift 2
                 ;;
             --uninstall)
-                _do_uninstall=1
+                request_action=uninstall
                 shift
                 ;;
             --yes | -y)
-                _accept_defaults=1
+                if [ "$request_mode" != agent ]; then request_mode=unattended; fi
+                shift
+                ;;
+            --agent)
+                request_mode=agent
+                shift
+                ;;
+            --no-modify-path)
+                request_path=skip
                 shift
                 ;;
             --help | -h)
@@ -518,11 +654,41 @@ main() {
         esac
     done
 
-    if [ "$_do_uninstall" = "1" ]; then
-        uninstall
-    else
-        install "$_version" "$_accept_defaults"
+    if [ "$request_mode" = agent ]; then
+        export NO_COLOR=1
+        trap '_status=$?; trap - EXIT; if [ "$_status" -eq 0 ]; then say "result: success"; else say_red "result: failed"; exit 1; fi' EXIT
+    elif [ "$request_mode" = auto ]; then
+        if has_terminal; then request_mode=interactive; else request_mode=unattended; fi
     fi
+
+    if [ "$request_action" = uninstall ] && [ "$request_path" = skip ]; then
+        say_red "error: --no-modify-path applies only to installation"
+        return 1
+    fi
+    if [ "$request_mode" = interactive ]; then wizard; fi
+
+    if [ "$request_action" = uninstall ]; then
+        uninstall
+        return
+    fi
+
+    case "$request_version" in
+        v[0-9]*) request_version="${request_version#v}" ;;
+    esac
+    request_platform="$(detect_platform)"
+    say "Platform: $request_platform"
+    detect_downloader
+    if [ -z "$request_version" ] || [ "$request_version" = latest ]; then
+        say "Fetching latest version..."
+        request_version="$(get_latest_version)"
+    fi
+    if ! valid_version "$request_version"; then
+        say_red "error: Invalid release version: $request_version"
+        return 1
+    fi
+    say "Version: v$request_version"
+    if [ "$request_mode" = interactive ]; then confirm_install; fi
+    install "$request_version" "$request_platform"
 }
 
 main "$@"
