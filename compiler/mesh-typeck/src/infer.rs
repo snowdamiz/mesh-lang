@@ -8684,23 +8684,28 @@ fn infer_impl_def(
         // The method returns what its annotation says, else what its body
         // is inferred to produce.
         let mut return_type = return_type;
-        if let Some(body) = method.body() {
-            let body_ty = infer_block(
-                ctx,
-                env,
-                &body,
-                types,
-                type_registry,
-                &*trait_registry,
-                fn_constraints,
-                None,
-            );
+        ctx.push_fn_return_type(return_type.clone());
+        let inferred = infer_fn_body(
+            ctx,
+            env,
+            &method,
+            types,
+            type_registry,
+            &*trait_registry,
+            fn_constraints,
+            None,
+        );
+        let returns = ctx.pop_fn_return_type();
+        if let Some((body_ty, origin)) = inferred {
             match return_type {
                 Some(ref ret_ty) => {
-                    let origin = body_origin(Some(body.clone()));
                     let _ = ctx.unify(ret_ty.clone(), body_ty, origin);
                 }
-                None => return_type = Some(ctx.resolve(body_ty)),
+                None => {
+                    let joined =
+                        join_returns(ctx, body_ty, returns).unwrap_or_else(|_| ctx.fresh_var());
+                    return_type = Some(ctx.resolve(joined));
+                }
             }
         }
 
@@ -9122,27 +9127,30 @@ fn infer_fn_def(
         declared => declared.clone(),
     };
     ctx.push_fn_return_type(returns_to);
-    let body_ty = if is_native {
-        return_type_annotation
-            .clone()
-            .unwrap_or_else(|| Ty::Tuple(vec![]))
-    } else if let Some(body) = fn_.body() {
-        infer_block(
-            ctx,
-            env,
-            &body,
-            types,
-            type_registry,
-            trait_registry,
-            fn_constraints,
-            return_type_annotation.as_ref(),
+    let (body_ty, origin) = if is_native {
+        (
+            return_type_annotation
+                .clone()
+                .unwrap_or_else(|| Ty::Tuple(vec![])),
+            ConstraintOrigin::Builtin,
         )
+    } else if let Some(inferred) = infer_fn_body(
+        ctx,
+        env,
+        fn_,
+        types,
+        type_registry,
+        trait_registry,
+        fn_constraints,
+        return_type_annotation.as_ref(),
+    ) {
+        inferred
     } else {
-        ctx.fresh_var()
+        (ctx.fresh_var(), ConstraintOrigin::Builtin)
     };
     let returns = ctx.pop_fn_return_type();
     if let Some(ref ret_ann) = return_type_annotation {
-        let _ = ctx.unify(ret_ann.clone(), body_ty.clone(), body_origin(fn_.body()));
+        let _ = ctx.unify(ret_ann.clone(), body_ty.clone(), origin);
     }
     let open_decodes = finish_fn_body(
         ctx,
@@ -12729,6 +12737,53 @@ fn infer_multi_clause_closure(
     Ok(Ty::Fun(param_types, Box::new(body_ty)))
 }
 
+/// Infer a function's `do ... end` block or `= expr` body, returning its
+/// inferred type and constraint origin (`None` when the parser found no body).
+fn infer_fn_body(
+    ctx: &mut InferCtx,
+    env: &mut TypeEnv,
+    fn_def: &FnDef,
+    types: &mut FxHashMap<TextRange, Ty>,
+    type_registry: &TypeRegistry,
+    trait_registry: &TraitRegistry,
+    fn_constraints: &FxHashMap<String, FnConstraints>,
+    tail_case_result: Option<&Ty>,
+) -> Option<(Ty, ConstraintOrigin)> {
+    if let Some(body) = fn_def.body() {
+        let body_ty = infer_block(
+            ctx,
+            env,
+            &body,
+            types,
+            type_registry,
+            trait_registry,
+            fn_constraints,
+            tail_case_result,
+        );
+        Some((body_ty, body_origin(Some(body))))
+    } else if let Some(expr) = fn_def.expr_body() {
+        let body_ty = infer_expr_with_case_result(
+            ctx,
+            env,
+            &expr,
+            types,
+            type_registry,
+            trait_registry,
+            fn_constraints,
+            tail_case_result,
+        )
+        .unwrap_or_else(|_| ctx.fresh_var());
+        Some((
+            body_ty,
+            ConstraintOrigin::Expr {
+                span: expr.syntax().text_range(),
+            },
+        ))
+    } else {
+        None
+    }
+}
+
 /// The type of a body the parser may have found none of (`if b` cut off
 /// before its `do`): unknown when it is missing, since its parse error says
 /// what is wrong, where `()` mismatched what the body was to give.
@@ -15551,19 +15606,36 @@ fn infer_service_def(
         init_param_types =
             bind_service_params(ctx, env, init_fn.param_list(), types, type_registry);
 
+        let declared_ret = init_fn
+            .return_type()
+            .and_then(|ann| resolve_type_annotation(ctx, &ann, type_registry))
+            .map(|ty| infer_missing_type_args(ctx, ty, type_registry));
+
         // Infer init body -- its return type is the initial state.
-        let init_body_ty = infer_body(
+        ctx.push_fn_return_type(declared_ret.clone());
+        let (init_body_ty, init_origin) = infer_fn_body(
             ctx,
             env,
-            init_fn.body(),
+            &init_fn,
             types,
             type_registry,
             trait_registry,
             fn_constraints,
-        );
+            declared_ret.as_ref(),
+        )
+        .unwrap_or_else(|| (ctx.fresh_var(), ConstraintOrigin::Builtin));
+        let returns = ctx.pop_fn_return_type();
+
+        let init_ret_ty = match declared_ret {
+            Some(declared) => {
+                let _ = ctx.unify(declared.clone(), init_body_ty, init_origin.clone());
+                declared
+            }
+            None => join_returns(ctx, init_body_ty, returns).unwrap_or_else(|_| ctx.fresh_var()),
+        };
 
         // Unify init return type with state_ty.
-        let _ = ctx.unify(init_body_ty, state_ty.clone(), body_origin(init_fn.body()));
+        let _ = ctx.unify(init_ret_ty, state_ty.clone(), init_origin);
 
         // Record the init function's type so MIR lowering can resolve parameter types.
         let init_fn_ty = Ty::Fun(
@@ -17101,18 +17173,18 @@ fn parse_type_args(tokens: &[(SyntaxKind, String)], pos: &mut usize) -> Vec<Ty> 
     args
 }
 
-/// Apply sugar postfix: `?` for Option, `!` for Result.
-fn apply_type_sugar(tokens: &[(SyntaxKind, String)], pos: &mut usize, base: Ty) -> Ty {
+/// Apply sugar postfix: `?` for Option, `!` for Result, or `?` then `!`.
+fn apply_type_sugar(tokens: &[(SyntaxKind, String)], pos: &mut usize, mut ty: Ty) -> Ty {
     if *pos < tokens.len() && tokens[*pos].0 == SyntaxKind::QUESTION {
         *pos += 1;
-        Ty::option(base)
-    } else if *pos < tokens.len() && tokens[*pos].0 == SyntaxKind::BANG {
+        ty = Ty::option(ty);
+    }
+    if *pos < tokens.len() && tokens[*pos].0 == SyntaxKind::BANG {
         *pos += 1;
         let err_ty = parse_type_tokens(tokens, pos);
-        Ty::result(base, err_ty)
-    } else {
-        base
+        ty = Ty::result(ty, err_ty);
     }
+    ty
 }
 
 /// Recursively resolve type aliases, including aliases an alias expands
