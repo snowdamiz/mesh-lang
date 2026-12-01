@@ -1176,3 +1176,168 @@ fn normalization_and_substitution_are_step_metered() {
         Err(CheckError::StepLimit)
     );
 }
+
+#[test]
+fn max_depth_evidence_and_mixed_annotations_on_small_stack() {
+    // Well below the former recursive evidence dispatch's ~1.8 MiB of
+    // frames alone. Exercise both successful judgments and deterministic
+    // exhaustion, without changing the production thread configuration.
+    std::thread::Builder::new()
+        .stack_size(768 * 1024)
+        .spawn(|| {
+            let env = CheckedEnvironment::default();
+            let goal = (0..MAX_DEPTH).fold(Proposition::True, |p, _| forall(Sort::Nat, p));
+            let proof = (0..MAX_DEPTH).fold(Evidence::Truth, |p, _| Evidence::ForallIntro(b(p)));
+            let exact = 2 * (MAX_DEPTH as u64 + 1);
+            assert_eq!(
+                env.check(
+                    &goal,
+                    &proof,
+                    Limits {
+                        steps: exact,
+                        depth: MAX_DEPTH
+                    }
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                env.check(
+                    &goal,
+                    &proof,
+                    Limits {
+                        steps: exact - 1,
+                        depth: MAX_DEPTH
+                    }
+                ),
+                Err(CheckError::StepLimit)
+            );
+
+            let false_elims = |n, tail| (0..n).fold(tail, |p, _| Evidence::FalseElim(b(p)));
+            let goal = imp(Proposition::False, Proposition::True);
+            let proof =
+                Evidence::ImpliesIntro(b(false_elims(MAX_DEPTH - 1, Evidence::Assumption(0))));
+            // Three goal nodes, one copied premise, MAX_DEPTH + 1 evidence
+            // visits and two assumption comparison visits.
+            let exact = MAX_DEPTH as u64 + 7;
+            assert_eq!(
+                env.check(
+                    &goal,
+                    &proof,
+                    Limits {
+                        steps: exact,
+                        depth: MAX_DEPTH
+                    }
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                env.check(
+                    &goal,
+                    &proof,
+                    Limits {
+                        steps: exact - 1,
+                        depth: MAX_DEPTH
+                    }
+                ),
+                Err(CheckError::StepLimit)
+            );
+
+            let proof = false_elims(MAX_DEPTH + 1, Evidence::Truth);
+            assert_eq!(
+                env.check(
+                    &Proposition::True,
+                    &proof,
+                    Limits {
+                        steps: MAX_DEPTH as u64 + 2,
+                        depth: MAX_DEPTH
+                    }
+                ),
+                Err(CheckError::DepthLimit)
+            );
+
+            // The witness traversal starts at depth zero even at evidence
+            // depth MAX_DEPTH - 1. Each traversal fits independently.
+            let goal = imp(forall(Sort::Int, Proposition::False), Proposition::True);
+            let mixed = |witness_depth, proof_wrappers| {
+                let witness = (0..witness_depth).fold(Term::Int(0), |t, _| {
+                    Term::If(b(Term::Bool(true)), b(t), b(Term::Int(0)))
+                });
+                Evidence::ImpliesIntro(b(false_elims(
+                    proof_wrappers,
+                    Evidence::Instantiate {
+                        sort: Sort::Int,
+                        body: Proposition::False,
+                        universal: b(Evidence::Assumption(0)),
+                        witness,
+                    },
+                )))
+            };
+            let proof = mixed(MAX_DEPTH, MAX_DEPTH - 2);
+            assert_eq!(env.check(&goal, &proof, Limits::default()), Ok(()));
+            assert_eq!(
+                env.check(
+                    &goal,
+                    &mixed(MAX_DEPTH + 1, MAX_DEPTH - 2),
+                    Limits::default()
+                ),
+                Err(CheckError::DepthLimit)
+            );
+            assert_eq!(
+                env.check(&goal, &mixed(MAX_DEPTH, MAX_DEPTH - 1), Limits::default()),
+                Err(CheckError::DepthLimit)
+            );
+
+            // Proposition annotations in AndLeft start at depth one, not
+            // the current evidence depth, and are checked before the child.
+            let goal = imp(Proposition::False, Proposition::True);
+            let annotated = |annotation_depth| {
+                let right =
+                    (0..annotation_depth).fold(Proposition::True, |p, _| forall(Sort::Nat, p));
+                Evidence::ImpliesIntro(b(false_elims(
+                    MAX_DEPTH - 2,
+                    Evidence::AndLeft {
+                        right,
+                        conjunction: b(Evidence::Truth),
+                    },
+                )))
+            };
+            assert_eq!(
+                env.check(&goal, &annotated(MAX_DEPTH - 1), Limits::default()),
+                Err(CheckError::RuleMismatch)
+            );
+            assert_eq!(
+                env.check(&goal, &annotated(MAX_DEPTH), Limits::default()),
+                Err(CheckError::DepthLimit)
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn continuations_restore_entered_scopes_on_error() {
+    let env = CheckedEnvironment::default();
+    let mut budget = Budget::new(Limits::default()).unwrap();
+    let mut checker = Checker::new(&env, &mut budget);
+    checker.variables.push(Sort::Nat);
+    checker.assumptions.push((1, Proposition::True));
+    let goal = forall(
+        Sort::Bool,
+        imp(eq(Term::Var(1), Term::Bool(true)), Proposition::True),
+    );
+    let goal = checker.proposition(&goal, 0).unwrap();
+    let proof = Evidence::ForallIntro(b(Evidence::ImpliesIntro(b(cases(
+        1,
+        Evidence::Assumption(1),
+        Evidence::Assumption(99),
+    )))));
+    // The first branch fails; the second branch is not attempted. The
+    // specialized context, introduced premise and binder must all unwind.
+    assert_eq!(
+        checker.evidence(&goal, &proof, 0),
+        Err(CheckError::GoalMismatch)
+    );
+    assert_eq!(checker.variables, vec![Sort::Nat]);
+    assert_eq!(checker.assumptions, vec![(1, Proposition::True)]);
+}

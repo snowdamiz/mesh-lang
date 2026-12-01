@@ -292,6 +292,22 @@ literal insertion. Branch evidence visits use the shared budget at the
 next proof depth. The term/assumption contexts are independent across
 branches; resource accounting is not reset.
 
+Evidence checking uses heap-backed continuations rather than recursive Rust
+calls between evidence nodes. Pending subjudgments retain their checked goals
+without cloning proposition trees for dispatch. Continuations preserve the
+depth-first, left-to-right visit order: annotations are checked at the same
+rule-specific traversal depths, and branch preparation/checking occurs before
+the next branch is prepared. Term binders, assumptions and Boolean
+specializations are restored when leaving their subjudgments, including on
+failure. These implementation details do not introduce new budget visits or
+change their precedence: depth is checked before consuming a step.
+
+Typing, normalization, copying, substitution and weakening still use bounded
+recursive traversals. Their stack use does not accumulate with the evidence
+depth. Tests exercise valid proofs at the maximum depth, independent deep
+annotation traversal within deep evidence, and deterministic exhaustion on a
+deliberately reduced thread stack.
+
 These constraints bound checker recursion and work on the borrowed input.
 They do not bound a caller's construction, parsing, serialization, allocation
 or destruction of arbitrary Rust AST objects, or replace separate artifact

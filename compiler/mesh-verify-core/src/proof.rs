@@ -7,6 +7,7 @@
 //! for external recursive syntax, not direct generic deserialization.
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use crate::scalar::{BinaryOp, UnaryOp};
 use serde::{Deserialize, Serialize};
@@ -296,7 +297,90 @@ struct Checker<'a> {
     budget: &'a mut Budget,
     variables: Vec<Sort>,
     // Assumptions retain the term-context size in which they were formed.
-    assumptions: Vec<(usize, Proposition)>,
+    assumptions: Assumptions,
+}
+
+// A pending goal is either a borrowed subtree of the initial checked
+// proposition or a view into a shared, checker-generated proposition. Child
+// views retain the root without cloning any proposition nodes (or charging
+// extra budget visits). Paths are bounded by the checked proof depth.
+#[derive(Clone)]
+enum Goal<'g> {
+    Borrowed(&'g Proposition),
+    Owned {
+        root: Rc<Proposition>,
+        path: Vec<GoalChild>,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum GoalChild {
+    Body,
+    Left,
+    Right,
+}
+
+impl GoalChild {
+    fn select(self, prop: &Proposition) -> &Proposition {
+        match (self, prop) {
+            (Self::Body, Proposition::Forall(_, body) | Proposition::Exists(_, body)) => body,
+            (
+                Self::Left,
+                Proposition::Implies(a, _) | Proposition::And(a, _) | Proposition::Or(a, _),
+            )
+            | (
+                Self::Right,
+                Proposition::Implies(_, a) | Proposition::And(_, a) | Proposition::Or(_, a),
+            ) => a,
+            _ => unreachable!("child of a matched goal"),
+        }
+    }
+}
+
+impl<'g> Goal<'g> {
+    fn owned(prop: Proposition) -> Self {
+        Self::Owned {
+            root: Rc::new(prop),
+            path: Vec::new(),
+        }
+    }
+
+    fn get(&self) -> &Proposition {
+        match self {
+            Self::Borrowed(prop) => prop,
+            Self::Owned { root, path } => {
+                path.iter().fold(root.as_ref(), |p, child| child.select(p))
+            }
+        }
+    }
+
+    fn child(&self, child: GoalChild) -> Self {
+        match self {
+            Self::Borrowed(prop) => Self::Borrowed(child.select(prop)),
+            Self::Owned { root, path } => {
+                let mut path = path.clone();
+                path.push(child);
+                Self::Owned {
+                    root: Rc::clone(root),
+                    path,
+                }
+            }
+        }
+    }
+}
+
+type Assumptions = Vec<(usize, Proposition)>;
+
+// LIFO continuations preserve depth-first, left-to-right judgment order.
+// Scope entries are queued only when they are actually entered, and are
+// unwound on failure as well as on success.
+enum Continuation<'g, 'p> {
+    Check(Goal<'g>, &'p Evidence, usize),
+    UnderAssumption(Proposition, Goal<'g>, &'p Evidence, usize),
+    BoolCase(u32, bool, Goal<'g>, &'p Evidence, usize),
+    PopVariable,
+    PopAssumption,
+    RestoreContexts(Vec<Sort>, Assumptions),
 }
 
 fn expect_sort(actual: Sort, expected: Sort) -> Result<()> {
@@ -573,33 +657,21 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn under_assumption(
-        &mut self,
-        premise: Proposition,
-        goal: &Proposition,
-        evidence: &Evidence,
-        depth: usize,
-    ) -> Result<()> {
-        self.assumptions.push((self.variables.len(), premise));
-        let result = self.evidence(goal, evidence, depth);
-        self.assumptions.pop();
-        result
-    }
-
-    fn bool_case(
+    fn bool_case<'g, 'p>(
         &mut self,
         variable: u32,
         value: bool,
-        goal: &Proposition,
-        proof: &Evidence,
+        goal: Goal<'g>,
+        proof: &'p Evidence,
         depth: usize,
+        stack: &mut Vec<Continuation<'g, 'p>>,
     ) -> Result<()> {
         let literal = Term::Bool(value);
         let specialize = Transform::Substitute {
             at: variable,
             with: &literal,
         };
-        let goal = transform_prop(self.budget, goal, specialize, 0)?;
+        let goal = transform_prop(self.budget, goal.get(), specialize, 0)?;
         let mut variables = self.variables.clone();
         variables.remove(variable as usize);
         let mut assumptions = Vec::with_capacity(self.assumptions.len());
@@ -614,21 +686,77 @@ impl<'a> Checker<'a> {
             };
             assumptions.push((at, transform_prop(self.budget, prop, transform, 0)?));
         }
-        // A fresh checker per branch prevents leaking either specialization
-        // or assumptions into the sibling or enclosing proof. Only the
-        // resource budget is shared.
-        let mut branch = Checker {
-            env: self.env,
-            budget: self.budget,
-            variables,
-            assumptions,
-        };
-        branch.evidence(&goal, proof, depth)
+        // Enter the specialized contexts only after all transformations
+        // succeed. Save the original contexts for the sibling/enclosing proof.
+        stack.push(Continuation::RestoreContexts(
+            std::mem::replace(&mut self.variables, variables),
+            std::mem::replace(&mut self.assumptions, assumptions),
+        ));
+        stack.push(Continuation::Check(Goal::owned(goal), proof, depth));
+        Ok(())
+    }
+
+    fn restore(&mut self, continuation: Continuation<'_, '_>) {
+        match continuation {
+            Continuation::PopVariable => {
+                self.variables.pop();
+            }
+            Continuation::PopAssumption => {
+                self.assumptions.pop();
+            }
+            Continuation::RestoreContexts(variables, assumptions) => {
+                self.variables = variables;
+                self.assumptions = assumptions;
+            }
+            // Pending subjudgments have not entered a scope.
+            Continuation::Check(..)
+            | Continuation::UnderAssumption(..)
+            | Continuation::BoolCase(..) => {}
+        }
     }
 
     fn evidence(&mut self, goal: &Proposition, proof: &Evidence, depth: usize) -> Result<()> {
+        let mut stack = vec![Continuation::Check(Goal::Borrowed(goal), proof, depth)];
+        let result = self.run_evidence(&mut stack);
+        // A failed judgment must not leave any entered scope in the checker.
+        while let Some(continuation) = stack.pop() {
+            self.restore(continuation);
+        }
+        result
+    }
+
+    fn run_evidence<'g, 'p>(&mut self, stack: &mut Vec<Continuation<'g, 'p>>) -> Result<()> {
+        while let Some(continuation) = stack.pop() {
+            match continuation {
+                Continuation::Check(goal, proof, depth) => {
+                    self.evidence_step(goal, proof, depth, stack)?;
+                }
+                Continuation::UnderAssumption(premise, goal, proof, depth) => {
+                    self.assumptions.push((self.variables.len(), premise));
+                    stack.push(Continuation::PopAssumption);
+                    stack.push(Continuation::Check(goal, proof, depth));
+                }
+                Continuation::BoolCase(variable, value, goal, proof, depth) => {
+                    self.bool_case(variable, value, goal, proof, depth, stack)?;
+                }
+                restore => self.restore(restore),
+            }
+        }
+        Ok(())
+    }
+
+    fn evidence_step<'g, 'p>(
+        &mut self,
+        goal: Goal<'g>,
+        proof: &'p Evidence,
+        depth: usize,
+        stack: &mut Vec<Continuation<'g, 'p>>,
+    ) -> Result<()> {
+        use Continuation::{Check, UnderAssumption};
+        use GoalChild::{Body, Left, Right};
         self.budget.visit(depth)?;
-        match (proof, goal) {
+        let next = depth + 1;
+        match (proof, goal.get()) {
             (Evidence::Truth, Proposition::True) => Ok(()),
             (Evidence::Refl, Proposition::Equal(a, b)) => {
                 let _ = transform_term(self.budget, a, Transform::Copy, 0)?;
@@ -652,7 +780,7 @@ impl<'a> Checker<'a> {
                     },
                     0,
                 )?;
-                self.same_prop(&prop, goal)
+                self.same_prop(&prop, goal.get())
             }
             (Evidence::Theorem(id), _) => {
                 let prop = match self.env.declarations.get(id) {
@@ -669,32 +797,37 @@ impl<'a> Checker<'a> {
                     },
                     0,
                 )?;
-                self.same_prop(&telescope, goal)
+                self.same_prop(&telescope, goal.get())
             }
-            (Evidence::ForallIntro(body), Proposition::Forall(sort, prop)) => {
+            (Evidence::ForallIntro(body), Proposition::Forall(sort, _)) => {
                 self.variables.push(*sort);
-                let result = self.evidence(prop, body, depth + 1);
-                self.variables.pop();
-                result
+                stack.push(Continuation::PopVariable);
+                stack.push(Check(goal.child(Body), body, next));
+                Ok(())
             }
-            (Evidence::ImpliesIntro(body), Proposition::Implies(premise, conclusion)) => {
+            (Evidence::ImpliesIntro(body), Proposition::Implies(premise, _)) => {
                 let premise = self.copy_prop(premise, 0)?;
-                self.under_assumption(premise, conclusion, body, depth + 1)
+                stack.push(UnderAssumption(premise, goal.child(Right), body, next));
+                Ok(())
             }
-            (Evidence::AndIntro(a, b), Proposition::And(left, right)) => {
-                self.evidence(left, a, depth + 1)?;
-                self.evidence(right, b, depth + 1)
+            (Evidence::AndIntro(a, b), Proposition::And(_, _)) => {
+                stack.push(Check(goal.child(Right), b, next));
+                stack.push(Check(goal.child(Left), a, next));
+                Ok(())
             }
-            (Evidence::OrLeft(body), Proposition::Or(left, _)) => {
-                self.evidence(left, body, depth + 1)
+            (Evidence::OrLeft(body), Proposition::Or(_, _)) => {
+                stack.push(Check(goal.child(Left), body, next));
+                Ok(())
             }
-            (Evidence::OrRight(body), Proposition::Or(_, right)) => {
-                self.evidence(right, body, depth + 1)
+            (Evidence::OrRight(body), Proposition::Or(_, _)) => {
+                stack.push(Check(goal.child(Right), body, next));
+                Ok(())
             }
             (Evidence::ExistsIntro { witness, evidence }, Proposition::Exists(sort, body)) => {
                 let witness = self.typed_term(witness, *sort, 0)?;
                 let body = self.instantiate(body, &witness, 0)?;
-                self.evidence(&body, evidence, depth + 1)
+                stack.push(Check(Goal::owned(body), evidence, next));
+                Ok(())
             }
             (
                 Evidence::Apply {
@@ -705,15 +838,14 @@ impl<'a> Checker<'a> {
                 _,
             ) => {
                 let premise = self.proposition(premise, 1)?;
-                let conclusion = self.copy_prop(goal, 1)?;
-                let implication_goal =
-                    Proposition::Implies(Box::new(premise), Box::new(conclusion));
-                self.evidence(&implication_goal, implication, depth + 1)?;
-                if let Proposition::Implies(premise, _) = implication_goal {
-                    self.evidence(&premise, argument, depth + 1)
-                } else {
-                    Err(CheckError::RuleMismatch)
-                }
+                let conclusion = self.copy_prop(goal.get(), 1)?;
+                let implication_goal = Goal::owned(Proposition::Implies(
+                    Box::new(premise),
+                    Box::new(conclusion),
+                ));
+                stack.push(Check(implication_goal.child(Left), argument, next));
+                stack.push(Check(implication_goal, implication, next));
+                Ok(())
             }
             (
                 Evidence::Instantiate {
@@ -727,30 +859,33 @@ impl<'a> Checker<'a> {
                 let body = self.quantified_body(*sort, body, 1)?;
                 let witness = self.typed_term(witness, *sort, 0)?;
                 let instance = self.instantiate(&body, &witness, 0)?;
-                self.same_prop(&instance, goal)?;
-                self.evidence(
-                    &Proposition::Forall(*sort, Box::new(body)),
+                self.same_prop(&instance, goal.get())?;
+                stack.push(Check(
+                    Goal::owned(Proposition::Forall(*sort, Box::new(body))),
                     universal,
-                    depth + 1,
-                )
+                    next,
+                ));
+                Ok(())
             }
             (Evidence::AndLeft { right, conjunction }, _) => {
                 let right = self.proposition(right, 1)?;
-                let left = self.copy_prop(goal, 1)?;
-                self.evidence(
-                    &Proposition::And(Box::new(left), Box::new(right)),
+                let left = self.copy_prop(goal.get(), 1)?;
+                stack.push(Check(
+                    Goal::owned(Proposition::And(Box::new(left), Box::new(right))),
                     conjunction,
-                    depth + 1,
-                )
+                    next,
+                ));
+                Ok(())
             }
             (Evidence::AndRight { left, conjunction }, _) => {
                 let left = self.proposition(left, 1)?;
-                let right = self.copy_prop(goal, 1)?;
-                self.evidence(
-                    &Proposition::And(Box::new(left), Box::new(right)),
+                let right = self.copy_prop(goal.get(), 1)?;
+                stack.push(Check(
+                    Goal::owned(Proposition::And(Box::new(left), Box::new(right))),
                     conjunction,
-                    depth + 1,
-                )
+                    next,
+                ));
+                Ok(())
             }
             (
                 Evidence::OrElim {
@@ -768,12 +903,14 @@ impl<'a> Checker<'a> {
                     Box::new(self.copy_prop(&left, 1)?),
                     Box::new(self.copy_prop(&right, 1)?),
                 );
-                self.evidence(&disjunction_goal, disjunction, depth + 1)?;
-                self.under_assumption(left, goal, left_case, depth + 1)?;
-                self.under_assumption(right, goal, right_case, depth + 1)
+                stack.push(UnderAssumption(right, goal.clone(), right_case, next));
+                stack.push(UnderAssumption(left, goal, left_case, next));
+                stack.push(Check(Goal::owned(disjunction_goal), disjunction, next));
+                Ok(())
             }
             (Evidence::FalseElim(evidence), _) => {
-                self.evidence(&Proposition::False, evidence, depth + 1)
+                stack.push(Check(Goal::Borrowed(&Proposition::False), evidence, next));
+                Ok(())
             }
             (
                 Evidence::BoolCases {
@@ -788,8 +925,17 @@ impl<'a> Checker<'a> {
                     .get(*variable as usize)
                     .ok_or(CheckError::UnboundVariable(*variable))?;
                 expect_sort(sort, Sort::Bool)?;
-                self.bool_case(*variable, false, goal, on_false, depth + 1)?;
-                self.bool_case(*variable, true, goal, on_true, depth + 1)
+                stack.push(Continuation::BoolCase(
+                    *variable,
+                    true,
+                    goal.clone(),
+                    on_true,
+                    next,
+                ));
+                stack.push(Continuation::BoolCase(
+                    *variable, false, goal, on_false, next,
+                ));
+                Ok(())
             }
             (
                 Evidence::Transport {
@@ -807,9 +953,14 @@ impl<'a> Checker<'a> {
                 let predicate = self.quantified_body(*sort, predicate, 0)?;
                 let source = self.instantiate(&predicate, &from, 0)?;
                 let target = self.instantiate(&predicate, &to, 0)?;
-                self.same_prop(&target, goal)?;
-                self.evidence(&Proposition::Equal(from, to), equality, depth + 1)?;
-                self.evidence(&source, evidence, depth + 1)
+                self.same_prop(&target, goal.get())?;
+                stack.push(Check(Goal::owned(source), evidence, next));
+                stack.push(Check(
+                    Goal::owned(Proposition::Equal(from, to)),
+                    equality,
+                    next,
+                ));
+                Ok(())
             }
             _ => Err(CheckError::RuleMismatch),
         }
