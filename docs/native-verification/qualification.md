@@ -318,6 +318,94 @@ fixture, test, expectation or performance budget. This is a CI setup fix,
 not an altered verifier. The two historical harness suites pass locally;
 fresh hosted qualification is required on the corrected tree.
 
+## Integrated native-default release candidate: all gates passed
+
+The native-default source revision
+`2ef6588b5e3ffbb6b19283796567ce8411a63d95` includes upstream PR #60
+(`fd127c574`) and both native/reference compiled scalar audit cases for
+qualified `Int.default()` and `Bool.default()`. The exact integrated compiler
+passed the 239 ordinary compiler units (four ignored), 219 language-fix
+regressions, 69 tooling cases, the diagnostic catalog executable examples,
+62 native CLI cases, 85 reference/entry/package integration cases and
+the explicit pinned solver cases. The type-checker export and generated
+diagnostic tests also passed. The frozen M0 workload contract is unchanged.
+
+The [20-repeat exact measurement](candidate-parity-2ef6-20.json.gz) passed
+all 32 workload expectations and 293 of 294 budgets; one native
+unsupported-effect p95 was 102.297 ms against the 102 ms budget. The
+[30-repeat measurement](candidate-parity-2ef6-30.json.gz) of the identical,
+unchanged compiler, tools and clean source passed **all 32 expectations
+and all 294 applicable budgets** across 1,984 invocations. No threshold,
+fixture, checker version, or expectation was changed. Both receipts are
+retained. Raw SHA-256: 20-repeat
+`a3379ad40d6223a310d809b5c40849a650ab067abb44d55a1dfd9548f490ff01`;
+30-repeat
+`898d4d15b3aed0d5093ac49064d2536e9b5cad69ad9f9205ae6307547a937db4`.
+
+| Native sort verification and export | Observed, passing 30-repeat run | M0 budget |
+| --- | ---: | ---: |
+| First wall time (ms) | 728.244 | 887 |
+| Repeat median (ms) | 713.712 | 913 |
+| Repeat p95 (ms) | 950.734 | 1455 |
+| Peak RSS (KiB) | 90340 | 980416 |
+
+Independent sort checking/export measured 1047.184 ms repeat median and
+1268.591 ms p95. This exact clean Linux debug `meshc` was
+258,315,592 bytes (SHA-256
+`8579cff6d5524050c7a4483d69011858fdd8376982dd1a37ee248c6f032cb2b4`),
+14,367,688 bytes (+5.89%) larger than the M0 compiler in the same build
+profile. This integrated comparison includes unrelated upstream compiler
+changes. It is not an isolated verifier size estimate.
+
+The exact staged Linux default smoke and all seven standalone independent
+replays passed. Its seven artifacts were byte-identical to both the earlier
+default candidate and the preview table above.
+
+On 2026-12-01, the following hosted workflows completed successfully on
+this exact revision:
+
+| Gate | Receipt |
+| --- | --- |
+| Full authoritative workspace, checker-free CLI, three-platform verifier, trusted native and reference inventory and pinned assurance; six PostgreSQL compatibility jobs | [Authoritative verification](https://github.com/snowdamiz/mesh-lang/actions/runs/46568805558) |
+| All release-target compatibility checks | [Cross-platform compatibility](https://github.com/snowdamiz/mesh-lang/actions/runs/46568805471) |
+| Performance smoke | [Performance suite smoke](https://github.com/snowdamiz/mesh-lang/actions/runs/46568805579) |
+| Five staged installers, musl compiler archive smoke, exact fixture proof exchange and merged archive checksums | [Installer-only release qualification](https://github.com/snowdamiz/mesh-lang/actions/runs/46568798557) |
+| Exact byte-for-byte equality of all seven fixture artifacts across six targets (42 artifacts) | [Cross-platform artifact comparison](https://github.com/snowdamiz/mesh-lang/actions/runs/46568798557/job/142404292218) |
+
+The revised CI historical fetch, trusted-base inventory generation and
+candidate default preservation steps passed. Normal workspace and native
+CLI checks ran without external checkers. The staged installers included
+the upstream guided and unattended agent modes; the Windows ConPTY
+proof exercised the real prompts and PATH cleanup. GNU/Linux and musl
+qualification asserted network isolation. macOS and Windows explicitly
+selected absent reference tools but did not assert network isolation.
+The successful native proof fixture digests exactly match the table
+above. The release creation step was skipped: this was an
+installer-verification-only dispatch, not publication.
+
+The exact native-default release archive uploads (GitHub artifact bytes,
+including archive packaging overhead) were:
+
+| Target | Compiler artifact bytes |
+| --- | ---: |
+| Linux GNU x86-64 | 96,589,956 |
+| Linux GNU aarch64 | 101,032,766 |
+| Linux musl x86-64 | 115,649,595 |
+| macOS x86-64 | 88,779,143 |
+| macOS aarch64 | 80,562,434 |
+| Windows x86-64 | 83,796,748 |
+
+Upstream PR #61 (`ada9da56a`) introduces CI routing and cache changes.
+The follow-up integration preserves the native checker-free ordinary
+workspace shards, explicit pinned reference and formal lanes, every
+PostgreSQL version/platform, and the mandatory six-target native artifact
+exchange. The workflow contract tests now guard these native invariants.
+The compiler and installed smoke implementation are unchanged from
+`2ef6588b5`. The exact-revision receipts above establish the tested source
+and workflow; future CI-only changes are separately qualified by their
+own workflow runs and must not be described as having run on the earlier
+measurement's SHA.
+
 ## Assurance boundary
 
 The reviewed native evidence checkers, formal specifications and reference

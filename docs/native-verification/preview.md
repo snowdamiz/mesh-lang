@@ -1,8 +1,9 @@
 # Native verification
 
-**Status:** the native-by-default candidate follows the qualified opt-in
-preview. Final exact-revision rollout gates are in progress; this guide
-is not a test receipt or a claim of a published release. Earlier compiler
+**Status:** native-by-default verification follows the qualified opt-in
+preview. Exact native-default workspace, proof and six-target installer
+qualification is recorded in the ledger; this guide is not a release
+announcement or a claim about an untested future revision. Earlier compiler
 revisions with the native preview retain their opt-in behavior. See the
 [qualification ledger](qualification.md) for exact revisions and gate results,
 the [implementation plan](../native-verification-plan.md),

@@ -5,6 +5,28 @@ on:
     branches:
       - main
     tags: ['v*']
+    paths:
+      - '.github/workflows/release.yml'
+      - 'tools/install/**'
+      - 'website/docs/public/install.*'
+      - 'scripts/verify-m034-s03.sh'
+      - 'scripts/verify-m034-s03.ps1'
+      - 'scripts/tests/verify-m034-s03-*'
+      - 'scripts/tests/installer-modes.test.py'
+      - 'scripts/native-verification-install-smoke.py'
+      - 'scripts/native_verification_evidence.py'
+      - 'scripts/tests/test_native_verification_install_smoke.py'
+      - 'scripts/fixtures/m034-s03-installer-smoke/**'
+      - 'tools/skill/mesh/**'
+      - 'scripts/lib/m034_public_surface_contract.py'
+      - 'scripts/lib/repo-identity.json'
+      - 'scripts/verify-meshc-source-version.sh'
+      - 'scripts/ci-x86_64-linux-gnu-clang'
+      - 'compiler/meshc/Cargo.toml'
+      - 'compiler/meshpkg/Cargo.toml'
+      - 'Cargo.toml'
+  schedule:
+    - cron: '37 8 * * 1'
   workflow_dispatch:
     inputs:
       installer_verification_only:
@@ -16,13 +38,6 @@ permissions:
   contents: read
 
 jobs:
-  changes:
-    name: Changed areas
-    uses: ./.github/workflows/changes.yml
-    permissions:
-      contents: read
-      actions: read # find the last green run to compare with
-
   tag-secrets-preflight:
     name: Verify release publish secrets
     if: startsWith(github.ref, 'refs/tags/v')
@@ -47,12 +62,8 @@ jobs:
           fi
           exit "$missing"
 
-  # A push to main builds every target only when the compiler changed. A tag
-  # or a dispatch marks every area changed, so a release always builds.
   build:
     name: Build (${{ matrix.target }})
-    needs: changes
-    if: needs.changes.outputs.compiler == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -91,11 +102,11 @@ jobs:
 
       - name: Cache LLVM
         if: matrix.llvm_method == 'tarball'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         id: cache-llvm
         with:
           path: ~/llvm
-          key: llvm-21.1.8-v4-${{ matrix.target }}
+          key: llvm-${{ matrix.target == 'aarch64-unknown-linux-gnu' && '21.1.3' || '21.1.8' }}-v4-${{ matrix.target }}
 
       - name: Install LLVM 21 (Homebrew)
         if: matrix.llvm_method == 'brew'
@@ -107,6 +118,7 @@ jobs:
         if: >-
           matrix.llvm_method == 'tarball' &&
           runner.os == 'Linux' &&
+          matrix.target != 'aarch64-unknown-linux-gnu' &&
           steps.cache-llvm.outputs.cache-hit != 'true'
         run: |
           LLVM_VERSION="21.1.8"
@@ -219,9 +231,10 @@ jobs:
           # tarball doesn't ship it. Install via vcpkg and copy the .lib
           # into the LLVM prefix lib dir so the linker finds it without
           # a global LIB override (which previously caused duplicate symbols).
+          $dest = "$env:USERPROFILE\llvm\lib\libxml2s.lib"
+          if (Test-Path $dest) { exit 0 }
           vcpkg install libxml2:x64-windows-static
           $vcpkgLib = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows-static\lib"
-          $dest = "$env:USERPROFILE\llvm\lib\libxml2s.lib"
           # vcpkg names it libxml2.lib; LLVM expects libxml2s.lib
           $candidates = @("$vcpkgLib\libxml2s.lib", "$vcpkgLib\libxml2.lib", "$vcpkgLib\xml2s.lib", "$vcpkgLib\xml2.lib")
           Write-Host "Scanning for libxml2 in $vcpkgLib ..."
@@ -249,7 +262,8 @@ jobs:
         if: matrix.llvm_method != 'docker'
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          shared-key: compiler-release-${{ matrix.target }}
+          save-if: false
 
       # ── Build ─────────────────────────────────────────────────────
 
@@ -356,8 +370,6 @@ jobs:
 
   build-meshpkg:
     name: Build meshpkg (${{ matrix.target }})
-    needs: changes
-    if: needs.changes.outputs.compiler == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -392,6 +404,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: meshpkg-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Determine version
         id: version
@@ -453,7 +466,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Cache LLVM
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         id: cache-llvm-evidence
         with:
           path: ~/llvm
@@ -628,6 +641,13 @@ jobs:
 
       - name: Install Rust for smoke verifier
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore LLVM for Windows smoke verifier
+        if: runner.os == 'Windows'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/llvm
+          key: llvm-21.1.8-v4-x86_64-pc-windows-msvc
 
       - name: Install LLVM 21 for Windows smoke verifier
         if: runner.os == 'Windows'
@@ -835,6 +855,7 @@ jobs:
       needs.verify-musl-native-binary.result == 'success' &&
       needs.verify-native-proof-evidence.result == 'success' &&
       (github.event_name == 'workflow_dispatch' ||
+      !startsWith(github.ref, 'refs/tags/v') ||
       (startsWith(github.ref, 'refs/tags/v') &&
       needs.cryptographic-release-evidence.result == 'success' &&
       needs.cryptographic-fuzz.result == 'success'))

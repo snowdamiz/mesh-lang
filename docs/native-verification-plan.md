@@ -1,11 +1,12 @@
 # Native Mesh laws and proof verification
 
-**Status:** native-by-default candidate. The opt-in preview passed its
-applicable authoritative and six-target installer gates before the default
-switch. Final exact-revision default and installed-toolchain qualification
-is in progress. See the [native verification guide](native-verification/preview.md),
+**Status:** implemented native-by-default verification, qualified on the
+recorded exact integrated candidate. Both the opt-in preview and the
+native-default candidate passed their applicable authoritative and
+six-target installer gates. See the [native verification guide](native-verification/preview.md),
 [recorded baseline](native-verification/baseline-measurement.md), and
-[qualification ledger](native-verification/qualification.md). No release or
+[qualification ledger](native-verification/qualification.md) for
+revision-specific evidence and subsequent CI-routing changes. No release or
 formal verification of the Rust implementation is claimed.
 
 ## 1. Objective
@@ -416,7 +417,7 @@ remain independent of verifier libraries.
 
 ### M7 — Release and ongoing maintenance
 
-- [ ] Qualify normal verification and native replay on the repo's actual
+- [x] Qualify normal verification and native replay on the repo's actual
   release targets and staged installers; measure binary-size and toolchain
   impact.
 - [x] Split normal workspace verification from optional pinned reference

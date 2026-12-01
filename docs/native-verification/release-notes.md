@@ -1,9 +1,9 @@
 # Native verification by default — proposed release notes
 
 **Draft, not a release announcement.** The default transition follows the
-successfully qualified opt-in preview. The native-by-default candidate
-still requires its own exact-revision qualification; this note does not
-claim release publication. See the [qualification ledger](qualification.md)
+successfully qualified opt-in preview. The native-by-default source
+candidate passed authoritative and six-target installer qualification;
+this note does not claim release publication or qualify future revisions. See the [qualification ledger](qualification.md)
 for revision-specific evidence and the [verification guide](preview.md) for
 the full contract.
 

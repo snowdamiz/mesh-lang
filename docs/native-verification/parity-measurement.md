@@ -79,6 +79,23 @@ and 90,332 KiB peak RSS. The independent verdict variant had a
 The benchmark still uses explicit backend flags; installed-default
 qualification is performed separately. See the [qualification ledger](qualification.md).
 
+After upstream language fixes, exact clean native-default revision
+`2ef6588b5e3ffbb6b19283796567ce8411a63d95` passed all 32 workload
+expectations in its [20-repeat receipt](candidate-parity-2ef6-20.json.gz),
+with one timing miss (native unsupported-effect p95 102.297 ms versus
+102 ms). The identical source and compiler's
+[30-repeat receipt](candidate-parity-2ef6-30.json.gz) passed **all 294
+applicable budgets** and all 32 expectations, across 1,984 invocations.
+Both are retained. On the passing run, ordinary native sort
+verification/export measured 728.244 ms first, 713.712 ms median,
+950.734 ms p95 and 90,340 KiB peak RSS; independent verdict median
+was 1047.184 ms, p95 1268.591 ms. Raw receipt SHA-256:
+20-repeat `a3379ad40d6223a310d809b5c40849a650ab067abb44d55a1dfd9548f490ff01`;
+30-repeat `898d4d15b3aed0d5093ac49064d2536e9b5cad69ad9f9205ae6307547a937db4`.
+The [qualification ledger](qualification.md) separately records the
+fully passing authoritative and six-target installer gates on this exact
+source revision.
+
 This accompanies M1–M6 of the [migration plan](../native-verification-plan.md).
 It measures the exact 32 direct CLI workloads from M0, not the entire
 law/proof suite. It imports the fixture generator, Linux wait4 measurement

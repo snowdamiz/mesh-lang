@@ -21,6 +21,7 @@ if [[ "${1:-}" == --all ]]; then
 else
   while IFS= read -r path || [[ -n "$path" ]]; do
     case "$path" in
+      .github/ISSUE_TEMPLATE/* | .github/CODEOWNERS | .github/pull_request_template.md | .github/dependabot.yml) ;;
       # CI itself: run everything once, so the change is exercised.
       .github/* | scripts/ci-changed-areas.sh) all ;;
       # The docs site serves the installers; the release smoke tests them.
@@ -38,7 +39,7 @@ else
       compiler/meshc/Cargo.toml | scripts/lib/m034_public_surface_contract.py | scripts/lib/repo-identity.json)
         compiler=true docs_site=true ;;
       # Prose nothing builds or tests.
-      docs/* | articles/* | README.md | CONTRIBUTING.md | CODE_OF_CONDUCT.md | SECURITY.md | SUPPORT.md | LICENSE) ;;
+      docs/* | articles/* | README.md | CONTRIBUTING.md | CODE_OF_CONDUCT.md | SECURITY.md | SUPPORT.md | LICENSE | AGENTS.md | mesh-ai-readiness-plan.md) ;;
       # The Rust suites read examples/, tests/, packages/, scripts/ and more.
       *) compiler=true ;;
     esac

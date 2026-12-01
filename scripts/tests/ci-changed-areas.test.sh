@@ -23,6 +23,8 @@ expect "packages-website/src/app.html" "packages_site"
 expect "tools/editors/vscode-mesh/syntaxes/mesh.tmLanguage.json" "docs_site editors"
 expect "website/docs/public/install.sh" "compiler docs_site"
 expect $'README.md\ndocs/native-packages.md' ""
+expect $'AGENTS.md\nmesh-ai-readiness-plan.md' ""
+expect $'.github/ISSUE_TEMPLATE/bug_report.yml\n.github/CODEOWNERS\n.github/pull_request_template.md\n.github/dependabot.yml' ""
 expect "" ""
 expect ".github/workflows/deploy.yml" "compiler docs_site packages_site registry editors"
 [[ "$(bash "${SCRIPT_PATH}" --all </dev/null | grep -c '=true$')" == 5 ]] || {
