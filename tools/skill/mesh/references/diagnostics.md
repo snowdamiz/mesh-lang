@@ -2793,7 +2793,7 @@ struct Item do
 end
 
 impl Maker for Item do
-  fn make(self) = self.make()
+  fn make(self) = []
 end
 
 fn main() = Item { n: 0 }.make()
@@ -2802,7 +2802,7 @@ fn main() = Item { n: 0 }.make()
 **Fixed**
 ```mesh
 interface Maker do
-  fn make(self) -> Int
+  fn make(self) -> List<Int>
 end
 
 struct Item do
@@ -2810,7 +2810,7 @@ struct Item do
 end
 
 impl Maker for Item do
-  fn make(self) -> Int = self.n
+  fn make(self) -> List<Int> = []
 end
 
 fn main() = Item { n: 0 }.make()

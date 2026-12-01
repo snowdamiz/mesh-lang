@@ -6584,3 +6584,422 @@ end
         "v=alice@example.com true,7 1-\n"
     );
 }
+
+#[test]
+fn chained_option_result_type_sugar() {
+    let source = r##"
+type Lookup = Int?!String
+
+struct Entry do
+  val :: Int?!String
+end
+
+fn fetch(flag :: Int) -> Lookup do
+  if flag == 0 do
+    Ok(None)
+  else if flag == 1 do
+    Ok(Some(42))
+  else
+    Err("boom")
+  end
+end
+
+fn pair_fetch() -> (Int, String)?!String do
+  Ok(Some((7, "ok")))
+end
+
+fn opt_err() -> Int?!String? do
+  Err(Some("missing"))
+end
+
+fn apply_cb(f :: Fun(Int) -> Int?!String, x :: Int) -> List<Int?!String> do
+  [f(x)]
+end
+
+fn main() do
+  let e = Entry { val: fetch(1) }
+  let xs = apply_cb(fetch, 0)
+  case e.val do
+    Ok(Some(n)) -> println("got #{n} #{List.length(xs)}")
+    Ok(None) -> println("none")
+    Err(err) -> println("err #{err}")
+  end
+  case pair_fetch() do
+    Ok(Some((n, s))) -> println("#{n}:#{s}")
+    _ -> println("other")
+  end
+  case opt_err() do
+    Err(Some(err)) -> println("oe:#{err}")
+    _ -> println("other")
+  end
+end
+"##;
+    assert_eq!(run(source), "got 42 1\n7:ok\noe:missing\n");
+
+    let err = build_error(
+        r##"
+fn bad() -> Int?!String do
+  Some(1)
+end
+
+fn main() do
+  let _ = bad()
+end
+"##,
+    );
+    assert!(
+        err.contains("E0001") && err.contains("Result<Option<Int>, String>"),
+        "{err}"
+    );
+}
+
+#[test]
+fn qualified_primitive_default_builds_and_runs() {
+    let source = r##"
+fn make<T>() -> T where T: Default do
+  T.default()
+end
+
+fn main() do
+  let i = Int.default()
+  let f = Float.default()
+  let b = Bool.default()
+  let s = String.default()
+  let gi :: Int = make()
+  let gs :: String = make()
+  println("#{i} #{f} #{b} [#{s}] #{gi} [#{gs}]")
+end
+"##;
+    assert_eq!(run(source), "0 0.0 false [] 0 []\n");
+}
+
+#[test]
+fn impl_and_service_init_expr_bodies_check_and_run() {
+    let source = r##"
+struct Point do
+  x :: Int
+end deriving()
+
+impl Default for Point do
+  fn default() -> Point = Point { x: 10 }
+end
+
+impl Eq for Point do
+  fn eq(self, other :: Point) -> Bool = self.x == other.x
+end
+
+impl Ord for Point do
+  fn lt(self, other :: Point) -> Bool = self.x < other.x
+end
+
+impl Display for Point do
+  fn to_string(self) -> String = "P(#{self.x})"
+end
+
+interface Scaled do
+  fn scale(self, k :: Int) -> Int
+end
+
+impl Scaled for Point do
+  fn scale(self, k :: Int) -> Int = self.x * k
+end
+
+service Counter do
+  fn init(start :: Int) = start
+
+  call Get() :: Int do |state|
+    (state, state)
+  end
+end
+
+fn main() do
+  let a = Point.default()
+  let b = Point { x: 20 }
+  let c = Counter.start(5)
+  let v = Counter.get(c)
+  println("#{a} #{a == a} #{a < b} #{a.scale(3)} #{v}")
+end
+"##;
+    assert_eq!(run(source), "P(10) true true 30 5\n");
+
+    let err = build_error(
+        r##"
+struct Point do
+  x :: Int
+end
+
+impl Default for Point do
+  fn default() -> Point = 42
+end
+
+fn main() do
+  let _ = Point.default()
+end
+"##,
+    );
+    assert!(
+        err.contains("E0001") && err.contains("expected `Point`, found `Int`"),
+        "{err}"
+    );
+
+    // Early-return mismatch inside an expression-bodied impl method.
+    let err = build_error(
+        r##"
+struct Point do
+  x :: Int
+end
+
+interface ShowNum do
+  fn show_num(self) -> String
+end
+
+impl ShowNum for Point do
+  fn show_num(self) -> String = return self.x
+end
+
+fn main() do
+  let p = Point { x: 1 }
+  println(p.show_num())
+end
+"##,
+    );
+    assert!(
+        err.contains("E0001") && err.contains("expected `String`, found `Int`"),
+        "{err}"
+    );
+
+    // Compatible `?` propagation (including `From` conversion) and associated-type
+    // returns in expression-bodied impl methods, plus compatible `?` and explicit
+    // return annotation in a service initializer.
+    let source = r##"
+struct ParseErr do
+  code :: Int
+end
+
+impl From<ParseErr> for String do
+  fn from(err :: ParseErr) -> String = "err:#{err.code}"
+end
+
+fn check_pos(n :: Int) -> Int!ParseErr do
+  if n >= 0 do
+    Ok(n)
+  else
+    Err(ParseErr { code: 7 })
+  end
+end
+
+interface Loader do
+  type Out
+  fn load(self) -> Self.Out!String
+end
+
+struct Seed do
+  n :: Int
+end
+
+impl Loader for Seed do
+  type Out = Int
+  fn load(self) -> Self.Out!String = Ok(check_pos(self.n)? + 1)
+end
+
+service CheckedState do
+  fn init(n :: Int) -> Int!String = Ok(check_pos(n)? * 2)
+
+  call Get() :: Int!String do |state|
+    (state, state)
+  end
+end
+
+fn show_res(r :: Int!String) -> String do
+  case r do
+    Ok(v) -> "ok:#{v}"
+    Err(e) -> e
+  end
+end
+
+fn main() do
+  let ok_seed = Seed { n: 4 }
+  let bad_seed = Seed { n: -1 }
+  let s1 = CheckedState.start(3)
+  let s2 = CheckedState.start(-2)
+  println("#{show_res(ok_seed.load())} #{show_res(bad_seed.load())} #{show_res(CheckedState.get(s1))} #{show_res(CheckedState.get(s2))}")
+end
+"##;
+    assert_eq!(
+        run(source),
+        "ok:5 err:7 ok:6 err:7
+"
+    );
+
+    // Incompatible `?` in an impl method.
+    let err = build_error(
+        r##"
+struct Seed do
+  n :: Int
+end
+
+fn fallible(n :: Int) -> Int!String do
+  Ok(n)
+end
+
+interface BadTry do
+  fn bad(self) -> Int
+end
+
+impl BadTry for Seed do
+  fn bad(self) -> Int = fallible(self.n)?
+end
+
+fn main() do
+  let s = Seed { n: 1 }
+  println("#{s.bad()}")
+end
+"##,
+    );
+    assert!(err.contains("E0036"), "{err}");
+
+    // Incompatible `?` in a service initializer.
+    let err = build_error(
+        r##"
+fn fallible(n :: Int) -> Int!String do
+  Ok(n)
+end
+
+service BadInit do
+  fn init(n :: Int) -> Int = fallible(n)?
+
+  call Get() :: Int do |state|
+    (state, state)
+  end
+end
+
+fn main() do
+  let s = BadInit.start(1)
+  println("#{BadInit.get(s)}")
+end
+"##,
+    );
+    assert!(err.contains("E0036"), "{err}");
+
+    // Early-return mismatch in a service initializer without an explicit return type.
+    let err = build_error(
+        r##"
+service BadReturnInit do
+  fn init(n :: Int) do
+    if n < 0 do
+      return "bad"
+    end
+    n
+  end
+
+  call Get() :: Int do |state|
+    (state, state)
+  end
+end
+
+fn main() do
+  let s = BadReturnInit.start(1)
+  println("#{BadReturnInit.get(s)}")
+end
+"##,
+    );
+    assert!(
+        err.contains("E0001") && err.contains("expected `Int`, found `String`"),
+        "{err}"
+    );
+
+    // Explicit return-type mismatch on a service initializer.
+    let err = build_error(
+        r##"
+service BadAnnotatedInit do
+  fn init(n :: Int) -> String = n
+
+  call Get() :: String do |state|
+    (state, state)
+  end
+end
+
+fn main() do
+  let s = BadAnnotatedInit.start(1)
+  println(BadAnnotatedInit.get(s))
+end
+"##,
+    );
+    assert!(
+        err.contains("E0001") && err.contains("expected `String`, found `Int`"),
+        "{err}"
+    );
+
+    // Associated-type mismatch in an expression-bodied impl method.
+    let err = build_error(
+        r##"
+interface Boxed do
+  type Item
+  fn get(self) -> Self.Item
+end
+
+struct Holder do
+  x :: Int
+end
+
+impl Boxed for Holder do
+  type Item = String
+  fn get(self) -> Self.Item = self.x
+end
+
+fn main() do
+  let h = Holder { x: 1 }
+  println(h.get())
+end
+"##,
+    );
+    assert!(
+        err.contains("E0001") && err.contains("expected `String`, found `Int`"),
+        "{err}"
+    );
+
+    // Unit-valued and early-returning service initializers compile and run cleanly.
+    let source = r##"
+service Empty do
+  fn init() -> () = return ()
+
+  call Ping() :: Int do |state|
+    (state, 1)
+  end
+end
+
+service EmptyBranch do
+  fn init(flag :: Bool) -> () do
+    if flag do
+      return ()
+    end
+    ()
+  end
+
+  call Ping() :: Int do |state|
+    (state, 2)
+  end
+end
+
+service EarlyInt do
+  fn init(n :: Int) -> Int = return n + 3
+
+  call Get() :: Int do |state|
+    (state, state)
+  end
+end
+
+fn main() do
+  let a = Empty.start()
+  let b = EmptyBranch.start(true)
+  let c = EmptyBranch.start(false)
+  let d = EarlyInt.start(4)
+  println("#{Empty.ping(a)} #{EmptyBranch.ping(b)} #{EmptyBranch.ping(c)} #{EarlyInt.get(d)}")
+end
+"##;
+    assert_eq!(
+        run(source),
+        "1 2 2 7
+"
+    );
+}

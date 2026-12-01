@@ -101,6 +101,21 @@ fn trait_arg_name(ty: &Ty) -> String {
     }
 }
 
+/// The literal value of a primitive type's built-in `Default.default()` impl.
+/// Primitive `Default` impls have no generated function; both bare `default()`
+/// and qualified `Int.default()` / `T.default()` lower directly to literals.
+fn builtin_default_literal(mangled: &str) -> Option<MirExpr> {
+    match mangled {
+        "Default__default__Int" => Some(MirExpr::IntLit(0, MirType::Int)),
+        "Default__default__Float" => Some(MirExpr::FloatLit(0.0, MirType::Float, None)),
+        "Default__default__Bool" => Some(MirExpr::BoolLit(false, MirType::Bool)),
+        "Default__default__String" => {
+            Some(MirExpr::StringLit(String::new(), MirType::String, None))
+        }
+        _ => None,
+    }
+}
+
 /// The runtime function a built-in impl's method is (`Hash__hash__Int` is
 /// `mesh_hash_int`), else `mangled` itself.
 fn builtin_trait_redirect(mangled: String) -> String {
@@ -462,14 +477,39 @@ fn clause_scrutinee(params: &[(String, MirType)]) -> MirExpr {
     }
 }
 
+/// Rewrite every `return` inside `expr` whose value is `Unit` to evaluate that
+/// value and return `0 :: Int`, matching `service_state`'s representation of
+/// unit service state as `Int`.
+fn normalize_unit_service_returns(expr: &mut MirExpr) {
+    if let MirExpr::Return(value, _) = expr {
+        normalize_unit_service_returns(value);
+        if matches!(value.result_ty(), MirType::Unit) {
+            let inner = std::mem::replace(value.as_mut(), MirExpr::Unit);
+            *value.as_mut() = match inner {
+                MirExpr::Unit => MirExpr::IntLit(0, MirType::Int),
+                other => {
+                    MirExpr::Block(vec![other, MirExpr::IntLit(0, MirType::Int)], MirType::Int)
+                }
+            };
+        }
+        return;
+    }
+    for child in expr.children_mut() {
+        normalize_unit_service_returns(child);
+    }
+}
+
 /// A service's new state, `body`, and its type, as the service loop keeps
 /// it: a Unit state is the Int 0.
-fn service_state(body: MirExpr) -> (MirExpr, MirType) {
+fn service_state(mut body: MirExpr) -> (MirExpr, MirType) {
     match body.result_ty().clone() {
-        MirType::Unit => (
-            MirExpr::Block(vec![body, MirExpr::IntLit(0, MirType::Int)], MirType::Int),
-            MirType::Int,
-        ),
+        MirType::Unit => {
+            normalize_unit_service_returns(&mut body);
+            (
+                MirExpr::Block(vec![body, MirExpr::IntLit(0, MirType::Int)], MirType::Int),
+                MirType::Int,
+            )
+        }
         ty => (body, ty),
     }
 }
@@ -8596,6 +8636,11 @@ impl<'a> Lowerer<'a> {
                 })
                 .expect("the type checker calls an interface's method on a type implementing it"),
         };
+        if args.is_empty() {
+            if let Some(lit) = builtin_default_literal(&callee) {
+                return lit;
+            }
+        }
         let callee = MirExpr::Var(
             builtin_trait_redirect(callee),
             MirType::FnPtr(
@@ -9253,18 +9298,9 @@ impl<'a> Lowerer<'a> {
             if name == "default" && args.is_empty() {
                 // Primitive defaults are literals; any other type's is its
                 // impl's function.
-                return match mir_type_to_impl_name(&ty).as_str() {
-                    "Int" => MirExpr::IntLit(0, MirType::Int),
-                    "Float" => MirExpr::FloatLit(0.0, MirType::Float, None),
-                    "Bool" => MirExpr::BoolLit(false, MirType::Bool),
-                    "String" => MirExpr::StringLit(String::new(), MirType::String, None),
-                    type_name => Self::call_named(
-                        &format!("Default__default__{type_name}"),
-                        vec![],
-                        vec![],
-                        ty,
-                    ),
-                };
+                let mangled = format!("Default__default__{}", mir_type_to_impl_name(&ty));
+                return builtin_default_literal(&mangled)
+                    .unwrap_or_else(|| Self::call_named(&mangled, vec![], vec![], ty));
             }
         }
 
@@ -14132,14 +14168,15 @@ impl<'a> Lowerer<'a> {
         // Lower the init function body to get initial state.
         let mut init_params = Vec::new();
         // Without an `init`, the state is 0.
-        let init_body = if let Some(init_fn) = service_def.init_fn() {
+        let (init_body, init_ret_ty) = if let Some(init_fn) = service_def.init_fn() {
             self.push_scope();
             let init_ty = self
                 .get_ty(init_fn.syntax().text_range())
                 .cloned()
                 .expect("the type checker types a service's init");
+            let (param_tys, ret_ty) = fun_parts(&init_ty);
             if let Some(param_list) = init_fn.param_list() {
-                for (param, param_ty) in param_list.params().zip(fun_parts(&init_ty).0) {
+                for (param, param_ty) in param_list.params().zip(param_tys) {
                     let param_name = param
                         .name()
                         .map(|t| t.text().to_string())
@@ -14149,15 +14186,32 @@ impl<'a> Lowerer<'a> {
                     init_params.push((param_name, mir_ty));
                 }
             }
+            let return_type = runtime_value_type(resolve_type(ret_ty, self.registry));
+            let prev_fn_return_type = self.current_fn_return_type.take();
+            let prev_fn_return_typeck = self.current_fn_return_typeck.take();
+            self.current_fn_return_type = Some(return_type.clone());
+            self.current_fn_return_typeck = Some(ret_ty.clone());
             let body = self.lower_fn_body(&init_fn);
+            self.current_fn_return_type = prev_fn_return_type;
+            self.current_fn_return_typeck = prev_fn_return_typeck;
             self.pop_scope();
-            body
+            let (mut body, lowered_ty) = service_state(body);
+            let init_ret_ty = match lowered_ty {
+                MirType::Never => match return_type {
+                    MirType::Unit => {
+                        normalize_unit_service_returns(&mut body);
+                        MirType::Int
+                    }
+                    other => other,
+                },
+                other => other,
+            };
+            (body, init_ret_ty)
         } else {
-            MirExpr::IntLit(0, MirType::Int)
+            service_state(MirExpr::IntLit(0, MirType::Int))
         };
 
         let init_fn_name = format!("__service_{}_init", name_lower);
-        let (init_body, init_ret_ty) = service_state(init_body);
         self.functions.push(MirFunction {
             name: init_fn_name.clone(),
             params: init_params.clone(),
@@ -20979,6 +21033,44 @@ end
         assert!(
             has_bool_false(&main_fn.unwrap().body),
             "default() for Bool should produce BoolLit(false)"
+        );
+    }
+
+    #[test]
+    fn qualified_primitive_default_short_circuits_to_literals() {
+        let source = r#"
+fn main() do
+  let i = Int.default()
+  let f = Float.default()
+  let b = Bool.default()
+  let s = String.default()
+  i
+end
+"#;
+        let mir = lower(source);
+        let main_fn = mir
+            .functions
+            .iter()
+            .find(|f| f.name == "mesh_main")
+            .expect("Expected mesh_main function in MIR");
+
+        fn has_default_call(expr: &MirExpr) -> bool {
+            match expr {
+                MirExpr::Var(name, _) => name.starts_with("Default__default__"),
+                MirExpr::Call { func, args, .. } => {
+                    has_default_call(func) || args.iter().any(has_default_call)
+                }
+                MirExpr::Let { value, body, .. } => {
+                    has_default_call(value) || has_default_call(body)
+                }
+                _ => false,
+            }
+        }
+
+        assert!(
+            !has_default_call(&main_fn.body),
+            "qualified primitive Default.default() calls should lower to literals, not calls: {:?}",
+            main_fn.body
         );
     }
 

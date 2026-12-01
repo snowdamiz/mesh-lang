@@ -658,7 +658,7 @@ fn run_update_command(json: bool, reporter: &mut Reporter) -> Result<(), Failed>
     let outcome = mesh_pkg::run_toolchain_update_with_progress(!json)
         .map_err(|error| error.to_diagnostic())
         .reported(reporter)?;
-    println!("{}", outcome.mode);
+    reporter.status(outcome.mode);
     Ok(())
 }
 

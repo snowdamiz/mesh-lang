@@ -10,7 +10,7 @@
 | `Atom`, `Regex` | Named constant such as `:ok`, and regular expression such as `~r/^[a-z]+$/i`. |
 | `Bytes`, `Json` | Binary data and structured JSON. See [strings](strings.md). |
 | `(A, B)`, `Fun(A, B) -> R` | Tuple and function types. Tuples have no `.0` syntax; use destructuring or `Tuple.first`, `Tuple.second`, and `Tuple.nth`. |
-| `T?`, `T!E` | `Option<T>` (`Some(value)` or `None`) and `Result<T, E>` (`Ok(value)` or `Err(error)`). The shorthand accepts tuple payloads such as `(Int, String)?`. Do not chain `T?!E` (the compiler drops `!E`); write `Option<T>!E` or `Result<T?, E>`. See [error handling](error-handling.md). |
+| `T?`, `T!E` | `Option<T>` (`Some(value)` or `None`) and `Result<T, E>` (`Ok(value)` or `Err(error)`). The shorthand accepts tuple payloads such as `(Int, String)?` and chains `T?!E` as `Result<Option<T>, E>`. See [error handling](error-handling.md). |
 | `Ordering` | A sum type with `Less`, `Equal`, and `Greater`, returned by `compare(a, b)`. |
 | `List<T>`, `Map<K, V>`, `Set<T>`, `Queue<T>`, `Range`, `Iter<T>` | Collections, range values, and lazy iterators. See [collections](collections.md). |
 | `Pid<M>` | Actor identity with mailbox message type `M`. See [actors](actors.md). |
