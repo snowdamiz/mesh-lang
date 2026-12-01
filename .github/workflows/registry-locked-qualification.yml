@@ -1,0 +1,50 @@
+name: Registry locked qualification
+on:
+  pull_request:
+    paths:
+      - 'registry/**'
+      - '.github/workflows/registry-locked-qualification.yml'
+permissions:
+  contents: read
+jobs:
+  registry:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+        env:
+          POSTGRES_PASSWORD: mesh-disposable
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s --health-timeout 5s --health-retries 8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Test the committed registry graph
+        env:
+          DATABASE_URL: postgresql://postgres:mesh-disposable@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.99.0 --profile minimal
+          export RUSTUP_TOOLCHAIN=1.99.0
+          cargo metadata --locked --manifest-path registry/Cargo.toml --format-version 1 >/dev/null
+          cargo check --locked --manifest-path registry/Cargo.toml --all-targets
+          cargo test --locked --manifest-path registry/Cargo.toml --all-targets
+          git diff --exit-code -- registry/Cargo.lock
+      - name: Audit the committed lock without suppressing advisories
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'find "$tmp" -depth -delete' EXIT
+          curl -fsSL --retry 3 https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz -o "$tmp/audit.tgz"
+          echo "4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811  $tmp/audit.tgz" | sha256sum -c -
+          tar -xzf "$tmp/audit.tgz" -C "$tmp"
+          scanner=$(find "$tmp" -type f -name cargo-audit)
+          test -x "$scanner"
+          "$scanner" audit --file registry/Cargo.lock --deny yanked
