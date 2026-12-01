@@ -51,7 +51,7 @@ jobs:
       parity_baseline: ${{ steps.areas.outputs.parity_baseline }}
     steps:
       # Full history to find the base commit; the diff only needs trees.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           filter: blob:none

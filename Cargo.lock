@@ -1011,6 +1011,7 @@ dependencies = [
  "libc",
  "libgit2-sys",
  "log",
+ "openssl-sys",
 ]
 
 [[package]]
@@ -1417,6 +1418,7 @@ dependencies = [
  "cc",
  "libc",
  "libz-sys",
+ "openssl-sys",
  "pkg-config",
 ]
 
@@ -1658,7 +1660,6 @@ dependencies = [
  "mesh-lint",
  "mesh-parser",
  "mesh-typeck",
- "semver",
  "serde",
  "serde_json",
  "sha2",
@@ -1788,7 +1789,6 @@ dependencies = [
  "mesh-typeck",
  "mesh-verify-core",
  "mimalloc",
- "openssl-sys",
  "rustls",
  "serde",
  "serde_json",

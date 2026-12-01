@@ -622,7 +622,7 @@ impl RuntimeTelemetry {
 
     fn try_increment_bounded(counter: &AtomicU32, maximum: u32) -> bool {
         counter
-            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |current| {
                 (current < maximum).then_some(current + 1)
             })
             .is_ok()
@@ -827,7 +827,7 @@ impl AdmissionController {
         let bytes_reserved = self
             .telemetry
             .queued_bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |current| {
                 current
                     .checked_add(bytes)
                     .filter(|next| *next <= self.limits.max_queued_bytes)

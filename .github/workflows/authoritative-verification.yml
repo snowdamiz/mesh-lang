@@ -34,7 +34,7 @@ jobs:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -77,7 +77,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -101,7 +101,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -132,7 +132,10 @@ jobs:
         env:
           POSTGRES_USER: mesh_jobs_ci
           POSTGRES_DB: mesh_jobs_ci
-          POSTGRES_HOST_AUTH_METHOD: trust
+          # Disposable service only; no repository or production credentials.
+          POSTGRES_PASSWORD: mesh_jobs_ci_test_only
+          POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+          POSTGRES_INITDB_ARGS: --auth-local=trust --auth-host=scram-sha-256
           TZ: UTC
         ports:
           - 5432/tcp
@@ -143,11 +146,11 @@ jobs:
           --health-retries 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - &cache-llvm
         name: Restore LLVM
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         id: cache-llvm
         with:
           path: ~/llvm
@@ -178,7 +181,7 @@ jobs:
 
       - name: Save LLVM on main
         if: github.ref == 'refs/heads/main' && matrix.shard == 'workspace' && steps.cache-llvm.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         continue-on-error: true
         with:
           path: ~/llvm
@@ -289,14 +292,14 @@ jobs:
         if: matrix.shard == 'e2e-proof'
         timeout-minutes: 15
         env:
-          MESH_TEST_DATABASE_URL: postgresql://mesh_jobs_ci@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/mesh_jobs_ci?sslmode=disable
+          MESH_TEST_DATABASE_URL: postgresql://mesh_jobs_ci:mesh_jobs_ci_test_only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/mesh_jobs_ci?sslmode=disable
         run: bash scripts/verify-postgres-jobs.sh
 
       - name: Prove PostgreSQL and SQLite drivers
         if: matrix.shard == 'e2e-proof'
         timeout-minutes: 20
         env:
-          MESH_TEST_DATABASE_URL: postgresql://mesh_jobs_ci@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/mesh_jobs_ci?sslmode=disable
+          MESH_TEST_DATABASE_URL: postgresql://mesh_jobs_ci:mesh_jobs_ci_test_only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/mesh_jobs_ci?sslmode=disable
         run: |
           python3 tools/db-performance/bench.py --self-test
           bash scripts/verify-db-drivers.sh
@@ -311,7 +314,7 @@ jobs:
     timeout-minutes: 75
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - *cache-llvm
       - *install-llvm
@@ -372,7 +375,7 @@ jobs:
     timeout-minutes: 120
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           # The pull request merge commit usually has the trusted base as a parent.
           fetch-depth: 2
@@ -530,7 +533,7 @@ jobs:
     timeout-minutes: 35
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -574,11 +577,11 @@ jobs:
         os: ${{ fromJSON((github.event_name == 'schedule' || (github.event_name == 'pull_request' && needs.changes.outputs.deep == 'false')) && '["ubuntu-24.04"]' || '["ubuntu-24.04","macos-15"]') }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@v6
         if: runner.os == 'Linux'
         id: cache-llvm
         with:
@@ -596,7 +599,12 @@ jobs:
             echo "LLVM_SYS_211_PREFIX=$HOME/llvm" >> "$GITHUB_ENV"
             echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=$GITHUB_WORKSPACE/scripts/ci-x86_64-linux-gnu-clang" >> "$GITHUB_ENV"
           else
-            brew install llvm@21 bison flex openssl@3
+            # Use formula prefixes rather than replacing the runner's linked LLVM.
+            for dependency in llvm@21 bison flex openssl@3; do
+              if ! brew list --formula --versions "$dependency" >/dev/null; then
+                brew install --as-dependency --skip-link "$dependency"
+              fi
+            done
             echo "LLVM_SYS_211_PREFIX=$(brew --prefix llvm@21)" >> "$GITHUB_ENV"
             for dependency in bison flex openssl@3; do
               echo "$(brew --prefix "$dependency")/bin" >> "$GITHUB_PATH"
@@ -686,7 +694,7 @@ jobs:
 
       - name: Save PostgreSQL 17.11 proof
         if: always() && github.event_name != 'schedule'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: jobs-postgres-17.11-${{ matrix.os }}
           path: target/jobs-postgres-proof/*-17.11.log
@@ -728,7 +736,7 @@ jobs:
 
       - name: Save paired Jobs baseline receipts
         if: always() && runner.os == 'Linux' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.parity_baseline != 'false')
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: jobs-parity-baseline-linux-17.11
           path: |
@@ -783,7 +791,7 @@ jobs:
 
       - name: Save PostgreSQL 18.7 proof
         if: always() && github.event_name != 'schedule' && (github.event_name != 'pull_request' || needs.changes.outputs.deep != 'false')
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: jobs-postgres-18.7-${{ matrix.os }}
           path: target/jobs-postgres-proof/*-18.7.log
@@ -831,7 +839,7 @@ jobs:
 
       - name: Save PostgreSQL 19.0 proof
         if: always() && github.event_name != 'schedule' && (github.event_name != 'pull_request' || needs.changes.outputs.deep != 'false')
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: jobs-postgres-19.0-${{ matrix.os }}
           path: target/jobs-postgres-proof/*-19.0.log
@@ -848,7 +856,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -879,12 +887,12 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
           cache-dependency-path: |
             website/package-lock.json
@@ -921,12 +929,12 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
           cache-dependency-path: tools/editors/vscode-mesh/package-lock.json
 

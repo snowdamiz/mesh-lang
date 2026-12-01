@@ -111,17 +111,3 @@ pub async fn list_tokens(pool: &PgPool, user_id: Uuid) -> Result<Vec<(Uuid, Stri
     .await?;
     Ok(rows.into_iter().map(|r| (r.id, r.name)).collect())
 }
-
-/// Delete a token by ID (only if it belongs to the user).
-pub async fn delete_token(
-    pool: &PgPool,
-    token_id: Uuid,
-    user_id: Uuid,
-) -> Result<bool, sqlx::Error> {
-    let result = sqlx::query("DELETE FROM tokens WHERE id = $1 AND user_id = $2")
-        .bind(token_id)
-        .bind(user_id)
-        .execute(pool)
-        .await?;
-    Ok(result.rows_affected() > 0)
-}

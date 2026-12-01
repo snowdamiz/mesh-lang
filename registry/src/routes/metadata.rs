@@ -48,12 +48,6 @@ pub struct VersionMeta {
     pub sha256: String,
 }
 
-#[derive(Serialize)]
-pub struct LatestVersion {
-    pub version: String,
-    pub sha256: String,
-}
-
 async fn load_package_document(pool: &PgPool, name: &str) -> Result<serde_json::Value, AppError> {
     let pkg = db::packages::get_package(pool, name)
         .await

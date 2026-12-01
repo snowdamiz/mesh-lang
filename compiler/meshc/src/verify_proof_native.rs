@@ -8,12 +8,14 @@
 //! unsupported. This is extraction/elaboration, not an equivalence solver:
 //! only the proof core may accept the closed equality and supplied evidence.
 
+#[cfg(test)]
+use super::Verdict;
 use super::{
     model::{
         self, BinaryOperator, Definition, DefinitionId, DefinitionScope, LocalId, ModelType,
         TermKind,
     },
-    Code, EncodingError, MirFunction, ProofTerm, Verdict,
+    Code, EncodingError, MirFunction, ProofTerm,
 };
 use mesh_codegen::mir::{MirSourceSpan, UnaryOp as MirUnaryOp};
 use mesh_verify_core::{
@@ -362,6 +364,7 @@ fn core_error(error: CheckError) -> EncodingError {
     EncodingError::new(code, format!("native result proof did not check: {error}"))
 }
 
+#[cfg(test)]
 pub(super) fn check(
     definitions: &[Definition],
     model: &model::KernelModel,

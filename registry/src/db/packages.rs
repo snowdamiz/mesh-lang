@@ -15,8 +15,6 @@ pub struct PackageRow {
 
 #[derive(Debug, sqlx::FromRow)]
 pub struct VersionRow {
-    pub id: Uuid,
-    pub package_name: String,
     pub version: String,
     pub sha256: String,
     pub size_bytes: i64,
@@ -178,7 +176,7 @@ pub async fn get_version(
     version: &str,
 ) -> Result<Option<VersionRow>, sqlx::Error> {
     sqlx::query_as::<_, VersionRow>(
-        "SELECT id, package_name, version, sha256, size_bytes, readme, published_at, download_count FROM versions WHERE package_name = $1 AND version = $2"
+        "SELECT version, sha256, size_bytes, readme, published_at, download_count FROM versions WHERE package_name = $1 AND version = $2"
     )
     .bind(package_name)
     .bind(version)
@@ -192,7 +190,7 @@ pub async fn list_versions(
     package_name: &str,
 ) -> Result<Vec<VersionRow>, sqlx::Error> {
     sqlx::query_as::<_, VersionRow>(
-        "SELECT id, package_name, version, sha256, size_bytes, readme, published_at, download_count FROM versions WHERE package_name = $1 ORDER BY published_at DESC"
+        "SELECT version, sha256, size_bytes, readme, published_at, download_count FROM versions WHERE package_name = $1 ORDER BY published_at DESC"
     )
     .bind(package_name)
     .fetch_all(pool)

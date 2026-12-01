@@ -59,6 +59,10 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 use clap::{Parser, Subcommand, ValueEnum};
+// Keep the companion test runtime archive built alongside meshc.
+// Test programs link the archive; the compiler calls none of its entry points.
+use mesh_test_rt as _;
+
 use mesh_parser::ast::AstNode;
 use mesh_pkg::frontend::{self, Analysis, CheckOptions, Target};
 use mesh_pkg::manifest::ClusteredExecutionMetadata;

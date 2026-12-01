@@ -846,7 +846,7 @@ fn serve_docker_driver(
             Ok(tcp) => {
                 if service
                     .active_connections
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
                         (active < DRIVER_SERVICE_MAX_CONCURRENT_CONNECTIONS).then_some(active + 1)
                     })
                     .is_err()

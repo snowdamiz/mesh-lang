@@ -27,14 +27,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Read toolchain versions
         id: versions
         shell: bash
         run: cat tools/performance/versions.env >> "$GITHUB_OUTPUT"
 
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@v6
         id: llvm
         with:
           path: ~/llvm
@@ -56,7 +56,7 @@ jobs:
 
       - name: Save LLVM on main
         if: github.ref == 'refs/heads/main' && steps.llvm.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         continue-on-error: true
         with:
           path: ~/llvm
@@ -116,7 +116,7 @@ jobs:
 
       - name: Save smoke evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: performance-smoke
           path: .tmp/performance/ci

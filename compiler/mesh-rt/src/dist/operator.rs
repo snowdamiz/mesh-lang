@@ -309,7 +309,7 @@ fn propagate_drain(
     // above the clock, so a restarted controller still counts upward.
     let floor = unix_millis();
     let previous = DRAIN_PROPAGATION_SEQUENCE
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
             Some(current.saturating_add(1).max(floor))
         })
         .expect("the update always applies");

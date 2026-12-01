@@ -27,10 +27,10 @@ jobs:
       SCCACHE_GHA_ENABLED: 'false'
       SCCACHE_CACHE_SIZE: 1G
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Restore LLVM
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         id: llvm
         with:
           path: ~/llvm
@@ -74,7 +74,7 @@ jobs:
       - name: Restore trial compiler cache
         if: matrix.cache == 'sccache'
         id: sccache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/mesh-ci-sccache
           key: mesh-ci-sccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
@@ -113,7 +113,7 @@ jobs:
 
       - name: Save bounded trial compiler cache
         if: matrix.cache == 'sccache' && github.ref == 'refs/heads/main' && inputs.persist_trial_caches && steps.sccache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         continue-on-error: true
         with:
           path: ${{ runner.temp }}/mesh-ci-sccache

@@ -32,6 +32,12 @@ main() {
     ".github/workflows/compatibility-matrix.yml"
     ".github/workflows/performance-smoke.yml"
     ".github/workflows/release.yml"
+    ".github/workflows/authoritative-live-proof.yml"
+    ".github/workflows/deploy.yml"
+    ".github/workflows/deploy-services.yml"
+    ".github/workflows/extension-release-proof.yml"
+    ".github/workflows/publish-extension.yml"
+    ".github/workflows/release-branch.yml"
   )
 
   mkdir -p "$ARTIFACT_DIR"
@@ -60,6 +66,67 @@ end
 def events(workflow)
   workflow.fetch("on") { workflow.fetch(true) }
 end
+
+# The official actions below use Node 24, including the uploader nested
+# inside upload-pages-artifact v5. Node used by application builds is separate.
+action_versions = {
+  "checkout" => "v7", "cache" => "v6", "cache/restore" => "v6", "cache/save" => "v6",
+  "upload-artifact" => "v7", "download-artifact" => "v8", "setup-node" => "v7",
+  "configure-pages" => "v6", "deploy-pages" => "v5", "upload-pages-artifact" => "v5",
+  "setup-python" => "v7"
+}
+npm_caches = {
+  ["authoritative-verification", "docs-and-sites"] => %w[website/package-lock.json packages-website/package-lock.json],
+  ["authoritative-verification", "vscode-extension"] => %w[tools/editors/vscode-mesh/package-lock.json],
+  ["extension-release-proof", "proof"] => %w[tools/editors/vscode-mesh/package-lock.json],
+  ["deploy", "build"] => %w[website/package-lock.json]
+}
+uncached_node_jobs = [%w[deploy-services deploy-registry], %w[deploy-services deploy-packages-website]]
+node_jobs = []
+Dir.glob("#{root}/.github/workflows/*.{yml,yaml}").each do |path|
+  name = File.basename(path, File.extname(path))
+  workflow = YAML.load_file(path, **options)
+  workflow.fetch("jobs").each do |job_name, job|
+    job.fetch("steps", []).each do |step|
+      action, ref = step["uses"].to_s.split("@", 2)
+      next unless action&.start_with?("actions/")
+      short_name = action.delete_prefix("actions/")
+      expected = action_versions[short_name]
+      assert_policy(!expected || ref == expected, "#{name}/#{job_name}: #{action} must use #{expected}")
+      next unless short_name == "setup-node"
+      job_key = [name, job_name]
+      node_jobs << job_key
+      inputs = step.fetch("with")
+      assert_policy(inputs.fetch("node-version").to_s == "22", "#{name}/#{job_name}: builds require Node 22")
+      if npm_caches.key?(job_key)
+        assert_policy(inputs["cache"] == "npm" && inputs["cache-dependency-path"].to_s.split == npm_caches.fetch(job_key),
+                      "#{name}/#{job_name}: retain explicit npm cache and lockfiles")
+      else
+        assert_policy(inputs["package-manager-cache"] == false && !inputs.key?("cache"),
+                      "#{name}/#{job_name}: do not introduce automatic package caching")
+      end
+    end
+  end
+end
+assert_policy(node_jobs.sort == (npm_caches.keys + uncached_node_jobs).sort, "Node setup job coverage changed")
+
+publish_extension = load_workflow.call("publish-extension").fetch("jobs").fetch("publish")
+publish_steps = publish_extension.fetch("steps").select { |step| step["uses"].to_s.start_with?("HaaLeo/publish-vscode-extension@") }
+assert_policy(publish_extension.fetch("needs").sort == %w[proof secrets-preflight] &&
+              publish_steps.size == 2 && publish_steps.all? { |step|
+                step["uses"] == "HaaLeo/publish-vscode-extension@1b8df468b849f76a143b8c18bf0ffa2075398d12" &&
+                step.dig("with", "extensionFile") == "${{ needs.proof.outputs.verified_vsix_path }}" &&
+                step.dig("with", "skipDuplicate") == true
+              }, "extension publication must use the Node 24 publisher with the proof-verified VSIX")
+
+pages = load_workflow.call("deploy").fetch("jobs")
+pages_upload = pages.fetch("build").fetch("steps").find { |step| step["uses"] == "actions/upload-pages-artifact@v5" }
+assert_policy(pages_upload && pages_upload.fetch("with") == {
+                "path" => "website/docs/.vitepress/dist", "include-hidden-files" => true
+              }, "Pages must retain the previous archive contents and default github-pages artifact")
+assert_policy(pages.fetch("deploy").fetch("needs") == "build" &&
+              pages.fetch("deploy").fetch("steps").any? { |step| step["uses"] == "actions/deploy-pages@v5" && step["id"] == "deployment" },
+              "Pages deployment must consume the built artifact")
 
 compiler = "needs.changes.outputs.compiler != 'false'"
 deep = "needs.changes.outputs.deep != 'false'"
@@ -160,6 +227,20 @@ assert_expression(core.fetch("strategy").fetch("matrix").fetch("shard"),
 assert_expression(core.fetch("services").fetch("postgres").fetch("image"),
                   "matrix.shard == 'e2e-proof' && 'postgres:17' || ''", "only E2E must provision PostgreSQL")
 core_steps = core.fetch("steps").to_h { |step| [step["name"], step] }
+pg_service = core.fetch("services").fetch("postgres")
+pg_env = pg_service.fetch("env")
+assert_policy(pg_env["POSTGRES_USER"] == "mesh_jobs_ci" && pg_env["POSTGRES_DB"] == "mesh_jobs_ci" &&
+              pg_env["POSTGRES_PASSWORD"] == "mesh_jobs_ci_test_only" &&
+              pg_env["POSTGRES_HOST_AUTH_METHOD"] == "scram-sha-256" &&
+              pg_env["POSTGRES_INITDB_ARGS"] == "--auth-local=trust --auth-host=scram-sha-256",
+              "disposable CI database must use SCRAM on TCP")
+pg_url = "postgresql://#{pg_env.fetch('POSTGRES_USER')}:#{pg_env.fetch('POSTGRES_PASSWORD')}@127.0.0.1:" +
+         %q[${{ job.services.postgres.ports['5432'] }}/] + pg_env.fetch("POSTGRES_DB") + "?sslmode=disable"
+["Prove durable jobs on PostgreSQL", "Prove PostgreSQL and SQLite drivers"].each do |name|
+  assert_policy(core_steps.fetch(name).dig("env", "MESH_TEST_DATABASE_URL") == pg_url,
+                "#{name} must use the disposable SCRAM service")
+end
+
 assert_policy(core_steps.fetch("Run compiler E2E tests").fetch("run").include?("--test e2e_fmt"),
               "full compiler verification must retain the formatter E2E suite")
 assert_policy(core_steps.fetch("Cargo cache").dig("with", "key").include?("matrix.shard == 'tooling' && 'e2e-proof'"),
@@ -312,13 +393,40 @@ assert_policy(jobs.fetch("release").fetch("needs").sort ==
               "publication must retain every release proof")
 assert_policy(jobs.fetch("release").fetch("if") == "startsWith(github.ref, 'refs/tags/v')",
               "non-tag runs must never publish a release")
+# Brew formulas must be installed only when absent, without linking them into
+# the shared prefix. The build resolves LLVM and PostgreSQL dependencies by prefix.
+[compat, jobs.fetch("build")].each do |job|
+  llvm = job.fetch("steps").find { |step| step["name"] == "Install LLVM 21 (Homebrew)" }.fetch("run")
+  assert_policy(llvm.include?("brew list --formula --versions llvm@21") &&
+                llvm.include?("brew install --as-dependency --skip-link llvm@21") &&
+                llvm.include?("LLVM_SYS_211_PREFIX=$(brew --prefix llvm@21)"),
+                "macOS LLVM must use its own prefix without global linking")
+end
+pg_brew = pg_steps.fetch("Configure compiler and PostgreSQL dependencies").fetch("run")
+assert_policy(pg_brew.include?("for dependency in llvm@21 bison flex openssl@3; do") &&
+              pg_brew.include?('brew list --formula --versions "$dependency"') &&
+              pg_brew.include?('brew install --as-dependency --skip-link "$dependency"') &&
+              pg_brew.include?("LLVM_SYS_211_PREFIX=$(brew --prefix llvm@21)") &&
+              pg_brew.include?('$(brew --prefix "$dependency")/bin') &&
+              pg_brew.include?("POSTGRES_OPENSSL_PREFIX=$(brew --prefix openssl@3)"),
+              "macOS PostgreSQL proof must use installed formula prefixes")
+
+release_publish = jobs.fetch("release").fetch("steps")
+assert_policy(release_publish.any? { |step| step["uses"] == "actions/download-artifact@v8" &&
+                step.fetch("with") == {"name" => "verified-publication-assets", "path" => "artifacts/"} } &&
+              release_publish.any? { |step| step["uses"] == "softprops/action-gh-release@v3" &&
+                step.fetch("with") == {"files" => "artifacts/*", "generate_release_notes" => false, "draft" => false, "prerelease" => false} },
+              "release must publish only verified assets using the Node 24 publisher")
+windows_build = jobs.fetch("build").fetch("steps").find { |step| step["name"] == "Build meshc (Windows)" }
+assert_policy(windows_build["shell"] == "pwsh", "Windows build must explicitly run PowerShell")
+
 RUBY
 
   require_text ".github/workflows/autonomous-cluster-proof.yml" "workflow_call:"
   require_text ".github/workflows/autonomous-cluster-proof.yml" "schedule:"
-  require_text ".github/workflows/autonomous-cluster-proof.yml" "uses: actions/checkout@v6"
-  require_text ".github/workflows/autonomous-cluster-proof.yml" "uses: actions/cache/restore@v5"
-  require_text ".github/workflows/autonomous-cluster-proof.yml" "uses: actions/cache/save@v5"
+  require_text ".github/workflows/autonomous-cluster-proof.yml" "uses: actions/checkout@v7"
+  require_text ".github/workflows/autonomous-cluster-proof.yml" "uses: actions/cache/restore@v6"
+  require_text ".github/workflows/autonomous-cluster-proof.yml" "uses: actions/cache/save@v6"
   require_text ".github/workflows/autonomous-cluster-proof.yml" "uses: actions/upload-artifact@v7"
   require_text ".github/workflows/autonomous-cluster-proof.yml" "cargo run -p meshc --locked -- proof docker-autoscaling"
   require_text ".github/workflows/autonomous-cluster-proof.yml" "cargo run -p meshc --locked -- proof autonomous-performance"

@@ -1305,7 +1305,7 @@ fn correlation_id_from_payload(kind: u8, payload: &[u8]) -> u64 {
 
 fn reserve_queued_bytes(counter: &AtomicUsize, amount: usize, limit: usize) -> Result<(), String> {
     counter
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
             current.checked_add(amount).filter(|next| *next <= limit)
         })
         .map(|_| ())
@@ -5985,7 +5985,7 @@ fn accept_loop(incoming: impl Iterator<Item = io::Result<TcpStream>>, state: &'s
             continue;
         };
         if ACTIVE_INCOMING_HANDSHAKES
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
                 (active < MAX_INCOMING_HANDSHAKES).then_some(active + 1)
             })
             .is_err()

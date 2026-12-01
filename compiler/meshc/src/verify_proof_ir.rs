@@ -45,8 +45,12 @@ impl ConstructorRef {
 
 pub(crate) struct CheckedSource {
     pub(crate) name: String,
+    // Retain source provenance; these coordinates are inspected by unit tests.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) file: Option<MirSourceId>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) start: u32,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) end: u32,
 }
 
@@ -119,6 +123,8 @@ pub(crate) enum TermKind {
     DependentMatch {
         subject: Box<Term>,
         index: ModelIndex,
+        // Retain the extracted index parameter name as IR metadata.
+        #[allow(dead_code)]
         index_parameter: String,
         branches: Vec<(IndexPattern, Pattern, Term)>,
     },

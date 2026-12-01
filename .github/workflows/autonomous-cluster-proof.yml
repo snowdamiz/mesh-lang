@@ -21,10 +21,10 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Cache LLVM
-        uses: actions/cache/restore@v5
+        uses: actions/cache/restore@v6
         id: cache-llvm
         with:
           path: ~/llvm
@@ -55,7 +55,7 @@ jobs:
 
       - name: Save LLVM on main
         if: github.ref == 'refs/heads/main' && steps.cache-llvm.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v5
+        uses: actions/cache/save@v6
         continue-on-error: true
         with:
           path: ~/llvm

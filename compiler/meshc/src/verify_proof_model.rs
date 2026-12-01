@@ -554,6 +554,7 @@ impl<'a> ModelSession<'a> {
 
     /// Concrete instances whose declared native layout has been checked. The
     /// cache keys are extraction implementation details, not replay identities.
+    #[cfg(test)]
     pub(crate) fn nominal_instances(&self) -> impl Iterator<Item = &NominalDef> {
         self.nominals.values()
     }

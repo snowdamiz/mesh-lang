@@ -24,21 +24,21 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Verify extension proof entrypoint
         shell: bash
         run: test -f scripts/verify-m034-s04-extension.sh
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
           cache-dependency-path: tools/editors/vscode-mesh/package-lock.json
 
       - name: Cache LLVM
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         id: cache-llvm
         with:
           path: ~/llvm
@@ -99,7 +99,7 @@ jobs:
           echo "verified_vsix_artifact_name=$artifact_name" >> "$GITHUB_OUTPUT"
 
       - name: Upload verified VSIX
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.capture.outputs.verified_vsix_artifact_name }}
           path: ${{ steps.capture.outputs.verified_vsix_path }}
@@ -108,7 +108,7 @@ jobs:
 
       - name: Upload extension proof diagnostics
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         timeout-minutes: 5
         with:
           name: extension-release-proof-diagnostics

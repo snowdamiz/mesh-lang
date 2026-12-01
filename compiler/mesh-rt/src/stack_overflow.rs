@@ -18,6 +18,7 @@ thread_local! {
 
 /// How far from a stack's limit a fault still counts as running off it: a
 /// frame larger than the guard page can land below it.
+#[cfg(unix)]
 const GUARD_WINDOW: usize = 64 * 1024;
 
 /// The `R0002` diagnostic, rendered as the handler is installed: the
