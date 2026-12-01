@@ -5,26 +5,18 @@ description: Call checksummed static native libraries from Mesh through the mani
 
 # Native Packages
 
-Native packages are Mesh's narrow escape hatch for cryptography, binary codecs,
-and vendor SDKs that cannot be implemented reasonably in Mesh alone. A native
-package combines ordinary Mesh modules with:
+Use native packages for code impractical to write in Mesh, such as
+cryptography, binary codecs, or vendor SDK bindings. They combine ordinary
+Mesh modules with manifest-declared bindings, a checksummed static library
+per supported target, and typed public `@native` declarations for C ABI symbols.
 
-- one or more manifest-declared binding modules;
-- a checksummed static library for every supported compilation target; and
-- public, fully typed `@native` declarations that name C ABI symbols.
-
-`meshc` never runs package build scripts. Package authors build every archive
-before publishing it, and the compiler verifies the selected archive before
-every link.
-
-Use a native package only when a source-only Mesh package is not sufficient.
-Native code can crash the process or violate memory safety, so the package's
-ownership contract is part of its public API.
+`meshc` verifies the selected archive before every link and never runs package
+build scripts. Build the archives before publishing. Native code can crash the
+process or violate memory safety, so document its ownership contract.
 
 ## Complete minimal package
 
-The manifest opts into ABI 1 and lists every file allowed to contain native
-declarations:
+In `mesh.toml`, opt into ABI 1 and list the binding files:
 
 ```toml
 [package]
@@ -41,14 +33,14 @@ path = "native/aarch64-apple-darwin/libmath.a"
 sha256 = "64-lowercase-hex-characters"
 ```
 
-The binding module declares, but does not implement, the foreign function:
+In `bindings/math.mpl`, declare the foreign function without a body:
 
 ```mesh
 @native("mesh_math_add")
 pub fn add(left :: Int, right :: Int) -> Int
 ```
 
-Application code imports it like any other public Mesh function:
+Import the function in `main.mpl`:
 
 ```mesh
 from Bindings.Math import add
@@ -58,8 +50,10 @@ fn main() do
 end
 ```
 
-Build the static library, put it at the declared path, replace the placeholder
-checksum, and compile:
+Build the archive from `native/math.c` at the declared path. See the
+[native-math example](https://github.com/hyperpush-org/mesh-lang/tree/main/examples/native-math)
+for the complete C and Mesh files. Replace the placeholder checksum with
+the output of `shasum` before running `meshc build`:
 
 ```bash
 mkdir -p native/aarch64-apple-darwin
@@ -77,30 +71,19 @@ Use the exact target reported by your Rust toolchain:
 rustc -vV | sed -n 's/^host: //p'
 ```
 
-Use `sha256sum` instead of `shasum -a 256` on systems where that is the
-available SHA-256 tool. The
-[native-math example](https://github.com/hyperpush-org/mesh-lang/tree/main/examples/native-math)
-shows the complete C and Mesh sides.
+Use `sha256sum` instead of `shasum -a 256` if that is your system's SHA-256 tool.
 
 ## Manifest rules
 
 ### `abi`
 
-Only `abi = 1` is supported. A different value is rejected while reading the
-manifest.
+The manifest accepts only `abi = 1`.
 
 ### `bindings`
 
-Each binding path must:
-
-- be relative to the package root;
-- end in `.mpl`;
-- resolve to a file inside the package; and
-- be listed explicitly before it may contain `@native`.
-
-An `@native` declaration in an ordinary, undeclared source module is a compile
-error. Binding modules still participate in normal module imports and public
-symbol visibility.
+Each binding path must be relative to the package root, end in `.mpl`, and
+resolve inside the package. The compiler rejects `@native` in modules not
+explicitly listed in `bindings`. Normal imports and visibility rules apply.
 
 ### `libraries`
 
@@ -112,9 +95,8 @@ Each `[[native.libraries]]` entry describes one prebuilt library:
 | `path` | Package-relative `.a` file, or `.lib` for a `windows-msvc` target |
 | `sha256` | Lowercase, 64-character SHA-256 digest of the archive |
 
-A package may declare several targets, but only one library for each exact
-target. The build fails if the current target is missing, the file escapes the
-package root, or its digest differs.
+Declare one archive per exact target. The build fails if the target is
+missing, the path escapes the package root, or the digest differs.
 
 For example:
 
@@ -135,8 +117,8 @@ path = "native/x86_64-pc-windows-msvc/codec.lib"
 sha256 = "..."
 ```
 
-Do not put linker flags, system-library names, or build commands in `path`.
-ABI 1 accepts a package-owned static archive, not an arbitrary linker command.
+ABI 1 accepts only package-owned static archives, not linker flags,
+system-library names, or build commands.
 
 ## Declaration rules
 
@@ -147,14 +129,9 @@ A native declaration has this shape:
 pub fn operation(input :: Bytes, limit :: Int) -> Bytes!String
 ```
 
-Every declaration must be:
-
-- `pub`;
-- bodyless;
-- annotated with one non-empty C identifier;
-- fully annotated for every parameter and the return type;
-- concrete, with no generic parameters or `where` clause; and
-- free of function guards.
+Every declaration must be `pub`, bodyless, and name one non-empty C identifier.
+Annotate every parameter and the return type. Generics, `where` clauses, and
+function guards are not allowed.
 
 Only the following value types cross ABI 1:
 
@@ -169,13 +146,10 @@ Only the following value types cross ABI 1:
 | `U128` | Opaque pointer |
 | `I128` | Opaque pointer |
 
-Parameters must be one of those value types. A return may be a value type or an
-`Option<T>` / `Result<T, E>` whose payload types are also ABI-safe values.
-
-User structs, tuples, collections, closures, actors, interfaces, traits, and
-generic values do not have a stable ABI 1 layout and are rejected. Pass a
-bounded `Bytes` or `String` representation when a richer protocol must cross
-the boundary.
+Parameters must use these types. Returns may also use `Option<T>` or
+`Result<T, E>` with payloads of these types. ABI 1 rejects user structs,
+tuples, collections, closures, actors, interfaces, traits, and generic values.
+Encode richer data as bounded `Bytes` or `String`.
 
 ## Tagged returns
 
@@ -188,19 +162,16 @@ the boundary.
 | `Ok(value)` | `0` |
 | `Err(error)` | `1` |
 
-The C ABI shape is `{ uint8_t tag; void *value; }`. Scalar payloads must be
-boxed in Mesh-managed memory. An error string must be a Mesh string, not a
-borrowed C string.
+The C ABI shape is `{ uint8_t tag; void *value; }`. Follow the allocation
+rules below for scalar payloads and error strings.
 
 ## Ownership and failure rules
-
-The native side must follow these rules:
 
 - Pointer parameters are borrowed for the duration of the call. Do not retain
   or free them.
 - Pointer returns become Mesh-owned. Allocate them with a Mesh runtime
   constructor or `mesh_gc_alloc_actor`.
-- Create returned error strings with `mesh_string_new`.
+- Create returned error strings with `mesh_string_new`, never borrowed C strings.
 - Box scalar `Option` and `Result` payloads with `mesh_gc_alloc_actor`.
 - Represent a native-owned resource as an `Int` handle and provide an explicit,
   idempotent close operation. Never serialize or reinterpret a handle as a
@@ -208,22 +179,16 @@ The native side must follow these rules:
 - Report recoverable failures with `Result`. Never panic, unwind, or long-jump
   across the ABI.
 
-An `Err` is a normal Mesh value. A native crash, invalid pointer, buffer
-overrun, or ownership violation is a process failure and cannot be converted
-into `Err` by the language runtime.
+A native crash, invalid pointer, buffer overrun, or ownership violation can
+fail the process. The runtime cannot convert these failures to `Err`.
 
 ## Resolving a native dependency
 
-The compiler does not fetch dependencies during a build:
-
-- Run `meshpkg install` for exact-version registry dependencies.
-- Run `meshc deps` for git dependencies and to refresh their lock entries.
-- Path dependencies resolve from their declared local paths.
-- Commit `mesh.lock` so registry checksums and git revisions remain exact.
-
-At build time, Mesh walks transitive dependencies, loads every manifest-gated
-binding module, selects the archive matching the effective target, verifies its
-SHA-256, and links it into the final binary.
+Follow the [package install and lock workflow](/docs/packages/#install-and-lock)
+before building. Path dependencies resolve from their declared local paths.
+The compiler walks transitive dependencies, loads declared binding modules,
+verifies the selected archive's SHA-256 for the effective target, and links it
+into the binary.
 
 ```bash
 meshc deps
@@ -231,19 +196,14 @@ meshpkg install
 meshc build . --target x86_64-unknown-linux-gnu
 ```
 
-Run `meshc deps` before `meshpkg install` when a project mixes dependency
-sources. The registry installer preserves existing git/path lock entries while
-adding its checksum-pinned entries.
-
-Cross-compilation also requires a working target linker and system toolchain.
-Adding a Rust target alone does not provide a foreign C linker or system
-libraries.
+For mixed sources, run the commands in the order shown. Cross-compilation
+requires the target's linker and system toolchain. Adding a Rust target alone
+does not supply C linkers or system libraries.
 
 ## Publishing
 
-`meshpkg publish` includes every declared binding and native library in the
-package archive. It verifies each declared native digest before uploading, so a
-stale manifest cannot publish silently.
+`meshpkg publish` includes every declared binding and native library. It
+verifies every declared native digest before upload.
 
 Before publishing:
 
@@ -263,6 +223,5 @@ for authentication, exact versions, lockfiles, and publishing rules.
 - Validate enum tags, UTF-8, numeric conversions, and trailing bytes.
 - Make handle close operations safe to call during error cleanup.
 - Never retain a borrowed Mesh pointer.
-- Never accept secrets implicitly through package build scripts; Mesh does not
-  execute them.
-- Treat an archive checksum as integrity, not as a security review of its code.
+- Do not depend on secrets passed through package build scripts. Mesh never runs them.
+- Treat archive checksums as integrity checks, not a review of native code.

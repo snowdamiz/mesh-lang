@@ -5,13 +5,17 @@ description: Strings, collections, Option and Result, files, regex, checked arit
 
 # Standard Library
 
-Mesh's standard library is available without package installation. Module-qualified functions can be used directly; `import Module` is optional. Concurrency, web, database, iterator, and distributed modules have dedicated guides, while this page covers the general-purpose modules.
+Built-in modules need no import or package installation. See the
+[module index](/docs/reference/#standard-library-module-index) for specialized
+modules and their guides.
 
-A function can also be called as a method on its first argument: `"mesh".length()` is `String.length("mesh")`, `xs.map(f)` is `List.map(xs, f)`, and `m.get(key)` is `Map.get(m, key)`. [Language Basics](/docs/language-basics/) explains how the value's type selects the module.
+Some module functions also work as methods: `"mesh".length()` is
+`String.length("mesh")`. See [Method-Call Syntax](/docs/language-basics/#method-call-syntax).
 
 ## Strings
 
-String indexing is by Unicode code point rather than byte. `String.slice(text, start, end)` uses a zero-based, exclusive end and clamps both positions to the string's bounds.
+String offsets count Unicode code points, not bytes. Slices use zero-based
+positions and an exclusive end, clamped to the string's bounds.
 
 | Function | Returns | Description |
 |----------|---------|-------------|
@@ -33,9 +37,12 @@ String indexing is by Unicode code point rather than byte. `String.slice(text, s
 | `String.from(value)` | `String` | Show any value with `Display`, as `"${value}"` would |
 | `String.collect(iterator)` | `String` | Consume a string-producing iterator |
 
-The `<>` operator concatenates two strings. `println(text)` writes a `String` to standard output followed by a newline, and `print(text)` writes it without one. Both accept only `String`; format other values first with interpolation, `println("#{count}")`, or `println(String.from(count))`.
+`<>` joins strings. `println` and `print` write strings to standard output,
+with or without a newline respectively. Format other values with
+`println("#{count}")` or `println(String.from(count))`.
 
-`panic(message)` stops with a runtime error: it ends the current actor (a supervisor can restart it), or the program with exit status 101 when called from `main`, reporting `message` as an `R0001` diagnostic on standard error. It never returns, so it fits any branch:
+`panic(message)` never returns, so it fits any branch. See [Panics](/docs/language-basics/#panics)
+for exit and diagnostic behavior.
 
 ```mesh
 fn parse_port(text :: String) -> Int do
@@ -71,7 +78,7 @@ end
 | `File.write_bytes(path, offset, bytes, truncate)` | `Result<Unit, String>` | Write bytes at `offset`, creating the file when needed |
 | `File.size(path)` | `Result<Int, String>` | Byte length of a regular file |
 
-File operations return error text instead of terminating the program:
+File operations return errors instead of panicking:
 
 ```mesh
 case File.read("settings.txt") do
@@ -80,7 +87,16 @@ case File.read("settings.txt") do
 end
 ```
 
-The byte functions work on bounded ranges without decoding UTF-8. Each call reads or writes 1 byte to 64 KiB, the offset must not be negative, and the range must end within the first 16 MiB of the file; any other range returns `Err("invalid binary file range")`. `File.read_bytes` returns fewer bytes near the end of the file and empty `Bytes` at or past it. `File.write_bytes` overwrites in place and keeps later bytes; writing past the end fills the gap with zero bytes. `truncate = true` empties the file first and is accepted only at offset `0`. Because a write needs at least one byte, use `File.write(path, "")` to empty a file. `File.size` returns an error for directories and other non-regular files.
+Byte functions do not decode UTF-8. Each call requests 1 byte to 64 KiB at
+a non-negative offset, ending within the first 16 MiB. Other ranges return
+`Err("invalid binary file range")`.
+
+- `File.read_bytes` returns fewer bytes near the end of the file and empty
+  `Bytes` at or past it.
+- `File.write_bytes` preserves later bytes and fills gaps past the end with zeros.
+  `truncate = true` empties the file first and requires offset `0`. To empty
+  a file without writing bytes, use `File.write(path, "")`.
+- `File.size` rejects non-regular files, including directories.
 
 ```mesh
 fn copy_from(source :: String, target :: String, offset :: Int, size :: Int) -> Int!String do
@@ -98,9 +114,14 @@ fn copy_file(source :: String, target :: String) -> Int!String do
 end
 ```
 
-`File.rename` has POSIX `rename` semantics: `to` is replaced atomically, so a reader sees the old file or the new one and never a mix. Both paths must be on the same filesystem. On Unix, `File.rename` then syncs the directory holding `to`, so the new name survives a crash; if only that sync fails, the error starts with `renamed, but syncing the directory failed`. `File.sync` flushes with `fsync`; on macOS and iOS it uses `F_FULLFSYNC`, which also flushes the drive's cache, and on Windows `FlushFileBuffers`. On Unix, `File.sync` also accepts a directory, which makes names created or deleted in it durable. Missing paths are errors.
+`File.rename` atomically replaces `to` on the same filesystem. On Unix it
+also syncs the destination directory for crash durability. If only the sync
+fails, the error starts with `renamed, but syncing the directory failed`.
+`File.sync` uses `fsync`, `F_FULLFSYNC` on macOS and iOS (including drive
+cache), or `FlushFileBuffers` on Windows. On Unix, syncing a directory makes
+its created or deleted names durable. Missing paths are errors.
 
-Together they save a file so that a crash leaves either the old contents or the new ones:
+To save a file with either the old or new contents after a crash:
 
 ```mesh
 fn save(path :: String, contents :: String) -> Result<Unit, String> do
@@ -113,7 +134,8 @@ end
 
 ## Regular Expressions
 
-Use `~r/pattern/` for a literal pattern. Literal flags are `i` (case-insensitive), `m` (multi-line), and `s` (dot matches newlines). Use `Regex.compile` for a pattern known only at runtime.
+Literal patterns use `~r/pattern/` with flags `i` (case-insensitive), `m`
+(multiline), and `s` (dot matches newlines). Dynamic patterns use `Regex.compile`.
 
 ```mesh
 fn main() do
@@ -134,7 +156,9 @@ end
 
 ## Eager Collections
 
-Lists, maps, sets, and queues hold values of any type: `List<T>`, `Map<K, V>`, `Set<T>`, `Queue<T>`. Set elements and map keys compare by their type's `Eq` (strings by content, tuples and structs field by field). Collection updates are immutable: keep the returned collection.
+Collections are generic and immutable. Set elements and map keys use `Eq`:
+strings compare by content, tuples and structs field by field. Updates return
+new collections.
 
 ### Lists
 
@@ -149,9 +173,11 @@ Lists, maps, sets, and queues hold values of any type: `List<T>`, `Map<K, V>`, `
 | `List.zip`, `List.enumerate` | Pair lists or attach zero-based indices |
 | `List.collect` | Consume an iterator into a list |
 
-`List.head`, `List.tail`, `List.get`, `List.last`, and `List.nth` require an existing element. Check the length or use `List.find`, which returns `Option<T>`, when absence is expected.
+`List.head`, `List.tail`, `List.get`, `List.last`, and `List.nth` require an
+existing element. Check the length or use `List.find` (`Option<T>`) when
+absence is expected.
 
-`map`, `filter`, `reduce`, `head`, and `tail` are also available without the module name: `head(xs)` is `List.head(xs)`, and `reduce(xs, 0, fn acc, x -> acc + x end)` is `List.reduce(xs, 0, fn acc, x -> acc + x end)`.
+`map`, `filter`, `reduce`, `head`, and `tail` also work without `List.`.
 
 ### Maps and Sets
 
@@ -164,9 +190,11 @@ Lists, maps, sets, and queues hold values of any type: `List<T>`, `Map<K, V>`, `
 | `Set.union`, `Set.intersection`, `Set.difference` | Set algebra |
 | `Set.to_list`, `Set.from_list`, `Set.collect` | Convert sets to and from lists and iterators |
 
-`Map.get` requires an existing key: a missing one is a runtime error, as `List.get` past the end is. Call `Map.has_key` first when absence is normal.
+`Map.get` panics for a missing key. Check `Map.has_key` when absence is expected.
 
-Lists, maps and sets are immutable: `List.append`, `List.concat` (`++`), `Map.put`, `Map.delete`, `Set.add` and `Set.remove` return a new collection, and the one they were given keeps its elements. Building a collection one element at a time is still cheap: the newest version of a collection grows in place, in amortized constant time, and maps and sets find keys through a hash index. Changing an older version (a value some later change was already made to) copies it. `Queue.push` and `Queue.pop` take amortized constant time too.
+The newest version of a list, map, or set grows in place in amortized constant
+time; modifying an older version copies it. Maps and sets use a hash index.
+`Queue.push` and `Queue.pop` also take amortized constant time.
 
 ### Tuples, Ranges, and Queues
 
@@ -188,15 +216,22 @@ Lists, maps and sets are immutable: `List.append`, `List.concat` (`++`), `Map.pu
 | `Queue.size(queue)` | `Int` | Count queued values |
 | `Queue.is_empty(queue)` | `Bool` | Test for an empty queue |
 
-A tuple accessor returns the element's own type, taken from the tuple's type, so `Tuple.first(("a", 1))` is a `String`, and a helper with an unannotated parameter — `fn head(p) do Tuple.first(p) end` — works on any tuple long enough. A *computed* index needs every element to share one type, since any of them could be the one it selects; with a literal index the elements may differ. Where the tuple's type is not known at the accessor, such as an unannotated parameter indexed by a variable, the result is the declared `Int`, so annotate the parameter when the elements are not integers. `Queue.pop` returns a typed `(T, Queue<T>)`, so `let (front, rest) = Queue.pop(queue)` binds both. An index past the end panics at run time.
+Tuple accessors return the element's type: `Tuple.first(("a", 1))` is a
+`String`. A generic helper like `fn head(p) do Tuple.first(p) end` works on
+any tuple long enough. Literal indices allow mixed element types; computed
+indices require one shared type. If the accessor cannot infer the tuple type
+(such as an unannotated parameter with a computed index), the result defaults
+to `Int`. Annotate the parameter for other element types. Out-of-range indices
+panic.
 
-`Queue<T>` is an immutable FIFO collection held in memory. `Queue.pop` and `Queue.peek` require a non-empty queue.
+`Queue<T>` is an in-memory FIFO. `Queue.pop` and `Queue.peek` require a
+non-empty queue. `let (front, rest) = Queue.pop(queue)` binds the typed value
+and remaining queue.
 
 ## Option and Result
 
-These functions do what a `case` over an `Option` or a `Result` would
-otherwise spell out. Each takes the value first, so they read well in a
-pipe and as methods (`result.map_err(f)`).
+These functions take the `Option` or `Result` first, so they work in pipes
+and as methods (`result.map_err(f)`).
 
 | Function | Returns | Description |
 |----------|---------|-------------|
@@ -212,8 +247,8 @@ pipe and as methods (`result.map_err(f)`).
 | `Result.is_ok(result)`, `Result.is_err(result)` | `Bool` | Test which it is |
 | `Result.ok(result)` | `Option<T>` | `Some(value)`, or `None` |
 
-`unwrap_or` evaluates its default before the call, whichever the value is.
-To add context to an error before `?` returns it:
+`unwrap_or` always evaluates the default before the call. To add context
+before propagating an error:
 
 ```mesh
 fn load(path :: String) -> Result<String, String> do
@@ -224,9 +259,8 @@ end
 
 ## Bytes
 
-`Bytes` stores arbitrary binary data without treating it as UTF-8. It does not
-implicitly convert to `String`; use `Bytes.to_utf8` when text is expected and
-handle its `Result`.
+`Bytes` stores binary data and does not implicitly convert to `String`.
+`Bytes.to_utf8` validates and decodes text.
 
 ```mesh
 case "ff0041" |> Bytes.from_hex() do
@@ -268,13 +302,12 @@ end
 | `Bytes.read_uint_le(bytes, offset, width)` | `Result<String, String>` | Read a 1, 2, 4, or 8-byte unsigned integer as a full-range decimal string |
 | `Bytes.write_uint_le(value, width)` | `Result<Bytes, String>` | Write a decimal unsigned integer at width 1, 2, 4, or 8 |
 
-Checked construction and fixed-width APIs use the nominal `BytesError` type;
-handle failures with `Err(_)` without depending on runtime error text.
+Checked construction and fixed-width APIs return nominal `BytesError` values.
+Match `Err(_)` without relying on error text.
 
 ### Building binary values
 
-`BytesBuilder` appends fields into a buffer with a fixed capacity, then
-returns them as `Bytes`:
+`BytesBuilder` constructs `Bytes` in a fixed-capacity buffer:
 
 ```mesh
 fn encode_frame(kind :: Int, payload :: Bytes) -> Bytes!BinaryError do
@@ -296,26 +329,24 @@ end
 | `BytesBuilder.write_bytes(builder, bytes)` | `Result<Unit, BinaryError>` | Append bytes |
 | `BytesBuilder.finish(builder)` | `Result<Bytes, BinaryError>` | Consume the builder and return what it holds |
 
-`BytesBuilder` is move-only: the write functions borrow it and `finish`
-consumes it. A failed write appends nothing. The runtime returns these
-`BinaryError` variants: `InvalidLimit` for a capacity outside 0 through
-65,536, `InvalidValue` for an integer that does not fit the field width,
-`OutputTooLarge` for a write past the capacity, and `InvalidLength` for a
-builder that is no longer usable.
+Writes borrow the move-only builder and append nothing on failure. `finish`
+consumes it. `BinaryError` has four variants:
 
-The variants of `BinaryError` are declared by the `mesh-binary` source
-package; import them with `from Binary.Reader import BinaryError` to match
-on them, or match `Err(_)` without the package. The package also adds a
-bounded immutable `BinaryReader`. Its vectors use a canonical unsigned 32-bit
-big-endian length prefix, and `finish` rejects trailing bytes.
+- `InvalidLimit`: capacity outside 0 through 65,536.
+- `InvalidValue`: integer exceeds the field width.
+- `OutputTooLarge`: write exceeds capacity.
+- `InvalidLength`: builder no longer usable.
+
+The `mesh-binary` package declares these variants. Use
+`from Binary.Reader import BinaryError` to match them, or match `Err(_)`
+without the package. Its bounded, immutable `BinaryReader` uses canonical
+unsigned 32-bit big-endian vector lengths; `finish` rejects trailing bytes.
 
 ## Wide integers
 
-`U64`, `U128`, and `I128` are opaque integer values for protocol fields that
-do not fit Mesh `Int`. Construction and arithmetic are checked. Convert to
-`Int` only when the value is known to fit. They compare by value with `==`,
-`!=`, `<` and the other comparisons (as `compare` does), also inside a struct's
-derived `==` or an `Option`, and show as their decimal text in `"#{value}"`.
+`U64`, `U128`, and `I128` are opaque integers with checked construction,
+arithmetic, and conversion to `Int`. They compare by value, including in
+derived struct equality and `Option`, and interpolate as decimal text.
 
 ```mesh
 fn parse_count(text :: String) -> Int!String do
@@ -333,7 +364,7 @@ fn main() do
 end
 ```
 
-Each module exposes the same surface:
+All three modules provide these operations:
 
 | Function | Returns | Description |
 |----------|---------|-------------|
@@ -346,14 +377,14 @@ Each module exposes the same surface:
 | `U64.to_int(value)` | `Result<Int, String>` | Bounded conversion |
 | `U64.to_string(value)` | `String` | Canonical decimal string |
 
-Replace `U64` with `U128` or `I128` for the corresponding width and
-signedness: for example, `U128.multiply(left, right)` performs checked
-128-bit unsigned multiplication. `Bytes.read_uint_le` decimal output can be
-passed to `U64.parse`.
+Substitute `U128` or `I128` for the corresponding width and signedness.
+For example, `U128.multiply` does checked 128-bit unsigned multiplication.
+`U64.parse` accepts decimal output from `Bytes.read_uint_le`.
 
 ## Checked Integer Arithmetic
 
-Normal `Int` operators are convenient for ordinary arithmetic. Use `Checked` at financial, protocol, and resource-accounting boundaries where overflow or invalid division must be returned as data.
+Use `Checked` when overflow or invalid division must return an error
+instead of wrapping or panicking.
 
 | Function | Returns | Description |
 |----------|---------|-------------|
@@ -397,16 +428,15 @@ end
 
 ## Crypto
 
-The `Crypto` module is binary-first. Public data uses `Bytes`; private keys and
-derived key material are move-only resources that cannot be printed, serialized,
-or sent through actor mailboxes. Fallible operations return `CryptoError`.
+`Crypto` uses `Bytes` for public data. Private keys and derived key material
+are move-only resources that cannot be printed, serialized, or sent through
+mailboxes. Fallible operations return `CryptoError`.
 
-The runtime keeps secrets, private keys, AEAD keys, secret maps, and storage
-keys in a table, each owned by the actor that created it, and zeroizes their
-memory when they are destroyed; an exiting actor's resources are destroyed
-with it. One resource holds at most 64 KiB. An actor may own 4,096 resources
-totalling 4 MiB, and the process 65,536 totalling 64 MiB; past those limits
-operations return `ResourceLimitExceeded`.
+The runtime tracks secrets, private keys, AEAD keys, secret maps, and storage
+keys by their creating actor. It zeroizes destroyed resources, including on
+actor exit. Quotas are 64 KiB per resource, 4,096 resources and 4 MiB per
+actor, and 65,536 resources and 64 MiB per process. Exceeding them returns
+`ResourceLimitExceeded`.
 
 ### Hashing
 
@@ -465,32 +495,28 @@ end
 | `Crypto.aead_seal_plaintext(key, nonce, aad, content)` | `Result<Bytes, CryptoError>` | `aead_seal` of a `Plaintext<Bytes>`: an exit for [message content](/docs/type-system/#plaintext) |
 | `Crypto.aead_open_plaintext(key, nonce, aad, ciphertext)` | `Result<Plaintext<Bytes>, CryptoError>` | `aead_open`, labeling what it opens |
 
-Borrowed keys remain owned by the caller. `Crypto.aead_key`, `Secret.concat`,
-and the `*_from_secret` constructors consume their input, including on error.
-Use `Secret.destroy` for early destruction; otherwise the compiler inserts
-destruction on every scope exit.
+Borrowed keys remain with the caller. `Crypto.aead_key`, `Secret.concat`, and
+`*_from_secret` consume their inputs even on error. The compiler destroys
+resources on scope exit; `Secret.destroy` destroys them early.
 
-`Crypto.hmac_sha512(key, message)` is a legacy helper kept from the earlier
-string API: it takes two `String` values, returns the HMAC-SHA-512 as
-lowercase hex, and treats the key as ordinary data. Use `Crypto.hmac_sha256`
+Legacy `Crypto.hmac_sha512(key, message)` takes two strings, treats the key as
+ordinary data, and returns lowercase HMAC-SHA-512 hex. Use `Crypto.hmac_sha256`
 with a `SecretBytes` key in new code.
 
-`Crypto.argon2id` accepts salts from 8 through 64 bytes, memory from
-`8 * parallelism` through 65,536 KiB, 1 through 10 iterations, 1 through 8
-lanes, outputs from 16 through 64 bytes, and passwords up to 65,536 bytes. The
-low end exists for published vectors, compatibility tests, and explicitly
-versioned application profiles; these bounds are resource-safety limits, not a
-password policy. Applications must pin a reviewed profile instead of exposing
-the parameters to users. Messenger recovery pins its values in the versioned
-backup profile and stores the salt and profile version with the ciphertext.
+`Crypto.argon2id` accepts 8 to 64-byte salts, `8 * parallelism` to 65,536 KiB
+of memory, 1 to 10 iterations, 1 to 8 lanes, 16 to 64-byte outputs, and
+passwords up to 65,536 bytes. These resource limits allow published vectors,
+compatibility tests, and versioned profiles. They are not a password policy.
+Pin a reviewed profile rather than exposing parameters to users. Messenger
+recovery uses its versioned backup profile and stores the salt and profile
+version with the ciphertext.
 
 ### Public-key encryption (HPKE)
 
-`Crypto.hpke_seal` encrypts one message to an X25519 public key with RFC 9180
-HPKE in base mode, using DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, and
-ChaCha20-Poly1305. Every call uses a fresh ephemeral key. The result is the
-32-byte encapsulated key followed by the ciphertext and its 16-byte tag, so it
-is 48 bytes longer than the plaintext.
+`Crypto.hpke_seal` uses RFC 9180 HPKE base mode with DHKEM(X25519,
+HKDF-SHA256), HKDF-SHA256, and ChaCha20-Poly1305. Each message uses a fresh
+ephemeral key. Output is a 32-byte encapsulated key, ciphertext, and 16-byte
+tag (48 bytes of overhead).
 
 ```mesh
 fn send_invite() -> Bool!CryptoError do
@@ -513,21 +539,18 @@ end
 | `Crypto.hpke_seal_plaintext(public_key, info, aad, content)` | `Result<Bytes, CryptoError>` | `hpke_seal` of a `Plaintext<Bytes>` |
 | `Crypto.hpke_open_plaintext(private_key, info, aad, sealed)` | `Result<Plaintext<Bytes>, CryptoError>` | `hpke_open`, labeling what it opens |
 
-`info` is application context bound into the key schedule, up to 65,472
-bytes. `aad` is authenticated but not encrypted, up to 64 KiB, and the
-plaintext is also limited to 64 KiB. Opening with a different key, `info`, or
-`aad`, or opening a modified message, returns `AuthenticationFailed`. A sealed
-value shorter than 48 bytes returns `InvalidLength`, and a malformed or
-low-order recipient key returns `InvalidPublicKey`.
+`info` binds application context into the key schedule (up to 65,472 bytes).
+`aad` is authenticated, not encrypted. Both `aad` and plaintext are limited
+to 64 KiB. A mismatched key, `info`, or `aad`, or a modified message, returns
+`AuthenticationFailed`. Sealed values under 48 bytes return `InvalidLength`;
+malformed or low-order recipient keys return `InvalidPublicKey`.
 
-A protocol that derives more keys from the HPKE context, as Oblivious HTTP
-(RFC 9458) does for its response, seals and opens with an export: both
-functions also return `Export(exporter_context, 32)` (RFC 9180 section 5.3)
-from the same context as a new secret, the same on both sides. The derived-key
-AEAD then seals under the ChaCha20-Poly1305 key and nonce HKDF-SHA256 derives
-from a borrowed secret and a public salt (`Extract(salt, secret)`, then
-`Expand` with the labels `key` and `nonce`), for messages up to 1 MiB; the
-nonce never leaves the runtime.
+The export functions also return the same new secret on both sides,
+`Export(exporter_context, 32)` (RFC 9180 section 5.3). Protocols such as
+Oblivious HTTP (RFC 9458) derive additional keys this way. The derived-key AEAD
+uses HKDF-SHA256 on a borrowed secret and public salt (`Extract(salt, secret)`,
+then `Expand` with labels `key` and `nonce`) for ChaCha20-Poly1305 messages
+up to 1 MiB. The nonce stays in the runtime.
 
 | Function | Returns | Description |
 |----------|---------|-------------|
@@ -538,9 +561,9 @@ nonce never leaves the runtime.
 
 ### ML-KEM-768
 
-ML-KEM is a post-quantum key encapsulation mechanism. The sender encapsulates
-to the receiver's public key and gets a ciphertext plus a 32-byte shared
-secret; the receiver decapsulates the ciphertext to get the same secret.
+ML-KEM is a post-quantum key encapsulation mechanism: the sender encapsulates
+to a public key, producing ciphertext and a 32-byte shared secret. The receiver
+decapsulates to recover the secret.
 
 ```mesh
 fn agree() -> Bool!CryptoError do
@@ -562,25 +585,22 @@ end
 | `Crypto.mlkem_encapsulate(public_key)` | `Result<(MlKemCiphertext, SecretBytes), CryptoError>` | Return a ciphertext for the receiver and the shared secret |
 | `Crypto.mlkem_decapsulate(private_key, ciphertext)` | `Result<SecretBytes, CryptoError>` | Recover the shared secret with a borrowed private key |
 
-`Crypto.mlkem_from_seed` and `Crypto.mlkem_from_secret` above build a key pair
-from a 64-byte seed. Public keys are 1,184 bytes and ciphertexts 1,088 bytes;
-other lengths return `InvalidPublicKey` and `InvalidLength(1088, actual)`.
-Decapsulation uses the implicit rejection of FIPS 203: a modified ciphertext
-still returns `Ok`, with a different secret. Authenticate the result before
-trusting it, for example by opening an AEAD message with it as above.
+Public keys are 1,184 bytes and ciphertexts 1,088 bytes. Other lengths return
+`InvalidPublicKey` and `InvalidLength(1088, actual)`, respectively. FIPS 203
+implicit rejection means a modified ciphertext still decapsulates to `Ok`
+with a different secret. Authenticate the result before trusting it, for
+example with AEAD as above.
 
 ### Blind RSA
 
-Blind RSA lets an issuer sign a message without seeing it (RFC 9474). The
-client blinds the message, the issuer signs the blinded message, and the client
-finalizes the result into an ordinary RSASSA-PSS signature that anyone with the
-public key can verify and that the issuer cannot link to the request it
-signed. Privacy Pass tokens of type `0x0002` (RFC 9578) work this way.
+Blind RSA (RFC 9474) lets an issuer sign a blinded message without seeing it.
+The client finalizes an RSASSA-PSS signature verifiable with the public key
+but unlinkable by the issuer to the request. Privacy Pass tokens of type
+`0x0002` (RFC 9578) use this method.
 
-Mesh implements one profile, BR1: RSABSSA-SHA384-PSS-Deterministic with
-2,048-bit keys and the public exponent 65,537 (SHA-384, MGF1-SHA-384, a 48-byte
-salt). Other key sizes, exponents and the randomized RFC 9474 variants are
-refused, never substituted.
+Mesh supports only BR1: RSABSSA-SHA384-PSS-Deterministic, 2,048-bit keys,
+exponent 65,537 (SHA-384, MGF1-SHA-384, 48-byte salt). It rejects other key
+sizes, exponents, and randomized variants without substitution.
 
 ```mesh
 fn issue_and_verify(message :: Bytes) -> Bool!CryptoError do
@@ -606,50 +626,44 @@ end
 | `Crypto.blind_rsa_finalize(public_key, message, blind_signature, state)` | `Result<Bytes, CryptoError>` | All | Unblind the issuer's signature, consuming the state |
 | `Crypto.blind_rsa_verify(public_key, message, signature)` | `Result<Bool, CryptoError>` | All | Verify a 256-byte signature |
 
-Servers are Linux and macOS. On iOS, Android and Windows the server functions
-return `UnsupportedTarget`; `blind_rsa_from_secret` still consumes its input
-there.
+Server functions run on Linux and macOS. On iOS, Android, and Windows they
+return `UnsupportedTarget`; `blind_rsa_from_secret` still consumes its input.
 
-A `BlindRsaPublicKey` holds `bytes`, the key's 342-byte SPKI: the RSASSA-PSS
-object identifier with SHA-384 parameters, exactly as RFC 9578 encodes it. Every
-function that takes a public key checks those bytes against that encoding and
-returns `InvalidPublicKey` for anything else, including another size or
-exponent. RFC 9578's `token_key_id` is `Crypto.sha256(key.bytes)`.
+`BlindRsaPublicKey.bytes` holds the 342-byte RFC 9578 SPKI (RSASSA-PSS object
+identifier with SHA-384 parameters). Every public-key operation rejects any
+other encoding, key size, or exponent with `InvalidPublicKey`. RFC 9578's
+`token_key_id` is `Crypto.sha256(key.bytes)`.
 
-`Crypto.blind_rsa_blind` returns a `BlindRsaBlinded` with two fields: `blinded`,
-the 256 bytes to send to the issuer, and `state`, a move-only
-`BlindRsaBlindingState` that holds the inverse of the random blinding factor.
-Keep the state secret: it is what keeps the request and the signature
-unlinkable. `Crypto.blind_rsa_finalize` consumes it, so finalizing twice with
-one state is a compile error. Moving `state` out moves the whole value, so read
-`blinded` first, as the example does. A dropped state is destroyed like any
-other resource.
+`BlindRsaBlinded.blinded` holds the 256 bytes to send to the issuer.
+`state` holds the inverse of the random blinding factor in a move-only
+`BlindRsaBlindingState`. Keep it secret to prevent linking the request and
+signature. `Crypto.blind_rsa_finalize` consumes the state; reusing it is a
+compile error. Moving `state` moves the whole value, so read `blinded` first.
+Dropped states are destroyed.
 
-`Crypto.blind_rsa_sign` takes exactly 256 bytes that are numerically below the
-modulus: another length returns `InvalidLength(256, actual)` and a value that
-is too large returns `InvalidLength(256, 256)`. Each signature is checked
-against the public key before it is returned. `Crypto.blind_rsa_finalize`
-returns the signature only if it verifies for the message; otherwise, and for a
-blind signature that is not 256 bytes, it returns `InvalidSignature`.
-`Crypto.blind_rsa_verify` returns `InvalidSignature` for a signature that is not
-256 bytes and `Ok(false)` for one that does not verify.
+`Crypto.blind_rsa_sign` requires 256 bytes numerically below the modulus.
+Other lengths return `InvalidLength(256, actual)`; oversized values return
+`InvalidLength(256, 256)`. It checks each signature against the public key
+before returning it. `Crypto.blind_rsa_finalize` returns `InvalidSignature`
+if verification fails or the blind signature is not 256 bytes.
+`Crypto.blind_rsa_verify` returns `InvalidSignature` for a wrong-length
+signature and `Ok(false)` for one that fails verification.
 
-`Crypto.blind_rsa_from_secret` accepts an `rsaEncryption` PKCS#8 private key
-in DER, for example read with `Env.get_secret_hex`. It checks that the key's
-parts agree and stores it re-encoded; anything else returns `InvalidKey`. The
-private key is never available as `Bytes`: persist it with
-`BlindRsaSecretKey.seal_for_storage` (purpose 18, below).
+`Crypto.blind_rsa_from_secret` accepts an `rsaEncryption` PKCS#8 DER private
+key, such as from `Env.get_secret_hex`. It validates the key's components and
+stores it re-encoded, or returns `InvalidKey`. The private key is never
+available as `Bytes`. Persist it with `BlindRsaSecretKey.seal_for_storage`
+(purpose 18).
 
 ### Key types and errors
 
 `X25519KeyPair`, `SigningKeyPair` (Ed25519), and `MlKemKeyPair` have a
-move-only `private_key` field and a public `public_key` field.
+move-only `private_key` and a `public_key`.
 `X25519PublicKey`, `SigningPublicKey`, `MlKemPublicKey`, `MlKemCiphertext`,
-`BlindRsaPublicKey`, and `Signature` each hold one `bytes :: Bytes` field.
-Build one from received bytes with, for example,
-`X25519PublicKey { bytes: received }`; the operation that uses it checks the
-length. `BlindRsaSecretKey` and `BlindRsaBlindingState` are move-only
-resources, and `BlindRsaBlinded` is move-only because it holds a state.
+`BlindRsaPublicKey`, and `Signature` each hold `bytes :: Bytes`. Construct
+one as `X25519PublicKey { bytes: received }`; the operation using it checks
+the length. `BlindRsaSecretKey`, `BlindRsaBlindingState`, and
+`BlindRsaBlinded` (which holds a state) are move-only.
 
 `CryptoError` has these variants:
 
@@ -679,10 +693,10 @@ end
 
 ### Secret maps
 
-`SecretMap` stores up to 64 secrets under public `Bytes` keys in one
-actor-owned, zeroizing resource, for sets of keys that change together such as
-skipped message keys. It follows the rules of `SecretBytes`: it cannot be
-printed, compared, sent to another actor, or serialized except by sealing.
+`SecretMap` groups up to 64 secrets by public `Bytes` keys (for example,
+skipped message keys) in one actor-owned, zeroizing resource. Like
+`SecretBytes`, it cannot be printed, compared, sent, or serialized except
+by sealing.
 
 ```mesh
 fn open_skipped(
@@ -711,25 +725,24 @@ end
 | `SecretMap.seal_for_storage(map, storage_key, context)` | `Result<Bytes, CryptoError>` | Seal a borrowed map; see below |
 | `SecretMap.unseal_from_storage(blob, storage_key, context)` | `Result<SecretMap, CryptoError>` | Restore a sealed map |
 
-Every function borrows its map except `merge`, which consumes `source`. Keys
-must be 1 to 128 bytes. `insert` returns `InvalidKey` for an invalid or
-existing key and `ResourceLimitExceeded` when the map is full, and destroys the
-secret on any failure. `copy` of a missing key returns `InvalidKey`, while
-`contains` returns `false` for an invalid key. The encoded map, including six
-bytes of framing per entry, must fit in 64 KiB.
+All operations borrow their maps except `merge`, which consumes `source`.
+Keys must be 1 to 128 bytes. The encoded map must fit in 64 KiB, including
+six framing bytes per entry.
 
-`merge` rejects a key present in both maps with `InvalidKey` and destroys
-`source` on any failure. When the combined entries exceed the capacity of
-`target`, it drops the oldest entries, in insertion order, until they fit.
-`fork` copies every stored secret into a second resource: change the fork while
-preparing an update, keep it once the update is verified, and let the unused
-map be destroyed at the end of its scope.
+- `insert` returns `InvalidKey` for invalid or duplicate keys,
+  `ResourceLimitExceeded` when full, and destroys the secret on failure.
+- `copy` returns `InvalidKey` for a missing key. `contains` returns `false`
+  for an invalid key.
+- `merge` rejects overlapping keys with `InvalidKey` and destroys `source`
+  on failure. If the result exceeds capacity, it drops the oldest entries in
+  insertion order until it fits.
+- `fork` copies all secrets into a new resource. Modify the fork, keep it
+  after verifying the update, and let the unused map expire at scope exit.
 
 ### Sealing secrets for storage
 
-A resource is never written out directly. Seal it with a `StorageKey` into an
-authenticated blob, store the blob as ordinary `Bytes`, and unseal it into a
-new resource later:
+Persist resources as authenticated `Bytes` blobs sealed with a `StorageKey`,
+never directly. Unsealing creates a new resource:
 
 ```mesh
 fn storage_context(
@@ -771,12 +784,12 @@ end
 | `StorageKey.unseal_bytes(blob, storage_key, context)` | `Result<Bytes, CryptoError>` | Authenticate a blob and return its `Bytes` |
 
 `Secret`, `SecretMap`, `X25519PrivateKey`, `SigningPrivateKey`,
-`MlKemPrivateKey`, and `BlindRsaSecretKey` each provide
-`seal_for_storage(value, storage_key, context) -> Result<Bytes, CryptoError>`,
-which borrows the value and the key, and
-`unseal_from_storage(blob, storage_key, context)`, which returns a new resource
-of that type. `Secret.seal_for_storage` accepts exactly 32 bytes,
-`MlKemPrivateKey` seals its 64-byte seed, and `BlindRsaSecretKey` seals its
+`MlKemPrivateKey`, and `BlindRsaSecretKey` provide
+`seal_for_storage(value, storage_key, context) -> Result<Bytes, CryptoError>`
+(borrows the value and key) and `unseal_from_storage(blob, storage_key, context)`
+(returns a new resource of that type). `Secret.seal_for_storage` accepts
+exactly 32 bytes. `MlKemPrivateKey` seals its 64-byte seed, and
+`BlindRsaSecretKey` seals its
 PKCS#8 encoding (1,190 to 1,220 bytes) on servers only.
 
 The context is exactly 123 bytes and names what the blob holds:
@@ -791,49 +804,53 @@ The context is exactly 123 bytes and names what the blob holds:
 | 113–114 | Purpose | Big-endian 16-bit identifier |
 | 115–122 | Snapshot version | Big-endian 64-bit integer, not zero |
 
-The purpose must match what is sealed: `Secret` takes 1 (root key), 2
-(sending chain key), 3 (receiving chain key), 4 (header key), 5 (attachment
-key), 11 (skipped message key), or 16 (group epoch secret); `SecretMap` takes
-12 (skipped-key map); `SigningPrivateKey` takes 6 (account authorization key)
-or 7 (device signing key); `X25519PrivateKey` takes 8 (device DH key), 9
-(signed prekey), 10 (one-time prekey), 13 (ratchet DH key), or 17 (group
-TreeKEM key); `MlKemPrivateKey` takes 15 (ML-KEM prekey seed);
-`BlindRsaSecretKey` takes 18 (blind RSA issuer key); and
-`StorageKey.seal_bytes` takes 14 (local data). The runtime checks the version,
-purpose, session rule, and snapshot; the IDs are opaque bytes that you choose.
+The purpose must match the sealed value:
 
-The blob records a SHA-256 binding of the whole context, so unsealing needs
-the same 123 bytes and the same key. A different key or context, or any change
-to the blob, returns `AuthenticationFailed` without plaintext. A context that
-is not 123 bytes returns `InvalidLength(123, actual)`, and a zero snapshot or a
-non-zero session ID where it must be zero also returns `InvalidLength`. An
-unknown version or purpose, or a purpose for a different value type, returns
-`UnsupportedOperation`.
+| Value | Accepted purposes |
+| --- | --- |
+| `Secret` | 1 (root key), 2 (sending chain key), 3 (receiving chain key), 4 (header key), 5 (attachment key), 11 (skipped message key), 16 (group epoch secret) |
+| `SecretMap` | 12 (skipped-key map) |
+| `SigningPrivateKey` | 6 (account authorization key), 7 (device signing key) |
+| `X25519PrivateKey` | 8 (device DH key), 9 (signed prekey), 10 (one-time prekey), 13 (ratchet DH key), 17 (group TreeKEM key) |
+| `MlKemPrivateKey` | 15 (ML-KEM prekey seed) |
+| `BlindRsaSecretKey` | 18 (blind RSA issuer key) |
+| `StorageKey.seal_bytes` | 14 (local data) |
 
-A blob is the plaintext encrypted with ChaCha20-Poly1305 plus 67 bytes of
-header and tag, so a 32-byte key seals to 99 bytes. Each nonce is the key's
-4-byte prefix followed by a 64-bit counter that the key reserves before every
-seal and never reuses, including after a failed seal.
+The runtime checks the version, purpose, session rule, and snapshot. You
+choose the opaque ID bytes.
 
-`StorageKey.ephemeral()` keeps its key and counter in memory, so its blobs
-cannot be opened after the process exits; use it for tests and short-lived
-tools. `StorageKey.platform()` stores the key, nonce prefix, and counter as
-one secure-store record named `mesh/storage-key/v2`, creating it on first use
-and rewriting it to reserve each counter. It needs the host's secure-store
-callbacks (see [Host Capabilities](#host-capabilities)) and returns
-`Err(InternalFailure)` without them. In `meshc test`,
-`Test.install_in_memory_secure_store()` provides them.
+The blob binds the whole context with SHA-256. Unsealing requires the same
+123 bytes and key. Errors include:
 
-`StorageKey.from_secret(material, context)` is for what must open anywhere the
-secret is known, such as a backup restored from a recovery code on a new
-device. Its key is `HKDF-SHA-256(material, "mesh/storage-key/derived/v1",
-context)`, so every derivation of the same secret and context opens the same
-blobs, and a different secret or context opens none of them. It keeps no
-counter anywhere, so each derivation draws a random nonce prefix and a random
-starting counter below 2^63: two derivations share a nonce with probability
-about 2^-95 for each seal. The secret is consumed, including on error; one
-shorter than 16 bytes returns `InvalidLength(16, actual)`, and an empty or
-longer than 256-byte context `InvalidLength(256, actual)`.
+- `AuthenticationFailed` for a different key or context, or modified blob.
+  No plaintext is returned.
+- `InvalidLength(123, actual)` for a wrong-length context; `InvalidLength`
+  also covers a zero snapshot or a session ID that must be zero but is not.
+- `UnsupportedOperation` for an unknown version or purpose, or a purpose
+  for another value type.
+
+A blob contains ChaCha20-Poly1305 ciphertext plus 67 bytes of header and tag
+(99 bytes for a 32-byte key). Each nonce combines the key's 4-byte prefix and
+a 64-bit counter reserved before every seal, never reused even after failure.
+
+`StorageKey.ephemeral()` keeps its key and counter in memory. Its blobs
+cannot be opened after process exit; use it for tests and short-lived tools.
+
+`StorageKey.platform()` creates one secure-store record on first use,
+`mesh/storage-key/v2`, holding the key, nonce prefix, and counter, and
+rewrites it to reserve each counter. Without the [host secure-store callbacks](#host-capabilities),
+it returns `Err(InternalFailure)`. In tests use
+`Test.install_in_memory_secure_store()`.
+
+`StorageKey.from_secret(material, context)` allows opening blobs wherever
+the secret is known, such as when restoring a backup on another device.
+The key is `HKDF-SHA-256(material, "mesh/storage-key/derived/v1", context)`.
+Only the same secret and context reproduce the key. Each derivation draws a
+random nonce prefix and starting counter below 2^63 instead of persisting
+the counter. Across two derivations, a seal has about a 2^-95 chance of nonce
+collision. The constructor consumes the secret even on error. A secret
+under 16 bytes returns `InvalidLength(16, actual)`; a context outside 1 to
+256 bytes returns `InvalidLength(256, actual)`.
 
 ```mesh
 fn seal_for_backup(code :: Bytes, key :: borrow SigningPrivateKey, context :: Bytes) -> Bytes ! CryptoError do
@@ -844,9 +861,9 @@ end
 
 ### Message content
 
-`Plaintext<T>` labels message content, which leaves the program only through
-the seals above, `Plaintext.seal_for_storage`, an `@display` export or
-`declassify` (see [Plaintext](/docs/type-system/#plaintext)).
+`Plaintext<T>` labels content that may leave only through the seals above,
+`Plaintext.seal_for_storage`, an `@display` export, or `declassify`.
+See [Plaintext](/docs/type-system/#plaintext).
 
 | Function | Returns | Description |
 |----------|---------|-------------|
@@ -866,15 +883,14 @@ fn main() do
 end
 ```
 
-`Crypto.uuid4()` generates a cryptographically random UUID v4 in the standard `8-4-4-4-12` format.
+`Crypto.uuid4()` generates a cryptographically random UUID v4 (`8-4-4-4-12`).
 
 ## Host Capabilities
 
-The `Host` module calls back into the application that embeds a Mesh
-library, such as a mobile app. The host registers its callbacks with
-`mesh_library_register_host_callbacks` after `mesh_library_init`; see
-[Library Builds](/docs/library-builds/). Every function takes request `Bytes`
-and returns the callback's response `Bytes`:
+`Host` calls the application embedding a Mesh library. The host calls
+`mesh_library_register_host_callbacks` after `mesh_library_init` (see
+[Library Builds](/docs/library-builds/)). Functions exchange request and
+response `Bytes`:
 
 | Function | Returns | Host callback |
 |----------|---------|---------------|
@@ -888,16 +904,13 @@ and returns the callback's response `Bytes`:
 | `Host.wall_clock(request)` | `Result<Bytes, String>` | `wall_clock` |
 | `Host.log_redacted(request)` | `Result<Bytes, String>` | `log_redacted` |
 
-The runtime copies the request and response without interpreting them, so
-their formats are an agreement between your Mesh code and the host. The one
-format the runtime relies on is the secure store's, because
-`StorageKey.platform()` uses it: a put request is a 4-byte big-endian key
-length, the key, then the value; a get or delete request is the key alone; and
-a get callback reports a missing key with status `2`.
+The runtime copies opaque request and response bytes. The host and Mesh code
+agree on their format, except the [secure-store format](/docs/library-builds/#secure-store-format)
+required by `StorageKey.platform()`.
 
-A callback runs synchronously on the calling actor's thread. Requests and
-responses are limited to 1 MiB each, and the response buffer is zeroized after
-it is copied. Failures are returned as `Err` text:
+Callbacks run synchronously on the calling actor's thread. Requests and
+responses have a 1 MiB limit each; the runtime zeroizes the response buffer
+after copying it. Failures return `Err` text:
 
 | Error | Meaning |
 |-------|---------|
@@ -907,18 +920,16 @@ it is copied. Failures are returned as `Err` text:
 | `host_callback_input_too_large` | The request is larger than 1 MiB |
 | `host_callback_output_too_large` | The callback reported a response larger than 1 MiB |
 
-In `meshc test`, `Test.install_in_memory_secure_store()` and
-`Test.set_push_token(selector, token)` register test callbacks for the secure
-store and push token; see [Testing](/docs/testing/).
+`meshc test` supports test callbacks through
+`Test.install_in_memory_secure_store()` and `Test.set_push_token(selector, token)`.
+See [Testing](/docs/testing/).
 
 ## Encoding
 
 ### Base64
 
-The `Base64` module encodes and decodes the UTF-8 bytes of `String` values.
-Decoding returns `Result<String, String>` because the input may be malformed or
-decode to invalid UTF-8. Use `Bytes.to_base64` and `Bytes.from_base64` for
-arbitrary binary values.
+`Base64` encodes UTF-8 string bytes and rejects malformed input or invalid
+decoded UTF-8. For binary data, use `Bytes.to_base64` and `Bytes.from_base64`.
 
 ```mesh
 fn main() do
@@ -948,11 +959,10 @@ end
 
 ### Hex
 
-The `Hex` module encodes and decodes the UTF-8 bytes of `String` values.
-Decoding takes pairs of hex digits of either case and returns
-`Result<String, String>`: `Err("invalid hex")` for any other character or an
-odd length, and `Err("invalid utf-8")` when the bytes are not text. Use
-`Bytes.to_hex` and `Bytes.from_hex` for arbitrary binary values.
+`Hex` encodes UTF-8 string bytes and decodes pairs of hex digits of either case.
+Invalid digits or odd lengths return `Err("invalid hex")`; non-text output
+returns `Err("invalid utf-8")`. For binary data, use `Bytes.to_hex` and
+`Bytes.from_hex`.
 
 ```mesh
 fn main() do
@@ -973,7 +983,7 @@ end
 
 ## DateTime
 
-The `DateTime` module provides UTC timestamps, ISO 8601 parsing and formatting, Unix timestamp interop, arithmetic, and comparison. Internally, `DateTime` values are backed by a 64-bit Unix millisecond timestamp.
+`DateTime` stores UTC timestamps as 64-bit Unix milliseconds.
 
 ### Current Time
 
@@ -1031,12 +1041,9 @@ fn main() do
 end
 ```
 
-`DateTime.add(dt, n, unit)` supports `:ms`, `:second`, `:minute`, `:hour`,
-`:day`, and `:week`. Negative `n` subtracts.
-
-`DateTime.diff(dt1, dt2, unit)` accepts the same units and returns a `Float`
-representing how much later `dt1` is than `dt2`. It is negative if `dt1` is
-earlier.
+`DateTime.add` and `DateTime.diff` accept `:ms`, `:second`, `:minute`,
+`:hour`, `:day`, and `:week`. Negative `n` subtracts; `diff(dt1, dt2, unit)`
+returns a negative `Float` if `dt1` is earlier.
 
 ### Comparison
 
@@ -1069,7 +1076,8 @@ end
 
 ## Monotonic Time and Durations
 
-Use `DateTime` for timestamps that people or external systems need to read. Use `Monotonic` for elapsed time and deadlines; it cannot jump when the wall clock changes.
+Use `DateTime` for timestamps and `Monotonic` for elapsed time and deadlines.
+Wall-clock changes do not affect `Monotonic`.
 
 | Function | Returns | Description |
 |----------|---------|-------------|
@@ -1078,11 +1086,12 @@ Use `DateTime` for timestamps that people or external systems need to read. Use 
 | `Duration.millis(value)` | `Result<Int, String>` | Convert non-negative milliseconds to nanoseconds |
 | `Duration.seconds(value)` | `Result<Int, String>` | Convert non-negative seconds to nanoseconds |
 
-Both duration conversions detect negative inputs and integer overflow. Their nanosecond results can be passed to APIs such as `Channel.recv`.
+Duration conversions reject negative inputs and overflow. APIs such as
+`Channel.recv` accept the nanosecond results.
 
 ## Deterministic Randomness
 
-`Random` threads generator state explicitly, making runs reproducible:
+`Random` passes generator state explicitly for reproducible results:
 
 | Function | Returns | Description |
 |----------|---------|-------------|

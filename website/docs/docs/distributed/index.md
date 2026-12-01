@@ -5,20 +5,20 @@ description: Environment bootstrap, node connections, remote actors, monitoring,
 
 # Distributed Actors
 
-> **Autonomous clusters:** This page covers the actor primitives. Use [Autonomous Clusters](/docs/autonomous-clusters/) for manifest-driven routing, admission, continuity, and scaling; [Cluster Operations](/docs/cluster-operations/) for operator controls; and [Distributed Proof](/docs/distributed-proof/) for the mandatory PostgreSQL-backed Docker release proof.
+For manifest-driven routing, admission, continuity, and scaling, see [Autonomous Clusters](/docs/autonomous-clusters/). Use [Cluster Operations](/docs/cluster-operations/) for operator controls.
 
-Mesh's actor model extends across machines. Once nodes authenticate and connect, remote PIDs use the same typed `send` and `receive` model as local actors.
+After nodes authenticate and connect, remote PIDs use the same typed `send` and `receive` as local actors.
 
-There are two startup paths:
+Choose a startup path:
 
-- `Node.start_from_env()` is the recommended application bootstrap. It chooses standalone or clustered mode from the public environment contract and starts autonomous runtime components when configured.
-- `Node.start(name, cookie)` and `Node.connect(name)` are the manual compatibility primitives for local experiments and explicitly managed protocol-one clusters.
+- `Node.start_from_env()`: Recommended application bootstrap. Selects standalone or clustered mode and starts autonomous runtime components when configured.
+- `Node.start(name, cookie)` and `Node.connect(name)`: Manual primitives for local experiments and explicitly managed protocol-one clusters.
 
-Manual protocol-one connections use TLS encryption plus an HMAC-SHA256 cookie challenge. Autonomous protocol-two peers additionally require mutual TLS and a signed, cluster-scoped node identity. Do not treat the cluster cookie as the complete autonomous trust model.
+Protocol-one connections use TLS and an HMAC-SHA256 cookie challenge. Autonomous protocol-two peers also require mutual TLS and a signed, cluster-scoped node identity. A cookie alone is insufficient.
 
 ## Recommended Environment Bootstrap
 
-Call `Node.start_from_env` once during application startup:
+Call `Node.start_from_env` once at application startup:
 
 ```mesh
 fn main() do
@@ -41,11 +41,11 @@ end
 | `cluster_port` | Bound/discovered cluster port; the default is `4370` |
 | `discovery_seed` | Configured discovery seed, empty in standalone mode |
 
-When no cluster hints and no `MESH_CLUSTER_COOKIE` are present, bootstrap succeeds in standalone mode. Cluster mode reads `MESH_NODE_NAME`/`MESH_NODE_HOST`, `MESH_CLUSTER_PORT`, `MESH_CLUSTER_COOKIE`, and `MESH_DISCOVERY_SEED`; supported platform metadata can supply the node identity. Manifest-driven autonomous applications also embed their validated controller, routing, continuity, and capacity policy during the build.
+When both cluster hints and `MESH_CLUSTER_COOKIE` are absent, bootstrap succeeds in standalone mode. Cluster mode reads [node bootstrap environment variables](/docs/environment-variables/#node-bootstrap): `MESH_NODE_NAME`, `MESH_NODE_HOST`, `MESH_CLUSTER_PORT`, `MESH_CLUSTER_COOKIE`, and `MESH_DISCOVERY_SEED`. Supported platform metadata can supply the node identity. Manifest-driven builds embed validated controller, routing, continuity, and capacity policy.
 
 ## Manual Node Startup
 
-A Mesh runtime becomes a named, addressable node by calling `Node.start`. This binds a TCP listener and makes the process ready to accept connections from other nodes:
+`Node.start` starts a named node with a TCP listener for peer connections:
 
 ```mesh
 fn main() do
@@ -58,17 +58,18 @@ fn main() do
 end
 ```
 
-The first argument is the node name in `"name@host:port"` format. The second argument is the shared secret cookie. `Node.start` returns `0` on success, `-1` when the runtime has already started, `-2` for a listener bind failure, and `-3` for invalid identity or authentication configuration.
+Pass a name in `"name@host:port"` format and the shared secret cookie. The runtime configures the protocol transport and accepts peer connections. Return codes:
 
-Behind the scenes, `Node.start`:
-
-1. Parses the node address and binds a TCP listener on the given port
-2. Builds the transport configuration for the selected protocol
-3. Starts an accept loop to handle incoming connections from other nodes
+| Code | Meaning |
+| --- | --- |
+| 0 | Started |
+| -1 | Runtime already started |
+| -2 | Listener bind failed |
+| -3 | Invalid identity or authentication configuration |
 
 ## Connecting Nodes
 
-Once a node is started, it can connect to other nodes with `Node.connect`:
+After starting the local node, connect to a peer:
 
 ```mesh
 fn main() do
@@ -82,11 +83,11 @@ fn main() do
 end
 ```
 
-`Node.connect` returns `0` after an authenticated session is established, `-1` if the local node has not started, `-2` for a TCP connection failure, and `-3` for invalid input or handshake failure. After authentication, nodes exchange their global registry state; a successful `Node.connect` returns once the peer's global names resolve locally.
+`Node.connect` returns `0` when the authenticated session is established and the peer's global names resolve locally. Errors: `-1` (local node not started), `-2` (TCP connection failed), or `-3` (invalid input or handshake failed).
 
 ### Querying the Cluster
 
-You can inspect the cluster state with `Node.self` and `Node.list`:
+Inspect the current node and its authenticated peers:
 
 ```mesh
 fn main() do
@@ -108,9 +109,7 @@ end
 
 ## Remote Actors
 
-Once nodes are connected, you can spawn actors on remote nodes and communicate with them using the same `send` and `receive` primitives you use locally.
-
-A message crosses to another node whole: its strings, lists, maps, structs and other values are copied into the receiving actor, as they are between actors on one node. A pid in a message still names its process on the other node, so a request can carry `self()` for the reply:
+Connected nodes can spawn remote actors and exchange messages. Mesh copies strings, lists, maps, structs, and other transferable values to the receiving actor. A PID still identifies its original process, so pass `self()` as a reply address:
 
 ```mesh
 actor greeter() do
@@ -128,11 +127,11 @@ actor asker() do
 end
 ```
 
-Functions and runtime handles (database connections, pools and other opaque values) cannot leave their node: a `send` of a message that holds one returns `6` and sends nothing.
+Functions and runtime handles (including database connections and pools) cannot leave their node. Sending a message containing one to a remote node returns `6` without delivery. See [send status codes](/docs/concurrency/#message-passing).
 
 ### Spawning on a Remote Node
 
-Use `Node.spawn` to start an actor on a specific remote node:
+Start an actor on a connected node with `Node.spawn`:
 
 ```mesh
 actor worker(prefix :: String) do
@@ -147,13 +146,13 @@ actor coordinator() do
 end
 ```
 
-`Node.spawn` accepts the actor's normal arguments and returns a PID that is valid across nodes. Remote arguments may currently be `Int`, `Float`, `Bool`, `String`, `Pid`, or `Unit`. The target program must define the actor under the same name, whether or not it spawns it itself: every actor a program defines can be spawned from another node. Its message type must be settled there too, by a typed spawn or by how the actor uses its messages (`"relayed " <> text` makes them `String`s); otherwise the actor is error E0079. Call remote spawn from an actor: the caller waits cooperatively for the spawn reply. PID `0` reports a failed spawn, such as a missing connection, unsupported argument, or unknown actor entry: it shows as `<0.0>` and equals no process, so `pid == Process.whereis("none-such")` tells a failed spawn apart.
+`Node.spawn` takes the actor's ordinary arguments, currently limited to `Int`, `Float`, `Bool`, `String`, `Pid`, or `Unit`. The target program must define the actor under the same name, even if it never spawns it locally. Its message type must be resolved there by a typed spawn or message use (for example, `"relayed " <> text` makes it a `String`); otherwise the compiler reports E0079. Call remote spawn from an actor, which waits cooperatively for the reply. Failure (missing connection, unsupported argument, or unknown actor) returns PID `0` (`<0.0>`), which equals no process. For example, test `pid == Process.whereis("none-such")` if that name is absent.
 
-The compiler checks a remote spawn as it checks `spawn`: the node name must be a `String`, the arguments must match the actor's parameters, and the result is the actor's `Pid<M>`, so sending it a message of another type is an error.
+The compiler requires a `String` node name and arguments matching the actor's parameters. Remote spawn returns the actor's `Pid<M>`. The compiler rejects sends of the wrong type.
 
 ### Spawning with Links
 
-Use `Node.spawn_link` to spawn a remote actor and establish a bidirectional link in one step. If either the local or remote actor crashes, the other receives an exit signal:
+`Node.spawn_link` is the remote equivalent of `spawn_link`. It spawns an actor and links it bidirectionally to its caller. Abnormal exits propagate across the link:
 
 ```mesh
 actor task() do
@@ -168,37 +167,20 @@ actor coordinator() do
 end
 ```
 
-This is the distributed equivalent of `spawn_link`: the remote-spawn request asks the target to create the actor with a bidirectional link to the caller.
-
 ## Local Process Registry
 
-Use `Process` names for services within one runtime:
-
-```mesh
-actor cache() do
-  receive do
-    message -> println("cache: " <> message)
-  end
-end
-
-fn main() do
-  let pid = spawn(cache)
-  if Process.register("cache", pid) == 0 do
-    let found = Process.whereis("cache")
-    send(found, "warm")
-  end
-end
-```
-
-`Process.register` returns `0` on success and `1` on failure. `Process.whereis` returns PID `0` when the name is absent. Local names are not replicated; use `Global` only when another node must resolve the actor.
+`Process.register(name, pid)` returns `0` on success and `1` on failure.
+`Process.whereis(name)` returns PID `0` if absent. Local names are not
+replicated. See the [local registration example](/docs/concurrency/#process-names-and-shutdown).
+Use `Global` only when peers need to resolve the actor's name.
 
 ## Global Registry
 
-The global registry provides cluster-wide process name registration. Unlike local process names (which are scoped to a single node), global names are replicated across all connected nodes.
+Connected nodes keep complete replicas of the global name table. Changes are broadcast and lookups resolve locally.
 
 ### Registering a Name
 
-Use `Global.register` to assign a name to a process globally:
+Register a name with `Global.register`:
 
 ```mesh
 actor db_service() do
@@ -216,11 +198,9 @@ fn main() do
 end
 ```
 
-When a name is registered, it is broadcast to all connected nodes. Every node holds a complete replica of the name table, so lookups are always local (no network round-trip).
-
 ### Looking Up a Name
 
-Use `Global.whereis` to find a process by its global name:
+Look up a name on a connected peer:
 
 ```mesh
 fn main() do
@@ -232,11 +212,11 @@ fn main() do
 end
 ```
 
-Since every node has a full replica of the global registry, `Global.whereis` returns immediately without a network call. PID `0` means no live registration is known.
+`Global.whereis` needs no network call. PID `0` means no live registration is known.
 
 ### Unregistering a Name
 
-Use `Global.unregister` to remove a global registration:
+Remove a global name with `Global.unregister`:
 
 ```mesh
 actor temp_worker() do
@@ -263,18 +243,13 @@ end
 
 ### Automatic Cleanup
 
-The global registry automatically cleans up registrations when:
-
-- A **process exits** -- all global names registered by that process are removed
-- A **node disconnects** -- all global names owned by that node are removed
-
-This means you do not need to manually unregister names in crash or disconnect scenarios. The cleanup is broadcast to all remaining nodes in the cluster.
+On process exit or node disconnect, the runtime removes the names owned by the exiting process or disconnected node and broadcasts the change to remaining nodes. No manual cleanup is needed.
 
 ## Node Monitoring
 
-`Node.monitor(name, message)` sends the calling actor `message`, one of its own messages, once, when the node `name` disconnects; at once when it is not connected. It returns `0` on success and `1` before node startup. Like `Process.monitor`, it is only available inside an actor.
+`Node.monitor(name, message)` sends `message` to the calling actor once when the named node disconnects, or immediately if disconnected. Returns `0` on success and `1` before node startup. The supplied message must be one of that actor's messages. Call only from an actor.
 
-`Process.monitor(pid, message)` watches a process on another node as it does a local one: the message comes when the process ends, or when its node disconnects.
+`Process.monitor(pid, message)` also watches remote PIDs. The message arrives on process exit or node disconnect. See [links and monitors](/docs/concurrency/#linking-and-monitoring).
 
 ## API Reference
 
@@ -297,6 +272,6 @@ This means you do not need to manually unregister names in crash or disconnect s
 ## Next Steps
 
 - [Autonomous Clusters](/docs/autonomous-clusters/) -- configure runtime-owned adaptive routing and capacity management
-- [Distributed Proof](/docs/distributed-proof/) -- run the autonomous Docker/PostgreSQL release gate
+- [Distributed Proof](/docs/distributed-proof/) -- test routing, failover, and drain locally with Docker and PostgreSQL
 - [Concurrency](/docs/concurrency/) -- actors, supervision, and services on a single node
 - [Developer Tools](/docs/tooling/) -- formatter, REPL, package manager, and editor support

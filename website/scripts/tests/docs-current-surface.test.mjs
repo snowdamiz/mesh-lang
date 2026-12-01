@@ -125,9 +125,8 @@ test('every @cluster sample decorates a public function with no parameters', () 
   }
   const meshCode = (source, text) => (source === LANDING ? [...landingSamples.values()] : [...text.matchAll(/^```mesh\n([\s\S]*?)^```/gm)].map(([, code]) => code))
   const surfaces = {
-    README: ['README.md'],
     'landing page': [LANDING],
-    docs: markdownUnder('website/docs'),
+    docs: ['README.md', ...markdownUnder('website/docs')],
   }
   for (const [surface, sources] of Object.entries(surfaces)) {
     let declarations = 0

@@ -5,20 +5,13 @@ description: Actors, typed messages, services, supervision, jobs, timers, channe
 
 # Concurrency
 
-Mesh uses the actor model for concurrency, inspired by Erlang/Elixir. Actors are lightweight processes that communicate by message passing. Jobs, scheduler-aware timers, and bounded channels cover common work that does not need a long-lived actor.
+Mesh runs lightweight, isolated actors that communicate by message passing. Jobs, timers, and bounded channels also support work that needs no long-lived actor.
 
-> **Autonomous clusters:** This guide teaches the concurrency model. Continue with [Autonomous Clusters](/docs/autonomous-clusters/) for runtime-owned elasticity and [Distributed Proof](/docs/distributed-proof/) for release verification.
+For cluster-wide concurrency and elasticity, see [Autonomous Clusters](/docs/autonomous-clusters/).
 
 ## The Actor Model
 
-In Mesh, actors are independent units of computation that do not share memory. Each actor:
-
-- Has its own **mailbox** for receiving messages
-- Communicates exclusively via **message passing**
-- Runs **concurrently** with other actors
-- Is **isolated by default** -- an unlinked actor crashing does not bring down other actors
-
-This model avoids shared-memory data races and shared-state corruption. Application-level waiting cycles are still possible—for example, two services that synchronously call each other—so keep synchronous dependencies acyclic.
+Each actor has its own heap and mailbox. Actors run concurrently without shared memory, which avoids shared-memory data races and corruption. An unlinked actor's crash does not bring down other actors. Keep synchronous service dependencies acyclic to avoid deadlock.
 
 ## Spawning Actors
 
@@ -38,7 +31,7 @@ fn main() do
 end
 ```
 
-The `spawn` function returns a **PID** (process identifier) that you use to communicate with the actor. Actors run concurrently with the function that spawned them. Actor parameters become arguments to `spawn`:
+`spawn` starts an actor concurrently and returns a PID (process identifier) for sending it messages. Pass actor parameters as additional arguments:
 
 ```mesh
 actor counter(total :: Int) do
@@ -53,21 +46,15 @@ fn main() do
 end
 ```
 
-Mesh infers `Pid<T>` from the actor's received message type. Sending a value of the wrong type is a compile-time error. Inside an actor, `self()` returns its own PID.
+Mesh infers `Pid<T>` from the actor's received message type and rejects sends of the wrong type at compile time. Inside an actor, `self()` returns its PID.
 
-PIDs compare with `==` and `!=`, and show as `<0.12>` in an interpolation (`<node.id.creation>` for a process on another node). No process has PID `0`: it is what a lookup that finds nothing and a remote spawn that fails return, shown as `<0.0>`, and a send to it goes nowhere.
+PIDs support `==` and `!=`. Interpolation displays a PID as `<0.12>` or `<node.id.creation>` for a remote PID. Failed lookups and remote spawns return PID `0` (`<0.0>`), which names no process. Sends to it deliver nothing.
 
 ### Keep communicating actors on one worker
 
-Ordinary `spawn` puts normal-priority work in a shared queue. A worker
-hosting many actors briefly gives a less occupied worker a chance to start
-the next one. Once a coroutine starts, it stays on that worker.
+Ordinary `spawn` queues normal-priority work in a shared queue. Busy workers briefly give less occupied workers a chance to start the next actor. Once a coroutine starts, it stays on its worker.
 
-Use `spawn grouped` for actors that exchange frequent messages on one node.
-A grouped spawn from `main` or an ordinary actor starts a group on one active
-scheduler worker. The scheduler distributes new groups across active workers.
-A grouped spawn from inside a group joins the caller's worker. Each actor
-keeps its own PID, mailbox, and heap.
+Use `spawn grouped` for actors that communicate frequently on one node. A grouped spawn from `main` or an ordinary actor starts a new group on one active worker. The scheduler distributes new groups across active workers. A grouped spawn within a group joins its worker. Each actor retains its own PID, mailbox, and heap.
 
 ```mesh
 actor increment(requester :: Pid<Int>) do
@@ -96,26 +83,15 @@ fn main() do
 end
 ```
 
-Grouped actors use operations the compiler can verify will yield or return
-without blocking the worker. The compiler rejects native calls, blocking I/O,
-and calls through unknown function values in grouped code. Use ordinary
-`spawn` for actors that need those operations. Grouped and ordinary actors
-share scheduler workers, so an ordinary actor that blocks its thread can
-delay a group on that worker.
+The compiler checks that grouped code yields or returns without blocking the worker. It rejects native calls, blocking I/O, and calls through unknown function values. Use ordinary `spawn` for these operations, but a blocking ordinary actor can also delay a group on the same worker.
 
-At optimization level 2 or higher, the compiler can run a grouped actor's
-untimed scalar receive loop directly on its worker's stack. Between messages
-the worker saves the loop arguments. The actor keeps its PID and mailbox.
-Handlers outside the supported subset use the usual coroutine path. To compare
-the two implementations, set `MESH_GROUPED_STEP=0` when building the program.
+At optimization level 2 or higher, an untimed scalar grouped receive loop can run on the worker stack, saving its arguments between messages. The actor retains its PID and mailbox. Other handlers use coroutines. Build with `MESH_GROUPED_STEP=0` to compare the implementations.
 
-A send from a grouped actor to another node returns `7` without delivering
-the message. Existing groups keep their worker when the scheduler reduces its
-active worker count. New groups use the remaining active workers.
+Grouped actors cannot [send to another node](#message-passing). When the active worker count falls, existing groups stay on their workers and new groups use the remaining active workers.
 
 ## Message Passing
 
-Actors communicate by sending and receiving messages. Use `send` to deliver a message to an actor's mailbox, and `receive` to wait for the next message:
+Use `send` to deliver a message and `receive` to wait for one:
 
 ```mesh
 actor worker() do
@@ -135,17 +111,24 @@ fn main() do
 end
 ```
 
-Key points about message passing:
+Actors process mailbox messages one at a time. `receive` waits for the next message and matches it like `case`, with patterns and `when` guards. The arms must cover the actor's message type.
 
-- Messages are processed **one at a time** from the actor's mailbox
-- `send` returns `0` when enqueued or written, `1` when the target is missing, `2` when the mailbox is full, `3` when the message exceeds the mailbox byte limit, `4` when a remote node is unavailable, `5` when a remote write fails, and `6` when a message for another node holds a function or runtime handle, which cannot leave its node
-- `receive` blocks until the next message arrives
-- `receive` arms match the message like `case` arms, with patterns and `when` guards, and together must cover the actor's message type
-- You can spawn multiple actors and send messages to each independently
+`send` returns a status code:
 
-`send` can take either argument from a pipe: `pid |> send(message)` passes the PID, and the slot pipe `message |2> send(pid)` passes the message.
+| Code | Meaning |
+| --- | --- |
+| 0 | Enqueued locally or written to the remote connection |
+| 1 | Missing target |
+| 2 | Full mailbox |
+| 3 | Message exceeds mailbox byte limit |
+| 4 | Remote node unavailable |
+| 5 | Remote write failed |
+| 6 | Remote message contains a function or runtime handle, which cannot leave its node |
+| 7 | Grouped actor attempted a remote send |
 
-Receive arms can match on the message's shape. An arm that calls the actor again continues with new arguments; an arm that does not ends the actor:
+Pipe the PID with `pid |> send(message)` or the message with `message |2> send(pid)`.
+
+To continue receiving messages, call the actor again with its updated state. An arm that does not call it again ends the actor:
 
 ```mesh
 type Command do
@@ -175,7 +158,7 @@ fn main() do
 end
 ```
 
-A receive can provide a timeout in milliseconds. The receive expression returns either the message arm's value or the timeout arm's value:
+A receive timeout uses milliseconds. The expression returns the value of the matching message arm or the timeout arm:
 
 ```mesh
 actor worker() do
@@ -188,7 +171,7 @@ actor worker() do
 end
 ```
 
-Actors can also perform computation before responding. Here is an actor that runs a function when it receives a message:
+An actor can call a function in a receive arm:
 
 ```mesh
 fn count_loop(n :: Int, target :: Int) -> Int do
@@ -213,7 +196,7 @@ end
 
 ## Linking and Monitoring
 
-Actors can be linked so that failures propagate between them. If one linked actor crashes, the other is notified:
+Link actors to propagate abnormal exits:
 
 ```mesh
 actor linked_worker() do
@@ -236,9 +219,9 @@ fn main() do
 end
 ```
 
-- **`link(pid)`** -- bidirectionally links two actors. If one ends abnormally (a panic or runtime error), the other ends too; a normal exit only removes the link. Exit signals never arrive as messages in an actor's own `receive`; only supervisors observe them.
-- **`Process.monitor(pid, message)`** -- a one-way monitor: when `pid` ends, for whatever reason, the calling actor is sent `message`, one of its own messages. It is sent at once when there is no such process. Returns the monitor's reference.
-- **`Process.demonitor(reference)`** -- removes a monitor, so its message is never sent; returns `0` on success or `1` when the reference is unknown.
+- `link(pid)` links actors bidirectionally. An abnormal exit ends both; a normal exit removes the link. Only supervisors observe exit signals, not actor `receive` arms.
+- `Process.monitor(pid, message)` sends the caller `message`, one of its own messages, when the watched process ends for any reason or immediately if absent. The monitor is one-way and returns a reference.
+- `Process.demonitor(reference)` removes a monitor before delivery. Returns `0` on success or `1` for an unknown reference.
 
 ```mesh
 actor worker() do
@@ -257,9 +240,9 @@ actor watcher() do
 end
 ```
 
-Linking is the foundation for building fault-tolerant systems: supervisors use links to detect and restart failed actors.
+Supervisors use links to detect and restart failed actors.
 
-An actor can also declare a termination callback for cleanup:
+Use a termination callback for cleanup:
 
 ```mesh
 actor worker() do
@@ -275,7 +258,7 @@ end
 
 ## Supervision
 
-Supervisors are special actors that monitor and restart child actors when they fail. Define a supervisor with the `supervisor` keyword:
+A `supervisor` starts and monitors children under a restart policy:
 
 ```mesh
 actor worker() do
@@ -313,7 +296,7 @@ end
 
 ### Child Specifications
 
-Each `child` block configures how the supervisor manages that actor:
+Each `child` block configures one actor:
 
 | Option | Purpose |
 |--------|---------|
@@ -323,16 +306,11 @@ Each `child` block configures how the supervisor manages that actor:
 
 ### Restart Limits
 
-- **`max_restarts`** -- maximum number of restarts allowed within the time window
-- **`max_seconds`** -- the time window in seconds
-
-If a child exceeds the restart limit, the supervisor itself shuts down, escalating the failure to its parent supervisor.
-
-When omitted, the strategy defaults to `one_for_one`, `max_restarts` to `3`, and `max_seconds` to `5`.
+Defaults: `one_for_one`, `max_restarts: 3`, and `max_seconds: 5`. If the restart count exceeds `max_restarts` within `max_seconds` seconds, the supervisor shuts down, escalating the failure to its parent supervisor.
 
 ### Runtime Errors and Panics
 
-A runtime error, such as `List.get` past the end of a list or `head` of an empty one, and a call to [`panic(message)`](/docs/stdlib/) end only the actor they happen in. The runtime reports it on standard error as an `R0001` diagnostic with the message, other actors keep running, and a supervised actor is restarted according to its `restart` policy:
+Runtime errors (such as an out-of-bounds `List.get` or `head` on an empty list) and [`panic(message)`](/docs/stdlib/) end the failing actor. Mesh writes an `R0001` diagnostic to standard error. Unlinked actors keep running; supervisors follow the child restart policy:
 
 ```mesh
 actor worker() do
@@ -352,11 +330,11 @@ fn main() do
 end
 ```
 
-This prints `handled 1`, then reports `[R0001] Error: cannot handle 0` on standard error, then prints `main still running`. The same failure in `main` itself ends the program with exit status 101.
+Expected output: `handled 1`, `[R0001] Error: cannot handle 0` on standard error, and `main still running`. A failure in `main` exits with status 101.
 
 ## Services (GenServer)
 
-Services are stateful actors that follow the GenServer pattern. They provide a structured way to manage state with synchronous calls and asynchronous casts:
+A service is a stateful actor with synchronous calls and asynchronous casts (the GenServer pattern):
 
 ```mesh
 service Counter do
@@ -391,53 +369,23 @@ end
 
 ### Service Anatomy
 
-- **`init`** -- called when the service starts, returns the initial state
-- **`call`** -- synchronous request/response. The handler receives the current state and returns a tuple `(new_state, reply)`
-- **`cast`** -- asynchronous fire-and-forget. The handler receives the current state and returns the new state
+- `init` returns the initial state.
+- `call` receives the current state and returns `(new_state, reply)`.
+- `cast` receives the current state and returns the new state without replying.
 
 ### Starting and Calling Services
 
-The compiler auto-generates snake_case methods from your PascalCase definitions:
+The compiler generates snake_case methods from PascalCase handlers.
+The `Counter` example above exposes these methods:
 
-```mesh
-service Store do
-  fn init(start_val :: Int) -> Int do
-    start_val
-  end
-
-  call Get() :: Int do |state|
-    (state, state)
-  end
-
-  call Set(value :: Int) :: Int do |_state|
-    (value, value)
-  end
-
-  cast Clear() do |_state|
-    0
-  end
-end
-
-fn main() do
-  let pid = Store.start(100)
-  let v1 = Store.get(pid)
-  println("${v1}")
-  let v2 = Store.set(pid, 200)
-  println("${v2}")
-  Store.clear(pid)
-  let v3 = Store.get(pid)
-  println("${v3}")
-end
-```
-
-| Definition | Generated method |
+| Method | Purpose |
 |------------|-----------------|
-| `Store.start(100)` | Starts the service with initial value |
-| `Store.get(pid)` | Calls the `Get` handler |
-| `Store.set(pid, 200)` | Calls the `Set` handler |
-| `Store.clear(pid)` | Casts the `Clear` handler |
+| `Counter.start(10)` | Starts the service with initial value |
+| `Counter.get_count(pid)` | Calls the `GetCount` handler |
+| `Counter.increment(pid, 5)` | Calls the `Increment` handler |
+| `Counter.reset(pid)` | Casts the `Reset` handler |
 
-Services with no init arguments use `start()` with no parameters:
+If `init` takes no arguments, use `start()`:
 
 ```mesh
 service Accumulator do
@@ -459,17 +407,15 @@ fn main() do
 end
 ```
 
-Arguments and replies are copied between the caller and the service, as actor messages are, so a reply stays valid after the service's state changes or the service stops.
+Mesh copies arguments and replies between actors. A reply remains valid after the service changes state or stops.
 
-Service calls are synchronous and wait for a reply. Casts are asynchronous. Prefer a cast, a direct actor message, or a job when the caller must remain independent of the service's response time.
+Use a cast, direct message, or job if the caller must not wait for a service response.
 
-A call waits for its own reply only: messages already in the caller's mailbox stay there for its next `receive`. A call to a service that has stopped, or that stops before it replies (a handler that panics, say), panics in the caller, as does a call to a service whose mailbox is full.
+A call waits only for its own reply and leaves the caller's mailbox messages queued. The caller panics if the service has stopped, stops before replying, or has a full mailbox.
 
 ## Jobs
 
-`Job` runs short-lived work on actors in the current runtime and returns failures through `Result`.
-
-A runtime restart loses pending jobs and uncollected results. The caller decides whether to start another job after a failure. Use `Jobs` for work that must survive a restart.
+`Job` runs short-lived work in the current runtime and reports failures through `Result`. Restarting loses pending jobs and uncollected results. The caller chooses whether to retry. Use [`Jobs`](#durable-jobs) for durable work.
 
 ```mesh
 fn main() do
@@ -488,19 +434,19 @@ end
 | `Job.await_timeout(job, timeout_ms)` | `Result<T, String>` | Wait up to the given number of milliseconds |
 | `Job.map(values, fn)` | `List<Result<U, String>>` | Run one job per list element and return results in input order |
 
-Await a job from the actor that started it. Job replies use separate storage from application messages, so a full mailbox cannot drop them. Each caller can buffer up to 1,024 uncollected `Job.async` replies and 8 MiB of copied reply data. Mesh reserves the reply for any job the caller is actively awaiting. If a completed reply exceeds the caller's buffer limits and the caller is not awaiting it, a later await returns `Err("job result unavailable")`. The job may already have changed external state when you receive that error. Each reply can be read once.
+Await a job from the actor that started it. Each reply can be read once. Separate reply storage protects results from full mailboxes. Each caller can buffer 1,024 uncollected `Job.async` replies and 8 MiB of copied reply data. Mesh reserves actively awaited replies. If an unawaited reply exceeds the buffer limits, a later await returns `Err("job result unavailable")` even if the job already changed external state.
 
-A job panic returns `Err` to its caller. If the caller fails, Mesh stops its linked jobs. A timeout leaves the job running, and a sleeping job can delay process exit after `main` returns. `Job.map` reserves the replies for its own jobs and returns each success or failure in input order.
+A job panic returns `Err` to its caller. If the caller fails, Mesh stops linked jobs. A timeout leaves the job running, and sleeping jobs can delay process exit after `main` returns. `Job.map` reserves its own replies.
 
 ## Durable jobs
 
-`Jobs` stores work in PostgreSQL. Use the application's database to commit an enqueue together with a business change. Use the same namespace on every process that serves the same queues. A namespace groups work in the database. Processes with write access to the same job tables share authority. Use separate databases for applications that do not trust each other.
+`Jobs` stores work in PostgreSQL and can commit an enqueue with an application write in the same database. A namespace groups queues in the database. Processes serving the same queues must use the same namespace. Processes with write access to the same Jobs tables share authority. Use separate databases for mutually untrusted applications.
 
-The PostgreSQL proof command requires PostgreSQL 14 or later. The compatibility workflow targets 17.11, 18.7, and 19.0 with verified TLS and SCRAM on Linux x64 and macOS arm64. Windows is outside the compiled Jobs proof matrix. The [comparison guide](https://github.com/snowdamiz/mesh-lang/blob/main/docs/durable-jobs-parity-evidence.md) describes the workload and recorded results.
+The PostgreSQL proof requires PostgreSQL 14 or later. The compatibility workflow targets 17.11, 18.7, and 19.0 with verified TLS and SCRAM on Linux x64 and macOS arm64, not Windows. See the [comparison guide](https://github.com/snowdamiz/mesh-lang/blob/main/docs/durable-jobs-parity-evidence.md) for workloads and results.
 
-Run `Jobs.migrate(pool)` before starting workers on a fresh database or after upgrading Mesh. It creates the job tables and updates the queue's SQL functions. A job stores a worker name, payload version, arguments, queue, and scheduling and retry options. Keep the worker versions needed by outstanding jobs available during a rolling deploy. Workers claim jobs that match their registered names and versions.
+Run `Jobs.migrate(pool)` before starting workers on a new database or after upgrading Mesh. It creates the tables and updates the queue functions. Workers claim jobs matching their registered worker names and payload versions. Keep versions required by outstanding jobs available during rolling deploys.
 
-If your database revokes default function access, grant the worker role `EXECUTE` on `mesh_jobs.try_renew(text, uuid, uuid, bigint)` and `mesh_jobs.settle_state(text, uuid, uuid, jsonb, boolean)` before starting upgraded workers. Current single-claim workers also need `EXECUTE` on `mesh_jobs.claim_drain_v1(text, text, jsonb, bigint, bigint, jsonb)`. Existing workers retain their legacy function grants during the upgrade.
+If your database revokes default function access, grant upgraded workers `EXECUTE` on `mesh_jobs.try_renew(text, uuid, uuid, bigint)`, `mesh_jobs.settle_state(text, uuid, uuid, jsonb, boolean)`, and (for single claims) `mesh_jobs.claim_drain_v1(text, text, jsonb, bigint, bigint, jsonb)`. Keep legacy grants for existing workers. See [database roles](jobs-operations.md#assign-database-roles).
 
 | Function | Result |
 | --- | --- |
@@ -516,7 +462,7 @@ If your database revokes default function access, grant the worker role `EXECUTE
 | `Jobs.join(runner)` | Wait for the runner to stop and return its final status |
 | `Jobs.control(pool, namespace, request)` | Inspect jobs and control queues with a JSON operation |
 
-Pass a JSON object to enqueue one job. The default queue is `default` and the default payload version is `1`. A `request_key` lets an application retry an enqueue after losing its response. Reuse the same key and spec until the application knows the commit outcome.
+Pass a JSON object for one job. The default queue is `default`, and payload version defaults to `1`. To retry an uncertain enqueue, reuse its `request_key` and spec until you know the commit outcome:
 
 ```mesh
 fn create_order(conn :: borrow PgConn) -> Int!String do
@@ -532,39 +478,39 @@ fn submit_order(pool :: PoolHandle) -> Int!String do
 end
 ```
 
-The enqueue receipt inside `Repo.transaction` is provisional. Returning `Err` rolls back both writes. `Jobs.enqueue(pool, ...)` uses a separate connection and commits independently.
+The receipt is provisional inside `Repo.transaction`. Returning `Err` rolls back both writes. `Jobs.enqueue(pool, ...)` commits independently on a separate connection.
 
-Use `delay_ms` or `scheduled_at_ms` to defer a job. Absolute times are Unix epoch milliseconds. Priority ranges from `0` (highest) to `9` (lowest). Each job defaults to 20 attempts and a 60-second handler timeout, configurable with `max_attempts` and `timeout_ms`. `backoff_base_ms` and `backoff_max_ms` configure exponential retry delays.
+Schedule jobs with `delay_ms` or `scheduled_at_ms` (Unix epoch milliseconds). Priority runs from `0` (highest) to `9` (lowest). Jobs default to `max_attempts: 20` and `timeout_ms: 60000` (60 seconds). Set `backoff_base_ms` and `backoff_max_ms` for exponential retry delays.
 
-Use `unique` to reuse a matching retained job. A policy can specify `fields` (such as `worker`, `queue`, `args`, or `metadata`), JSON `keys`, `states`, a `period_ms`, and a `timestamp` of `inserted_at` or `scheduled_at`. `replace` can update selected fields of a matching job. Enqueue returns `id`, `effect_key`, `state`, `inserted`, and `conflict`. Request keys preserve the original receipt independently of job retention. Use them for operations whose clients may have to retry an uncertain commit.
+Use `unique` to reuse a matching retained job. Policies accept `fields` (such as `worker`, `queue`, `args`, or `metadata`), JSON `keys`, `states`, `period_ms`, and `timestamp` (`inserted_at` or `scheduled_at`). `replace` can update selected fields of a match. Enqueue receipts include `id`, `effect_key`, `state`, `inserted`, and `conflict`. Request keys preserve the original receipt independently of job retention.
 
 ### Store large job arguments
 
-PostgreSQL can spend CPU trying to compress a large `args` value even when it ultimately stores the value uncompressed. To try LZ4 for a producer transaction, first check whether the server lists `lz4` in the result of this query.
+PostgreSQL may spend CPU compressing large `args`, even if it stores them uncompressed. Before using LZ4, check that this query lists `lz4`:
 
 ```sql
 SELECT enumvals FROM pg_settings WHERE name = 'default_toast_compression';
 ```
 
-Inside the transaction, before calling `Jobs.enqueue_in`, run the following on the same connection.
+Before `Jobs.enqueue_in`, set LZ4 on the same transaction connection:
 
 ```mesh
 let _ = Pg.execute(conn, "SET LOCAL default_toast_compression = 'lz4'", [])?
 ```
 
-PostgreSQL uses this setting for new values in columns that use the default compression method. Commit or rollback restores the connection's previous setting. [PostgreSQL compression settings](https://www.postgresql.org/docs/17/runtime-config-client.html#GUC-DEFAULT-TOAST-COMPRESSION)
+This applies to new values in columns with default compression. Commit or rollback restores the previous setting. See [PostgreSQL compression settings](https://www.postgresql.org/docs/17/runtime-config-client.html#GUC-DEFAULT-TOAST-COMPRESSION).
 
-For a deployment that consistently enqueues large, hard-to-compress arguments, the table owner can disable compression for new argument values after `Jobs.migrate`.
+For consistently large, poorly compressible arguments, the table owner can disable compression of new arguments after `Jobs.migrate`:
 
 ```sql
 ALTER TABLE mesh_jobs.jobs ALTER COLUMN args SET STORAGE EXTERNAL;
 ```
 
-This policy applies to every queue sharing that table. Producers that opted in to the [set-based enqueue writer](/docs/concurrency/jobs-operations#opt-in-to-set-based-enqueue-on-postgresql-17) keep it with `EXTERNAL` argument storage or the session-level LZ4 setting. Compare enqueue latency and `pg_column_size(args)` on representative payloads. Compressible data can take substantially more disk space under `EXTERNAL`. To restore the original policy for future writes, use `ALTER TABLE mesh_jobs.jobs ALTER COLUMN args SET STORAGE EXTENDED`. PostgreSQL keeps the existing physical representation of stored rows until it rewrites their values. [PostgreSQL column storage](https://www.postgresql.org/docs/17/sql-altertable.html)
+Both settings preserve eligibility for the [set-based enqueue writer](/docs/concurrency/jobs-operations#opt-in-to-set-based-enqueue-on-postgresql-17). `EXTERNAL` affects all queues sharing the table and can increase disk use for compressible data. Compare enqueue latency and `pg_column_size(args)` on representative payloads. Restore compression for future writes with `ALTER TABLE mesh_jobs.jobs ALTER COLUMN args SET STORAGE EXTENDED`. Existing values retain their representation until rewritten. See [PostgreSQL column storage](https://www.postgresql.org/docs/17/sql-altertable.html).
 
 ### Run workers and handle retries
 
-`Jobs.start` takes a named `fn(String) -> String` handler in a compiled Mesh executable. The default `execution: "fresh_process"` starts each attempt in a fresh process. The handler receives a JSON job with `id`, `effect_key`, `worker`, `version`, `queue`, `args`, `metadata`, `attempt`, and `max_attempts`. In fresh-process mode, open connections and initialize any other dependencies inside the handler. The process inherits the application's environment and has its own actor registry and connection pools. Handler output goes to the runner's standard error. The runner config lists the queues and their concurrency and the worker versions the handler accepts.
+`Jobs.start` takes a named `fn(String) -> String` handler in a compiled Mesh executable. By default (`execution: "fresh_process"`), each attempt runs in a fresh process with the inherited environment and its own actor registry and connection pools. Open connections and initialize dependencies inside the handler. Handler output goes to the runner's standard error. The JSON job contains `id`, `effect_key`, `worker`, `version`, `queue`, `args`, `metadata`, `attempt`, and `max_attempts`. Configure queue concurrency and accepted worker versions:
 
 ```mesh
 fn handle_receipt(job :: String) -> String do
@@ -598,55 +544,55 @@ end
 | `cancel` with `reason` | End the job as cancelled |
 | `discard` with `reason` | End the job and leave the failure available for inspection |
 
-A claim has a lease. A runner renews the lease while its handler runs and records an outcome only for the current unexpired claim. A runner recovers expired attempts until the job spends its attempt budget, then keeps it as `discarded`. Exceptions and timeouts count as failed attempts. Automatic retries keep the same `effect_key`. An operator retry of a terminal job starts a new run with a new effect key.
+The runner renews each claim's lease while the handler runs. Only a current, unexpired claim can settle. Recovery retries expired attempts until the budget is exhausted, then marks the job `discarded`. Exceptions and timeouts count as failures. Automatic retries keep the same `effect_key`; operator retries of terminal jobs start a new run with a new key.
 
-Set `claim_batch: true` in the runner config to enable opt-in batch dispatch. A batch claims at most 16 jobs before the runner rotates to its next queue. It honors the runner's available slots and the database-wide queue limit. Within a queue, continuous higher-priority arrivals can delay lower-priority jobs.
+Set `claim_batch: true` to claim up to 16 jobs in one batch before rotating to the next queue. Both local slots and database-wide concurrency limits apply. Continuous higher-priority arrivals can delay lower-priority jobs.
 
-When an empty batch still sees eligible work and available capacity, the runner retries with a short delay that grows up to `poll_ms`. `Jobs.status` reports these hints in `batch_contention_hints`. PostgreSQL checks admission on every retry.
+If an empty batch sees eligible work and capacity, the runner retries with a short delay that grows up to `poll_ms`. `Jobs.status` reports `batch_contention_hints`. PostgreSQL rechecks admission on every retry.
 
-Batch dispatch uses two dedicated PostgreSQL sessions per runner, one for claims and one for renewal and settlement. Include both in the runner's connection budget. The database limits each job context to 16 MiB and each batch reply to 32 MiB. The runner reports an oversized job in `last_error` and continues claiming later jobs. A batch drain reports oversized jobs and can finish after processing its remaining eligible work. For restricted worker roles, grant `EXECUTE` on `mesh_jobs.claim_batch_v1(text, text, jsonb, bigint, integer, bigint)` and `SELECT`, `INSERT`, and `UPDATE` on `mesh_jobs.batch_context_blocks`. Existing runners can continue with single claims during rollout.
+Budget two dedicated PostgreSQL sessions per batch runner: one to claim, one to renew and settle. PostgreSQL limits each job context to 16 MiB and each batch reply to 32 MiB. An oversized job appears in `last_error`; the runner continues to later jobs, and a batch drain can finish its remaining eligible work. Restricted workers need `EXECUTE` on `mesh_jobs.claim_batch_v1(text, text, jsonb, bigint, integer, bigint)` and `SELECT`, `INSERT`, and `UPDATE` on `mesh_jobs.batch_context_blocks`. Single-claim runners can coexist during rollout.
 
 #### Use set-based batch claims
 
-Set `claim_batch_strategy: "set_based"` together with `claim_batch: true` to enable set-based claims on a long-running `Jobs.start` runner. Both fresh-process and trusted shared-process handlers support this option. The fresh-process `Jobs.start_effects` runner also supports it. The runner validates the complete grant and waits for PostgreSQL to confirm COMMIT before starting any attempt. Each attempt settles in its own transaction after its process or trusted actor exits.
+For set-based claims on long-running runners, set `claim_batch_strategy: "set_based"` and `claim_batch: true`. This works with both `Jobs.start` execution modes and fresh-process `Jobs.start_effects`. The runner validates the entire batch grant and waits for confirmed COMMIT before launching attempts. Each attempt settles in its own transaction after the process or actor exits.
 
-Run `Jobs.migrate` as the schema owner before opting in. For scoped installations, apply [the optional set-based claim grant](https://github.com/snowdamiz/mesh-lang/blob/main/scripts/fixtures/jobs-set-based-claim-grant.sql) to the existing worker role or grant `EXECUTE` on `mesh_jobs.claim_batch_set_v1(text, text, jsonb, bigint, integer, bigint)` to the existing batch-worker role. Keep the cursor grants for the size and encoding fallback. Both strategies enforce the same queue capacity and priority rules and can coexist with single-claim workers during rollout.
+Run `Jobs.migrate` as the schema owner. Apply the [optional set-based claim grant](https://github.com/snowdamiz/mesh-lang/blob/main/scripts/fixtures/jobs-set-based-claim-grant.sql) or grant batch workers `EXECUTE` on `mesh_jobs.claim_batch_set_v1(text, text, jsonb, bigint, integer, bigint)`. Keep cursor grants for size and encoding fallback. Both strategies enforce the same capacity and priority rules and can coexist with single claims.
 
-The cursor is the default batch strategy. Remove `claim_batch_strategy` or set it to `"cursor"` to switch back on the next runner start. The separate bounded `Jobs.drain` API uses its own claim strategy. When a claim COMMIT is unacknowledged, the runner starts none of that batch and any committed claims go through normal lease recovery.
+To switch back on the next runner start, omit `claim_batch_strategy` or set it to `"cursor"` (the default). `Jobs.drain` uses a separate strategy. After an unacknowledged claim COMMIT, the runner launches none of the batch. Normal lease recovery handles any committed claims.
 
 #### Wake runners after commits
 
-Set `listen: true` in a long-running runner's config to subscribe to PostgreSQL wake hints. Run `Jobs.migrate` before enabling publishing. Enable publishing on the sessions that enqueue jobs or resume queues, for example with `ALTER ROLE app_writer IN DATABASE app_db SET mesh_jobs.publish_wakeups = 'on'` for new sessions or `SET LOCAL mesh_jobs.publish_wakeups = 'on'` inside a transaction using `Jobs.enqueue_in`. Publishing and listening each default to off. A runner can listen with publishing disabled.
+Enable PostgreSQL wake hints with `listen: true` on long-running runners. Run `Jobs.migrate` first, then enable publishing on sessions that enqueue or resume queues. For example, use `ALTER ROLE app_writer IN DATABASE app_db SET mesh_jobs.publish_wakeups = 'on'` for new sessions or `SET LOCAL mesh_jobs.publish_wakeups = 'on'` within a transaction using `Jobs.enqueue_in`. Listening and publishing default to off and operate independently.
 
-The listener holds one additional PostgreSQL session per runner, outside the application's pool and in addition to the batch claim session when batching is enabled. Use a direct connection or a session pooler. Set `listen: false` for transaction poolers and to run in poll-only mode. Drain runners never subscribe.
+Each listener needs an additional PostgreSQL session outside the pool, separate from batch claim sessions. Use a direct connection or session pooler. For transaction poolers or poll-only mode, set `listen: false`. Drain runners never subscribe.
 
-Every successful subscription triggers a scan after `LISTEN` commits, including after reconnect. Wake hints contain fixed-size namespace and queue hashes. PostgreSQL notifications are visible to database users. The runner reads PostgreSQL rows to decide what to claim. It uses the database's clock for known scheduled and retry deadlines and continues fallback polling during listener outages or when hints are missed. With `listen: true`, fallback delays are `poll_ms` plus up to 20% jitter. The default poll-only runner keeps its existing polling cadence. The `wakeups` status reports subscription state and counts claim scans prompted by subscriptions, notifications, due timers, and fallback polls.
+The runner scans after each successful `LISTEN` commit, including reconnects. Hints contain fixed-size namespace and queue hashes. Notifications are visible to database users. PostgreSQL rows determine claims and the database clock determines due deadlines. Fallback polling continues through outages and missed hints. With listening enabled, fallback uses `poll_ms` plus up to 20% jitter. Poll-only cadence is unchanged. The `wakeups` status reports subscription state and scan counts by subscription, notification, due timer, or fallback poll.
 
-Publishing uses PostgreSQL's transactional notification queue. A rollback discards its hints. PostgreSQL can reject the whole transaction at commit if the notification queue is full. Monitor it with `pg_notification_queue_usage()`. A transaction that publishes a hint cannot be prepared for two-phase commit. [PostgreSQL NOTIFY documentation](https://www.postgresql.org/docs/current/sql-notify.html)
+Notifications roll back with their transaction. A full notification queue can reject the entire commit. Monitor `pg_notification_queue_usage()`. Transactions that publish hints cannot use two-phase commit. See [PostgreSQL NOTIFY documentation](https://www.postgresql.org/docs/current/sql-notify.html).
 
-If a transaction locks a job row, the runner retries that job's renewal or acknowledgement while it continues processing other active jobs. A claim can expire while its row is locked. Recovery can act once the transaction releases the lock.
+A locked job row delays its renewal or acknowledgement without blocking processing of other attempts. Its claim can expire while locked. Recovery waits for the lock to release.
 
-Jobs retry unacknowledged claims while attempts remain. A claim can use an attempt before the handler starts, for example if PostgreSQL commits the claim and the runner loses the reply. If a handler sends a receipt and dies before acknowledging it, another attempt can send it again. Pass `effect_key` to a downstream idempotency mechanism or record it in the same transaction as the external effect when both use the same database.
+Jobs retry unacknowledged claims until attempts run out. A claim can consume an attempt before launch if the runner loses its commit reply. An effect can also succeed before its acknowledgement fails. Pass `effect_key` to downstream idempotency mechanisms, or record it in the same transaction as the effect when they share a database.
 
-The runtime terminates a fresh attempt process at its handler timeout or when it loses its lease or runner. This includes a handler blocked in a native call while the host can still run its watchdog. A suspended host can miss lease renewals and allow another runner to claim the job before the original host resumes. A service may finish a request it accepted before the attempt was terminated. Use the same `effect_key` to deduplicate these requests across retries.
+The runtime terminates fresh attempt processes on timeout, lease loss, or runner loss, even in a blocked native call if the watchdog can run. A suspended host can miss renewals and resume after another runner claims the job. External requests may finish after termination. Deduplicate across automatic retries with the same `effect_key`.
 
-Deploy compiled executables at versioned paths so old runners can keep starting handlers while they drain. Stop runners from before process isolation to apply hard timeouts to every new attempt. Existing scheduled and retryable jobs keep their stored arguments and deadlines.
+Deploy versioned executable paths so draining runners can still launch handlers. Stop pre-isolation runners to apply hard timeouts to all new attempts. Scheduled and retryable jobs keep their arguments and deadlines.
 
-On `SIGTERM` or `Jobs.stop`, the runner stops claiming new work and tries to finish in-flight attempts within the grace period. When the grace period ends, it terminates running fresh processes and requests cooperative cancellation of running shared-process actors. `Jobs.stop` can return `stopping` if cleanup is still in progress. The `drained` field reports whether the runner still tracks local claims or attempts. A claim with an unknown commit outcome can remain in PostgreSQL until its lease expires.
+On `SIGTERM` or `Jobs.stop`, the runner stops claiming and lets attempts finish within the grace period. Afterward, it terminates fresh processes and requests cooperative cancellation of shared-process actors. `Jobs.stop` can return `stopping` during cleanup. `drained` indicates whether any local claims or attempts remain. Claims with unknown commit outcomes can persist until lease expiry.
 
-`Jobs.join` can wait past the grace period. It returns `stopped` after the runner observes all local attempt exits and finishes its PostgreSQL work, including background maintenance. Before closing the PostgreSQL pool, wait for `Jobs.join` to return for every runner that uses it.
+`Jobs.join` can wait past the grace period. It returns `stopped` after all local attempts exit and PostgreSQL work (including maintenance) finishes. Join every runner before closing its PostgreSQL pool.
 
-`Jobs.status`, `Jobs.join`, and `Jobs.stop` report cumulative settlement counts for that runner in `outcomes`. The fields are `completed`, `cancelled`, `discarded`, `retryable`, `scheduled`, and `released_unstarted`. Each count reflects writes PostgreSQL confirmed to the runner. Their sum is `finished`. The top-level `scheduled` counts cron jobs enqueued. `stale_acks` counts acknowledgements that applied no write, and `recovered` counts expired attempts handled by this runner's recovery loop.
+`Jobs.status`, `Jobs.join`, and `Jobs.stop` report cumulative PostgreSQL-confirmed settlements in `outcomes`: `completed`, `cancelled`, `discarded`, `retryable`, `scheduled`, and `released_unstarted`. Their sum is `finished`. Top-level `scheduled` counts cron enqueues, `stale_acks` counts acknowledgements that wrote nothing, and `recovered` counts expired attempts handled by this runner.
 
-`peak_queued_context_bytes` records the largest total size of confirmed handler contexts awaiting launch in a single claim response for this runner. It measures the job context strings in memory. PostgreSQL response framing and other process memory have separate limits.
+`peak_queued_context_bytes` is the largest total size of confirmed context strings awaiting launch in one claim response. PostgreSQL response framing and other process memory have separate limits.
 
-Use a writable PostgreSQL primary with durable commits (`synchronous_commit = on` or stronger) and enough pool connections for handlers, application transactions, and runner I/O. Durability during primary failure depends on the database's storage, replication, and failover configuration. Schedules and lease expiration use the primary's clock.
+Use a writable primary with `synchronous_commit = on` or stronger and enough connections for handlers, application transactions, and runner I/O. Failover durability depends on PostgreSQL storage, replication, and failover configuration. Schedules and lease expiry use the primary clock.
 
 #### Run trusted handlers in the application process
 
-Set `execution: "trusted_shared_process"` in an ordinary long-running `Jobs.start` runner. Each attempt runs as a Mesh actor in the application process. It uses the application's scheduler, environment, credentials, and output streams. Deploy one trust domain per process. Use fresh-process execution for `Jobs.start_effects`, `Jobs.drain`, and `Jobs.start` with `drain: true`.
+Set `execution: "trusted_shared_process"` on an ordinary long-running `Jobs.start` runner to run each attempt as an application actor. Attempts share its scheduler, environment, credentials, and output streams. Deploy one trust domain per process. `Jobs.start_effects`, `Jobs.drain`, and `Jobs.start` with `drain: true` require fresh processes.
 
-This example records one receipt per business key in a tenant's application database. Provision a separate application login per tenant. Create `tenant_app.receipts (receipt_key text PRIMARY KEY)` as the application schema owner and grant the handler login schema usage and insert privileges on `receipt_key`. Keep the queue login separate and keep other tenants' credentials out of this process. Set `statement_timeout` and `lock_timeout` on the application login. The business key comes from the producer and stays the same on retries, including an operator retry that changes the Jobs `effect_key`.
+To record one receipt per business key, provision a separate application login per tenant. As schema owner, create `tenant_app.receipts (receipt_key text PRIMARY KEY)` and grant the handler login schema usage and insert privileges on `receipt_key`. Set its `statement_timeout` and `lock_timeout`. Keep queue credentials separate and other tenants' credentials out of the process. The producer's business key stays the same even across an operator retry with a new `effect_key`.
 
 ```mesh
 fn record_receipt(key :: String) -> Int!String do
@@ -693,21 +639,21 @@ fn start_trusted_receipts(queue_pool :: PoolHandle) -> Int!String do
 end
 ```
 
-Run `Jobs.migrate` with the queue schema owner before starting the runner. Enqueue worker `record-receipt` with an argument such as `{"receipt_key":"order-47"}`.
+Run `Jobs.migrate` as queue schema owner before starting. Enqueue worker `record-receipt` with arguments like `{"receipt_key":"order-47"}`.
 
-Keep each attempt bounded. Set a job timeout, limit database and network waits, and use cooperative Mesh operations such as `Timer.sleep` between units of work. Keep resources that need explicit shutdown in application-owned code and finish synchronous connection use before yielding. Keep work in the handler actor. Actors or external work started by a handler have their own lifetimes and can outlast the attempt.
+Set a job timeout and limit database and network waits. Yield between units of work with cooperative operations such as `Timer.sleep`. Keep resources requiring explicit shutdown in application code and finish synchronous connection use before yielding. Keep work inside the handler actor; spawned actors or external work can outlive the attempt.
 
-Cancellation, timeout, lease loss, and stop can end the actor at a Mesh scheduling boundary. A synchronous database or native call occupies its scheduler thread until it returns. The runner keeps the local attempt slot until actor exit. `Jobs.stop` can report undrained work after its grace period, and `Jobs.join` waits for that work to exit. Wait for `Jobs.join` before closing application and queue pools. A Mesh panic fails the attempt. A native abort or process exit takes down the runner and its in-flight actors. Other runners recover the abandoned leases.
+Cancellation, timeout, lease loss, and stop can end an actor at a scheduling boundary. Synchronous database or native calls occupy their worker until they return. The runner holds the attempt slot until actor exit. `Jobs.stop` can report undrained work after its grace period. Wait for `Jobs.join` before closing application and queue pools. A Mesh panic fails the attempt. A native abort or process exit kills the runner and all its in-flight actors. Other runners recover their leases.
 
-PostgreSQL still checks the Jobs lease token at queue settlement. The example's application write uses a separate transaction with the tenant login's ordinary SQL privileges. It can commit after cancellation or lease expiry, including when a replacement attempt is already running. Reconcile an unknown commit by replaying the same business key. On supported GNU/Linux targets, `Jobs.start_effects` runs a fresh worker process and checks the current lease at the application write through the configured fence.
+Queue settlement checks the Jobs lease token, but the example's application transaction uses ordinary tenant SQL privileges. It can commit after cancellation or lease expiry, even during a replacement attempt. Replay the same business key after an uncertain commit. On supported GNU/Linux targets, `Jobs.start_effects` uses a fresh process and a configured fence that checks the lease at the application write.
 
 ### Read runner events
 
-Set `event_buffer` in the runner config to a capacity between 1 and 1024 to enable the reader. Set `event_log: true` to stream the same events as JSON lines on standard error. Both options default to disabled and work independently.
+Enable the reader with `event_buffer` (1–1024 events) and JSON-lines logging to standard error with `event_log: true`. Both default to disabled and operate independently.
 
-`Jobs.read_events(runner, limit)` returns `Result<String, String>`. The JSON result has an `events` array, a cumulative `dropped` count, and a `closed` flag. Use a limit between 1 and 128. Each call removes the events it returns from the runner's shared buffer. An empty batch with `closed: false` means you can poll again later. After the runner stops and you drain the buffer, the reader returns `closed: true`. Calls return an error for an unknown runner or a disabled reader.
+`Jobs.read_events(runner, limit)` returns `Result<String, String>` with JSON fields `events` (array), cumulative `dropped`, and `closed`. Use a limit of 1–128. Reading removes events from the shared buffer. Poll again after an empty batch with `closed: false`. After runner exit and buffer drain, the reader returns `closed: true`. Unknown runners or disabled readers return errors.
 
-Each event has `version: 1`, `runner_id`, an `event` name, and `observed_at_ms` from the runner's clock. Attempt events include an `attempt` object with the job ID, an opaque attempt ID, the attempt number, and timing. The same attempt ID identifies every event for one claim. It changes on a new claim, even when a snooze preserves the attempt number. `queue_wait_ms` is the time from the scheduled time to the claim observation, measured on PostgreSQL's clock. `handler_duration_ms` measures elapsed time from local launch to observation of the worker result or termination. Unavailable timings are JSON `null`.
+Events have `version: 1`, `runner_id`, `event`, and `observed_at_ms` (runner clock). Attempt events include an `attempt` object with job ID, opaque attempt ID, attempt number, and timing. One attempt ID identifies all events for a claim and changes on the next claim, even if snooze preserves the number. `queue_wait_ms` measures scheduled time to claim observation (PostgreSQL clock). `handler_duration_ms` measures local launch to observed result or termination. Missing timings are JSON `null`.
 
 | Event | Meaning |
 | --- | --- |
@@ -720,15 +666,15 @@ Each event has `version: 1`, `runner_id`, an `event` name, and `observed_at_ms` 
 | `storage_failure` | A storage operation failed. The event includes an operation name with a fixed set of possible values. |
 | `maintenance` | PostgreSQL confirmed a positive count from `recover`, `cron`, or `prune`. The count uses the same definition as the corresponding runner status field. |
 
-Acknowledgement events include a `submission` number, `handler_duration_ms`, and a nullable `failure_kind` that describes the local outcome. The failure kinds are `handler_failure`, `invalid_outcome`, `worker_failure`, `timeout`, `shutdown`, and `lease_lost`. Events omit arguments, metadata, credentials, lease tokens, and raw error text. Keep job IDs and attempt IDs out of metric labels.
+Acknowledgement events include the `submission` number, `handler_duration_ms`, and nullable `failure_kind` (`handler_failure`, `invalid_outcome`, `worker_failure`, `timeout`, `shutdown`, or `lease_lost`). Events omit arguments, metadata, credentials, lease tokens, and raw error text. Keep job and attempt IDs out of metric labels.
 
-Each sink drops new events when its buffer is full. The JSON logger buffers up to 128 events per runner plus the write in progress, and each process supports up to 16 active logger threads. Runner status includes `events_dropped` and `event_logs_dropped` when either option is enabled. The logger counts events lost to a write failure and events skipped after that failure. Its counter can advance after `Jobs.join` returns. The runner never waits for either sink. An overflowing sink can miss the final event, and process exit can interrupt pending log writes.
+Each sink drops new events when full. Loggers buffer 128 events per runner plus the active write. A process supports up to 16 active logger threads. With either sink enabled, status includes `events_dropped` and `event_logs_dropped`. The latter includes events lost to write failures and events skipped afterward, and can increase after `Jobs.join`. The runner never waits for either sink. Overflow can hide the final event, and process exit can interrupt pending log writes.
 
-With either sink enabled, runner status includes `event_buffer_bytes` with a `reader` and a `logger` entry. A disabled sink has a `null` entry. Each occupied slot is charged for the in-memory event and a full attempt identity, including the job and attempt ID strings. The charge applies even when the identity is absent or shared. `upper_bound_bytes` is the charge for a full channel. `sampled_peak_bytes` is the largest observed occupancy in those units and can miss a peak that drains between samples. The counters cover queued records and exclude unused slots, channel and allocation overhead, and records already taken for reading or logging.
+With either sink enabled, status includes an `event_buffer_bytes` object with `reader` and `logger` entries (`null` for a disabled sink). Each occupied slot counts the bytes of an in-memory event and full attempt identity, including job and attempt ID strings, even when the identity is absent or shared. `upper_bound_bytes` is the byte charge for a full channel. `sampled_peak_bytes` is the highest observed occupancy in these units and can miss peaks between samples. These counts exclude unused slots, channel and allocation overhead, and records already removed for reading or logging.
 
 ### Inspect and operate queues
 
-Use `Jobs.local_control` and `Jobs.status` from the process that owns the runner handle. Local queue actions take `queue` and one of the following actions.
+Call `Jobs.local_control` and `Jobs.status` in the runner's owning process. Local actions require `queue`:
 
 | Local action | Behavior |
 | --- | --- |
@@ -737,9 +683,9 @@ Use `Jobs.local_control` and `Jobs.status` from the process that owns the runner
 | `scale` | Set the local `limit`. Existing attempts may finish before the new limit takes effect |
 | `stop` | Begin draining this queue with optional `grace_ms`. Check its status for `stopped` before starting it again |
 
-Each queue in the status response has a `state`, `limit`, `in_flight`, `pending_claims`, and `drained`. Local settings come from the runner config on every process start. A runner in drain mode uses the queues selected at startup.
+Queue status fields are `state`, `limit`, `in_flight`, `pending_claims`, and `drained`. Local settings reset from config on restart. Drain mode uses its startup queues.
 
-Pass a JSON object to `Jobs.control` with an `action` and the fields required for that action. For example, use `json { action: "pause", queue: "default" }` to stop new claims without stopping active attempts. A new queue allows one concurrent attempt across all runners. Change that limit with `configure` or `scale`. The per-runner limits in `Jobs.start` still apply.
+Pass JSON with an `action` and its required fields to `Jobs.control`, such as `json { action: "pause", queue: "default" }` to stop claims while attempts continue. New queues allow one concurrent attempt across all runners. Use `configure` or `scale` to change that limit. Local limits still apply.
 
 | Action | Fields |
 | --- | --- |
@@ -764,15 +710,15 @@ Pass a JSON object to `Jobs.control` with an `action` and the fields required fo
 | `unschedule` | `name` |
 | `list_schedules` | Optional `after`, `limit` |
 
-`get` returns the persisted job and its error history. `list` and `search` return summaries ordered by ID. Pass the last ID as `after_id` for the next page. A cancellation of an executing job records intent. The current runner observes the intent and stops the attempt, or the lease expires and recovery settles the cancellation.
+`get` returns the job and error history. `list` and `search` return ID-ordered summaries; pass the last ID as `after_id` for the next page. Cancelling an executing job records intent. The runner stops the attempt upon observing it, or recovery settles the cancellation after lease expiry.
 
-`pause_namespace` covers every queue, including queues created while the namespace is paused. It leaves any existing attempt and queue setting in place. `resume_namespace` restores admission for active queues. `update` and `run_now` return an error for locked, missing, or ineligible jobs. Both keep the current effect key and attempt budget. An update that supplies a new schedule leaves suspended jobs suspended.
+`pause_namespace` pauses admission for all queues, including new queues, without changing queue settings or interrupting attempts. `resume_namespace` restores admission for active queues. `update` and `run_now` fail for locked, missing, or ineligible jobs. Both preserve effect key and attempt budget. Rescheduling via `update` leaves suspended jobs suspended.
 
-Set `prune_max_age_ms` in the runner config to remove old terminal jobs in bounded batches. Without it, jobs remain available for inspection until an operator prunes or deletes them. Use `drain: true` with `Jobs.start` and `Jobs.join` to recover expired claims and process eligible, due work. This drain mode starts without cron or pruning tasks and leaves future jobs scheduled.
+Set `prune_max_age_ms` in the runner config to prune old terminal jobs in bounded batches. Otherwise they remain until manual prune or delete. See [maintenance limits](jobs-operations.md#set-maintenance-limits). With `drain: true`, `Jobs.start` recovers expired claims and processes eligible due work, without cron or pruning. It leaves future jobs scheduled. Wait with `Jobs.join`.
 
 ### Run a bounded drain
 
-`Jobs.drain` takes the same named handler and runner config as `Jobs.start`. Give the config an explicit `namespace` and pass the drain options separately.
+`Jobs.drain` takes the same named handler and config as `Jobs.start`. Specify a `namespace` and separate drain options:
 
 ```mesh
 fn drain_receipts(pool :: PoolHandle, config :: String) -> String!String do
@@ -781,7 +727,7 @@ fn drain_receipts(pool :: PoolHandle, config :: String) -> String!String do
 end
 ```
 
-The drain recovers up to `max_jobs` expired attempts in the selected queues and worker versions before claiming new work. It runs each claimed attempt in a separate process and waits for settlement before claiming another job. Queue state and database-wide concurrency limits apply.
+The drain recovers up to `max_jobs` expired attempts for the selected queues and worker versions before claiming. It runs each attempt in a fresh process and waits for settlement before the next claim. Queue state and database concurrency limits apply.
 
 | Option | Meaning |
 |--------|---------|
@@ -790,21 +736,21 @@ The drain recovers up to `max_jobs` expired attempts in the selected queues and 
 | `recursive` | Required. With `false`, the drain takes up to `max_jobs` eligible IDs in priority, schedule, and insertion order at the start and attempts each at most once. With `true`, it can also claim newly eligible jobs until it reaches the budget. |
 | `on_error` | Required. `"stop"` stops after a committed retryable or discarded result. `"continue"` allows the drain to claim more jobs. Both return settlement counts. A claim, launch, or unconfirmed settlement error returns `Err`. |
 
-The report includes `claimed`, `finished`, `outcomes`, and `recovered`. The `finished` count sums the committed outcomes of attempts claimed by this call. `budget_hit` reports whether the call used all its claims. `remaining` reports eligible or executing work in the selected active queues and cutoff at the time of the final PostgreSQL query. It can be true when another runner holds capacity, a transaction holds a row lock, or the call drained only its initial IDs. The `stop_reason` is `budget`, `job_error`, `idle`, or `shutdown`. An idle drain returns after a pass with no claim and leaves locked or otherwise unavailable work for another call.
+The report includes `claimed`, `finished` (committed outcomes for this call's claims), `outcomes`, and `recovered`. `budget_hit` means the claim budget ran out. `remaining` means eligible or executing work exists in the selected active queues through the cutoff at the final PostgreSQL query. Another runner holding capacity, locked rows, or a drain limited to initial IDs can leave work remaining. `stop_reason` is `budget`, `job_error`, `idle`, or `shutdown`. An idle pass with no claim leaves unavailable work for another call.
 
-Use a dedicated namespace for each test. See [Testing durable jobs](/docs/testing/#testing-durable-jobs) for enqueue assertions and direct handler tests.
+Use a separate namespace per test. See [Testing durable jobs](/docs/testing/#testing-durable-jobs) for enqueue assertions and direct handler tests.
 
-For maintenance settings, role grants, recovery, and concurrent reindex, use the [Jobs operations runbook](jobs-operations.md).
+See the [Jobs operations runbook](jobs-operations.md) for maintenance, grants, recovery, and concurrent reindex.
 
 ### Recurring jobs
 
-The `schedule` action stores a five-field cron expression or an alias such as `@daily`. It accepts an IANA time zone such as `America/New_York` and defaults to `Etc/UTC`. Runners enqueue each occurrence and advance its cursor in one transaction. Nonexistent local minutes during the spring clock change are skipped. Repeated local minutes in the fall can each enqueue a job.
+`schedule` accepts five-field cron expressions or aliases such as `@daily`. Time zones use IANA names (such as `America/New_York`). The default is `Etc/UTC`. Runners enqueue occurrences and advance the cursor in one transaction. Cron skips nonexistent spring clock-change minutes and can enqueue jobs for both occurrences of a repeated fall minute.
 
-`misfire` controls missed occurrences within `lookback_minutes` (up to 1,440). `skip` checks the current minute, `coalesce` picks the most recent match, and `catch_up` enqueues all matches in order. `@reboot` enqueues once per namespace activation. A new activation begins after 60 seconds without a committed scheduler heartbeat.
+`misfire` controls missed occurrences within `lookback_minutes` (up to 1,440). `skip` checks the current minute, `coalesce` picks the latest match, and `catch_up` enqueues all matches in order. `@reboot` enqueues once per namespace activation. A new activation begins after 60 seconds without a committed scheduler heartbeat.
 
 ## Timers
 
-Timers use monotonic deadlines. Sleeping an actor yields its scheduler worker so other actors can run.
+Timers use monotonic deadlines. Sleeping actors yield their workers.
 
 | Function | Returns | Description |
 |----------|---------|-------------|
@@ -827,7 +773,7 @@ fn main() do
 end
 ```
 
-`Timer.send_after` delivers a plain message, which an actor's `receive` sees but a service's `cast` handler does not: a service dispatches on a tag that only its generated functions know. To reach a service after a delay, schedule a function that casts:
+`Timer.send_after` delivers a plain actor message, not the tag a service uses to dispatch casts. To reach a service, schedule a function that calls its generated cast method:
 
 ```mesh
 service Writer do
@@ -848,11 +794,11 @@ fn main() do
 end
 ```
 
-The function runs in its own actor, which is not linked to the caller: a failing callback does not take the caller down. Values it captures stay alive until it has run. As with `send_after`, the program does not wait for a pending timer once `main` has returned and every remaining actor is idle.
+The callback runs in its own unlinked actor, so failure does not stop the caller. It retains captured values until it finishes. Like `send_after`, a pending timer does not keep the program alive once `main` returns and all remaining actors are idle.
 
 ## Bounded Channels
 
-`Channel` provides bounded, in-process queues. A `Channel<T>` carries values of one type `T`, of any type; creation and queue operations return `Result`, and producers use `try_send` and never wait for space.
+`Channel<T>` is a bounded in-process queue for values of type `T`. Any type is allowed. Creation and queue operations return `Result`. Producers never wait for space.
 
 ```mesh
 fn round_trip(value :: Int) -> Int!String do
@@ -882,17 +828,17 @@ end
 
 Overflow policies are:
 
-- `:reject_newest` — keep queued values and return `Err("channel full")` for the new value.
-- `:drop_oldest` — discard the oldest value and enqueue the new value.
-- `:latest_only` — discard every queued value and retain only the newest.
+- `:reject_newest`: Keep queued values and return `Err("channel full")`.
+- `:drop_oldest`: Discard the oldest value and enqueue the new one.
+- `:latest_only`: Replace all queued values with the newest.
 
-`Channel.recv` takes nanoseconds. Use `Duration.millis` or `Duration.seconds` to make the unit explicit and to detect overflow.
+`Channel.recv` uses nanoseconds. Use `Duration.millis` or `Duration.seconds` for explicit units and overflow checks.
 
-A queued value takes eight bytes plus the size of whatever it references: a `String`, a list, or a struct is copied out of the sender's heap as it is sent, and into the receiver's as it is received, so actors can share a channel. `bounded_bytes` bounds that total too; a value larger than the whole byte capacity is rejected, whatever the policy, with `Err("value exceeds the channel byte capacity")`. `try_send` returns `Ok(0)` on acceptance and may return `"channel busy"` instead of waiting for the shared registry lock. An actor waiting in `recv` is suspended until a value arrives or the timeout passes, so its scheduler worker runs other actors meanwhile.
+Each value costs eight bytes plus referenced data (strings, lists, or structs, for example). Mesh copies it from the sender's heap to the queue and then to the receiver, so actors can share channels. `bounded_bytes` bounds the total. Any policy rejects a value larger than the byte capacity with `Err("value exceeds the channel byte capacity")`. `try_send` returns `Ok(0)` on acceptance or may return `Err("channel busy")` rather than wait for the registry lock. `recv` yields its worker until a value arrives or the timeout expires.
 
 ## Process Names and Shutdown
 
-`Process` manages actors within the current runtime and coordinates graceful shutdown.
+`Process` provides local naming, monitoring, and process shutdown:
 
 | Function | Returns | Description |
 |----------|---------|-------------|
@@ -905,10 +851,7 @@ A queued value takes eight bytes plus the size of whatever it references: a `Str
 | `Process.request_shutdown()` | `Unit` | Set the shutdown flag programmatically |
 | `Process.exit(status)` | `Unit` | Exit the native process with a status code, 0 to 255 (any other status exits with 1) |
 
-`Process.whereis` returns an untyped `Pid`, which accepts any message, so a
-send through it does not tell the compiler what the actor receives. When an
-actor is reached only that way, give its pid a message type where it is
-spawned; otherwise the actor is error E0079:
+`Process.whereis` returns an untyped `Pid` that accepts any message. If no other send or spawn provides the actor's message type, annotate its spawned PID to avoid E0079:
 
 ```mesh
 actor counter() do
@@ -925,16 +868,13 @@ fn main() do
 end
 ```
 
-HTTP servers observe the same shutdown flag: after shutdown is requested they stop accepting new connections and drain connections already accepted.
+On a shutdown request, HTTP servers stop accepting connections and drain those already accepted.
 
-Create and remove monitors from the actor that owns them: a monitor's
-message is one of that actor's messages, so `Process.monitor` outside an
-actor is a compile-time error (E0086). `Process.demonitor` returns `1` for a
-reference the calling actor does not hold.
+Create and remove monitors from their owning actor. `Process.monitor` outside an actor fails at compile time with E0086. `Process.demonitor` returns `1` for a reference the caller does not own.
 
 ## Deterministic Random Values
 
-`Random` is a deterministic, explicitly state-threaded pseudo-random generator. It is useful for simulations, scheduling choices, and reproducible tests; it is not a cryptographic random source.
+`Random` uses explicit pseudo-random state for reproducible simulations, scheduling choices, and tests. It is not cryptographic.
 
 ```mesh
 fn main() do

@@ -68,30 +68,27 @@ function validateSupportContract(baseRoot) {
 
   requireIncludes(errors, toolingPath, tooling, [
     '### Support tiers',
-    'Mesh only publishes repo-owned format-on-save guidance for the first-class editors in the [support tiers](#support-tiers) below.',
-    'Best-effort editors should invoke `meshc fmt <file>` directly and treat that integration as user-maintained.',
-    'The JSON-RPC transport is shared across editors, but Mesh only publishes repo-owned editor-host guidance for VS Code and Neovim.',
-    'Best-effort editors that support LSP can point their client at:',
-    'editor-facing behaviors over real stdio JSON-RPC',
+    '`meshc fmt <file>`',
     '| **Go-to-definition** | Jump to definitions in the current document |',
-    '### VS Code',
-    'VS Code is a first-class editor host in the public Mesh tooling contract.',
-    'bash scripts/verify-m036-s03.sh',
-    '### Neovim',
-    'Neovim is a first-class editor host in the public Mesh tooling contract for the audited classic syntax plus native `meshc lsp` path already proven in `scripts/verify-m036-s02.sh`.',
-    'Use the Neovim-specific verifier below when you only need to replay this pack\'s bounded proof surface:',
+    '### LSP client configuration',
+    '"command": "meshc"',
+    '"args": ["lsp"]',
+    '### VS Code installation',
+    'marketplace.visualstudio.com/items?itemName=OpenWorthTechnologies.mesh-lang',
+    '### Neovim installation',
+    'Neovim 0.11+',
+    'pack/*/start/mesh-nvim',
     '### Best-effort editors',
-    'Mesh does not publish repo-owned editor-host smoke, packaging, or troubleshooting guides for those setups.',
     '| VS Code Extension | Marketplace or VSIX | First-class VS Code host for the shared grammar and Mesh LSP |',
     '| Neovim Pack | Native package runtime | First-class Neovim host for classic syntax and `meshc lsp` |',
   ])
   requireMatches(errors, toolingPath, tooling, [
     {
-      regex: /\| First-class \| VS Code and Neovim \| Public docs, editor-specific READMEs, and repo-owned proof cover the published install\/run path\. \|/,
+      regex: /\| First-class \| VS Code and Neovim \|[^\n]*LSP/,
       description: 'the first-class support-tier table row',
     },
     {
-      regex: /\| Best-effort \| Emacs, Helix, Zed, Sublime Text, TextMate reuse, and similar setups \| Reuse the shared `meshc lsp` transport or VS Code TextMate grammar, but Mesh does not publish repo-owned editor-host smoke for these integrations\. \|/,
+      regex: /\| Best-effort \| Emacs, Helix, Zed, Sublime Text, TextMate[^|]*\|[^\n]*TextMate grammar/,
       description: 'the best-effort support-tier table row',
     },
   ])
@@ -175,7 +172,7 @@ test('contract validation fails closed on stale Other Editors wording and best-e
   const toolingPath = 'website/docs/docs/tooling/index.md'
   let mutatedTooling = readFrom(tmpRoot, toolingPath)
   mutatedTooling = mutatedTooling.replace('### Best-effort editors', '### Other Editors')
-  mutatedTooling = mutatedTooling.replace('| Best-effort | Emacs, Helix, Zed, Sublime Text, TextMate reuse, and similar setups | Reuse the shared `meshc lsp` transport or VS Code TextMate grammar, but Mesh does not publish repo-owned editor-host smoke for these integrations. |', '| Best-effort | Most editors | Reuse the shared `meshc lsp` transport. |')
+  mutatedTooling = mutatedTooling.replace('| Best-effort | Emacs, Helix, Zed, Sublime Text, TextMate, and other editors |', '| Best-effort | Most editors |')
   writeTo(tmpRoot, toolingPath, mutatedTooling)
 
   const errors = validateSupportContract(tmpRoot)
@@ -206,10 +203,11 @@ test('the existing M034 tooling-page helper still passes on the current repo', (
   assert.equal(result.status, 0, result.stderr || result.stdout)
 })
 
-test('the existing M034 tooling-page helper still fails when a required runbook marker drifts', (t) => {
+test('the existing M034 tooling-page helper still fails when the public link to the contributor runbook drifts', (t) => {
   const tmpRoot = mkTmpDir(t, 'verify-m036-s03-m034-')
   for (const relativePath of [
     'README.md',
+    'CONTRIBUTING.md',
     'website/docs/docs/getting-started/index.md',
     'website/docs/docs/tooling/index.md',
     'website/docs/public/install.sh',
@@ -220,10 +218,10 @@ test('the existing M034 tooling-page helper still fails when a required runbook 
   }
 
   const toolingPath = path.join(tmpRoot, 'website/docs/docs/tooling/index.md')
-  const mutatedTooling = fs.readFileSync(toolingPath, 'utf8').replace('.tmp/m034-s05/verify/remote-runs.json', '')
+  const mutatedTooling = fs.readFileSync(toolingPath, 'utf8').replace('CONTRIBUTING.md#releasing', 'CONTRIBUTING.md')
   fs.writeFileSync(toolingPath, mutatedTooling)
 
   const result = runM034Helper(['local-docs', '--root', tmpRoot])
   assert.notEqual(result.status, 0, 'local-docs should fail when a required M034 tooling marker is missing')
-  assert.match(result.stderr, /website\/docs\/docs\/tooling\/index\.md missing '.tmp\/m034-s05\/verify\/remote-runs\.json'/)
+  assert.match(result.stderr, /website\/docs\/docs\/tooling\/index\.md missing '[^']*CONTRIBUTING\.md#releasing'/)
 })

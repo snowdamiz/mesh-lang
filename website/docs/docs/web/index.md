@@ -5,13 +5,11 @@ description: HTTP servers and clients, JSON, WebSocket servers and clients, rout
 
 # Web
 
-Mesh includes HTTP and WebSocket servers and scheduler-aware outbound clients, so you can build web applications without external packages. The uppercase `HTTP` module is the inbound server surface; lowercase `Http` is the outbound client.
-
-> **Autonomous clusters:** This page explains web primitives. Continue with [Autonomous Clusters](/docs/autonomous-clusters/) for adaptive ingress routing and admission control.
+Mesh includes HTTP and WebSocket servers and scheduler-aware clients without external packages. Use uppercase `HTTP` for the server and `Http` for the client. For adaptive routing and admission control, see [Autonomous Clusters](/docs/autonomous-clusters/).
 
 ## HTTP Server
 
-Create an HTTP server by building a router, adding routes, and starting the server with `HTTP.serve`:
+Register a route and start the server:
 
 ```mesh
 fn handler(request) do
@@ -25,11 +23,11 @@ fn main() do
 end
 ```
 
-The server listens on the specified port and dispatches incoming requests to the matching handler function. Each handler receives a `Request` and returns a `Response`.
+Each matching handler receives a `Request` and returns a `Response`.
 
 ### Creating Responses
 
-Use `HTTP.response` to create a response with a status code and body. Responses default to `application/json; charset=utf-8`, even when the body is plain text. Use `HTTP.response_with_headers` to add headers or override `Content-Type`:
+`HTTP.response(status, body)` defaults to `application/json; charset=utf-8`, even for plain text. Add headers or override `Content-Type` with `HTTP.response_with_headers`:
 
 ```mesh
 fn handler(request) do
@@ -40,15 +38,13 @@ fn handler(request) do
 end
 ```
 
-For encrypted envelopes and other binary payloads, use `Request.body_bytes(request)` and `HTTP.response_bytes(status, bytes)`. Binary responses default to `application/octet-stream`; use `HTTP.response_bytes_with_headers(status, bytes, headers)` when the response also needs headers such as `Cache-Control: no-store`.
-
-Common status codes: `200` (OK), `201` (Created), `400` (Bad Request), `401` (Unauthorized), `404` (Not Found), `500` (Internal Server Error).
+For binary payloads, use `Request.body_bytes(request)` and `HTTP.response_bytes(status, bytes)`. Binary responses default to `application/octet-stream`. Use `HTTP.response_bytes_with_headers(status, bytes, headers)` to add headers.
 
 ## Routing
 
 ### Basic Routes
 
-Use `HTTP.route` to register a handler for a path. The router checks exact paths first, parameterized paths second, and wildcards last. Within each category, the first registered match wins:
+`HTTP.route` matches any HTTP method. The router checks exact paths first, then parameterized paths, then wildcards. Within a category, the first registered match wins:
 
 ```mesh
 fn home_handler(request) do
@@ -69,7 +65,7 @@ end
 
 ### Method-Specific Routes
 
-Use `HTTP.on_get`, `HTTP.on_post`, `HTTP.on_put`, and `HTTP.on_delete` to match specific HTTP methods:
+Match specific methods with `HTTP.on_get`, `HTTP.on_post`, `HTTP.on_put`, or `HTTP.on_delete`:
 
 ```mesh
 fn me_handler(request) do
@@ -102,34 +98,15 @@ fn main() do
 end
 ```
 
-Route precedence: static paths like `/users/me` are matched before parameterized paths like `/users/:id`. The wildcard `/*` matches any path not matched by other routes.
+Here `/users/me` takes precedence over `/users/:id`, and `/*` matches paths with no other match.
 
 ### Path Parameters
 
-Use `:param` syntax in route paths to capture dynamic segments. Access captured values with `Request.param`:
-
-```mesh
-fn user_handler(request) do
-  let param = Request.param(request, "id")
-  case param do
-    Some(id) -> HTTP.response(200, id)
-    None -> HTTP.response(400, "missing id")
-  end
-end
-
-fn main() do
-  let r = HTTP.router()
-  let r = HTTP.on_get(r, "/users/:id", user_handler)
-  HTTP.serve(r, 8080)
-end
-```
-
-`Request.param` returns an `Option` -- `Some(value)` if the parameter exists, `None` otherwise. Use pattern matching to handle both cases.
+Use `:param` to capture a path segment. As in the [method-specific routing example](#method-specific-routes), `Request.param(request, name)` returns `Some(value)` or `None`.
 
 ### Clustered Routes
 
-In a cluster, wrap a handler in `HTTP.clustered` to let Mesh choose the node
-that runs it and record each request for replay:
+Use `HTTP.clustered` to let Mesh route a request to a node and retain its record for replay:
 
 ```mesh
 pub fn handle_get_account(request :: Request) -> Response do
@@ -151,30 +128,13 @@ fn main() do
 end
 ```
 
-`HTTP.clustered(handler)` and `HTTP.clustered(N, handler)` are valid only as
-the handler argument of `HTTP.route` or `HTTP.on_*`. The handler must be a
-public function named directly or through its module, and `N` must be a
-positive integer literal: the total number of copies of each request's record,
-including the node that runs it. Omitting `N` uses the manifest's
-`[cluster].default_replicas`, or 2 without one, and one handler cannot be
-registered with two different counts.
+Use `HTTP.clustered(handler)` or `HTTP.clustered(N, handler)` only as the handler argument of `HTTP.route` or `HTTP.on_*`. Name a public function directly or qualify it with its module. `N` is a positive integer literal counting all copies of the request record, including the executing node. It defaults to `[cluster].default_replicas` (2 if unset). One handler cannot have two replica counts.
 
-The runtime records the request, runs the handler on the selected node, and
-adds `X-Mesh-Continuity-Request-Key`, `X-Mesh-Ingress-Node`,
-`X-Mesh-Execution-Node`, and `X-Mesh-Routed-Remotely` headers to the response.
-A request carrying an `Idempotency-Key` header gets a key scoped to the
-application, handler, and tenant. Repeating a completed request with the same
-key replays the retained response with `Idempotency-Replayed: true`; reusing
-the key for a different request is rejected. When a request cannot be placed,
-the response is `503` with a JSON `error` field. A process without peers
-answers every request to a route with a count above 1 with
-`{"error":"replica_required_unavailable"}`. See
-[Autonomous Clusters](/docs/autonomous-clusters/#handler-and-replica-semantics)
-for replica, replay, and routing rules.
+Clustered responses include `X-Mesh-Continuity-Request-Key`, `X-Mesh-Ingress-Node`, `X-Mesh-Execution-Node`, and `X-Mesh-Routed-Remotely`. Repeat a completed request with the same `Idempotency-Key` to replay the retained response with `Idempotency-Replayed: true`. Reusing a key for a different request is rejected. See [request identity and safe replay](/docs/autonomous-clusters/#request-identity-and-safe-replay) for key scope.
+
+If Mesh cannot place a request, it returns `503` with a JSON `error` field. Without peers, routes requiring more than one replica return `{"error":"replica_required_unavailable"}`. See [handler and replica semantics](/docs/autonomous-clusters/#handler-and-replica-semantics).
 
 ### Request Accessors
-
-The `Request` module provides accessors for reading request data:
 
 | Function | Returns | Description |
 |----------|---------|-------------|
@@ -188,17 +148,17 @@ The `Request` module provides accessors for reading request data:
 | `HTTP.request_id(request)` | `String` | Runtime-generated request correlation ID |
 | `HTTP.idempotency_key(request)` | `Option<String>` | Validated idempotency key, when supplied |
 
-The server bounds each request: the request line and complete header section are limited to 8 KiB, at most 100 headers are accepted, and the body is limited to 1 MiB. Requests using `Transfer-Encoding` are rejected; send a bounded `Content-Length`.
+The server limits the request line and full header section to 8 KiB each, header count to 100, and body to 1 MiB. Send a bounded `Content-Length`. The server rejects `Transfer-Encoding`.
 
-`HTTP.idempotency_key` reads the case-insensitive `Idempotency-Key` header. Keys must contain 1–255 visible ASCII bytes with no surrounding whitespace; an invalid key makes the server return `400` before the route handler runs.
+`HTTP.idempotency_key` reads the case-insensitive `Idempotency-Key` header. Keys must contain 1–255 visible ASCII bytes with no surrounding whitespace. Invalid keys return `400` before the handler runs.
 
 ### Graceful Shutdown
 
-Call `Process.install_shutdown_signals()` before serving to translate native `SIGINT` and `SIGTERM` into a shutdown request. `HTTP.serve` and `HTTP.serve_tls` then stop accepting new connections and drain connections they already accepted. Application code can trigger the same path with `Process.request_shutdown()`.
+Call `Process.install_shutdown_signals()` before serving. On `SIGINT`, `SIGTERM`, or a call to `Process.request_shutdown()`, `HTTP.serve` and `HTTP.serve_tls` stop accepting connections and drain existing ones.
 
 ## Middleware
 
-Middleware functions wrap request handling with cross-cutting concerns like logging, authentication, or CORS. Add middleware with `HTTP.use`:
+Register middleware for logging, authentication, or CORS with `HTTP.use`:
 
 ```mesh
 fn logger(request :: Request, next) -> Response do
@@ -235,20 +195,13 @@ end
 
 ### Middleware Signature
 
-A middleware function takes two arguments:
-
-- **`request`** -- the incoming `Request`
-- **`next`** -- a continuation function that passes the request to the next middleware or the final handler
-
-Call `next(request)` to continue the chain. Return a `Response` directly (without calling `next`) to short-circuit the chain, as shown in the `auth_check` example above.
-
-Middleware runs in the order added with `HTTP.use`. In the example above, every request passes through `logger` first, then `auth_check`, and finally the matched route handler.
+Middleware receives a `Request` and a continuation function, `next`. Call `next(request)` to continue to the next middleware or handler. Return a `Response` without calling `next` to stop the chain. Middleware runs in registration order (here, `logger` then `auth_check`).
 
 ## JSON
 
 ### JSON Object Literals
 
-Use `json { }` to construct JSON objects without manual string escaping or heredoc interpolation. Passed as a `String` argument, the result is its JSON text, so it goes directly to `HTTP.response`:
+Pass a `json { }` object directly to `HTTP.response` as its JSON text:
 
 ```mesh
 fn api_handler(request) do
@@ -260,21 +213,11 @@ fn error_handler(request) do
 end
 ```
 
-Values are serialized based on their Mesh type: `String` → quoted, `Int`/`Float` → unquoted number, `Bool` → `true`/`false`, `nil` → `null`, `Option<T>` → `null` or value, `List<T>` → array, struct with `deriving(Json)` → nested object. See [JSON Literals](/docs/language-basics/#json-literals) in the Language Basics guide for the full type table.
-
-Nested `json { }` values embed raw — no double-encoding:
-
-```mesh
-let inner = json { code: 200 }
-let outer = json { result: inner, ok: true }
-# outer is: {"result":{"code":200},"ok":true}
-```
-
-> **Note:** Keys must be bare identifiers. Reserved keywords (`type`, `fn`, `let`, etc.) cannot be used as keys — use heredoc strings for JSON objects with keyword-named fields.
+See [JSON Literals](/docs/language-basics/#json-literals) for the type mapping, nested objects without double-encoding, and key restrictions.
 
 ### Json Module
 
-`Json.parse` creates a structured `Json` value. Navigation and scalar conversion are checked, so a missing field, out-of-range array index, or unexpected type returns `Err`. Every step returns a `Result`, so `?` chains them:
+`Json.parse` returns a structured `Json` value. Checked accessors return `Err` for missing fields, invalid indices, or wrong types. Chain their results with `?`:
 
 ```mesh
 fn first_user_name(body :: String) -> String!String do
@@ -293,7 +236,9 @@ fn main() do
 end
 ```
 
-`JSON` is an alias of the same module. `Json.encode` also takes any value JSON can hold: `Int`, `Float`, `Bool`, `String`, tuples (as arrays), and `Option` (`None` is `null`), `List` and `Map<String, V>` of them, and types with `deriving(Json)`. Object keys are written in the object's own order: a `json { }` literal's as written, a struct's fields as declared, a `Map`'s as it iterates (insertion order), and a parsed object's as the text had them (a repeated key keeps its first place and its last value).
+`JSON` aliases `Json`. `Json.encode` accepts `Int`, `Float`, `Bool`, `String`, tuples (arrays), `Option` (`None` is `null`), `List` and `Map<String, V>` of supported values, and types with `deriving(Json)`.
+
+Encoding preserves key order: literal order, struct declaration order, map insertion order, or parsed text order. Duplicate parsed keys keep their first position and last value.
 
 | Function | Returns | Description |
 |----------|---------|-------------|
@@ -313,7 +258,7 @@ end
 | `Json.as_float(value)` | `Result<Float, String>` | Require a JSON number |
 | `Json.as_bool(value)` | `Result<Bool, String>` | Require a JSON boolean |
 
-The older `Json.get(json_text, key)`, `Json.get_nested(json_text, first, second)`, and `Json.is_string(json_text, key)` helpers operate on JSON text and return lossy scalar strings. Prefer `Json.parse` plus the checked structured accessors for new code.
+Legacy `Json.get(json_text, key)`, `Json.get_nested(json_text, first, second)`, and `Json.is_string(json_text, key)` operate on JSON text and provide lossy scalar access. Prefer checked accessors on `Json.parse` results.
 
 ### Struct Serialization with deriving(Json)
 
@@ -341,19 +286,11 @@ fn main() do
 end
 ```
 
-For HTTP handlers, combine JSON encoding with `HTTP.response` to return JSON responses:
-
-```mesh
-fn api_handler(request) do
-  let body = Request.body(request)
-  # Process the JSON body...
-  HTTP.response(200, json { status: "ok" })
-end
-```
+Use the encoded string as an HTTP response body, or return a [JSON object literal](#json-object-literals) directly.
 
 ## WebSocket
 
-Mesh includes a built-in WebSocket server for real-time bidirectional communication. Create a WebSocket server with `Ws.serve`, providing three lifecycle callbacks:
+Start a WebSocket server with three lifecycle callbacks:
 
 ```mesh
 fn on_connect(conn, path, headers) do
@@ -383,9 +320,7 @@ end
 | `on_message` | `(conn, msg)` | Called for each message from the client. Its return value is discarded. |
 | `on_close` | `(conn, code, reason)` | Called with the close code and reason. Cleanup is automatic, and the return value is discarded. |
 
-Each WebSocket connection runs as an isolated actor. If a handler crashes, only that connection is affected -- the server continues accepting new connections.
-
-`Ws.serve` starts its accept loop on a background thread and returns after binding the port. Keep the native process alive with your HTTP server or other application work.
+Each connection is an isolated actor, so handler crashes affect only that connection. `Ws.serve` returns after binding the port and accepts connections in a background thread. Keep the process alive with an HTTP server or other work.
 
 ### Sending Messages
 
@@ -402,7 +337,7 @@ end
 
 ### Rooms and Broadcasting
 
-Rooms provide pub/sub messaging. Connections can join named rooms and broadcast messages to all room members:
+Join named rooms to broadcast to their members:
 
 ```mesh
 fn on_connect(conn, path, headers) do
@@ -434,17 +369,11 @@ end
 | `Ws.broadcast(room, msg)` | `Int` | Send to every room member; returns the local write-failure count |
 | `Ws.broadcast_except(room, msg, conn)` | `Int` | Send to all room members except one local connection |
 
-Room membership is automatically cleaned up when a connection disconnects -- you do not need to manually call `Ws.leave` in the `on_close` callback.
-
-A failed room write disconnects that recipient, allowing it to reconnect and
-recover missed data. Applications must perform catch-up after subscribing;
-room broadcasts are notifications, not durable delivery acknowledgements.
-
-In a distributed cluster, `Ws.broadcast` automatically forwards messages to room members on other nodes.
+Disconnects remove room membership automatically. A failed room write disconnects its recipient. Broadcasts reach room members on other cluster nodes but are not durable delivery acknowledgements. Catch up on missed data after subscribing.
 
 ## WebSocket Client
 
-`WsClient` is the outbound client surface. It accepts `ws://` and certificate-validated `wss://` URLs, yields while connecting or waiting for a message, and bounds both message size and the inbound queue.
+`WsClient` accepts `ws://` and certificate-validated `wss://` URLs. It yields while connecting or receiving and bounds message size and its inbound queue.
 
 ```mesh
 fn exchange(url :: String, options :: Int) -> Int!String do
@@ -497,7 +426,14 @@ end
 | `WsClient.close(connection, code, reason)` | `Result<Unit, String>` | Send a close frame and release the handle |
 | `WsClient.reconnect_delay(attempt, base_ms, max_ms, jitter_ppm)` | `Result<Int, String>` | Return a bounded exponential backoff delay in milliseconds, with jitter |
 
-Options default to a 10-second connect timeout, 30-second heartbeat timeout, 1 MiB message limit, and 256-message queue. Connect timeouts must be 1–120,000 ms, heartbeat timeouts 1,000–300,000 ms, message limits 1 byte–16 MiB, and queue capacities 1–65,536. Setters retain the fluent handle; `connect` performs validation and consumes it.
+Setters return the same options handle. `connect` validates and consumes it.
+
+| Option | Default | Accepted range |
+|--------|---------|----------------|
+| Connect timeout | 10 seconds | 1–120,000 ms |
+| Heartbeat timeout | 30 seconds | 1,000–300,000 ms |
+| Message limit | 1 MiB | 1 byte–16 MiB |
+| Queue capacity | 256 messages | 1–65,536 messages |
 
 `WsMessage` has four fields:
 
@@ -508,9 +444,9 @@ Options default to a 10-second connect timeout, 30-second heartbeat timeout, 1 M
 | `close_code` | `Int` | Close code for `"close"`, otherwise `0` |
 | `close_reason` | `String` | Close reason for `"close"`, otherwise empty |
 
-`WsClient.recv` returns `Err("TIMEOUT: WebSocket receive")` when no message arrives within `timeout_ms`; a negative timeout is an error. Queue overflow closes the connection with a `BACKPRESSURE` error rather than dropping data silently. Heartbeat timeout and other disconnects are observable errors.
+`WsClient.recv` returns `Err("TIMEOUT: WebSocket receive")` on receive timeout and rejects negative timeouts. Queue overflow closes the connection with a `BACKPRESSURE` error. Heartbeat timeouts and other disconnects also return errors.
 
-Reconnect is deliberately explicit. After an interruption, the caller chooses whether to reconnect, uses `reconnect_delay`, restores subscriptions, and checks source sequence numbers for regressions. The helper doubles `base_ms` for each attempt up to `max_ms`, then picks a delay within `jitter_ppm` parts per million of that value, never above `max_ms`. It accepts attempts `0..62`, positive `base_ms <= max_ms`, and jitter from `0` to `1_000_000`; other arguments return `Err`. The runtime never restores subscriptions or retries writes implicitly.
+After a disconnect, choose whether to reconnect, restore subscriptions, and check source sequence numbers for regressions. The runtime never restores subscriptions or retries writes automatically. `reconnect_delay` doubles `base_ms` per attempt up to `max_ms`, with jitter within `jitter_ppm` parts per million and a cap of `max_ms`. Valid arguments are attempts `0..62`, positive `base_ms <= max_ms`, and jitter `0..1_000_000`. Others return `Err`.
 
 ## TLS
 
@@ -528,15 +464,13 @@ fn main() do
 end
 ```
 
-The server performs TLS negotiation with rustls. `Ws.serve_tls(on_connect, on_message, on_close, port, "cert.pem", "key.pem")` serves `wss://` the same way; certificates it cannot load are reported and it returns without serving. The outbound `WsClient` supports certificate-validated `wss://` connections directly.
+Both servers negotiate TLS with rustls. `Ws.serve_tls(on_connect, on_message, on_close, port, "cert.pem", "key.pem")` serves `wss://`. If it cannot load a certificate, it reports the error and returns without serving.
 
 ## HTTP Client
 
-Mesh provides a fluent builder API for making outbound HTTP requests via the `Http` module (note: lowercase `Http`, distinct from the `HTTP` server module).
-
 ### Fluent Builder
 
-Builder functions return the same single-use request handle, so pipe them:
+Pipe builder functions that return the same single-use request handle:
 
 ```mesh
 fn main() do
@@ -573,9 +507,9 @@ end
 | `Http.max_response_bytes(req, bytes)` | Set the buffered or streamed response limit |
 | `Http.send(req)` | Yield while executing; return `Result<HttpResponse, String>` |
 
-`HttpResponse` has `status`, `body`, `body_bytes`, and `headers` fields. `body_bytes` always preserves the exact response bytes; `body` is empty when the payload is not valid UTF-8. HTTP status errors such as 404 are successful protocol responses and therefore return `Ok`; inspect `status`. Network, timeout, and body-limit failures return `Err`.
+`HttpResponse` has `status`, `body`, `body_bytes`, and `headers` fields. `body_bytes` preserves exact bytes. `body` is empty for invalid UTF-8. HTTP error statuses such as 404 return `Ok(response)`, so inspect `status`. Network, timeout, and body-limit failures return `Err`.
 
-Timeouts must be between 1 and 120,000 milliseconds. Requests follow the HTTP client's default of up to 10 redirects unless `Http.max_redirects` sets a request-local limit from 0 through 20. Responses default to an 8 MiB limit and cannot be configured above 64 MiB.
+Timeouts range from 1 to 120,000 ms. Redirects default to 10 (range 0–20); response limits default to 8 MiB (maximum 64 MiB).
 
 ### POST Requests
 
@@ -594,7 +528,7 @@ end
 
 ### Streaming
 
-`Http.stream` emits valid UTF-8 `String` chunks. `Http.stream_bytes` emits binary-safe `Bytes`. Each callback completes before the next bounded 8 KiB chunk is read, providing backpressure.
+`Http.stream` emits UTF-8 `String` chunks and `Http.stream_bytes` emits `Bytes`. The I/O thread waits for each callback before reading the next chunk (up to 8 KiB).
 
 ```mesh
 fn main() do
@@ -610,13 +544,13 @@ fn main() do
 end
 ```
 
-Return `"stop"` from a callback to end the stream, or pass the returned handle to `Http.cancel`. Streaming begins on a dedicated I/O thread and does not block a scheduler worker. The callback API has no error channel; a setup or read failure ends the stream and is visible through `Http.metrics`.
+Return `"stop"` from the callback or call `Http.cancel(handle)` to stop. Streaming runs on a dedicated I/O thread without blocking a scheduler worker. The callback has no error channel: setup and read failures end the stream and appear in `Http.metrics`.
 
 ### Cancellation
 
-The request handle is also its cancellation handle. Retain a copy and send it to another actor before calling `Http.send` or `Http.send_with`; that actor can call `Http.cancel(request)` while the caller is suspended. Cancellation wakes the caller immediately. The bounded stage timeout still limits any underlying OS I/O that is already in progress.
+Before `Http.send` or `Http.send_with`, share the request handle with another actor. That actor can call `Http.cancel(request)` to wake the suspended caller immediately. In-progress OS I/O remains subject to the stage timeout.
 
-Calling `Http.cancel` or `Http.client_close` more than once is safe.
+Repeated calls to `Http.cancel` or `Http.client_close` are safe.
 
 ### Keep-Alive Client
 
@@ -649,7 +583,7 @@ end
 
 ### Retries and Metrics
 
-Mesh never retries HTTP requests automatically. `Http.retry_class(method, error)` returns `"safe_retry"` for transient GET, HEAD, and OPTIONS failures, `"unsafe_retry"` for transient writes, and `"do_not_retry"` for permanent failures. The caller owns retry count, backoff, and idempotency policy.
+Mesh never retries HTTP requests automatically. `Http.retry_class(method, error)` returns `"safe_retry"` for transient GET, HEAD, or OPTIONS failures, `"unsafe_retry"` for transient writes, or `"do_not_retry"` for permanent failures. Choose retry count, backoff, and idempotency policy in the caller.
 
 `Http.metrics()` returns cumulative process-wide metrics:
 

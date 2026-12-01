@@ -5,19 +5,16 @@ description: Build a Mesh project as a static or dynamic library, call its expor
 
 # Library Builds
 
-`meshc build --artifact staticlib` or `--artifact cdylib` compiles a project
-into a library that another program links and calls. The host application, such
-as a mobile app, passes request bytes to an exported Mesh function and receives
-response bytes or an error message. Mesh code calls back into the host through
-the `Host` module.
-
-This is the opposite direction from [Native Packages](/docs/native-packages/),
-which call C code from Mesh.
+Build a Mesh project with `meshc build --artifact staticlib` or
+`--artifact cdylib` to call Mesh from a host such as a mobile app.
+Exports take request bytes and return response bytes or an error message.
+Mesh accesses the host through `Host`. For calling C from Mesh,
+see [Native Packages](/docs/native-packages/).
 
 ## A minimal library
 
-A library is an ordinary project. Its entry module must exist, but it does not
-need a `fn main()`:
+Create a project with an entry module. No `fn main()` is needed.
+Save this manifest as `greeter/mesh.toml`:
 
 ```toml
 [package]
@@ -78,9 +75,8 @@ greeter/libgreeter.ts
 greeter/libgreeter.abi.json
 ```
 
-A C host includes the generated header, links the archive, and calls the
-exports. This host also provides the two secure-store callbacks the library
-uses:
+Save this C host as `host.c`. It implements the library's two secure-store
+callbacks using a single in-memory record, not persistent secure storage:
 
 ```c
 #include <stdio.h>
@@ -161,9 +157,8 @@ remember: status=0
 recall: status=0 Hi
 ```
 
-The first `recall` fails because the store is empty: the callback returned
-status `2`, which Mesh receives as an `Err`, and the exported function returned
-that `Err` to the host as status `9`.
+The first `recall` returns status `9` because the empty store's callback
+returned status `2` and Mesh propagated the resulting `Err`.
 
 ## Build options
 
@@ -173,41 +168,31 @@ that `Err` to the host as status `9`.
 | `staticlib` | Static archive | `<dir>/lib<name>.a` |
 | `cdylib` | Dynamic library | `<dir>/lib<name>.dylib` for Apple targets, `<dir>/lib<name>.dll` for Windows, `<dir>/lib<name>.so` otherwise |
 
-`<name>` is the last component of the directory argument, not the package name
-in `mesh.toml`. `meshc build greeter --artifact staticlib` writes
-`greeter/libgreeter.a`, but `meshc build . --artifact staticlib` writes
-`./liboutput.a`, because `.` has no name. Use `--output` to choose the path:
+`<name>` is the last component of the directory argument, not the package
+name in `mesh.toml`. `meshc build . --artifact staticlib` writes
+`./liboutput.a` because `.` has no name. Override the path with `--output`:
 
 ```bash
 meshc build . --artifact cdylib --output dist/libgreeter.dylib
 ```
 
-The bindings are written beside the artifact: each takes the artifact path and
-replaces its extension, so `dist/libgreeter.dylib` also produces
-`dist/libgreeter.h`, `dist/libgreeter.swift`, and so on.
+[Generated files](#generated-files) use the artifact path with new extensions.
+For example, `dist/libgreeter.dylib` also produces `dist/libgreeter.h`.
 
 For a library build:
 
-- The entry module (`main.mpl`, or `[package].entrypoint`) must exist. It does
-  not need `fn main()`; if there is one, it is compiled but never run, and no C
-  `main` is emitted.
-- At least one function must be exported. Otherwise the build fails with
+- The entry module (`main.mpl`, or `[package].entrypoint`) must exist.
+  Mesh compiles `fn main()` if present, but never runs it or emits a C `main`.
+- Without an export, the build fails with
   ``library artifacts require at least one `@export` function``.
-- `--emit-llvm` writes the IR beside the artifact with the extension `.ll`
-  (`greeter/libgreeter.ll`), without the program entry point.
+- `--emit-llvm` writes LLVM IR to a `.ll` file beside the artifact, without
+  a program entry point.
 - `--opt-level` and `--target` work as for executables. See
   [Tooling](/docs/tooling/#build-projects).
 
-A library contains the compiled project, the Mesh runtime, and the static
-archives of any [native packages](/docs/native-packages/) it depends on. Every
-library carries its own copy of the runtime, and the generated Swift and Kotlin
-bindings use fixed type names, so give an application one Mesh library that
-exports everything it needs.
-
-When you link the static archive yourself, add the system libraries the runtime
-uses. On macOS and iOS these are the `Security` and `CoreFoundation`
-frameworks. On other Unix-like targets, `meshc` links its own executables
-against the same runtime with only `-lm`.
+Use one Mesh library per application. Each contains its own Mesh runtime,
+and Swift and Kotlin bindings use fixed type names. See [Targets](#targets)
+for linking requirements.
 
 ## Exported functions
 
@@ -219,17 +204,13 @@ symbol. The only accepted form is:
 pub fn name(request :: Bytes) -> Bytes!String do ... end
 ```
 
-The function must:
+The function must be `pub` with exactly one annotated `Bytes` parameter,
+an annotated `Bytes!String` (`Result<Bytes, String>`) return type, and no
+generics, `where` clause, or guard. The symbol must start with an ASCII
+letter or `_` and contain only ASCII letters, digits, and `_`. It cannot be
+`main`, a C keyword, or start with `mesh_library_`.
 
-- be `pub`;
-- take exactly one parameter, annotated as `Bytes`;
-- declare the return type `Bytes!String` (`Result<Bytes, String>`);
-- have no generic parameters, `where` clause, or guard; and
-- name a C identifier: an ASCII letter or `_`, then letters, digits, or `_`,
-  other than `main`, a C keyword, or a name starting with `mesh_library_`
-  (the host ABI below).
-
-Anything else is error E0055:
+An invalid declaration is error E0055:
 
 ```text
 [E0055] Error: invalid exported function declaration: stable exports require exactly `(Bytes) -> Result<Bytes, String>`
@@ -247,25 +228,19 @@ Anything else is error E0055:
 error: 1 error (E0055)
 ```
 
-Exports may be declared in any module of the project. Two exports with the same
-symbol fail the build with error `E0108` (``exported symbol `<symbol>` is
-exported twice``). A symbol that matches a function the compiled module already
-defines or declares also fails with `E0108` (``exported symbol `<symbol>` is
-already the symbol of a runtime or generated function``). That check sees only
-the runtime functions the program uses, so
-give symbols a prefix unique to your library rather than a bare `mesh_` one.
+Exports may appear in any module. Error `E0108` rejects duplicate symbols
+and collisions with functions the compiled module defines or declares.
+The collision check sees only runtime functions the program uses. Choose a prefix
+unique to your library instead of `mesh_`.
 
-`Ok(bytes)` returns the bytes to the host. `Err(message)` returns the message
-text with status `9`. Use `Bytes` for structured data and choose the encoding
-yourself, such as JSON text or a length-prefixed binary format built with
-[`BytesBuilder`](/docs/stdlib/#building-binary-values).
+For structured data, choose your own encoding, such as JSON text or a
+length-prefixed format built with [`BytesBuilder`](/docs/stdlib/#building-binary-values).
 
 ### Display exports
 
-An export that hands message content to the host, or takes it from the
-host, is marked `@display`, before or after its `@export`. It may then use
-`Plaintext<Bytes>` in place of `Bytes` for its parameter, its `Ok` value, or
-both; the C ABI is the same bytes either way.
+Mark exports that pass message content to or from the host with `@display`,
+before or after `@export`. They may use `Plaintext<Bytes>` for the request,
+the `Ok` value, or both. The C ABI remains unchanged.
 
 ```text
 @display
@@ -273,11 +248,9 @@ both; the C ABI is the same bytes either way.
 pub fn show_message(request :: Bytes) -> Plaintext<Bytes>!String do ... end
 ```
 
-An export without `@display` that takes or returns plaintext is error E0093,
-and so is `@display` on an export that carries none. Every `@display` export
-is listed in the plaintext report (`meshc plaintext-report`), so the set of
-functions that give the host content is fixed and reviewed. See
-[Plaintext](/docs/type-system/#plaintext).
+Error E0093 rejects plaintext exports without `@display` and `@display`
+exports without plaintext. Review all these exports with
+`meshc plaintext-report`. See [Plaintext](/docs/type-system/#plaintext).
 
 ## Generated files
 
@@ -312,8 +285,8 @@ The manifest for the example above:
 }
 ```
 
-`exports` lists every export; this excerpt shows one. `target` is the
-`--target` triple, or the host triple without one.
+The full manifest lists every export. The excerpt shows one. `target` is the `--target` triple or,
+by default, the host triple.
 
 ## The C ABI
 
@@ -336,31 +309,21 @@ int32_t greeter_greet(const uint8_t *request, uint64_t request_len, MeshLibraryB
 
 ### Lifecycle
 
-`mesh_library_init()` starts the runtime and returns `0`. Actors that exported
-functions spawn run on the runtime's scheduler, which starts one worker thread
-by default. Calling `mesh_library_init()` again while the runtime runs returns
-`0` and does nothing.
+Call the functions in this order:
 
-`mesh_library_register_host_callbacks(table)` installs the host callbacks. It
-must be called after `mesh_library_init`; see
-[Host callbacks](#host-callbacks).
-
-`mesh_library_shutdown()` waits for an exported call in progress to return,
-stops the scheduler, removes the registered callbacks, and returns `0`.
-Stopping the scheduler waits for running actors to finish; actors waiting in
-`receive` are stopped. It returns `0` without doing anything when the runtime
-is not running, including before `mesh_library_init`.
-
-The runtime cannot be restarted in the same process. After shutdown,
-`mesh_library_init` and every exported function return `2`.
-
-The order is:
-
-1. `mesh_library_init()`.
+1. `mesh_library_init()` starts the runtime and returns `0`. Actors run on
+   the scheduler, which starts one worker thread by default. Repeated calls
+   while running do nothing and return `0`.
 2. `mesh_library_register_host_callbacks()`, if the library uses `Host` or
-   `StorageKey.platform()`.
-3. Exported calls.
-4. `mesh_library_shutdown()`.
+   `StorageKey.platform()`. See [Host callbacks](#host-callbacks).
+3. Call exported functions.
+4. `mesh_library_shutdown()` waits for an active call and running actors,
+   stops actors waiting in `receive` and the scheduler, removes callbacks,
+   and returns `0`. If the runtime is not running, it does nothing and
+   returns `0`, including before initialization.
+
+The runtime cannot restart in the same process. After shutdown,
+`mesh_library_init` and every export return `2`.
 
 ### Calling an exported function
 
@@ -368,30 +331,27 @@ The order is:
 int32_t symbol(const uint8_t *request, uint64_t request_len, MeshLibraryBytes *response);
 ```
 
-- `request` is borrowed for the call. The runtime copies it before the Mesh
-  function runs. It may be `NULL` only when `request_len` is `0`.
-- `response` must not be `NULL`. When the runtime accepts the arguments, it sets
-  `*response` to `{NULL, 0}` before anything else. When it rejects them with
-  status `1`, it leaves `*response` untouched, so initialize it to `{0}`.
-- The Mesh function runs on the calling thread, as a new Mesh process that ends
-  when the call returns. Values it creates are released then.
-- For `Ok(bytes)`, the call returns `0` and `*response` holds a copy of the
-  bytes. For `Err(message)`, it returns `9` and `*response` holds the message's
-  UTF-8 bytes. An empty result is `{NULL, 0}`.
-- Requests and results, including error messages, are limited to 1 MiB
-  (1,048,576 bytes). A larger request or result returns `6` with an empty
-  response.
-- A panic returns `4` with an empty response. The runtime prints the panic
-  message to standard error and stays usable.
+- The runtime borrows `request` for the call and copies it before the Mesh
+  function runs. It may be `NULL` only if `request_len` is `0`.
+- `response` must not be `NULL`. Initialize it to `{0}`. The runtime sets
+  `*response` to `{NULL, 0}` as soon as it accepts the arguments, but leaves it
+  untouched on status `1`.
+- The function runs on the calling thread in a new Mesh process. Its values
+  are released when the call returns.
+- `Ok(bytes)` returns `0` and a copy of the bytes. `Err(message)` returns `9`
+  and the message's UTF-8 bytes. An empty result is `{NULL, 0}`.
+- Requests and results, including errors, have a 1 MiB (1,048,576-byte)
+  limit. Larger values return `6` with an empty response.
+- A panic returns `4` with an empty response and prints the message to standard
+  error. The runtime stays usable.
 
-The caller owns the response. Release it with
-`mesh_library_free_returned_bytes`, not `free`, after every call, including
-failed ones. The function frees the data, resets the struct to `{NULL, 0}`, and
-accepts `NULL` or an already released struct.
+The caller owns the response. Release it, even on failure, with
+`mesh_library_free_returned_bytes`, not `free`. It frees the data, resets the struct to
+`{NULL, 0}`, and accepts `NULL` or an already released struct.
 
-State that must outlive a call belongs in storage or in an actor the call
-spawns. A registered [service](/docs/concurrency/#services-genserver) keeps its
-state across calls until `mesh_library_shutdown`:
+Keep state across calls in storage or an actor spawned by an export.
+A registered [service](/docs/concurrency/#services-genserver) retains state
+until shutdown:
 
 ```mesh
 service Counter do
@@ -440,27 +400,23 @@ and `3`. A second `counter_start` returns status `9` with `already started`.
 | `8` | `MESH_LIBRARY_ERR_CALLBACK_MISSING` | Reserved for the host side; the runtime uses it internally when a capability has no callback, and Mesh code sees that as `Err("host_callback_missing")` |
 | `9` | `MESH_LIBRARY_ERR_APPLICATION` | The Mesh function returned `Err`; the response holds its message |
 
-A failing or missing host callback does not produce status `5` or `8`. Mesh
-code receives it as an `Err`, and the host sees status `9` only if the exported
-function returns that `Err`.
+A failed or missing callback produces a Mesh `Err`. The host sees status
+`9` only if the export returns that error, never `5` or `8`.
 
 ### Threads
 
-- Only one exported call runs at a time in a process. A call made while another
-  is in progress, from any thread, returns `3` at once; it does not wait.
-  Serialize calls in the host, for example on one queue.
-- An exported function called from a host callback returns `3`, because the
-  outer call is still in progress.
+- Serialize exports in the host, for example with one queue. A concurrent call
+  from any thread returns `3` immediately, including an export invoked by a
+  host callback during an active call.
 - Never call `mesh_library_shutdown` from a host callback. It waits for the
-  call that is running the callback, so it never returns.
+  outer call and never returns.
 - `mesh_library_init`, `mesh_library_register_host_callbacks`, and
   `mesh_library_shutdown` may be called from any thread.
 
 ## Host callbacks
 
-The `Host` module lets Mesh code ask the host for platform services. Each
-function takes request `Bytes`, returns `Result<Bytes, String>`, and calls one
-entry of the host's callback table:
+Each `Host` function takes request `Bytes`, returns `Result<Bytes, String>`,
+and invokes one callback:
 
 | Number | Mesh function | Callback field |
 | --- | --- | --- |
@@ -496,31 +452,26 @@ typedef struct MeshLibraryHostCallbacksV1 {
 ```
 
 Set `abi_version` to `MESH_LIBRARY_ABI_VERSION` and `struct_size` to
-`sizeof(MeshLibraryHostCallbacksV1)`. `context` is passed unchanged as the first
-argument of every callback. Leave a field `NULL` for a capability the host does
-not provide.
+`sizeof(MeshLibraryHostCallbacksV1)`. Each callback receives `context`
+unchanged. Leave unavailable callbacks `NULL`.
 
-`mesh_library_register_host_callbacks` returns `1` for a `NULL` table, `7` for
-a wrong version or size, and `2` when the runtime is not running. On success it
-copies the table, replacing any earlier registration, and returns `0`. The table
-itself may then be released, but `context` and the functions must stay valid
-until the table is replaced or `mesh_library_shutdown` returns.
+`mesh_library_register_host_callbacks` returns `1` for a `NULL` table, `7`
+for a wrong version or size, and `2` if the runtime is not running. On
+success it returns `0` and copies the table, replacing any previous
+registration. Release the table if needed, but keep `context` and functions
+valid until the table is replaced or `mesh_library_shutdown` returns.
 
 ### Writing a callback
 
-- `input` holds `input_len` request bytes and is borrowed for the call.
-- `output` has room for `output_capacity` bytes. Write the response there and
-  store its length in `*output_len`, which starts at `0`. For `Host` calls the
-  capacity is 1 MiB; the runtime's own secure-store calls pass smaller buffers,
-  down to zero bytes.
-- Return `0` for success. Any other value is a failure; the runtime does not
-  read `output` then.
-- Return normally. Do not throw, unwind, or `longjmp` out of a callback.
+- `input` holds `input_len` bytes borrowed for the call.
+- Write at most `output_capacity` bytes to `output` and record the length
+  in `*output_len`, initially `0`. Capacity is 1 MiB for `Host` calls
+  and can be as small as zero for the runtime's secure-store calls.
+- Return `0` for success. On other statuses the runtime ignores `output`.
+- Return normally. Never throw, unwind, or `longjmp`.
 
-A callback runs on the thread that runs the calling Mesh code: the host thread
-that made the exported call, or the runtime's worker thread for an actor that
-call spawned. Callbacks can therefore run between exported calls and on more
-than one thread at once, so make them thread-safe.
+Make callbacks thread-safe. They run on the calling export's host thread or
+an actor's runtime worker thread, and can overlap or run between exports.
 
 ### What Mesh code receives
 
@@ -533,15 +484,13 @@ than one thread at once, so make them thread-safe.
 | `Err("host_callback_input_too_large")` | The request is larger than 1 MiB |
 | `Err("host_callback_output_too_large")` | `*output_len` is larger than `output_capacity` |
 
-The runtime copies the request and response without interpreting them, so the
-formats are an agreement between your Mesh code and your host. The output
-buffer is zeroized after its bytes are copied.
+The runtime copies raw request and response bytes, then zeroizes the output
+buffer. Mesh code and the host must agree on the encoding.
 
 ### Secure-store format
 
-The runtime uses the secure-store callbacks itself for
-[`StorageKey.platform()`](/docs/stdlib/#sealing-secrets-for-storage), with this
-format:
+[`StorageKey.platform()`](/docs/stdlib/#sealing-secrets-for-storage) uses
+these callback formats:
 
 | Callback | Input | Output |
 | --- | --- | --- |
@@ -549,18 +498,16 @@ format:
 | `secure_store_get` | The key | The value, or status `2` when the key has no value |
 | `secure_store_delete` | The key | None |
 
-`StorageKey.platform()` stores its record under the key `mesh/storage-key/v2`
-and deletes the legacy `mesh/storage-key/v1` and `mesh/storage-counter/v1`
-records after moving them into it. It treats status `2` from `get` or `delete` as
-"not found" and any other failure as `Err(InternalFailure)`. Use the same
-format when Mesh code calls `Host.secure_store_*` directly, so that both share
-one store.
+`StorageKey.platform()` stores its record under `mesh/storage-key/v2`.
+It migrates `mesh/storage-key/v1` and `mesh/storage-counter/v1` into that record,
+then deletes them. It treats status `2` from `get` or `delete` as "not found" and other failures as
+`Err(InternalFailure)`. Use this format for direct `Host.secure_store_*`
+calls too, so they share one store.
 
-Under `meshc test`, `Test.install_in_memory_secure_store()` and
-`Test.set_push_token(selector, token)` register callbacks that follow this
-format; see [Testing](/docs/testing/#in-memory-secure-store). Those fixtures are
-not part of a library build. The `Host` functions themselves are described in
-[Standard Library](/docs/stdlib/#host-capabilities).
+The test-only [secure-store](/docs/testing/#in-memory-secure-store) and
+[push-token](/docs/testing/#push-token-fixture) fixtures use production
+callback formats. Library builds exclude them. See
+[Host capabilities](/docs/stdlib/#host-capabilities).
 
 ## Swift
 
@@ -591,15 +538,13 @@ Hello, Ada!
 Mesh library call failed (status=9): name is empty
 ```
 
-`MeshLibrary` has one static method per export, named after the Mesh function
-and taking and returning `Data`. It throws `MeshLibraryFailure` for any non-zero
-status. `payload` holds the response bytes, which for status `9` is the error
-message; the description includes the payload when it is non-empty UTF-8. Each
-method releases the response itself. `initialize()` throws for a non-zero
-`mesh_library_init` status, and `shutdown()` ignores the result.
+Each export has a static method named after the Mesh function that takes
+and returns `Data`. Methods release responses and throw `MeshLibraryFailure`
+on any non-zero status. Its `payload` holds the response bytes (the error
+message for status `9`), and its description includes non-empty UTF-8 payloads.
+`initialize()` throws on failure, while `shutdown()` ignores the status.
 
-Register callbacks with closures that capture nothing, since the table holds C
-function pointers:
+Use non-capturing closures for C function pointers:
 
 ```swift
 var callbacks = MeshLibraryHostCallbacksV1()
@@ -638,22 +583,20 @@ object MeshLibrary {
 }
 ```
 
-The first use of `MeshLibrary` loads the native library and calls
-`mesh_library_init`; `ensureInitialized()` triggers that early. Each export
-returns the response bytes or throws `IllegalStateException` with the message
+First use loads the library and calls `mesh_library_init`. Call
+`ensureInitialized()` to do this early. Exports return response bytes or
+throw `IllegalStateException` with
 `Mesh library call failed (status=<n>): <payload>`.
 
 ```kotlin
 val reply = MeshLibrary.greet("Ada".toByteArray())
 ```
 
-`System.loadLibrary` receives the artifact's file name without `lib` and its
-extension. The library it loads must contain the functions from
-`lib<name>.jni.c`, which call the exports and release their responses. `meshc`
-does not compile that file; build it with the target's NDK compiler into the
-`lib<name>.so` the app packages, linking the static archive. The Kotlin object
-does not register host callbacks; register them from native code after
-`mesh_library_init`.
+`System.loadLibrary` takes the file name without `lib` or its extension.
+`meshc` does not compile `lib<name>.jni.c`. Compile it with the target's NDK
+compiler and link the static archive into the app's `lib<name>.so`. The JNI
+functions call the exports and release responses. Register host callbacks from native code after
+`mesh_library_init`. The generated Kotlin object does not register them.
 
 ## TypeScript
 
@@ -664,10 +607,9 @@ export const greet = (request: Uint8Array): Promise<Uint8Array> => native.invoke
 ```
 
 `native` is `requireNativeModule('MeshMessenger')` from `expo-modules-core`.
-`meshc` does not generate that module: the app must provide an Expo native
-module named `MeshMessenger` with
-`invoke(symbol: string, request: Uint8Array): Promise<Uint8Array>` that calls
-the named export, for example through the Swift or Kotlin bindings above.
+Provide that Expo native module yourself. Its
+`invoke(symbol: string, request: Uint8Array): Promise<Uint8Array>` calls
+the named export, for example through the Swift or Kotlin bindings.
 
 ## Targets
 
@@ -681,36 +623,31 @@ the named export, for example through the Swift or Kotlin bindings above.
 | Linux and other Unix-like targets | `ar` | `cc -shared` (`cc -target <triple>` with `--target`) |
 | Windows MSVC (`*-windows-msvc`) | Not supported | `clang.exe` from `LLVM_SYS_211_PREFIX\bin`, or `clang` on `PATH` |
 
-The static archive contains the project object, the runtime archive, and any
-native-package archives. A dynamic library includes the whole runtime.
+A library contains the compiled project, Mesh runtime, and dependent
+[native-package archives](/docs/native-packages/). Dynamic libraries include
+the whole runtime. When linking a static library, include the runtime's system
+libraries. On macOS and iOS use `Security` and `CoreFoundation`. On other
+Unix-like targets, Mesh executables link the runtime with only `-lm`.
 
-Android builds read the NDK from `ANDROID_NDK_HOME`, or `ANDROID_NDK_ROOT`, and
-look for the tools in its `toolchains/llvm/prebuilt/*/bin` directories. The
-dynamic linker is named after the triple and API level 26, such as
-`aarch64-linux-android26-clang`, so the triple must match an NDK compiler name.
+Android builds locate the NDK through `ANDROID_NDK_HOME` or `ANDROID_NDK_ROOT`
+and find tools in `toolchains/llvm/prebuilt/*/bin`. The triple must match an
+NDK compiler for API level 26, such as `aarch64-linux-android26-clang`.
 
 On Windows MSVC, `--artifact staticlib` fails with `static library artifacts
 are not yet supported for Windows MSVC`. A `cdylib` build writes
-`lib<name>.dll`, exports every `@export` symbol and the four `mesh_library_*`
-functions, and leaves an import library beside it. Link the host against that
-`lib<name>.lib`.
+`lib<name>.dll` with every `@export` symbol and the four `mesh_library_*`
+functions. Link the host against the accompanying `lib<name>.lib` import library.
 
-A dynamic library records its file name alone as the name hosts load it by:
-the install name `@rpath/libgreeter.dylib` on macOS, the `soname`
-`libgreeter.so` on Linux. Give the host an rpath to the library's directory:
+A dynamic library records its file name, as the install name
+`@rpath/libgreeter.dylib` on macOS or `soname` `libgreeter.so` on Linux.
+Give the host an rpath to the library's directory, for example on macOS:
 
 ```bash
 cc -Igreeter host.c -Lgreeter -lgreeter -Wl,-rpath,@executable_path/greeter -o host
 ```
 
-A cross-target build also needs the Mesh runtime compiled for that target; see
-[Tooling](/docs/tooling/#build-projects) for where `meshc` looks for it.
-
-The `e2e_library` test in `compiler/meshc/tests` builds a dynamic and a static
-library from a fixture, runs a C host against the dynamic library (and a Swift
-host on macOS), and checks that neither contains the `meshc test` fixtures. On
-Windows it builds a DLL and runs a C host against it; the cross-platform
-compatibility workflow runs that Windows test.
+Cross-target builds also need a target-specific Mesh runtime. See
+[Tooling](/docs/tooling/#build-projects) for runtime search paths.
 
 ## See also
 

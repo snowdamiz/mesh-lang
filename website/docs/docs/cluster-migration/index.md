@@ -5,7 +5,7 @@ description: Move from manual or primary/standby Mesh deployment to autonomous p
 
 # Cluster Migration
 
-Migrate in reversible gates. Do not enable horizontal scaling until identity, protocol-two transport, durable continuity, admission, telemetry, routing, controller quorum, and driver observation are healthy.
+Keep capacity fixed until the first eight [migration steps](#migration-sequence) pass.
 
 ## Compatibility matrix
 
@@ -24,9 +24,9 @@ Migrate in reversible gates. Do not enable horizontal scaling until identity, pr
 | Autonomous candidate | Protocol two plus retained protocol-one data decoder | Autonomous control stays disabled until every voter and eligible worker has the required capabilities | Pause automation and use fixed desired capacity |
 | Autonomous current | Protocol two required for controllers, drivers, and autonomous workers | Fenced consensus, durable continuity, adaptive routing, and driver operations | Static/manual placement with protocol-two transport and durable state |
 
-Protocol-one compatibility is a migration decoder, not an autonomous security mode. Its removal requires a separately announced compatibility release after retained fleet telemetry shows no protocol-one peers.
+The protocol-one decoder supports migration, not autonomous security. Its removal requires fleet telemetry showing no remaining protocol-one peers and a separate [compatibility release](/docs/autonomous-release-notes/#capability-and-compatibility-timeline).
 
-Protocol negotiation includes version, frame bounds, roles, and feature capabilities. An older peer is never allowed to interpret a new control frame silently. Runtime JSON schema 5 exposes `protocol_version`, `protocol_capabilities`, `autonomous_protocol_enabled`, and `protocol_disabled_reason` for every peer; treat an unknown schema as incompatible instead of guessing at a rollout gate.
+Peers negotiate version, frame bounds, roles, and capabilities. Older peers cannot silently interpret new control frames. Inspect the per-peer [protocol status fields](/docs/cluster-operations/#start-with-read-only-state) introduced in runtime JSON schema 5. Treat unknown schemas as incompatible.
 
 ## Migration sequence
 
@@ -42,22 +42,22 @@ Protocol negotiation includes version, frame bounds, roles, and feature capabili
 10. Run the Docker release proof and a production-driver staging proof.
 11. Enable one-node-at-a-time scale-down and verify drain, transfer, re-replication, termination, and observed absence.
 
-Before advancing from step 3, exercise the complete mixed-version path with all required capabilities: roll version one to version two one node at a time, confirm autonomous control remains disabled until every voter and eligible worker advertises protocol two, then roll back version two to version one while capacity is fixed. Retain version-two continuity and consensus state throughout the rollback. A successful version-two-only cluster is not evidence for this gate.
+Before passing step 3, test the mixed-version path. Roll from version one to two one node at a time. Confirm autonomous control stays disabled until every voter and eligible worker advertises the required protocol-two capabilities. Roll back to one at fixed capacity, retaining version-two continuity and consensus state. A protocol-two-only test does not satisfy this gate.
 
 ## Source and manifest changes
 
-Cluster-wide policy belongs in `[cluster]` manifest sections. Handler replication remains source-first through `@cluster(N)` and `HTTP.clustered(N, handler)`, where `N` is the total copy count including the owner.
+Put policy in the `[cluster]` manifest sections. Keep replica counts in source with `@cluster(N)` and `HTTP.clustered(N, handler)`. See [replica semantics](/docs/autonomous-clusters/#handler-and-replica-semantics).
 
-Keep existing `Node.start` and `Node.start_from_env` applications in manual mode until the manifest is ready. Existing environment settings remain migration aliases, but the validated embedded manifest is authoritative in autonomous mode.
+Keep `Node.start` and `Node.start_from_env` applications in manual mode until the manifest is ready. Environment settings remain migration aliases. The validated embedded manifest takes precedence in autonomous mode.
 
 ## Primary/standby migration
 
-Do not reinterpret a primary/standby promotion epoch as controller consensus. Introduce the controller quorum first, keep capacity fixed, synchronize node-local continuity stores, and verify fenced ownership generation before allowing more than one active ingress to place work.
+A primary/standby promotion epoch is not controller consensus. At fixed capacity, introduce the quorum, synchronize node-local continuity stores, and verify fenced ownership generations before multiple active ingresses place work.
 
 ## Rollback
 
-Pause the autoscaler, set a safe fixed desired count, disable automatic scale-down, and switch routing to static/manual placement while retaining protocol-two transport and durable continuity. Revoking provider credentials stops new mutations but does not replace a committed pause. Do not discard version-two continuity or control state; export it before any binary downgrade.
+Pause the autoscaler, set a safe fixed desired count, disable automatic scale-down, and switch to static/manual placement. Keep protocol-two transport and durable continuity. Revoking provider credentials stops new mutations but does not replace a committed pause. Retain version-two continuity and control state and export it before a binary downgrade.
 
-If quorum is unavailable, restore a majority rather than forcing provider changes. If the driver is unhealthy, reconcile observed objects by labels before resuming. If mixed-version capability checks fail, keep service at fixed capacity until every voter and eligible worker is compatible.
+Restore quorum before provider changes. If the driver is unhealthy, reconcile objects by labels before resuming. If capability checks fail, keep capacity fixed until every voter and eligible worker is compatible.
 
-Autonomous cluster-cookie generations and operator HMAC keys must each be at least 32 characters. Rotate credentials with overlapping verifier keyrings as described in [Cluster Operations](/docs/cluster-operations/#credential-lifecycle-and-rolling-rotation); do not combine a binary rollback with a signer-first credential rotation.
+Autonomous cluster-cookie generations and operator HMAC keys need at least 32 characters each. Follow [credential rotation](/docs/cluster-operations/#credential-lifecycle-and-rolling-rotation). Never combine a binary rollback with signer-first rotation.

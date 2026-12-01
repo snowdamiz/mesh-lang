@@ -5,33 +5,19 @@ description: Configure Mesh-owned routing, admission, continuity, and capacity s
 
 # Autonomous Clusters
 
-Autonomous mode lets Mesh choose an execution worker after a request reaches a Mesh ingress and lets a fenced controller leader reconcile worker capacity through a configured driver. Prometheus, an external autoscaling policy engine, and an external execution load balancer are not part of the control path.
-
-Use this guide to configure an application. Use [Cluster Operations](/docs/cluster-operations/) to operate one, [Capacity Drivers](/docs/capacity-drivers/) to provision capacity, and [Distributed Proof](/docs/distributed-proof/) to run the release proof.
+The platform selects the ingress. Mesh chooses the worker, and the controller leader adjusts capacity through a driver. This requires no external autoscaler, execution load balancer, or Prometheus instance.
 
 ## What Mesh owns
 
-Mesh owns:
-
-- bounded admission and application queues;
-- persistent authenticated peer sessions;
-- load reports and adaptive owner selection;
-- request, operation, attempt, and ownership identities;
-- node-local durable continuity records and their cluster replication;
-- local scheduler elasticity;
-- consensus-backed desired worker capacity;
-- drain, ownership transfer, re-replication, and termination gates;
-- operator explanations and audit events.
-
-The public address or platform still selects an ingress process. Mesh then selects the worker that executes the clustered handler.
+- **Routing.** Mesh bounds admission and queues, maintains authenticated peer sessions, and uses load reports to place work.
+- **Continuity.** Mesh tracks request, operation, attempt, and ownership identities. It replicates records and coordinates drain, ownership transfer, re-replication, and termination.
+- **Capacity.** Each node adjusts its scheduler. Controllers commit desired worker counts through consensus. Operators can inspect decisions and audit events.
 
 ## PostgreSQL and SQLite have different jobs
 
-Use PostgreSQL for shared application data. Every gateway and worker must observe the same committed application rows, and multiple processes may write concurrently.
+Use PostgreSQL for shared application data, so gateways and workers see the same committed rows and can write concurrently. Mesh handles consensus, routing, scaling, and drain.
 
-Mesh separately keeps one private SQLite continuity database per node. It stores request hashes, attempts, ownership generations, replica state, retained responses, snapshot progress, and tombstones. Nodes never share that SQLite file. Mesh replicates continuity records over its cluster protocol and synchronizes a replacement node before it becomes Ready.
-
-PostgreSQL does not elect the Mesh leader, choose a worker, scale capacity, or drain a node. SQLite does not replace the application's PostgreSQL database.
+Each node has its own private SQLite continuity database for request hashes, attempts, ownership generations, replica state, retained responses, snapshot progress, and tombstones. Mesh replicates these records and synchronizes replacement nodes before they become Ready. Never share the SQLite file or use it in place of PostgreSQL.
 
 ## Manifest configuration
 
@@ -114,11 +100,16 @@ network = "todos-private"
 env = ["PORT=8080"]
 ```
 
-Mesh rejects invalid bounds, unsafe controller autoscaling, even multi-voter quorums, missing driver templates, Docker worker `env` entries that are not `NAME=value` (pass secrets through `MESH_CAPACITY_WORKER_ENV_ALLOWLIST`; see [Capacity Drivers](/docs/capacity-drivers/#docker-driver)), secrets embedded in provider configuration, replica policies that cannot fit, scale-down windows no longer than scale-up windows, and snapshot chunks above transport bounds.
+Mesh rejects invalid bounds, even multi-voter quorums, missing driver templates, embedded provider secrets, infeasible replica counts, scale-down windows no longer than scale-up windows, and snapshot chunks above transport bounds. Docker `env` entries require `NAME=value`. Pass secrets by name with `MESH_CAPACITY_WORKER_ENV_ALLOWLIST` (see [Docker driver](/docs/capacity-drivers/#docker-driver)).
 
-Controllers are a fixed, explicitly administered voter set. Worker autoscaling never adds or removes a voter.
+Controllers form a fixed, operator-administered voter set. Mesh rejects unsafe controller autoscaling; worker autoscaling never changes quorum membership.
 
-The feature gates support a reversible rollout. `horizontal_observe_only = true` still evaluates and explains policy and observes the driver, but it cannot commit a policy-driven desired change or create, drain, or terminate capacity. `automatic_scale_up` and `automatic_scale_down` independently fence policy actions; reconciliation still enforces an authenticated manual desired target. Horizontal autoscaling is rejected unless protocol two, durable continuity, telemetry, and controller quorum are enabled. An autonomous data plane may stage transport, continuity, admission, local scheduling, and routing with `autoscaling.enabled = false` and no provider credentials.
+For a staged rollout:
+
+- `autoscaling.enabled = false` lets you enable transport, continuity, admission, local scheduling, and routing without provider credentials.
+- Horizontal autoscaling requires protocol two, durable continuity, telemetry, and controller quorum.
+- `horizontal_observe_only = true` evaluates and explains policy and observes the driver without committing policy-driven desired changes or creating, draining, or terminating capacity.
+- `automatic_scale_up` and `automatic_scale_down` independently gate policy actions. Reconciliation still enforces an authenticated manual desired target.
 
 ## Handler and replica semantics
 
@@ -146,37 +137,35 @@ fn main() do
 end
 ```
 
-A `@cluster` function takes no parameters, because the runtime owns its continuity metadata; a clustered route receives its request. Omitting the count uses `cluster.default_replicas`. Strict durability prepares the required record replicas before execution. If the acknowledgement threshold cannot be reached, Mesh rejects the request instead of silently running with weaker durability.
+An `@cluster` function takes no parameters. The runtime owns its continuity metadata. A clustered route receives the request. Omit the count to use `cluster.default_replicas`.
+
+With strict durability, Mesh prepares the required record replicas before execution and rejects the request if it cannot reach the acknowledgement threshold.
 
 ## Request identity and safe replay
 
-Every HTTP request receives a globally unique request ID. That ID is transport correlation; it does not make an unsafe mutation replayable.
+Every HTTP request has a globally unique correlation ID, which alone does not authorize replay. Require `Idempotency-Key` on mutating routes. Mesh scopes keys by application, stable handler identity, and authenticated tenant and stores a canonical request hash. The same request and key replay a retained success. Different request semantics under that key return a conflict.
 
-Mutating routes should require `Idempotency-Key`. Mesh scopes it by application, stable handler identity, and authenticated tenant, then stores a canonical request hash. Reusing a key with the same request replays the retained success. Reusing it with different request semantics returns a conflict.
-
-After an indeterminate transport failure, Mesh automatically starts a replacement execution only for an HTTP safe method or a request carrying a validated caller idempotency key.
+After an indeterminate transport failure, Mesh starts replacement execution only for safe HTTP methods or requests with a validated caller idempotency key.
 
 ## Readiness and routing
 
-A worker is eligible only after identity, authentication, protocol negotiation, handler registration, continuity storage and synchronization, peer connectivity, admission, scheduler initialization, and application readiness succeed.
+Readiness requires identity, authentication, protocol negotiation, handler registration, continuity storage and synchronization, peer connectivity, admission, scheduler initialization, and application readiness.
 
-For new work, adaptive routing filters stale, overloaded, unready, draining, incompatible, and circuit-open nodes. It then uses deterministic power-of-two choices with capacity, pressure, reservation, locality, and failure penalties. The selected worker performs the authoritative reservation check before receiving the request payload.
-
-Existing operations remain pinned to their current owner. Ownership moves only through a newer fenced attempt.
+For new work, adaptive routing excludes stale, overloaded, unready, draining, incompatible, and circuit-open workers. Deterministic power-of-two choices use capacity, pressure, reservations, locality, and failure penalties. The selected worker performs the authoritative reservation check before receiving the payload. Existing operations stay with their owner unless a newer fenced attempt transfers ownership.
 
 ## Scaling behavior
 
-Each process can activate or retire scheduler workers within its configured bounds. The controller quorum separately commits horizontal desired capacity. Only the current consensus leader may invoke the capacity driver, and every mutation carries a control term, desired revision, template revision, and idempotent operation ID.
+Each process adjusts scheduler workers within its local bounds. The controller quorum commits desired node counts. Only the current leader may invoke the [fenced capacity driver](/docs/capacity-drivers/).
 
-Scale-up follows sustained pressure in bounded steps. Scale-down requires a complete healthy telemetry window and freezes on missing reports, continuity risk, controller instability, driver failure, or an incomplete drain.
+Scale-up responds to sustained pressure in bounded steps. Scale-down requires a complete healthy telemetry window and freezes on missing reports, continuity risk, controller instability, driver failure, or incomplete drain.
 
-Scale-down proceeds through Ready, Draining, Terminating, and Removed. Draining removes the node from routing, completes or transfers work, re-replicates records, and only then permits termination.
+Scale-down moves a node through Ready, Draining, Terminating, and Removed. Mesh excludes it from routing, completes or transfers work, and re-replicates continuity before termination.
 
-`forced_termination = "never"` is the safe default: an expired drain remains visibly blocked for manual intervention. `"after_drain_timeout"` permits abandonment of active work only after required continuity replicas exist and the draining membership generation is acknowledged. Mesh first marks the old owner lost under the existing fence, records the forced outcome and possible active-work loss, then terminates. It never force-terminates the only active copy or presents the result as a clean drain.
+The default `forced_termination = "never"` leaves an expired drain blocked for manual intervention. With `"after_drain_timeout"`, Mesh may abandon active work only when required continuity copies exist elsewhere and the draining membership generation is acknowledged. Mesh marks the owner lost under the existing fence, records the forced outcome and possible work loss, then terminates. It never force-terminates the only active copy or reports a clean drain. See [drain and cancellation](/docs/cluster-operations/#drain-and-cancellation).
 
 ## Application APIs
 
-Application code gets read-only cluster introspection. It cannot mutate desired capacity; administrative changes require the authenticated operator channel.
+These APIs are read-only. Capacity changes require the authenticated operator channel.
 
 ```mesh
 fn readiness(request) do
@@ -215,7 +204,7 @@ end
 | `ready_nodes` | Nodes eligible to serve |
 | `draining_nodes` | Nodes currently draining |
 
-`Cluster.pressure()` returns decimal `score`, the `dominant_signal` name, and `telemetry_complete` as `"true"` or `"false"`. These are strings so the score retains its normalized decimal representation.
+`Cluster.pressure()` returns normalized decimal `score`, `dominant_signal` (signal name), and `telemetry_complete` (`"true"` or `"false"`) as strings to preserve the score's decimal representation.
 
 ### Telemetry Fields
 
@@ -229,13 +218,9 @@ end
 | Remote dispatch | `remote_dispatch_queued_items`, `remote_dispatch_queued_bytes`, `remote_dispatch_timeouts_total`, `remote_dispatch_retries_total`, `remote_dispatch_circuit_rejections_total`, `remote_dispatch_queue_rejections_total`, `remote_dispatch_open_circuits` |
 | Process | `process_resident_memory_bytes`, `cpu_available_parallelism` |
 
-All duration fields are nanoseconds. Process resident memory is `0` when the platform cannot report it. These values describe the local process; use the authenticated operator snapshots for a versioned cluster-wide operational view.
+Durations are in nanoseconds. Resident memory is `0` when unavailable. These fields describe the local process. For versioned cluster-wide snapshots, see [Cluster Operations](/docs/cluster-operations/#start-with-read-only-state).
 
-`mailbox_messages` counts all queued messages. The mailbox depth fields summarize
-the most recent 512 observations. Each mailbox records its first successful
-enqueue, then samples about one of every 16 enqueues at varying intervals.
-The sampled maximum can miss a brief spike. Mailbox capacity limits account for
-every message.
+`mailbox_messages` counts every queued message. Depth fields summarize the latest 512 observations. Each mailbox samples its first successful enqueue, then about one in 16 at varying intervals. The sampled maximum can miss spikes, but capacity limits count every message.
 
 ### Request Identity Accessors
 
@@ -253,7 +238,7 @@ end
 
 ## Advanced Continuity API
 
-Clustered HTTP handlers normally use `HTTP.clustered`, which owns continuity submission, reservation, completion, and replay. The `Continuity` module is available for custom admitted work that needs the same record model:
+Use `HTTP.clustered` for HTTP continuity submission, reservation, completion, and replay. Custom admitted work can use the same record model through `Continuity`:
 
 | Function | Returns | Description |
 |----------|---------|-------------|
@@ -264,9 +249,9 @@ Clustered HTTP handlers normally use `HTTP.clustered`, which owns continuity sub
 | `Continuity.mark_completed(request_key, attempt_id, execution_node)` | `Result<ContinuityRecord, String>` | Complete the current fenced attempt |
 | `Continuity.acknowledge_replica(request_key, attempt_id)` | `Result<ContinuityRecord, String>` | Acknowledge replica preparation |
 
-For declared work, the registered `@cluster` policy is authoritative. The final `replica_hint` argument must be non-negative for API compatibility, but it does not override the declaration's replica count.
+The registered `@cluster` policy sets the declared replica count. For API compatibility, `replica_hint` must be non-negative but cannot override that count.
 
-Request keys, payload hashes, and node names are at most 4096 bytes each. A longer one is refused with `continuity_text_too_large` instead of being admitted as a record that could not be persisted or replicated. A rejected record's `error` keeps at most the first 4096 bytes of its reason, cut at a character boundary, since the reason can be another node's error.
+Request keys, payload hashes, and node names have a 4096-byte limit each. Mesh rejects longer values with `continuity_text_too_large`. A rejected record's `error`, even from a remote node, retains at most the first 4096 bytes of the reason, cut at a character boundary.
 
 `ContinuitySubmitDecision` contains:
 
@@ -276,7 +261,7 @@ Request keys, payload hashes, and node names are at most 4096 bytes each. A long
 | `conflict_reason` | Empty unless submission conflicted |
 | `record` | The current `ContinuityRecord` |
 
-`ContinuityRecord` exposes the exact fields below:
+`ContinuityRecord` fields:
 
 | Group | Fields |
 |-------|--------|
@@ -299,7 +284,7 @@ Request keys, payload hashes, and node names are at most 4096 bytes each. A long
 
 ## Next steps
 
-- [Cluster Operations](/docs/cluster-operations/) — inspect, explain, pause, override, and drain safely
-- [Capacity Drivers](/docs/capacity-drivers/) — configure the Process and Docker drivers
-- [Cluster Migration](/docs/cluster-migration/) — move from manual or primary/standby deployments
-- [Distributed Proof](/docs/distributed-proof/) — run the PostgreSQL-backed Docker release proof
+- [Cluster Operations](/docs/cluster-operations/)
+- [Capacity Drivers](/docs/capacity-drivers/)
+- [Cluster Migration](/docs/cluster-migration/)
+- [Distributed Proof](/docs/distributed-proof/)

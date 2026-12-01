@@ -6,43 +6,33 @@ outline: [2, 2]
 
 # Mesh diagnostics
 
-Start with the diagnostic's code and message. The code identifies the kind of
-problem. The message describes this occurrence. Use the primary location to
-find the affected code, then read any related labels and notes. The repair
-describes what to change. Run `meshc explain <CODE>` for the catalog entry
-and `meshc guide <topic>` for the language feature it covers.
+Find the code below or run `meshc explain <CODE>` for its meaning, repair,
+and examples. Use `meshc guide <topic>` for the related language feature.
 
 ## Diagnostic JSON v2
 
-The diagnostic stream uses NDJSON on stderr, with one JSON object per line.
-Command results go to stdout. `meshc explain --json` emits a catalog object
-on stdout with its own schema.
+Mesh writes one JSON diagnostic per line to stderr (NDJSON). Command results
+go to stdout. `meshc explain --json` writes a separate catalog schema to stdout.
 
 | Fields | Meaning |
 | --- | --- |
-| `code`, `name`, `severity`, `category` | Stable ID, kebab-case name, `error` or `warning`, and the code's family. |
-| `message`, `fix`, `notes` | The observed problem, a repair instruction that is always a string, and an array of extra details. |
-| `file`, `line`, `col` | Primary location. `file` is an empty string for invocation-level diagnostics. `line` and `col` can be null. |
-| `spans` | The primary span followed by related spans. Each has `file`, `start`, `end`, `label`, `line`, `col`, `end_line`, and `end_col`. A diagnostic without a span has an empty array. |
-| `guide`, `docs_url` | `guide.explain` is the CLI command, `guide.skill` is the local reference and anchor, and `guide.topic` is the guide topic or null. `docs_url` links to the website entry. |
-| `edits` | Suggested edits with `file`, `start`, `end`, `replacement`, and `applicability`. |
+| `code`, `name`, `severity`, `category` | Stable ID, kebab-case name, `error` or `warning`, and code family. |
+| `message`, `fix`, `notes` | Problem, repair instruction (always a string), and array of extra details. |
+| `file`, `line`, `col` | Primary location. Invocation-level diagnostics have an empty filename. Line and column can be null. |
+| `spans` | Primary span first, then related spans. Each has `file`, `start`, `end`, `label`, `line`, `col`, `end_line`, and `end_col`. Empty if no span exists. |
+| `guide`, `docs_url` | `guide.explain` gives the CLI command, `guide.skill` the local reference and anchor, and `guide.topic` the topic or null. `docs_url` links to the web entry. |
+| `edits` | Suggested changes with `file`, `start`, `end`, `replacement`, and `applicability`. |
 
-Offsets are zero-based UTF-8 bytes. Lines and columns are one-based, and
-columns count Unicode scalar values. End positions are exclusive. An edit
-marked `machine-applicable` can be applied as written to the source that
-produced it. Review `maybe-incorrect` edits before applying them.
+Offsets count UTF-8 bytes from zero. Lines and columns start at one.
+Columns count Unicode scalar values. End positions are exclusive.
+Apply `machine-applicable` edits to the source that produced them. Review
+`maybe-incorrect` edits first.
 
 ## Repair loop
 
-With a compiler that supports diagnostic JSON v2, use this loop.
-
-1. Run `meshc check --json` and read diagnostics from stderr.
-2. Start with the first occurrence of each code. Use its `fix` and source
-   location to make the repair.
-3. Run `meshc explain <CODE>` when you need the full repair or an example.
-4. Repeat the check and repair cycle until the errors clear.
-5. Run `meshc lint --json` and address the lint findings.
-6. Run `meshc test`.
+1. Run `meshc check --json`. For each code, start with its first occurrence.
+2. Read the primary span, related labels, and notes. Apply the `fix` and rerun the check until it passes.
+3. Address findings from `meshc lint --json`, then run `meshc test`.
 
 ## Code families
 
@@ -67,8 +57,6 @@ The target triple names a platform Mesh cannot compile or link for, or an artifa
 
 **Repair:** Pass `--target` a supported triple, a Unix-like one (macOS, iOS, Linux, Android, or a BSD) or a Windows MSVC one, or omit it to build for the host. Build an executable or a `cdylib` where the target has no `staticlib` support.
 
-Docs: https://meshlang.dev/docs/errors/#b0001
-
 ## B0101
 
 **linker-not-found** · error · build · guide: `meshc guide projects`
@@ -76,8 +64,6 @@ Docs: https://meshlang.dev/docs/errors/#b0001
 The C compiler, linker, or archiver the target links with could not be found or started.
 
 **Repair:** Install the tool the message names and put it on `PATH`: a C compiler (`cc`) on Unix-like targets, `clang` from LLVM 21 for Windows MSVC (or set `LLVM_SYS_211_PREFIX` to that LLVM), or the Android NDK with `ANDROID_NDK_HOME` set.
-
-Docs: https://meshlang.dev/docs/errors/#b0101
 
 ## B0102
 
@@ -87,8 +73,6 @@ The linker or archiver ran and reported a failure; its output is in the notes.
 
 **Repair:** Fix what the linker output in the notes names: supply a missing native library or archive, and rebuild the Mesh runtime for the same target when its symbols are missing.
 
-Docs: https://meshlang.dev/docs/errors/#b0102
-
 ## B0201
 
 **runtime-library-missing** · error · build · guide: `meshc guide projects`
@@ -96,8 +80,6 @@ Docs: https://meshlang.dev/docs/errors/#b0102
 The Mesh runtime static library for the target was not found, or `MESH_RT_LIB_PATH` or `MESH_TEST_RT_LIB_PATH` does not name one.
 
 **Repair:** Reinstall Mesh so the `lib` directory beside `meshc` holds the runtime, or in a source checkout run `cargo build -p mesh-rt` (`-p mesh-test-rt` for `meshc test`, with `--target` for another target). Point `MESH_RT_LIB_PATH` at the library file itself, or unset it.
-
-Docs: https://meshlang.dev/docs/errors/#b0201
 
 ## B0301
 
@@ -107,8 +89,6 @@ The object file, LLVM IR, executable, or library could not be written at its out
 
 **Repair:** Create the output directory, or pass `--output` a path in a writable directory where no directory of the same name exists.
 
-Docs: https://meshlang.dev/docs/errors/#b0301
-
 ## B0302
 
 **artifact-entry-missing** · error · build · guide: `meshc guide projects`
@@ -117,8 +97,6 @@ An executable build found no `fn main()` in the entry module, or a `staticlib` o
 
 **Repair:** Define `fn main()` in the entrypoint to build an executable, or mark a public function `@export("symbol")` to build a library, or pass `--artifact` the kind of artifact the program provides.
 
-Docs: https://meshlang.dev/docs/errors/#b0302
-
 ## CFG0001
 
 **cluster-declaration-invalid** · error · project · guide: `meshc guide clustering`
@@ -126,8 +104,6 @@ Docs: https://meshlang.dev/docs/errors/#b0302
 A `@cluster` decorator is on a private function, on a name with several public definitions, or on a target already declared as clustered work.
 
 **Repair:** Put `@cluster` on exactly one `pub fn` per name: make the function public, give overloaded entrypoints distinct names, and remove any second decorator for the same target.
-
-Docs: https://meshlang.dev/docs/errors/#cfg0001
 
 ## E0001
 
@@ -153,8 +129,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0001
-
 ## E0002
 
 **infinite-type** · error · semantic · guide: `meshc guide types`
@@ -178,8 +152,6 @@ fn apply(f, x) = f(x)
 fn main() do
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0002
 
 ## E0003
 
@@ -207,8 +179,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0003
-
 ## E0004
 
 **unbound-variable** · error · semantic · guide: `meshc guide syntax`
@@ -233,8 +203,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0004
-
 ## E0005
 
 **not-a-function** · error · semantic · guide: `meshc guide syntax`
@@ -258,8 +226,6 @@ fn main() do
   println("#{n}")
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0005
 
 ## E0006
 
@@ -292,8 +258,6 @@ fn main() do
   println("#{p}")
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0006
 
 ## E0007
 
@@ -339,8 +303,6 @@ end
 fn main() do
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0007
 
 ## E0008
 
@@ -390,8 +352,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0008
-
 ## E0009
 
 **invalid-field** · error · semantic · guide: `meshc guide types`
@@ -426,8 +386,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0009
-
 ## E0010
 
 **unknown-variant** · error · semantic · guide: `meshc guide pattern-matching`
@@ -458,8 +416,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0010
-
 ## E0011
 
 **or-pattern-binding-mismatch** · error · semantic · guide: `meshc guide pattern-matching`
@@ -487,8 +443,6 @@ fn main() do
   println("#{n}")
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0011
 
 ## E0012
 
@@ -518,8 +472,6 @@ fn main() do
   println("#{n}")
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0012
 
 ## E0014
 
@@ -557,8 +509,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0014
-
 ## E0015
 
 **self-outside-actor** · error · semantic · guide: `meshc guide actors`
@@ -585,8 +535,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0015
-
 ## E0016
 
 **spawn-non-function** · error · semantic · guide: `meshc guide actors`
@@ -612,8 +560,6 @@ fn main() do
   let _ = spawn(worker)
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0016
 
 ## E0017
 
@@ -644,8 +590,6 @@ fn main() do
   let _ = spawn(worker)
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0017
 
 ## E0018
 
@@ -682,8 +626,6 @@ supervisor Workers do
   end
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0018
 
 ## E0019
 
@@ -739,8 +681,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0019
-
 ## E0020
 
 **invalid-restart-type** · error · semantic · guide: `meshc guide supervisors`
@@ -794,8 +734,6 @@ fn main() do
   let _ = spawn(WorkerSup)
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0020
 
 ## E0021
 
@@ -851,8 +789,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0021
-
 ## E0022
 
 **catch-all-not-last** · error · semantic · guide: `meshc guide syntax`
@@ -872,8 +808,6 @@ fn label(0) = 1
 fn label(0) = 1
 fn label(n) = n
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0022
 
 ## E0023
 
@@ -904,8 +838,6 @@ end
 
 fn other_label(n) = "other"
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0023
 
 ## E0026
 
@@ -960,8 +892,6 @@ end
 fn main() do
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0026
 
 ## E0027
 
@@ -1021,8 +951,6 @@ end
 fn main() = A.label(Item { n: 0 })
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0027
-
 ## E0028
 
 **unsupported-derive** · error · semantic · guide: `meshc guide traits`
@@ -1050,8 +978,6 @@ end deriving(Eq)
 fn main() do
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0028
 
 ## E0029
 
@@ -1081,8 +1007,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0029
-
 ## E0030
 
 **no-such-method** · error · semantic · guide: `meshc guide traits`
@@ -1106,8 +1030,6 @@ fn main() do
   println(n.to_string())
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0030
 
 ## E0031
 
@@ -1135,8 +1057,6 @@ module Math do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0031
-
 ## E0032
 
 **break-outside-loop** · error · semantic · guide: `meshc guide syntax`
@@ -1161,8 +1081,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0032
-
 ## E0033
 
 **continue-outside-loop** · error · semantic · guide: `meshc guide syntax`
@@ -1186,8 +1104,6 @@ fn main() do
   end
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0033
 
 ## E0034
 
@@ -1215,8 +1131,6 @@ module Math do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0034
-
 ## E0035
 
 **private-item** · error · semantic · guide: `meshc guide projects`
@@ -1242,8 +1156,6 @@ module Math do
   pub fn count() = 1
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0035
 
 ## E0036
 
@@ -1291,8 +1203,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0036
-
 ## E0037
 
 **try-on-non-result** · error · semantic · guide: `meshc guide error-handling`
@@ -1326,8 +1236,6 @@ end
 fn main() do
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0037
 
 ## E0038
 
@@ -1365,8 +1273,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0038
-
 ## E0039
 
 **non-mappable-field** · error · semantic · guide: `meshc guide database`
@@ -1394,8 +1300,6 @@ end deriving(Row)
 fn main() do
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0039
 
 ## E0040
 
@@ -1448,8 +1352,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0040
-
 ## E0041
 
 **extra-associated-type** · error · semantic · guide: `meshc guide traits`
@@ -1499,8 +1401,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0041
-
 ## E0042
 
 **unresolved-associated-type** · error · semantic · guide: `meshc guide traits`
@@ -1523,8 +1423,6 @@ interface Container do
   fn first(self) -> Self.Item
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0042
 
 ## E0044
 
@@ -1554,8 +1452,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0044
-
 ## E0045
 
 **undefined-alias-target** · error · semantic · guide: `meshc guide types`
@@ -1580,8 +1476,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0045
-
 ## E0046
 
 **manual-continuity-promotion** · error · semantic · guide: `meshc guide clustering`
@@ -1599,8 +1493,6 @@ fn main() = Continuity.promote()
 ```mesh
 fn main() = Continuity.authority_status()
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0046
 
 ## E0047
 
@@ -1624,8 +1516,6 @@ pub fn handle(req :: Request) -> Response = HTTP.response(200, "ok")
 fn routes() = HTTP.on_get(HTTP.router(), "/", HTTP.clustered(handle))
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0047
-
 ## E0048
 
 **clustered-route-private-handler** · error · semantic · guide: `meshc guide clustering`
@@ -1648,8 +1538,6 @@ pub fn handle(req :: Request) -> Response = HTTP.response(200, "ok")
 fn routes() = HTTP.on_get(HTTP.router(), "/", HTTP.clustered(handle))
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0048
-
 ## E0049
 
 **clustered-route-misplaced** · error · semantic · guide: `meshc guide clustering`
@@ -1671,8 +1559,6 @@ pub fn handle(req :: Request) -> Response = HTTP.response(200, "ok")
 
 fn routes() = HTTP.on_get(HTTP.router(), "/", HTTP.clustered(handle))
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0049
 
 ## E0050
 
@@ -1702,8 +1588,6 @@ fn routes() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0050
-
 ## E0051
 
 **clustered-route-origin-missing** · error · semantic · guide: `meshc guide clustering`
@@ -1711,8 +1595,6 @@ Docs: https://meshlang.dev/docs/errors/#e0050
 A handler imported by bare name into `HTTP.clustered(...)` has lost the module that defines it, so its runtime name is unknown.
 
 **Repair:** Import the handler's module and wrap the handler by its qualified name, as `HTTP.clustered(Module.handler)`.
-
-Docs: https://meshlang.dev/docs/errors/#e0051
 
 ## E0052
 
@@ -1733,8 +1615,6 @@ fn count() -> Int
 @native("mesh_count")
 pub fn count() -> Int
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0052
 
 ## E0053
 
@@ -1758,8 +1638,6 @@ fn close(secret :: SecretBytes) do
   Secret.destroy(secret)
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0053
 
 ## E0054
 
@@ -1785,8 +1663,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0054
-
 ## E0055
 
 **invalid-export-declaration** · error · semantic · guide: `meshc guide projects`
@@ -1806,8 +1682,6 @@ fn echo(request :: Bytes) -> Bytes!String = Ok(request)
 @export("mesh_echo")
 pub fn echo(request :: Bytes) -> Bytes!String = Ok(request)
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0055
 
 ## E0056
 
@@ -1834,8 +1708,6 @@ fn main() do
   end
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0056
 
 ## E0057
 
@@ -1864,8 +1736,6 @@ fn main() do
   println("#{n}")
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0057
 
 ## E0058
 
@@ -1899,8 +1769,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0058
-
 ## E0059
 
 **not-a-struct** · error · semantic · guide: `meshc guide types`
@@ -1922,8 +1790,6 @@ end
 
 fn main() = Count { n: 1 }
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0059
 
 ## E0060
 
@@ -1952,8 +1818,6 @@ end
 fn main() do
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0060
 
 ## E0061
 
@@ -1995,8 +1859,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0061
-
 ## E0062
 
 **cyclic-alias** · error · semantic · guide: `meshc guide types`
@@ -2020,8 +1882,6 @@ type Loop = Int
 fn main() do
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0062
 
 ## E0063
 
@@ -2051,8 +1911,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0063
-
 ## E0064
 
 **ambiguous-default** · error · semantic · guide: `meshc guide traits`
@@ -2074,8 +1932,6 @@ fn main() do
   let _x :: Int = default()
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0064
 
 ## E0065
 
@@ -2100,8 +1956,6 @@ fn main() do
   println("#{x}")
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0065
 
 ## E0066
 
@@ -2161,8 +2015,6 @@ end
 fn main() = A.version()
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0066
-
 ## E0067
 
 **rigid-type-parameter** · error · semantic · guide: `meshc guide types`
@@ -2186,8 +2038,6 @@ fn same<T>(x :: T) -> T = x
 fn main() do
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0067
 
 ## E0068
 
@@ -2219,8 +2069,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0068
-
 ## E0069
 
 **unknown-type** · error · semantic · guide: `meshc guide types`
@@ -2242,8 +2090,6 @@ fn main() do
   let _n :: Int = 1
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0069
 
 ## E0070
 
@@ -2272,8 +2118,6 @@ fn get_x(p :: Point) -> Int = p.x
 fn main() do
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0070
 
 ## E0071
 
@@ -2319,8 +2163,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0071
-
 ## E0072
 
 **invalid-literal** · error · semantic · guide: `meshc guide types`
@@ -2344,8 +2186,6 @@ fn main() do
   println("#{n}")
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0072
 
 ## E0073
 
@@ -2373,8 +2213,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0073
-
 ## E0074
 
 **no-such-module-function** · error · semantic · guide: `meshc guide stdlib`
@@ -2396,8 +2234,6 @@ fn main() do
   println(String.to_upper("hi"))
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0074
 
 ## E0075
 
@@ -2426,8 +2262,6 @@ fn main() do
   let _f = fn w -> area(w) end
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0075
 
 ## E0076
 
@@ -2477,8 +2311,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0076
-
 ## E0077
 
 **assert-receive-outside-test** · error · semantic · guide: `meshc guide testing`
@@ -2505,8 +2337,6 @@ actor worker() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0077
-
 ## E0078
 
 **indexing-unsupported** · error · semantic · guide: `meshc guide collections`
@@ -2530,8 +2360,6 @@ fn main() do
   let _first = List.get(xs, 0)
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0078
 
 ## E0079
 
@@ -2559,8 +2387,6 @@ actor worker() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0079
-
 ## E0080
 
 **top-level-let** · error · semantic · guide: `meshc guide syntax`
@@ -2586,8 +2412,6 @@ fn main() do
   println("#{limit()}")
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0080
 
 ## E0081
 
@@ -2616,8 +2440,6 @@ end
 
 fn main() = Counters.count()
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0081
 
 ## E0082
 
@@ -2657,8 +2479,6 @@ impl Labeler for Item do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0082
-
 ## E0083
 
 **type-not-value** · error · semantic · guide: `meshc guide types`
@@ -2689,8 +2509,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0083
-
 ## E0084
 
 **nested-definition** · error · semantic · guide: `meshc guide syntax`
@@ -2714,8 +2532,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0084
-
 ## E0085
 
 **type-argument-count** · error · semantic · guide: `meshc guide types`
@@ -2737,8 +2553,6 @@ fn main() do
   let _x :: Option<Int> = None
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0085
 
 ## E0086
 
@@ -2763,8 +2577,6 @@ actor watcher() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0086
-
 ## E0087
 
 **top-level-statement** · error · semantic · guide: `meshc guide syntax`
@@ -2787,8 +2599,6 @@ fn main() do
   println("hi")
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0087
 
 ## E0088
 
@@ -2832,8 +2642,6 @@ end
 fn main() = Item { n: 0 }.make()
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0088
-
 ## E0089
 
 **spawn-computed** · error · semantic · guide: `meshc guide actors`
@@ -2868,8 +2676,6 @@ fn pick() = worker
 fn main() = spawn(worker)
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0089
-
 ## E0090
 
 **spawn-not-actor** · error · semantic · guide: `meshc guide actors`
@@ -2900,8 +2706,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0090
-
 ## E0091
 
 **decode-type-unknown** · error · semantic · guide: `meshc guide strings`
@@ -2931,8 +2735,6 @@ fn main() do
   let _r :: Result<Box<Int>, String> = Box.from_json("{}")
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0091
 
 ## E0092
 
@@ -2970,8 +2772,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0092
-
 ## E0093
 
 **plaintext-violation** · error · semantic · guide: `meshc guide types`
@@ -2989,8 +2789,6 @@ fn show(text :: Plaintext<String>) = declassify(text, "")
 ```mesh
 fn show(text :: Plaintext<String>) = declassify(text, "explicit display")
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0093
 
 ## E0094
 
@@ -3016,8 +2814,6 @@ fn start(pool :: PoolHandle) do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0094
-
 ## E0095
 
 **invalid-nat-index** · error · semantic · guide: `meshc guide types`
@@ -3041,8 +2837,6 @@ fn count<n :: Nat>() -> Int = 0
 fn main() do
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0095
 
 ## E0096
 
@@ -3074,8 +2868,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0096
-
 ## E0097
 
 **reserved-proof-name** · error · semantic · guide: `meshc guide verification`
@@ -3103,8 +2895,6 @@ end
 fn main() do
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0097
 
 ## E0098
 
@@ -3134,8 +2924,6 @@ end
 fn main() do
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0098
 
 ## E0099
 
@@ -3170,8 +2958,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0099
-
 ## E0100
 
 **invalid-proposition** · error · semantic · guide: `meshc guide verification`
@@ -3195,8 +2981,6 @@ fn accept(evidence :: Proof<NatEq<2, 2>>) -> Int = 2
 fn main() do
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0100
 
 ## E0101
 
@@ -3223,8 +3007,6 @@ end
 
 fn forward(pid :: Pid, handle :: Handle) = send(pid, handle.id)
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0101
 
 ## E0102
 
@@ -3264,8 +3046,6 @@ module B do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0102
-
 ## E0103
 
 **duplicate-pub-fn-across-modules** · error · semantic · guide: `meshc guide projects`
@@ -3304,8 +3084,6 @@ module B do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0103
-
 ## E0104
 
 **recursive-by-value-type** · error · semantic · guide: `meshc guide types`
@@ -3334,8 +3112,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0104
-
 ## E0105
 
 **runtime-symbol-collision** · error · semantic · guide: `meshc guide projects`
@@ -3361,8 +3137,6 @@ fn main() do
   println("${text_length("abc")}")
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0105
 
 ## E0106
 
@@ -3393,8 +3167,6 @@ fn main() do
   spawn(worker)
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#e0106
 
 ## E0107
 
@@ -3430,8 +3202,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0107
-
 ## E0108
 
 **export-symbol-collision** · error · semantic · guide: `meshc guide projects`
@@ -3462,8 +3232,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#e0108
-
 ## I0001
 
 **internal-compiler-error** · error · internal
@@ -3472,8 +3240,6 @@ The compiler reached a state it should never reach; the program may well be vali
 
 **Repair:** Report it with the notes and the smallest program that reproduces it. Until it is fixed, rewrite the construct the notes name another way.
 
-Docs: https://meshlang.dev/docs/errors/#i0001
-
 ## I0002
 
 **internal-consistency-warning** · warning · internal
@@ -3481,8 +3247,6 @@ Docs: https://meshlang.dev/docs/errors/#i0001
 During lowering, the compiler could not confirm the target trait method for a call that passed type checking.
 
 **Repair:** Report the method name, receiver type, and a small program that reproduces the warning. Use an explicit function call if it resolves the intended method.
-
-Docs: https://meshlang.dev/docs/errors/#i0002
 
 ## L0001
 
@@ -3532,8 +3296,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#l0001
-
 ## L0002
 
 **collapsible-else-if** · warning · lint · guide: `meshc guide syntax`
@@ -3578,8 +3340,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#l0002
-
 ## L0003
 
 **pass-through-arm** · warning · lint · guide: `meshc guide pattern-matching`
@@ -3616,8 +3376,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#l0003
-
 ## L0004
 
 **bool-comparison** · warning · lint · guide: `meshc guide syntax`
@@ -3646,8 +3404,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#l0004
-
 ## M0001
 
 **manifest-unreadable** · error · project · guide: `meshc guide projects`
@@ -3655,8 +3411,6 @@ Docs: https://meshlang.dev/docs/errors/#l0004
 The project manifest could not be opened or read as UTF-8.
 
 **Repair:** Create mesh.toml in the project directory or restore read access to it.
-
-Docs: https://meshlang.dev/docs/errors/#m0001
 
 ## M0002
 
@@ -3666,8 +3420,6 @@ The manifest contains invalid TOML or violates the package schema.
 
 **Repair:** Correct the indicated field in mesh.toml. Include a [package] table with string name and version fields.
 
-Docs: https://meshlang.dev/docs/errors/#m0002
-
 ## M0003
 
 **entrypoint-not-found** · error · project · guide: `meshc guide projects`
@@ -3675,8 +3427,6 @@ Docs: https://meshlang.dev/docs/errors/#m0002
 The project does not contain the expected Mesh entrypoint file.
 
 **Repair:** Set [package].entrypoint to an existing project-relative .mpl file or remove it and create main.mpl.
-
-Docs: https://meshlang.dev/docs/errors/#m0003
 
 ## M0101
 
@@ -3686,8 +3436,6 @@ The mesh.lock file could not be read, parsed, or written.
 
 **Repair:** Fix the indicated TOML or restore access to mesh.lock, then rerun the dependency command.
 
-Docs: https://meshlang.dev/docs/errors/#m0101
-
 ## M0102
 
 **dependency-unresolvable** · error · project · guide: `meshc guide projects`
@@ -3695,8 +3443,6 @@ Docs: https://meshlang.dev/docs/errors/#m0101
 A dependency could not be located, fetched, or checked out.
 
 **Repair:** Correct the dependency path or Git source in mesh.toml and run meshc deps, or run meshpkg install for a registry dependency.
-
-Docs: https://meshlang.dev/docs/errors/#m0102
 
 ## M0103
 
@@ -3706,8 +3452,6 @@ The package dependency chain returns to a package it already visits.
 
 **Repair:** Remove a dependency from the cycle or move shared code into a package both sides can depend on.
 
-Docs: https://meshlang.dev/docs/errors/#m0103
-
 ## M0104
 
 **dependency-conflict** · error · project · guide: `meshc guide projects`
@@ -3715,8 +3459,6 @@ Docs: https://meshlang.dev/docs/errors/#m0103
 The same dependency name is required from different sources.
 
 **Repair:** Update the dependency declarations to use a single source for that name.
-
-Docs: https://meshlang.dev/docs/errors/#m0104
 
 ## M0201
 
@@ -3726,8 +3468,6 @@ The import chain returns to a module it already visits.
 
 **Repair:** Remove an import from the cycle or move shared definitions to a separate module.
 
-Docs: https://meshlang.dev/docs/errors/#m0201
-
 ## M0202
 
 **module-unreadable** · error · project · guide: `meshc guide projects`
@@ -3735,8 +3475,6 @@ Docs: https://meshlang.dev/docs/errors/#m0201
 A module could not be read or assigned an unambiguous name inside the project.
 
 **Repair:** Check the module path and its read permissions. Use a uniquely named .mpl file inside the project with no symbolic links.
-
-Docs: https://meshlang.dev/docs/errors/#m0202
 
 ## M0301
 
@@ -3746,8 +3484,6 @@ A manifest-declared native binding could not be loaded as a package file.
 
 **Repair:** Set [native].bindings to package-relative paths to regular .mpl files outside the test tree.
 
-Docs: https://meshlang.dev/docs/errors/#m0301
-
 ## M0302
 
 **native-declaration-outside-binding** · error · project · guide: `meshc guide projects`
@@ -3756,8 +3492,6 @@ A native declaration occurs in a module that is not listed as a native binding.
 
 **Repair:** Move the declaration into a file listed in [native].bindings or add its file to that list and provide the native archive.
 
-Docs: https://meshlang.dev/docs/errors/#m0302
-
 ## M0303
 
 **native-archive-missing** · error · project · guide: `meshc guide projects`
@@ -3765,8 +3499,6 @@ Docs: https://meshlang.dev/docs/errors/#m0302
 The requested target has no readable, checksum-verified static archive in the native package.
 
 **Repair:** Provide the static archive for the requested target and record its package-relative path and SHA-256 in [[native.libraries]].
-
-Docs: https://meshlang.dev/docs/errors/#m0303
 
 ## P0001
 
@@ -3789,8 +3521,6 @@ fn main() do
   let _x = 1
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#p0001
 
 ## P0002
 
@@ -3818,8 +3548,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#p0002
-
 ## P0003
 
 **unclosed-delimiter** · error · syntax · guide: `meshc guide syntax`
@@ -3842,8 +3570,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#p0003
-
 ## P0004
 
 **missing-end** · error · syntax · guide: `meshc guide syntax`
@@ -3864,8 +3590,6 @@ fn main() do
   println("hi")
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#p0004
 
 ## P0101
 
@@ -3891,8 +3615,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#p0101
-
 ## P0102
 
 **unterminated-string** · error · syntax · guide: `meshc guide syntax`
@@ -3914,8 +3636,6 @@ fn main() do
   println("hello")
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#p0102
 
 ## P0103
 
@@ -3940,8 +3660,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#p0103
-
 ## P0104
 
 **unterminated-block-comment** · error · syntax · guide: `meshc guide syntax`
@@ -3965,8 +3683,6 @@ fn main() do
   println("hi")
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#p0104
 
 ## P0105
 
@@ -3996,8 +3712,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#p0105
-
 ## P0106
 
 **invalid-regex-literal** · error · syntax · guide: `meshc guide syntax`
@@ -4021,8 +3735,6 @@ fn main() do
   println("#{Regex.is_match(rx, "abc")}")
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#p0106
 
 ## P0107
 
@@ -4048,8 +3760,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#p0107
-
 ## P0201
 
 **law-syntax** · error · syntax · guide: `meshc guide verification`
@@ -4058,8 +3768,6 @@ A `.law` file does not follow the law grammar: `from Module import name` lines, 
 
 **Repair:** Write target imports first, then `law name(param :: Type, ...) -> Type do ... end` for each imported function, then `proof name do ... end` with `refl`, `exact`, `congr`, `induction`, or `cases`, one entry per line.
 
-Docs: https://meshlang.dev/docs/errors/#p0201
-
 ## P0202
 
 **law-too-large** · error · syntax · guide: `meshc guide verification`
@@ -4067,8 +3775,6 @@ Docs: https://meshlang.dev/docs/errors/#p0201
 A law body or proof in a `.law` file nests deeper than the law parser accepts.
 
 **Repair:** Flatten the deepest part: move a nested expression into a helper function of the module under test, or split a deep proof into lemmas used with `exact`.
-
-Docs: https://meshlang.dev/docs/errors/#p0202
 
 ## P0301
 
@@ -4098,8 +3804,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#p0301
-
 ## P0302
 
 **logic-too-large** · error · syntax · guide: `meshc guide verification`
@@ -4107,8 +3811,6 @@ Docs: https://meshlang.dev/docs/errors/#p0301
 A logic block or file nests terms or proofs deeper than the logic parser accepts, or is larger than 4 GiB.
 
 **Repair:** Name the deepest subterm with `let` or a separate `fn` declaration, split a deep proof into lemmas used with `exact`, or split the file.
-
-Docs: https://meshlang.dev/docs/errors/#p0302
 
 ## P0401
 
@@ -4118,8 +3820,6 @@ A `describe` block in a `.test.mpl` file has its `setup` after one of its tests,
 
 **Repair:** Put a describe's `setup` before its first `test` or nested `describe`, and merge its teardowns into one `teardown do ... end`.
 
-Docs: https://meshlang.dev/docs/errors/#p0401
-
 ## R0001
 
 **panic** · error · runtime · guide: `meshc guide error-handling`
@@ -4127,8 +3827,6 @@ Docs: https://meshlang.dev/docs/errors/#p0401
 The program panicked while it ran: it called `panic(...)`, or hit a runtime error such as `List.get` past the end, `Map.get` of a missing key, a value no match arm or function clause accepts, or an integer division by zero. The panic ends the actor it ran in, or the program with exit status 101 when it ran in `main`.
 
 **Repair:** Handle the case the message names before the operation runs: check an index against `List.length`, a key with `Map.has_key`, a divisor against zero, or add the missing match arm. Return a `Result` instead of calling `panic` for a failure the caller should handle, and supervise an actor that may still fail so it restarts.
-
-Docs: https://meshlang.dev/docs/errors/#r0001
 
 ## R0002
 
@@ -4138,8 +3836,6 @@ A function recursed deeper than the stack of the program or actor it ran in allo
 
 **Repair:** Make the recursion a direct self-call in tail position, which runs as a loop in constant stack, often by carrying the result in an accumulator parameter; or rewrite it with `List.reduce` or another iterator.
 
-Docs: https://meshlang.dev/docs/errors/#r0002
-
 ## R0101
 
 **actor-crashed** · error · runtime · guide: `meshc guide actors`
@@ -4147,8 +3843,6 @@ Docs: https://meshlang.dev/docs/errors/#r0002
 An actor ended with a failure that is not a Mesh panic: the runtime, or native code the actor called, failed while it ran. Linked actors and the actor's supervisor receive its exit as they would a panic's.
 
 **Repair:** Read the runtime's report above this diagnostic. Report it with the program that reproduces it; until it is fixed, avoid the call the report names, and supervise the actor so a supervisor restarts it.
-
-Docs: https://meshlang.dev/docs/errors/#r0101
 
 ## R0102
 
@@ -4158,8 +3852,6 @@ A supervisor's children failed more often than its `max_restarts` within `max_se
 
 **Repair:** Fix the failure that makes the child crash on start or soon after, which the runtime reports before this diagnostic. Raise `max_restarts` or `max_seconds` only if the failures are expected and transient.
 
-Docs: https://meshlang.dev/docs/errors/#r0102
-
 ## R0201
 
 **library-invalid-argument** · error · runtime · guide: `meshc guide projects`
@@ -4167,8 +3859,6 @@ Docs: https://meshlang.dev/docs/errors/#r0102
 A host called the library with a `NULL` response pointer, a `NULL` request with a non-zero length, or a `NULL` callback table; the call returned status 1 (`MESH_LIBRARY_ERR_INVALID_ARGUMENT`).
 
 **Repair:** Pass a pointer to a zero-initialized `MeshLibraryBytes` for the response, a request pointer whenever its length is not zero, and a callback table built from the generated header.
-
-Docs: https://meshlang.dev/docs/errors/#r0201
 
 ## R0202
 
@@ -4178,8 +3868,6 @@ A host called the library before `mesh_library_init`, or after `mesh_library_shu
 
 **Repair:** Call `mesh_library_init` once, check that it returns 0, then make the other calls. A library cannot be started again in the same process after `mesh_library_shutdown`, so shut it down only as the process ends.
 
-Docs: https://meshlang.dev/docs/errors/#r0202
-
 ## R0203
 
 **library-busy** · error · runtime · guide: `meshc guide projects`
@@ -4187,8 +3875,6 @@ Docs: https://meshlang.dev/docs/errors/#r0202
 A host called an exported function while another exported call was running in the same process; the library runs one call at a time, and this one returned status 3 (`MESH_LIBRARY_ERR_BUSY`).
 
 **Repair:** Make the calls one at a time, from one serial queue or behind a lock, or retry the call after the one in progress returns.
-
-Docs: https://meshlang.dev/docs/errors/#r0203
 
 ## R0206
 
@@ -4198,8 +3884,6 @@ A request or a result crossing the library boundary was larger than 1 MiB, or th
 
 **Repair:** Keep each request and result under 1 MiB: split a large payload across several calls, or pass a reference such as a key or a path instead of the data.
 
-Docs: https://meshlang.dev/docs/errors/#r0206
-
 ## R0207
 
 **library-abi-mismatch** · error · runtime · guide: `meshc guide projects`
@@ -4207,8 +3891,6 @@ Docs: https://meshlang.dev/docs/errors/#r0206
 The host's callback table has an `abi_version` other than the runtime's (1), or a `struct_size` other than the size of `MeshLibraryHostCallbacksV1`; registration returned status 7 (`MESH_LIBRARY_ERR_ABI`).
 
 **Repair:** Build the callback table from the header generated with the library: set `abi_version` to `MESH_LIBRARY_ABI_VERSION` and `struct_size` to `sizeof(MeshLibraryHostCallbacksV1)`, and rebuild the host after regenerating the library.
-
-Docs: https://meshlang.dev/docs/errors/#r0207
 
 ## R0301
 
@@ -4218,8 +3900,6 @@ Docs: https://meshlang.dev/docs/errors/#r0207
 
 **Repair:** Start this node with `Node.start(name, cookie)` before connecting, give `Node.connect` the peer's `name@host:port` with the peer listening there, and start both nodes with the same cookie.
 
-Docs: https://meshlang.dev/docs/errors/#r0301
-
 ## T0001
 
 **assert-failed** · error · test · guide: `meshc guide testing`
@@ -4227,8 +3907,6 @@ Docs: https://meshlang.dev/docs/errors/#r0301
 The condition of an `assert` was false, which ends and fails its test.
 
 **Repair:** Fix the code under test so the condition holds, or correct the condition if it states the wrong expectation; the message shows it as written.
-
-Docs: https://meshlang.dev/docs/errors/#t0001
 
 ## T0002
 
@@ -4238,8 +3916,6 @@ The two sides of an `assert_eq` show different text, compared as `"#{value}"` sh
 
 **Repair:** Compare the `left` and `right` values in the message, and fix the code under test or the expected value, whichever is wrong.
 
-Docs: https://meshlang.dev/docs/errors/#t0002
-
 ## T0003
 
 **assert-ne-failed** · error · test · guide: `meshc guide testing`
@@ -4247,8 +3923,6 @@ Docs: https://meshlang.dev/docs/errors/#t0002
 The two sides of an `assert_ne` show the same text, which ends and fails its test.
 
 **Repair:** Fix the code under test so the values differ, or correct the assertion if they are meant to be equal.
-
-Docs: https://meshlang.dev/docs/errors/#t0003
 
 ## T0004
 
@@ -4258,8 +3932,6 @@ The function given to `assert_raises` returned without panicking or failing an a
 
 **Repair:** Make the function perform the operation that should fail, such as `List.get` past the end or a `panic(...)`, or drop the `assert_raises` if the operation is meant to succeed.
 
-Docs: https://meshlang.dev/docs/errors/#t0004
-
 ## T0005
 
 **assert-receive-failed** · error · test · guide: `meshc guide testing`
@@ -4267,8 +3939,6 @@ Docs: https://meshlang.dev/docs/errors/#t0004
 No message arrived before the `assert_receive` timeout (100 ms unless given), or the first message to arrive did not match its pattern.
 
 **Repair:** Check that the code under test sends the message to the test's process (`self()`) and that the pattern matches its exact shape, or give a slow sender more time with `assert_receive PATTERN, TIMEOUT_MS`.
-
-Docs: https://meshlang.dev/docs/errors/#t0005
 
 ## T0101
 
@@ -4278,8 +3948,6 @@ A test, or the test program running it, failed in a way that is not a Mesh panic
 
 **Repair:** Read the runtime's report above this diagnostic. Report it with the test that reproduces it; if the program was killed, check the memory and resource limits it ran under.
 
-Docs: https://meshlang.dev/docs/errors/#t0101
-
 ## T0103
 
 **no-tests** · error · test · guide: `meshc guide testing`
@@ -4287,8 +3955,6 @@ Docs: https://meshlang.dev/docs/errors/#t0101
 `meshc test` found no `*.test.mpl` file at its target.
 
 **Repair:** Run `meshc test` from the project root or pass it the directory or `*.test.mpl` file that holds the tests, and name test files `<name>.test.mpl`.
-
-Docs: https://meshlang.dev/docs/errors/#t0103
 
 ## V0001
 
@@ -4298,8 +3964,6 @@ Verification found inputs for which the implementation and law disagree.
 
 **Repair:** Reproduce the counterexample in the note and fix the implementation or correct the stated law.
 
-Docs: https://meshlang.dev/docs/errors/#v0001
-
 ## V0002
 
 **law-unverified** · error · verify · guide: `meshc guide verification`
@@ -4307,8 +3971,6 @@ Docs: https://meshlang.dev/docs/errors/#v0001
 Verification could not establish a verdict for the law inventory.
 
 **Repair:** Read the reason and resolve the reported obligation before treating the law as verified.
-
-Docs: https://meshlang.dev/docs/errors/#v0002
 
 ## V0003
 
@@ -4318,8 +3980,6 @@ The verifier cannot model the law or a construct that it depends on.
 
 **Repair:** Rewrite the marked expression using the supported verification fragment.
 
-Docs: https://meshlang.dev/docs/errors/#v0003
-
 ## V0101
 
 **law-binding-unresolved** · error · verify · guide: `meshc guide verification`
@@ -4327,8 +3987,6 @@ Docs: https://meshlang.dev/docs/errors/#v0003
 A law, import, or proof could not be bound to a unique declaration.
 
 **Repair:** Check the law name and its target import, including the module, visibility, and number of parameters.
-
-Docs: https://meshlang.dev/docs/errors/#v0101
 
 ## V0102
 
@@ -4338,8 +3996,6 @@ The law does not declare the same concrete function signature as its target.
 
 **Repair:** Match the target parameter and return types in the law declaration.
 
-Docs: https://meshlang.dev/docs/errors/#v0102
-
 ## V0201
 
 **solver-missing** · error · verify · guide: `meshc guide verification`
@@ -4347,8 +4003,6 @@ Docs: https://meshlang.dev/docs/errors/#v0102
 Verification could not use the required Z3 4.15.7 solver.
 
 **Repair:** Install Z3 4.15.7 and put it on `PATH` or set `MESH_VERIFY_Z3` to its executable.
-
-Docs: https://meshlang.dev/docs/errors/#v0201
 
 ## V0202
 
@@ -4358,8 +4012,6 @@ Verification could not use the required Lean 4.36.0 toolchain.
 
 **Repair:** Install Lean 4.36.0 and set `MESH_VERIFY_LEAN` to the trusted Lean executable. For `--verdict`, install the replay tools in the toolchain as well.
 
-Docs: https://meshlang.dev/docs/errors/#v0202
-
 ## V0203
 
 **solver-timeout** · error · verify · guide: `meshc guide verification`
@@ -4367,8 +4019,6 @@ Docs: https://meshlang.dev/docs/errors/#v0202
 A verification tool did not finish within the time budget.
 
 **Repair:** Simplify the obligation or increase `MESH_VERIFY_TIMEOUT_MS` in milliseconds and retry.
-
-Docs: https://meshlang.dev/docs/errors/#v0203
 
 ## V0301
 
@@ -4378,8 +4028,6 @@ A proof checker or proof scenario failed.
 
 **Repair:** Read the checker or scenario failure and correct the proof or the condition it checks.
 
-Docs: https://meshlang.dev/docs/errors/#v0301
-
 ## V0302
 
 **proof-replay-mismatch** · error · verify · guide: `meshc guide verification`
@@ -4387,8 +4035,6 @@ Docs: https://meshlang.dev/docs/errors/#v0301
 The independent replay failed to confirm the exported proof.
 
 **Repair:** Inspect the export and independent checker output, fix the proof or replay toolchain, and rerun `meshc verify --verdict`.
-
-Docs: https://meshlang.dev/docs/errors/#v0302
 
 ## W0001
 
@@ -4420,8 +4066,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#w0001
-
 ## W0002
 
 **non-first-clause-annotation** · warning · semantic · guide: `meshc guide syntax`
@@ -4449,8 +4093,6 @@ fn main() do
   println(label(0))
 end
 ```
-
-Docs: https://meshlang.dev/docs/errors/#w0002
 
 ## W0003
 
@@ -4480,8 +4122,6 @@ fn main() do
 end
 ```
 
-Docs: https://meshlang.dev/docs/errors/#w0003
-
 ## X0001
 
 **invalid-arguments** · error · cli
@@ -4489,8 +4129,6 @@ Docs: https://meshlang.dev/docs/errors/#w0003
 An option, value, or combination of arguments is invalid.
 
 **Repair:** Run the command with `--help` and correct the invocation.
-
-Docs: https://meshlang.dev/docs/errors/#x0001
 
 ## X0002
 
@@ -4500,8 +4138,6 @@ A command could not access the input or output path it needs.
 
 **Repair:** Check the path and its permissions. For output, use a writable directory.
 
-Docs: https://meshlang.dev/docs/errors/#x0002
-
 ## X0101
 
 **unknown-guide-topic** · error · cli
@@ -4509,8 +4145,6 @@ Docs: https://meshlang.dev/docs/errors/#x0002
 The embedded guide has no reference with this name.
 
 **Repair:** Run `meshc guide` to list topics.
-
-Docs: https://meshlang.dev/docs/errors/#x0101
 
 ## X0102
 
@@ -4520,8 +4154,6 @@ The catalog does not recognize the requested code or name.
 
 **Repair:** Run `meshc explain` to list diagnostic codes.
 
-Docs: https://meshlang.dev/docs/errors/#x0102
-
 ## X0103
 
 **skills-install-conflict** · error · cli
@@ -4529,8 +4161,6 @@ Docs: https://meshlang.dev/docs/errors/#x0102
 An existing skill or installation receipt prevents Mesh from updating the skill safely.
 
 **Repair:** Inspect the existing destination. Move it aside if you want Mesh to manage that location, then retry setup.
-
-Docs: https://meshlang.dev/docs/errors/#x0103
 
 ## X0104
 
@@ -4540,8 +4170,6 @@ Skill setup requires explicit approval and a coding tool when it cannot prompt.
 
 **Repair:** Run `meshc skills setup --yes --target <agent>`. Run `meshc skills setup --help` to list agents.
 
-Docs: https://meshlang.dev/docs/errors/#x0104
-
 ## X0201
 
 **would-reformat** · error · cli
@@ -4549,8 +4177,6 @@ Docs: https://meshlang.dev/docs/errors/#x0104
 The file differs from the formatter output.
 
 **Repair:** Run `meshc fmt <path>` to format the file.
-
-Docs: https://meshlang.dev/docs/errors/#x0201
 
 ## X0301
 
@@ -4560,8 +4186,6 @@ The updater could not download or run the canonical installer.
 
 **Repair:** Correct the failing installer step named in the message and rerun the update.
 
-Docs: https://meshlang.dev/docs/errors/#x0301
-
 ## X0401
 
 **registry-unreachable** · error · cli · guide: `meshc guide projects`
@@ -4569,8 +4193,6 @@ Docs: https://meshlang.dev/docs/errors/#x0301
 A transport or server failure prevented the registry request from completing.
 
 **Repair:** Check the registry URL, network connection, and registry availability, then retry.
-
-Docs: https://meshlang.dev/docs/errors/#x0401
 
 ## X0402
 
@@ -4580,8 +4202,6 @@ The command could not obtain a token with access to the registry operation.
 
 **Repair:** Run `meshpkg login` with a valid token that has permission for the operation.
 
-Docs: https://meshlang.dev/docs/errors/#x0402
-
 ## X0403
 
 **publish-conflict** · error · cli · guide: `meshc guide projects`
@@ -4589,8 +4209,6 @@ Docs: https://meshlang.dev/docs/errors/#x0402
 The registry already has the package version being published.
 
 **Repair:** Increase the package version in `mesh.toml` and publish the new version.
-
-Docs: https://meshlang.dev/docs/errors/#x0403
 
 ## X0404
 
@@ -4600,8 +4218,6 @@ The registry returned an unexpected status, invalid data, or a package that did 
 
 **Repair:** Check the package name, version, and registry URL. Report invalid metadata or checksum mismatches to the registry operator.
 
-Docs: https://meshlang.dev/docs/errors/#x0404
-
 ## X0501
 
 **cluster-command-failed** · error · cli · guide: `meshc guide clustering`
@@ -4609,8 +4225,6 @@ Docs: https://meshlang.dev/docs/errors/#x0404
 A cluster operator request could not complete.
 
 **Repair:** Check the target node and operator configuration named in the error before retrying.
-
-Docs: https://meshlang.dev/docs/errors/#x0501
 
 ## X0601
 
@@ -4620,8 +4234,6 @@ A database migration command could not complete.
 
 **Repair:** Fix the reported migration or database connection failure, then check migration status before retrying.
 
-Docs: https://meshlang.dev/docs/errors/#x0601
-
 ## X0701
 
 **plaintext-report-changed** · error · cli
@@ -4630,8 +4242,6 @@ The current report differs from the committed plaintext report.
 
 **Repair:** Review the changes, then regenerate the committed report with `meshc plaintext-report --output <path>`.
 
-Docs: https://meshlang.dev/docs/errors/#x0701
-
 ## Retired codes
 
-Mesh never reuses retired IDs. Retired IDs are `C0001`, `E0013`, `E0024`, `E0025`, `E0043`.
+Mesh never reuses `C0001`, `E0013`, `E0024`, `E0025`, `E0043`.

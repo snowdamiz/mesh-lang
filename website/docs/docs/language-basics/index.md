@@ -5,11 +5,11 @@ description: "Core Mesh syntax and semantics: literals, bindings, functions, pat
 
 # Language Basics
 
-This guide covers the core Mesh language. After reading it, you can write modules that use literals, immutable bindings, functions and closures, pattern matching, control flow, collections, pipes, and typed error propagation.
+Use this guide to write Mesh functions and modules, work with collections, match patterns, and handle errors.
 
 ## Variables
 
-Variables in Mesh are created with `let` bindings and are immutable by default:
+Bind immutable variables with `let`:
 
 ```mesh
 fn main() do
@@ -21,7 +21,7 @@ fn main() do
 end
 ```
 
-You can add type annotations with `::` to be explicit about a variable's type:
+Use `::` to annotate a variable's type:
 
 ```mesh
 fn main() do
@@ -31,13 +31,13 @@ fn main() do
 end
 ```
 
-A `let` binds inside a function; there are no module-level bindings, and a `let`
-outside a function is error E0080. Make a shared constant a function instead:
+`let` binds inside a function. A module-level `let` is error E0080.
+Define a shared constant as a function instead:
 `fn max_retries() -> Int do 3 end`.
 
-Type annotations are optional -- the compiler infers types from context. Use annotations when you want to be explicit or when the compiler needs a hint.
+Annotations are optional when the compiler can infer the type.
 
-Since variables are immutable, you cannot reassign them. Instead, you create a new binding with the same name (shadowing):
+To reuse a variable name, bind it again (shadowing):
 
 ```mesh
 fn main() do
@@ -47,7 +47,7 @@ fn main() do
 end
 ```
 
-Tuple destructuring is supported in bindings:
+Destructure a tuple in a binding:
 
 ```mesh
 fn main() do
@@ -56,9 +56,9 @@ fn main() do
 end
 ```
 
-A call on a line of its own runs for its effects and its result is dropped, so
-ignoring a value needs no binding. In a pattern, `_` skips the part you do not
-need:
+A call used as a statement drops its result, so no binding is needed.
+In a pattern, `_` skips a part of the value
+without binding a name:
 
 ```mesh
 fn main() do
@@ -69,9 +69,9 @@ end
 
 ### Identifiers
 
-An identifier starts with `_` or a Unicode alphabetic code point. Each
-remaining character may be `_` or a Unicode alphanumeric code point, so names
-are not limited to ASCII:
+An identifier starts with `_` or a Unicode alphabetic code point.
+Subsequent characters may be `_` or any
+Unicode alphanumeric code point:
 
 ```mesh
 let κόσμος = "world"
@@ -79,12 +79,12 @@ let 四季 = 4
 let _private = true
 ```
 
-Reserved keywords are exact ASCII words. For example, `let` begins a binding,
-while `letπ` is an ordinary identifier.
+Reserved keywords are exact ASCII words.
+`let` starts a binding, but `letπ` is an identifier.
 
 ## Comments and Statement Boundaries
 
-Mesh supports line comments, documentation comments, module documentation, and nested block comments:
+Mesh has four comment forms:
 
 ```mesh
 # A regular line comment
@@ -97,17 +97,17 @@ Mesh supports line comments, documentation comments, module documentation, and n
 =#
 ```
 
-A newline ends a statement. To put two statements on one line, separate them with a semicolon; without one, the second statement is a parse error:
+Newlines end statements. Separate statements on one line with a semicolon to avoid a parse error:
 
 ```mesh
 let x = 1; let y = 2
 ```
 
-Newlines are not statement boundaries inside parentheses, brackets, or braces. A line that ends in `=` or an infix operator continues on the next one (`let total = price +`), and so does a line followed by one that starts with an infix operator other than `-` and `%` (`and ready`, `|> f()`), which both start statements of their own; see also [Multi-Line Pipes](#multi-line-pipes).
+Statements continue across newlines inside parentheses, brackets, or braces, after `=` or an infix operator, and before an infix operator (for example, `and ready` or `|> f()`). Leading `-` and `%` instead start a new statement. See [Multi-Line Pipes](#multi-line-pipes).
 
 ## Basic Types
 
-Mesh has the following core types:
+Core types and their values:
 
 | Type | Description | Example |
 |------|-------------|---------|
@@ -132,11 +132,11 @@ Mesh has the following core types:
 | `Result<T, E>` | Success or failure | `Ok(42)`, `Err("failed")`; shorthand `Int!String` |
 | `Fun(A) -> B` | Function value | `fn x -> x + 1 end` |
 
-`Int`, `Float`, `String`, and `Bool` have literal syntax. `U64`, `U128`, and `I128` are opaque checked values intended for full-width protocol fields; construct and operate on them with their modules rather than `Int` literals or arithmetic operators.
+For full-width protocol fields, use `U64`, `U128`, or `I128`. Their modules construct and operate on opaque checked values, not integer literals or arithmetic operators.
 
 ### Numeric Literals
 
-Integer literals can use decimal, hexadecimal, binary, or octal notation. Underscores are ignored:
+Integers use decimal, hexadecimal, binary, or octal notation. Underscores are ignored:
 
 ```mesh
 let decimal = 1_000_000
@@ -146,13 +146,13 @@ let octal = 0o777
 let scientific = 1.25e3
 ```
 
-The radix prefixes may also be written `0X`, `0B`, and `0O`. A literal with an exponent, such as `1e3`, is a `Float`.
+Uppercase prefixes `0X`, `0B`, and `0O` also work. An exponent (`1e3`) makes a literal a `Float`.
 
-The compiler checks every numeric literal. A malformed one (`0x`, `1e`) is an error, and so is a digit the radix does not have: the error for `0b102` names the digit `2`. An integer literal must fit an `Int`: `9223372036854775807` is the largest, and `-9223372036854775808` may be written directly. A hexadecimal, binary, or octal literal is limited to the same maximum, so `0xffffffffffffffff` is rejected. A float literal that overflows, such as `1e999`, is an error too.
+The compiler rejects malformed literals (`0x`, `1e`), names invalid digits (`2` in `0b102`), and rejects overflow (`1e999`). Integers must fit `Int`. The largest is `9223372036854775807` in any radix, so `0xffffffffffffffff` is invalid. You can write the minimum directly as `-9223372036854775808`.
 
 ### Unit and `nil`
 
-`()` is the Unit value. `nil` is an equivalent spelling and is useful when a value is required syntactically but carries no information:
+`()` and `nil` both denote Unit, a value that carries no information:
 
 ```mesh
 fn log_done() do
@@ -163,7 +163,7 @@ end
 
 ### Atoms and Regular Expressions
 
-Atoms are lightweight symbolic values. An atom begins with `:` followed by a lowercase ASCII letter or underscore; the rest of the name may be `_` or any Unicode letter or digit, uppercase included:
+An atom starts with `:` followed by a lowercase ASCII letter or underscore. The remaining characters may be `_` or any Unicode letter or digit:
 
 ```mesh
 let status = :ready
@@ -171,8 +171,8 @@ let unit = :millisecond
 let mixed = :notFound
 ```
 
-Atoms compare with `==` and `!=`, match as patterns, hash as map keys, and
-print as their names (`"#{:ready}"` is `ready`):
+Atoms support `==`, `!=`, patterns, and map keys.
+They print as names (`"#{:ready}"` is `ready`):
 
 ```mesh
 fn label(status) -> String do
@@ -184,7 +184,7 @@ fn label(status) -> String do
 end
 ```
 
-Regex literals use `~r/.../` and accept `i` (case-insensitive), `m` (multiline), and `s` (dot matches newline) flags:
+Regex literals use `~r/.../` with flags `i` (case-insensitive), `m` (multiline), and `s` (dot matches newline):
 
 ```mesh
 let digits = ~r/\d+/
@@ -192,21 +192,21 @@ let name = ~r/^[a-z]+$/im
 let matched = Regex.is_match(digits, "item-42")
 ```
 
-The pattern itself may span physical source lines until its closing unescaped
-`/`. Flags still follow that closing delimiter:
+The pattern itself may span physical source lines until an unescaped `/`.
+Flags follow the closing delimiter:
 
 ```mesh
 let two_lines = ~r/^first$
 ^second$/ms
 ```
 
-Here, the physical newline is part of the pattern. The `m` flag separately
-changes how `^` and `$` match within the input; it is not what permits the
-literal to span source lines.
+The newline is part of the pattern. The `m` flag changes how
+`^` and `$` match within the input. The literal can span
+source lines with or without `m`.
 
 ### String Interpolation
 
-Strings support two interpolation syntaxes -- `#{}` (preferred) and `${}` (also valid). Expressions inside the braces are evaluated and rendered through their `Display` implementations:
+Interpolate expressions with `#{}` (preferred) or `${}`. Mesh renders the result through its `Display` implementation:
 
 ```mesh
 fn main() do
@@ -229,7 +229,7 @@ A backslash starts an escape:
 | `\$`, `\#` | A literal `$` or `#`, so `"\#{x}"` is the text `#{x}` rather than an interpolation |
 | `\u{1F389}` | The Unicode character with that hexadecimal code point (1 to 6 digits) |
 
-Any other escape, such as `\q`, is a compile error, as is a malformed `\u{...}`.
+Other escapes (such as `\q`) and malformed `\u{...}` cause compile errors.
 
 ```mesh
 fn main() do
@@ -240,8 +240,8 @@ end
 
 ### Heredoc Strings
 
-Use triple-quote `"""..."""` for multiline strings. Heredocs support
-interpolation, and ordinary quote characters and newlines can appear directly
+Use `"""..."""` for a multiline string (heredoc).
+Heredocs support interpolation, unescaped quotes, and newlines
 until the closing triple quote:
 
 ```mesh
@@ -255,22 +255,20 @@ fn main() do
 end
 ```
 
-The heredoc's text is trimmed so the source can be indented naturally:
+Mesh trims heredocs as follows:
 
 - The newline right after the opening `"""` is dropped.
-- A final line holding only the indentation before the closing `"""` is dropped, so the text does not end with a newline.
-- Every line loses as much leading indentation as the closing `"""` has; deeper indentation is kept. Above, the body is `{"id": 42, "name": "Alice"}`.
+- Mesh drops a final line containing only the closing delimiter's indentation, including its newline.
+- The compiler removes the closing delimiter's indentation from each line and keeps deeper indentation. Above, the body is `{"id": 42, "name": "Alice"}`.
 - Escapes are processed and checked as in ordinary strings.
 - A Windows line ending (`\r\n`) in the source becomes `\n`.
 - In a run of more than three quotes, the last three close the heredoc, so it can end with a quote: `"""say "hi""""` is `say "hi"`.
 
-A heredoc can also be a `case` pattern; it is trimmed the same way before matching.
-
-Heredocs are useful for SQL queries and any multiline string content where backslash escaping would be cumbersome. For JSON objects, prefer `json { }` literals instead (see [JSON Literals](#json-literals)).
+Heredoc `case` patterns are trimmed the same way. Use heredocs for SQL and other multiline text. For JSON objects, prefer [JSON literals](#json-literals).
 
 ### Type Inference
 
-The Mesh compiler infers types from how values are used. You rarely need to write type annotations for local variables:
+Mesh infers local types from usage. See [Type Inference](/docs/type-system/#type-inference) for the rules.
 
 ```mesh
 fn main() do
@@ -283,7 +281,7 @@ end
 
 ### Boolean Logic
 
-Boolean values support `and`, `or`, and `not`. Symbolic `&&`, `||`, and `!` spellings are also available:
+Use `and`, `or`, and `not` (or `&&`, `||`, and `!`):
 
 ```mesh
 fn main() do
@@ -297,12 +295,12 @@ end
 
 ### Operators and Precedence
 
-From lowest to highest precedence, Mesh groups operators as follows:
+Operators, from lowest to highest precedence:
 
 | Group | Operators |
 |-------|-----------|
-| Pipes | `|>`, `|N>` |
-| Boolean or | `or`, `||` |
+| Pipes | `\|>`, `\|N>` |
+| Boolean or | `or`, `\|\|` |
 | Boolean and | `and`, `&&` |
 | Equality | `==`, `!=` |
 | Ordering | `<`, `>`, `<=`, `>=` |
@@ -313,7 +311,7 @@ From lowest to highest precedence, Mesh groups operators as follows:
 | Prefix | `-`, `not`, `!` |
 | Postfix | calls, field access, `?` |
 
-`<>` and `++` are interchangeable: each joins two strings or two lists, and both sides must have the same type. `a..b` builds a `Range` wherever it appears. Parentheses can make any grouping explicit.
+`<>` and `++` both join two strings or two lists of the same type. `a..b` builds a `Range`. Use parentheses to make grouping explicit.
 
 ### Integer and Float Arithmetic
 
@@ -328,11 +326,11 @@ From lowest to highest precedence, Mesh groups operators as follows:
   functions ([Standard Library](/docs/stdlib/#checked-integer-arithmetic))
   return overflow as an error instead.
 
-`Float` values follow IEEE 754: `0.0 / 0.0` is NaN, `1.0 / 0.0` is infinity, and NaN is unequal to everything, itself included, so `nan != nan` is `true`. Converting a float to an integer saturates: `Float.to_int`, `Math.floor`, `Math.ceil`, and `Math.round` return the largest or smallest `Int` for a value beyond the range, and `0` for NaN.
+`Float` follows IEEE 754. `0.0 / 0.0` is NaN, `1.0 / 0.0` is infinity, and NaN is unequal to every value, including itself. `Float.to_int`, `Math.floor`, `Math.ceil`, and `Math.round` saturate to the nearest `Int` limit for out-of-range inputs and return `0` for NaN.
 
 ## Functions
 
-Functions are declared with the `fn` keyword, followed by the name, parameters, and a `do...end` body:
+Declare a function with `fn`, a name, parameters, and a `do...end` body:
 
 ```mesh
 fn add(a :: Int, b :: Int) -> Int do
@@ -349,7 +347,7 @@ fn main() do
 end
 ```
 
-The last expression in a function body is the return value -- there is no need for an explicit `return` keyword (though `return` is available for early exits).
+The last expression is the return value. Use `return` for early exits.
 
 `def` is an exact synonym for `fn` on named functions:
 
@@ -359,12 +357,11 @@ def greet(name :: String) -> String do
 end
 ```
 
-A function with no parameters may leave out its parentheses: `fn version do 3 end`
-defines `version()`.
+A zero-parameter declaration can omit parentheses. `fn version do 3 end` defines `version()`.
 
 ### One-Line Functions
 
-For simple functions, you can use the concise `=` syntax:
+Use `=` for an expression body:
 
 ```mesh
 fn double(x) = x * 2
@@ -378,7 +375,7 @@ end
 
 ### Generic Functions and Bounds
 
-Declare type parameters after the function name. Mesh generalizes inferred local bindings and functions, so reusable code can remain polymorphic:
+Declare type parameters after the function name:
 
 ```mesh
 fn identity<T>(value :: T) -> T do
@@ -399,7 +396,7 @@ fn render<T>(value :: T) -> String where T: Display do
 end
 ```
 
-Multiple bounds are comma-separated: `where T: Display, U: Eq`. See [Type System](/docs/type-system/#generics-and-trait-bounds) for inference and trait details.
+Separate bounds with commas (`where T: Display, U: Eq`). See [Generics and Trait Bounds](/docs/type-system/#generics-and-trait-bounds).
 
 ### Keyword Arguments
 
@@ -413,11 +410,11 @@ end
 let result = request("/events", method: "POST", content_type: "application/json")
 ```
 
-Positional arguments must come before keyword arguments. This is syntax sugar for passing a map; it does not add default or reordered named parameters to a function declaration.
+Positional arguments come first. Keyword arguments pass a map, not default or reordered parameters.
 
 ### Multi-Clause Functions
 
-Functions can have multiple clauses that pattern match on their arguments, similar to Elixir:
+Function clauses match argument patterns:
 
 ```mesh
 fn fib(0) = 0
@@ -434,9 +431,9 @@ fn main() do
 end
 ```
 
-The compiler tries each clause in order and uses the first one that matches. Clauses for the same function and arity must be consecutive, and a catch-all clause must be last.
+The first matching clause runs. Clauses for the same name and arity must be consecutive, with a catch-all last.
 
-A parameter can be any [pattern](#pattern-forms): a constructor, a tuple, a list, a cons, or an or-pattern. A clause can also have a `do ... end` body:
+Parameters accept any [pattern](#pattern-forms). Clauses also support `do...end` bodies:
 
 ```mesh
 type Shape do
@@ -464,9 +461,9 @@ fn fact(n) do
 end
 ```
 
-In a parameter, `:: Type` after a name or a pattern is a type annotation: `n :: Int`, `0 :: Int`, `(a, b) :: (Int, String)`. When `::` is followed by a lowercase name, `_`, or a list pattern, as in `_ :: rest`, it makes a cons pattern instead. (The ownership modifiers `borrow` and `consume` are the exception: `r :: borrow Handle` is an annotation.)
+In parameters, `:: Type` annotates a name or pattern (`n :: Int`, `0 :: Int`, `(a, b) :: (Int, String)`). Before a lowercase name, `_`, or list pattern, `::` makes a cons pattern (`_ :: rest`). The ownership modifiers `borrow` and `consume` still form annotations (`r :: borrow Handle`).
 
-Functions can reuse a name at different arities. Each arity is its own function, and a call runs the one with as many parameters as it has arguments (a piped value counts as one):
+Functions can share a name at different arities. A call selects by argument count, including any piped value:
 
 ```mesh
 fn area(r) = r * r * 3
@@ -477,11 +474,11 @@ fn main() do
 end
 ```
 
-Because such a name does not identify one function, it cannot be used as a value on its own. Pass a closure instead, for example `fn r -> area(r) end`.
+To pass an overloaded function as a value, use a closure such as `fn r -> area(r) end`.
 
 ### Guard Clauses
 
-Multi-clause functions can include `when` guards for additional conditions. A guard may be any `Bool` expression, such as `when n * 2 > limit` (see [Guards](#guards)):
+Function clauses accept [`when` guards](#guards):
 
 ```mesh
 fn abs(n) when n < 0 = -n
@@ -501,8 +498,7 @@ end
 
 ### Direct Tail Recursion
 
-A direct call to the current function in tail position is lowered to a loop, so
-this accumulator-style recursion does not grow the call stack:
+A direct call to the current function in tail position is lowered to a loop rather than growing the call stack:
 
 ```mesh
 fn sum_to(n :: Int, total :: Int) -> Int do
@@ -514,14 +510,11 @@ fn sum_to(n :: Int, total :: Int) -> Int do
 end
 ```
 
-Tail positions include the final expression of blocks, `if` branches,
-`case`/`match` arms, `let` continuations, explicit `return`, and actor receive
-arms or timeouts. Mutual recursion and self-calls followed by more work are
-ordinary calls and are not eliminated.
+Tail positions include the last expression of blocks, `if` branches, `case` or `match` arms, `let` continuations, explicit `return`, and actor receive arms or timeouts. Mutual recursion and self-calls followed by more work still grow the stack.
 
 ### Closures
 
-Anonymous functions (closures) are created with `fn...end`:
+Write an anonymous function (closure) with `fn...end`:
 
 ```mesh
 fn main() do
@@ -532,15 +525,13 @@ fn main() do
 end
 ```
 
-Closures capture variables from their surrounding scope. A closure bound with `let` is as polymorphic as a named function: `let id = fn x -> x end` can be applied to an `Int` and then to a `String`, and each use gets its own compiled copy. The syntax forms are:
+Closures capture surrounding variables. A closure bound with `let` is polymorphic, like a named function. See [Type Inference](/docs/type-system/#type-inference). Closure forms:
 
-- **Arrow syntax** for one-line closures: `fn x -> x * 2 end`
-- **Do-end syntax** for multi-line closures: `fn x do ... end`
-- **Zero-argument syntax**: `fn -> 42 end` or `fn do ... end`
-- **Multi-clause syntax**: `fn 0 -> "zero" | n -> "non-zero" end`
-- **A tuple taken apart**: `fn ((key, value)) -> "#{key}=#{value}" end`, as
-  `Map.to_list` pairs need; `fn (key, value) -> ... end` is a closure of two
-  parameters
+- Arrow: `fn x -> x * 2 end`
+- Block: `fn x do ... end`
+- No arguments: `fn -> 42 end` or `fn do ... end`
+- Multiple clauses: `fn 0 -> "zero" | n -> "non-zero" end`
+- Tuple destructuring: `fn ((key, value)) -> "#{key}=#{value}" end`, for pairs from `Map.to_list`. By contrast, `fn (key, value) -> ... end` takes two parameters.
 
 ```mesh
 fn main() do
@@ -561,7 +552,7 @@ fn main() do
 end
 ```
 
-A call can also take a trailing closure:
+A trailing `do |params| ... end` closure becomes the last call argument:
 
 ```mesh
 fn with_value(value :: Int, block :: Fun(Int) -> Int) -> Int do
@@ -573,7 +564,7 @@ let result = with_value(10) do |value|
 end
 ```
 
-A trailing `do |params| ... end` closure follows a call's argument list and becomes the call's last argument. It works the same after a method call or at the end of a pipe:
+The same syntax works after a method call or pipe:
 
 ```mesh
 let doubled = [1, 2, 3].map() do |x|
@@ -585,10 +576,9 @@ let labels = [1, 2] |> List.map() do |n|
 end
 ```
 
-The heads of `if`, `while`, `case`, and `for` never take a trailing closure: in `if ready(x) do`, the `do` opens the `if` body.
+The heads of `if`, `while`, `case`, and `for` never take trailing closures. In `if ready(x) do`, `do` opens the branch body.
 
-A parameter typed to return `()` runs its function only for its effects, so it
-accepts a function that returns anything and drops the result:
+A callable parameter of type `Fun(...) -> ()` accepts a function of any return type and discards its result:
 
 ```mesh
 fn each_twice(f :: Fun(Int) -> ()) do
@@ -604,7 +594,7 @@ end
 
 ## Pattern Matching
 
-The `case` expression matches a value against patterns and executes the first matching branch. `match` is an equivalent spelling:
+`case` (also `match`) runs the first matching arm whose guard, if any, is true:
 
 ```mesh
 fn describe(x :: Int) -> String do
@@ -622,18 +612,13 @@ fn main() do
 end
 ```
 
-The `_` pattern is a wildcard that matches anything. Arms go one per line, or on one line separated by `;`, as statements do: `case x do 0 -> "zero"; _ -> "other" end`.
+`_` matches anything. Use one arm per line or separate arms with `;`: `case x do 0 -> "zero"; _ -> "other" end`.
 
-Every unguarded `case` or `match` must cover all possible values. The compiler reports a non-exhaustive match as an error and warns about redundant arms. An arm with a `when` guard does not count as exhaustive because the guard may be false.
-
-For a sum type, E0012 names the missing variants. Write an arm for each
-variant when you want the compiler to flag the match after the type gains a
-variant. Use `_` when the same default should apply to any remaining variant,
-including ones added later.
+The compiler rejects non-exhaustive matches and warns about redundant arms. Guarded arms do not count toward exhaustiveness. For sum types, E0012 names missing variants. Match each variant explicitly to catch future additions, or use `_` to cover them too.
 
 ### Arm Bodies
 
-An arm's body is one expression after `->`. For several statements, write `-> do ... end`, or start the body on the next line, indented. The last expression is the arm's value. `return` is an expression too, so an arm can leave the function early:
+Write one expression after `->`, or a block with `-> do...end` or indentation on the next line. The last expression is the arm's value. Use `return` to exit the function early:
 
 ```mesh
 fn score(o :: Option<Int>) -> Int do
@@ -653,7 +638,7 @@ end
 
 ### Pattern Forms
 
-Patterns can bind names and decompose tuples, structs, and constructors:
+Supported patterns:
 
 | Pattern | Meaning |
 |---------|---------|
@@ -665,7 +650,7 @@ Patterns can bind names and decompose tuples, structs, and constructors:
 | `Some(value)`, `Result.Ok(value)`, `None` | Constructor pattern; an uppercase name is always a constructor, and an unknown one is an error |
 | `head :: tail` | Match a non-empty list as its head and tail |
 | `[]`, `[first, second]` | Match a list of exactly that length, element by element |
-| `left | right` | Or-pattern; both sides must bind the same names |
+| `left \| right` | Or-pattern; both sides must bind the same names |
 | `pattern as whole` | Match a pattern and also bind the complete value |
 
 ```mesh
@@ -679,7 +664,7 @@ fn describe_pair(value) -> String do
 end
 ```
 
-List patterns combine with `head :: tail` for the usual recursion shape, and the exhaustiveness checker knows that `[]` and `head :: tail` together cover every list:
+`[]` and `head :: tail` together cover every list:
 
 ```mesh
 fn describe(xs :: List<Int>) -> String do
@@ -691,7 +676,7 @@ fn describe(xs :: List<Int>) -> String do
 end
 ```
 
-A struct pattern names the fields it cares about. `field: pattern` matches the field's value, a field on its own binds a variable of that name, and the fields it leaves out match anything. Struct patterns nest inside constructors, tuples, and other struct patterns, and a `case` over a struct must still cover every value:
+Struct patterns can nest inside constructors, tuples, or other struct patterns:
 
 ```mesh
 struct Point do
@@ -711,11 +696,11 @@ end
 fn manhattan(Point { x, y }) = x + y
 ```
 
-A struct pattern that matches every value, like `Point { x, y }`, can also take a value apart in `let` and `for`: `let Point { x, y } = p`.
+Struct patterns that match every value also work in `let` and `for`: `let Point { x, y } = p`.
 
 ### Matching on Constructors
 
-You can match on sum type constructors and destructure their contents:
+Match sum type constructors by name:
 
 ```mesh
 type Color do
@@ -738,7 +723,7 @@ fn main() do
 end
 ```
 
-Variants can be qualified with their type or module when that makes the source clearer:
+Qualify variants with their type or module:
 
 ```mesh
 case result do
@@ -749,7 +734,7 @@ end
 
 ### Guards
 
-`case`, `match`, `receive`, function clauses, and multi-clause closures can use a `when` guard. A guard is any expression of type `Bool`, and it can use the names its pattern binds: `n when n * 2 > limit`, `n when n > -1`, and `s when String.length(s) > 3` are all guards.
+In `case`, `match`, `receive`, function clauses, and multi-clause closures, `when` adds any `Bool` expression. It may use names bound by the pattern, such as `n when n * 2 > limit` or `s when String.length(s) > 3`.
 
 ```mesh
 case score do
@@ -761,7 +746,7 @@ end
 
 ### Matching on Results
 
-Pattern matching works naturally with `Ok` and `Err` result types:
+Use `case` to match `Ok` and `Err`:
 
 ```mesh
 fn safe_divide(a :: Int, b :: Int) -> Int!String do
@@ -780,13 +765,13 @@ fn main() do
 end
 ```
 
-See the [Error Handling](#error-handling) section below for more on result types.
+See [Error Handling](#error-handling).
 
 ## Control Flow
 
 ### If/Else
 
-The `if/else` expression evaluates a condition and runs the corresponding branch:
+`if` returns the selected branch's value:
 
 ```mesh
 fn max(a :: Int, b :: Int) -> Int do
@@ -802,7 +787,7 @@ fn main() do
 end
 ```
 
-`if` is an expression in Mesh, so it returns a value. The `else` branch is optional; an `if` without one has type `()`, so use that form only for its effects.
+Without `else`, `if` has type `()` and runs only for its effects.
 
 Chain conditions with `else if`. The whole chain closes with a single `end`:
 
@@ -820,7 +805,7 @@ end
 
 ### For Loops
 
-The `for...in` expression iterates over ranges and collections:
+Loop over a range or collection with `for...in`:
 
 ```mesh
 fn main() do
@@ -831,9 +816,9 @@ fn main() do
 end
 ```
 
-`start..end` is end-exclusive, so `0..5` yields `0`, `1`, `2`, `3`, and `4`. A range is also a value on its own: `let r = 1..5` builds the same `Range` as `Range.new(1, 5)`.
+`start..end` excludes the end. `0..5` yields 0 through 4. `1..5` builds the same value as `Range.new(1, 5)`.
 
-For loops can also iterate over lists:
+Loop over a list:
 
 ```mesh
 fn main() do
@@ -859,11 +844,11 @@ fn main() do
 end
 ```
 
-Every `for` expression returns a list containing one body result per accepted element, making it a list comprehension even when the body is used primarily for side effects.
+Every `for` returns a list of body results, even when used for effects. See [for...in Sources](/docs/iterators/#for-in-sources) for supported inputs.
 
 #### Destructuring Loop Variables
 
-A tuple or struct pattern in the loop header takes each element apart, exactly as `let (a, b) = ...` does. Over a map the pattern receives a `(key, value)` pair:
+Tuple or struct patterns destructure each element, just as in `let`. A map supplies a `(key, value)` pair:
 
 ```mesh
 fn main() do
@@ -882,7 +867,7 @@ end
 
 #### Map Iteration
 
-Iterate over map entries with destructuring; a single name, as in `for fruit in stock`, takes the keys alone. Like any `for`, it returns a list of the body's results:
+Use `{key, value}` or a tuple pattern for map entries. A single name (`for fruit in stock`) binds keys only:
 
 ```mesh
 fn main() do
@@ -896,7 +881,7 @@ end
 
 ### While Loops
 
-The `while` loop repeats its body as long as the condition is true:
+`while` repeats while its condition is true:
 
 ```mesh
 fn main() do
@@ -936,7 +921,7 @@ end
 
 ## Pipe Operator
 
-The pipe operator `|>` passes the result of the left-hand expression as the first argument to the right-hand function. It turns nested calls into readable left-to-right chains:
+`|>` passes the left value as the first argument of the function on the right:
 
 ```mesh
 fn double(x :: Int) -> Int do
@@ -959,11 +944,11 @@ fn main() do
 end
 ```
 
-Both `a` and `b` equal `11`. The pipe version reads naturally: "take 5, double it, add one."
+Both `a` and `b` equal `11`.
 
 ### Pipes with Closures
 
-Pipes work well with higher-order functions like `map`, `filter`, and `reduce`:
+Pipe a list through functions that accept closures:
 
 ```mesh
 fn main() do
@@ -992,14 +977,11 @@ fn main() do
 end
 ```
 
-A plain `|>` supplies the first argument. Writing
-`"middle" |> format_three("left", _, "right")` supplies an extra argument and
-triggers E0003. Use `|2>` and omit the argument for the middle position.
-Run `meshc guide syntax` to read the pipe examples offline.
+Omit the argument at the chosen slot. A placeholder with plain `|>`, as in `"middle" |> format_three("left", _, "right")`, supplies an extra argument (E0003). Run `meshc guide syntax` for offline examples.
 
 ### Multi-Line Pipes
 
-Long pipe chains can be split across lines using either the **trailing form** (`|>` at the end of a line) or the **leading form** (`|>` at the start of the next line):
+Split pipe chains across lines with `|>` at the end or start of a line:
 
 ```mesh
 fn double(x :: Int) -> Int do
@@ -1032,9 +1014,7 @@ fn main() do
 end
 ```
 
-Both forms produce identical compiled output to their single-line equivalents -- only formatting differs. Choose whichever reads more clearly for your use case.
-
-Multi-line pipes are especially useful for long chains where all steps would not fit on a single line, such as building an HTTP router:
+Both forms compile like the single-line version. For example, an HTTP router:
 
 ```mesh
 fn main() do
@@ -1047,7 +1027,7 @@ end
 
 ## Error Handling
 
-Mesh uses result types for error handling. A function that can fail returns `T!E`, where `T` is the success type and `E` is the error type:
+A fallible function returns `T!E` (`Result<T, E>`). `Ok(value)` holds a success of type `T`, and `Err(error)` holds a failure of type `E`:
 
 ```mesh
 fn safe_divide(a :: Int, b :: Int) -> Int!String do
@@ -1058,13 +1038,9 @@ fn safe_divide(a :: Int, b :: Int) -> Int!String do
 end
 ```
 
-- `Ok(value)` wraps a successful result
-- `Err(error)` wraps an error
-- The return type `Int!String` means "returns an `Int` on success or a `String` error on failure"
-
 ### The Try Operator
 
-The postfix `?` operator works with both `Result` and `Option`. It unwraps `Ok(value)` or `Some(value)`; `Err(error)` or `None` returns immediately from the enclosing function:
+Postfix `?` unwraps `Ok(value)` or `Some(value)`. On `Err(error)` or `None`, it returns early from the enclosing function:
 
 ```mesh
 fn step1(x :: Int) -> Int!String do
@@ -1096,15 +1072,13 @@ fn main() do
 end
 ```
 
-The `?` after `step1(x)` means: if `step1` returns `Ok(value)`, bind `value` to `a` and continue; if it returns `Err(e)`, immediately return `Err(e)` from the current function. This keeps error handling concise without deeply nested pattern matches.
+After a pipe, `?` applies to the entire call. `x |> step1()?` is `(x |> step1())?`. Chain calls as `x |> step1()? |> step2()?`.
 
-After a pipe, `?` applies to the call the value goes into: `x |> step1()?` is `(x |> step1())?`, so a chain reads in order, `x |> step1()? |> step2()?`.
+The enclosing function must return the same kind of container (`Result` or `Option`). `main` returns Unit, so handle errors there with `case`. Using `?` on a `Result` in a function or closure without a declared return type infers `Result`, so other returns must also be `Ok(...)` or `Err(...)`.
 
-The enclosing function must be able to return that early value: it returns a `Result` (for an `Option` operand, an `Option`). `main` returns nothing, so `?` cannot be used there; handle the `Result` with `case` instead. A function or closure without a declared return type returns a `Result` when it uses `?` on one, so its other results must be `Ok(...)` or `Err(...)` too.
+For a different enclosing error type, Mesh converts the error through a matching `From<SourceError>` implementation. See [From/Into Conversion](/docs/type-system/#from-into-conversion).
 
-When the enclosing `Result` uses a different error type, Mesh looks for a matching `From<SourceError>` implementation and converts the error during propagation. See [From/Into Conversion](/docs/type-system/#from-into-conversion).
-
-For `Option`, the enclosing function must return `Option`:
+Example with `Option`:
 
 ```mesh
 fn first_positive(values :: List<Int>) -> Int? do
@@ -1134,7 +1108,7 @@ fn main() do
 end
 ```
 
-An arm that is only a pattern passes the value it matched through: `Ok(value)` on its own means `Ok(value) -> Ok(value)`. Use it when another arm changes the rest of the type, as mapping the error does here, so the matched value cannot be returned as it is:
+A pattern-only arm passes its matched value through. `Ok(value)` means `Ok(value) -> Ok(value)`. Here the success stays the same while the error type changes:
 
 ```mesh
 fn error_length(r :: Int!String) -> Int!Int do
@@ -1145,17 +1119,17 @@ fn error_length(r :: Int!String) -> Int!Int do
 end
 ```
 
-The pattern may bind names, nest constructors (`Some(Ok(value))`), contain literals (`Ok(true)`), be a nullary constructor such as `None`, and take a `when` guard. A pattern that does not name a whole value, such as `_` or a bare `Ok`, needs an explicit `->`.
+Pattern-only arms support bindings, nested constructors (`Some(Ok(value))`), literals (`Ok(true)`), nullary constructors (`None`), and guards. Patterns such as `_` or bare `Ok` do not identify a whole value and require `->`.
 
 ### Panics
 
-For a failure the program cannot handle, call `panic(message)`. It has type `String -> Never`, so it fits in any branch: `None -> panic("not a port: #{text}")`. A panic reports its message on standard error as an `R0001` diagnostic, with the line and column when the compiler knows them, and ends the current actor, which a supervisor can restart; in `main`, it ends the program with exit status 101. See [Standard Library](/docs/stdlib/#strings) for an example.
+For an unrecoverable failure, call `panic(message)`. Its type is `String -> Never`, so it fits any branch (`None -> panic("not a port: #{text}")`). It reports the message as R0001 on standard error, with the line and column if known. A panic ends the current actor, which a supervisor can restart, or the program in `main` (exit status 101). See [Standard Library](/docs/stdlib/#strings).
 
-Runtime errors are panics too and behave the same way: `List.get` past the end of a list, `Map.get` of a missing key, a call that no function clause matches, and integer division by zero. Recursion too deep for the stack is different: it ends the whole program with an `R0002` stack overflow diagnostic. A direct self-call in tail position runs as a loop and never overflows (see [Direct Tail Recursion](#direct-tail-recursion)).
+Out-of-range `List.get`, missing keys in `Map.get`, unmatched function calls, and integer division by zero also panic. Stack overflow instead ends the program with R0002. [Direct tail recursion](#direct-tail-recursion) runs as a loop without growing the stack.
 
 ## Modules
 
-Mesh organizes code into modules. The standard library provides built-in modules like `String`, `List`, and `Map`. They need no import; call their functions with dot notation:
+Built-in modules such as `String`, `List`, and `Map` need no import. Call their functions with dot notation:
 
 ```mesh
 fn main() do
@@ -1164,7 +1138,7 @@ fn main() do
 end
 ```
 
-Every other source file of a project is a module too. Its name comes from its path: each directory and the file name are converted to PascalCase (`linear_algebra` becomes `LinearAlgebra`) and joined with dots. The entry file, `main.mpl`, has no module name.
+A source file is a module named by its path. Mesh converts each directory and the file name to PascalCase and joins them with dots. The entry file, `main.mpl`, is unnamed.
 
 ```text
 main.mpl                  entry point
@@ -1172,7 +1146,7 @@ geo/shapes.mpl            Geo.Shapes
 lib/linear_algebra.mpl    Lib.LinearAlgebra
 ```
 
-The `import` statement makes a module available under the last segment of its name. Qualified names work in type annotations, struct literals, constructors and their patterns, and `impl` headers such as `impl Shapes.Describe for Shapes.Point`:
+`import` exposes a module under its last path segment. Qualified names work in type annotations, struct literals, constructors and patterns, and `impl` headers (`impl Shapes.Describe for Shapes.Point`):
 
 ```mesh
 import Geo.Shapes
@@ -1190,7 +1164,7 @@ fn main() do
 end
 ```
 
-You can also import specific public names directly:
+Import public names directly with `from`:
 
 ```mesh
 from String import length
@@ -1201,10 +1175,7 @@ fn main() do
 end
 ```
 
-Selective imports resolve the full module path. For example,
-`from Billing.Policy import invoice` and `from Support.Policy import escalate`
-select from different modules even though both end in `Policy`. You can list
-several public names with commas or place the list in parentheses across lines.
+Selective imports resolve the full path, so `from Billing.Policy import invoice` and `from Support.Policy import escalate` select from different modules. Separate names with commas, or wrap a multiline list in parentheses.
 
 ```mesh
 from Geometry import (
@@ -1216,9 +1187,9 @@ from Geometry import (
 
 Glob imports are not supported. Private names cannot be imported.
 
-A few kinds of names are shared by every module of a project: public functions, and structs, sum types, interfaces, actors, services and supervisors, private ones included. Two modules cannot define the same one; the build names both definitions. A struct or sum type defined identically in several modules (a private helper copied into each) is fine.
+Public function names, plus all struct, sum type, interface, actor, service, and supervisor names (even private), are project-wide. Conflicts report both definitions. Identical structs or sum types in different modules are allowed.
 
-You can define a module explicitly with `module ... do ... end` and export declarations with `pub`:
+Declare an explicit module with `module...do...end` and export names with `pub`:
 
 ```mesh
 pub module Geometry do
@@ -1237,7 +1208,7 @@ pub module Geometry do
 end
 ```
 
-A module block is a module like a file is: import it to use it, in the file that holds it too. Its name is exactly the one it declares, wherever the file is: `module Billing` in `lib/helpers.mpl` is `Billing`, not `Lib.Helpers.Billing`. A block named like a file's module, such as `Billing` beside `billing.mpl`, is an error. Using a module of the project without importing it is error E0081, which names the import to add. Without `pub`, only the block's own file may import it:
+Import a module block even in its own file. Its declared name is independent of the path (`module Billing` in `lib/helpers.mpl` is `Billing`). A block and file module cannot share a name. E0081 identifies missing imports. Without `pub`, only the defining file can import the block:
 
 ```mesh
 import Billing
@@ -1257,7 +1228,7 @@ end
 
 ### Standard Library Modules
 
-Mesh includes several built-in modules. None of them needs an `import`:
+Common built-in modules (see [Standard Library](/docs/stdlib/) for the full reference):
 
 | Module   | Purpose                     | Example                          |
 |----------|-----------------------------|----------------------------------|
@@ -1268,7 +1239,7 @@ Mesh includes several built-in modules. None of them needs an `import`:
 
 ### Working with Lists
 
-Lists are a core data structure. You can create them with literal syntax or the `List` module:
+Create lists with literals or the `List` module:
 
 ```mesh
 fn main() do
@@ -1285,7 +1256,7 @@ end
 
 ### Working with Maps
 
-Maps are key-value collections:
+Build a map with `Map.new` and `Map.put`:
 
 ```mesh
 fn main() do
@@ -1300,7 +1271,7 @@ fn main() do
 end
 ```
 
-Note that `Map.put` returns a new map -- all collections in Mesh are immutable.
+`Map.put` returns a new map. Mesh collections are immutable.
 
 Map literals use `%{key => value}`:
 
@@ -1313,7 +1284,7 @@ end
 
 ### Method-Call Syntax
 
-A function of the `String`, `List`, `Map`, `Set`, or `Range` module can also be called as a method on a value of that type. `value.fn(args)` means `Module.fn(value, args)`:
+Call `String`, `List`, `Map`, `Set`, and `Range` functions as methods. `value.fn(args)` means `Module.fn(value, args)`:
 
 ```mesh
 fn main() do
@@ -1327,11 +1298,11 @@ An interface method of the same name takes precedence over the module function.
 
 ## Function Decorators
 
-Mesh has three source decorators for function boundaries: `@cluster`, `@native`, and `@export`. They are declarations with compiler-defined behavior, not general-purpose annotations.
+`@cluster`, `@native`, and `@export` have compiler-defined behavior at function boundaries. They are not general-purpose annotations.
 
 ### `@cluster`
 
-`@cluster` marks a public function as runtime-owned clustered work. The uncounted form uses the manifest's `[cluster].default_replicas`, or a total copy count of two without one; `@cluster(N)` requests an explicit total copy count:
+`@cluster` declares runtime-owned clustered work. It uses `[cluster].default_replicas` from the manifest, or two total copies by default. `@cluster(N)` requests N total copies:
 
 ```mesh
 @cluster
@@ -1345,7 +1316,7 @@ pub fn rebuild_index() -> Int do
 end
 ```
 
-The decorated target must resolve to one public, non-overloaded function. The removed `clustered(work)` spelling is not supported. See [Autonomous Clusters](/docs/autonomous-clusters/) for deployment and runtime policy.
+The target must be a public, non-overloaded function. The old `clustered(work)` spelling is unsupported. See [Autonomous Clusters](/docs/autonomous-clusters/) for deployment and runtime policy.
 
 ### `@native`
 
@@ -1384,7 +1355,7 @@ An exported function must be `pub`, its symbol must be a C identifier, and its s
 
 ## JSON Literals
 
-Use `json { }` to construct JSON objects without manual string escaping or interpolation:
+Construct JSON objects with `json { }`:
 
 ```mesh
 # Simple object literal
@@ -1398,7 +1369,7 @@ let event = json {
 }
 ```
 
-Keys are bare identifiers (no quotes needed). Values are any Mesh expression — the type determines how they are serialized:
+Keys are bare identifiers, and values are Mesh expressions serialized by type:
 
 | Mesh type | JSON output |
 |-----------|-------------|
@@ -1411,7 +1382,7 @@ Keys are bare identifiers (no quotes needed). Values are any Mesh expression —
 | `List<T>` | JSON array |
 | Struct with `deriving(Json)` | nested JSON object |
 
-Nested `json { }` values embed raw — no double-encoding:
+Nested JSON objects embed without double-encoding:
 
 ```mesh
 let inner = json { code: 200 }
@@ -1419,7 +1390,7 @@ let outer = json { result: inner, ok: true }
 # outer is: {"result":{"code":200},"ok":true}
 ```
 
-The result of `json { }` has type `Json`. A `Json` passed as an argument where a `String` is expected is its JSON text, so it goes directly to APIs such as `HTTP.response` or `Ws.broadcast` without manual encoding:
+`json { }` returns `Json`. A `Json` passed to a `String` parameter becomes its JSON text:
 
 ```mesh
 HTTP.response(200, json { status: "ok", affected: n })
@@ -1427,22 +1398,19 @@ HTTP.response(401, json { error: "unauthorized" })
 Ws.broadcast(room, json { id: record_id })
 ```
 
-A `json { }` value is a `Json` like one from `Json.parse`: `Json.encode`, `Json.object_get` and the other `Json` functions read it, either kind nests in a literal, and either kind is its JSON text when passed as a `String` argument or interpolated (`"#{value}"`). Anywhere else a `String` is expected, such as a function's return value or a `List<String>`, encode it with `Json.encode(value)`.
+Literals and `Json.parse` values work with `Json` functions such as `Json.object_get`, nest in other literals, and interpolate as JSON text. Outside interpolation or a `String` argument, use `Json.encode(value)` to obtain a string (for example, to return one or store it in a `List<String>`).
 
-This replaces heredoc JSON templates (`"""{"key":"#{val}"}"""`) and manual string concatenation (`"{\"key\":\"" <> val <> "\"}"`) with readable, type-safe object literals.
-
-> **Note:** Keys must be bare identifiers. Reserved keywords (`type`, `fn`, `let`, etc.) cannot be used as keys directly — use heredoc strings for JSON objects with keyword-named fields.
+> Keys cannot be reserved keywords such as `type`, `fn`, or `let`. Use heredoc strings for objects with keyword-named fields.
 
 ## Type Aliases
 
-A type alias creates a new name for an existing type. The alias is **transparent** -- the compiler treats the alias and the original type as identical, so no conversion is needed:
+Give an existing type a name without creating a distinct type or requiring conversion:
 
 ```mesh
 type Url = String
 type Count = Int
 
 fn fetch(url :: Url) -> String do
-  # url is transparently a String -- no conversion needed
   url
 end
 
@@ -1452,50 +1420,11 @@ fn main() do
 end
 ```
 
-Type aliases improve code readability by giving domain-meaningful names to primitive types without introducing any runtime overhead.
-
 ### Exported Type Aliases
 
-Use `pub type` to export a type alias so other modules can import and use it:
-
-```mesh
-# types/user.mpl
-pub type UserId = Int
-pub type Email = String
-```
-
-```mesh
-# main.mpl
-from Types.User import UserId, Email
-
-fn create_user(id :: UserId, email :: Email) -> String do
-  "user-#{id}: #{email}"
-end
-
-fn main() do
-  println(create_user(1, "alice@example.com"))
-end
-```
-
-Because aliases are transparent, a `UserId` value satisfies any `Int` constraint and an `Email` value satisfies any `String` constraint.
-
-Aliases can be generic:
-
-```mesh
-type Pair<A, B> = (A, B)
-type StringResult<T> = Result<T, String>
-
-let pair :: Pair<Int, String> = (1, "one")
-let result :: StringResult<Int> = Ok(42)
-```
-
-Type arguments are substituted into the aliased type, and the result remains transparent at runtime.
-
-See [Type System](/docs/type-system/) for full trait and type documentation.
+Use `pub type` to share aliases across modules. Aliases can also be generic (`type Pair<A, B> = (A, B)`). See [Type Aliases](/docs/type-system/#type-aliases) for complete examples of imported and generic aliases.
 
 ## What's Next?
-
-You now have a solid foundation in the Mesh language. Continue with:
 
 - [Type System](/docs/type-system/) -- structs, sum types, traits, and advanced type features
 - [Iterators](/docs/iterators/) -- lazy iterator pipelines, combinators, and collection materialization

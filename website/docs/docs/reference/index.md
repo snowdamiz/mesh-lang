@@ -5,17 +5,13 @@ description: "Inventory of the implemented Mesh 14 language, runtime, standard-l
 
 # Complete Reference
 
-This page is the index of features implemented on the current Mesh 14 branch.
-It distinguishes supported syntax from reserved words, source-level APIs from
-runtime-only symbols, and built-in modules from optional packages.
-
-For examples and explanation, follow the linked guides. Use this page when you
-need to answer “does Mesh support this?” or find the owning reference.
+Implemented Mesh 14 syntax, APIs, packages, and tools. Follow the linked guides
+for examples and explanation.
 
 ## Source files and modules
 
-Mesh source files use the `.mpl` extension. `main.mpl` is the default
-executable entrypoint; `[package].entrypoint` can select another source file.
+Mesh files end in `.mpl`. The executable entrypoint defaults to `main.mpl`;
+`[package].entrypoint` overrides it.
 
 ```mesh
 module Billing do
@@ -34,15 +30,14 @@ end
 | `from Foo.Bar import one, two` | Import selected public symbols |
 | `pub` | Export a function, module, struct, interface, supervisor, sum type, alias, or resource |
 
-Standard-library modules need no import. A module block may not share its name
-with a file module. Qualified names work in calls, type annotations
+Standard-library modules need no import. Module blocks cannot reuse file module
+names. Qualified names work in calls, annotations
 (`p :: Geo.Point`), struct literals (`Geo.Point { x: 1, y: 2 }`), constructors
 and constructor patterns (`Shapes.Circle(r)`), and `impl` headers
 (`impl Geo.Describe for Geo.Point`).
 
-Selective imports may be parenthesized. Only the parenthesized form may span
-lines; an unparenthesized import list ends at the newline. Glob imports are not
-supported.
+Only parenthesized selective imports can span lines. Glob imports are
+unsupported. See [Modules](/docs/language-basics/#modules).
 
 ## Comments, literals, and separators
 
@@ -67,28 +62,24 @@ supported.
 | Map | `%{key => value}` |
 | JSON object | `json { bare_key: expression }` |
 | Struct | `Point { x: 1, y: 2 }` |
-| Struct update | `%{point | x: 3}` |
+| Struct update | `%{point \| x: 3}` |
 
-Both `"#{expression}"` and `"${expression}"` interpolate. The `#{...}` form is
-preferred in new code.
+Both `"#{expression}"` (preferred) and `"${expression}"` interpolate.
 
-The compiler rejects malformed numeric literals, a digit outside the radix
-(`0b102`), an integer literal beyond the `Int` range (`0xffffffffffffffff`),
-and a float literal that overflows (`1e999`).
+Malformed or out-of-range numbers are compile errors: `0b102`,
+`0xffffffffffffffff`, and `1e999`.
 
-A heredoc drops the newline after its opening `"""` and the final line holding
-only the closing indentation, removes that indentation from every line, and
-turns source `\r\n` line endings into `\n`. In a run of more than three quotes,
-the last three close it: `"""say "hi""""` is `say "hi"`. A heredoc may also be
-a pattern. See [Heredoc Strings](/docs/language-basics/#heredoc-strings).
+A heredoc removes the opening newline and final indent-only line, dedents to
+the closing quotes, and normalizes source `\r\n` to `\n`. In a longer run of
+quotes, the last three close it: `"""say "hi""""` is `say "hi"`.
+Heredocs also work as patterns. See [Heredoc Strings](/docs/language-basics/#heredoc-strings).
 
 Reserved keywords are exact ASCII identifiers: `let` is a keyword, but `letπ`
 is a valid ordinary identifier.
 
-`json { ... }` has static type `Json`. It is implicitly compatible with
-`String` at APIs that consume encoded JSON, but structured access remains
-available through `Json.parse`, `Json.object_get`, `Json.array_get`, and the
-typed scalar accessors.
+`json { ... }` has type `Json`, implicitly compatible with `String` at APIs
+that consume encoded JSON. See [JSON](/docs/web/#json) for `Json.parse`,
+`Json.object_get`, `Json.array_get`, and typed scalar accessors.
 
 ## Core types
 
@@ -116,12 +107,9 @@ typed scalar accessors.
 | `Pid<M>` | Process identifier whose mailbox accepts `M` |
 | `Pid` | Untyped process-identifier escape hatch |
 
-Additional opaque types are introduced by their modules, including database
-connections, pools, HTTP values, WebSocket messages, dates, jobs, iterators,
-and cluster bootstrap records.
-
-The built-in algebraic types also include `Ordering`, whose constructors are
-`Less`, `Equal`, and `Greater`.
+Modules define other opaque types, including database connections, pools, HTTP
+values, WebSocket messages, dates, jobs, iterators, and cluster bootstrap records.
+`Ordering` has constructors `Less`, `Equal`, and `Greater`.
 
 ## Bindings and functions
 
@@ -154,28 +142,24 @@ end
 | `return expression` | Explicit early return |
 | `return` | Early Unit return |
 
-The final expression of a function or block is its value. Named functions are
-registered before their bodies are inferred, so mutual recursion is
-supported. A non-exhaustive function-clause group warns; a non-exhaustive
-`case` or `match` is an error.
+The final expression is the function or block's value. The compiler registers
+named functions before inferring their bodies, allowing mutual recursion.
+Non-exhaustive function clauses warn. Non-exhaustive `case` or `match` arms
+are errors.
 
-Function parameters may be patterns: literals, constructors, tuples, lists
-(`len([])`), cons (`len(_ :: rest)`), and or-patterns (`small(1 | 2)`). In a
-parameter, `:: Type` after a name or a pattern is an annotation (`0 :: Int`);
-a lowercase name, `_`, or a list pattern after `::` makes a cons pattern. A clause may use `= expression` or a
-`do ... end` body. The first clause owns the public, generic, return-type, and
-`where` metadata for a same-name/arity clause group. Put a catch-all clause
-last. A function clause's `when` guard may be any `Bool` expression.
+Parameters accept [patterns](#pattern-matching), including `len(_ :: rest)`
+and `small(1 | 2)`. In a parameter, `:: Type`
+annotates a name or pattern (`0 :: Int`); a lowercase name, `_`, or a list
+pattern after `::` makes a cons pattern. Clauses use `= expression` or
+`do ... end`. The first clause of a same-name, same-arity group sets its
+visibility, generics, return type, and `where` bounds. Catch-all clauses go last.
 
-Direct calls to the current function in tail position are lowered to a loop,
-including tail positions reached through blocks, `let` continuations,
-`if` branches, `case`/`match` arms, explicit `return`, and actor `receive`
-arms or timeouts. This does not eliminate mutual recursion, calls wrapped in
-another operation, or any other non-tail call.
+The compiler lowers direct self-calls in tail position to a loop, including
+through blocks, `let` continuations, `if` branches, `case` or `match` arms,
+`return`, and `receive` arms or timeouts. Mutual recursion and non-tail calls
+still use the stack.
 
 ## Closures and calls
-
-Supported closure forms include:
 
 ```mesh
 fn(x, y) -> x + y end
@@ -191,23 +175,16 @@ end
 fn 0 -> "zero" | n when n > 0 -> "positive" | _ -> "negative" end
 ```
 
-Closures capture lexical bindings. Calls support:
+Closures capture lexical bindings. Calls support positional and keyword
+arguments (keywords form one final map), field and method chaining, and
+postfix `?` on `Option` and `Result`. Positional arguments come first.
+A trailing `do |x| ... end` closure becomes the
+last argument of a call, method call, or pipe step. In the heads of `if`,
+`while`, `case`, and `for`, `do` always opens the body.
 
-- positional arguments;
-- keyword arguments, which become one final map argument;
-- a trailing `do |x| ... end` closure after the argument list, which becomes
-  the last argument of a call, method call, or pipe step;
-- field and method chaining;
-- postfix `?` on `Option` and `Result`.
-
-Positional arguments cannot follow keyword arguments. The heads of `if`,
-`while`, `case`, and `for` do not take a trailing closure, so their `do` always
-opens the body.
-
-On a `String`, `List`, `Map`, `Set`, or `Range` value, a method call falls back
-to that module's function: `xs.contains(x)` is `List.contains(xs, x)`,
-`m.put(k, v)` is `Map.put(m, k, v)`, and `"s".length()` is `String.length("s")`.
-An interface method of the same name is preferred.
+Methods on `String`, `List`, `Map`, `Set`, or `Range` fall back to the matching
+module function: `xs.contains(x)` is `List.contains(xs, x)`. Interface methods
+take precedence. See [Method-Call Syntax](/docs/language-basics/#method-call-syntax).
 
 ## Built-in functions
 
@@ -223,8 +200,8 @@ These functions need no module prefix and no import:
 | `spawn`, `send`, `self`, `link` | Actor operations; see [Actors](#actors-and-concurrent-processes) |
 | `test`, `describe`, `setup`, `teardown`, `assert`, `assert_eq`, `assert_ne`, `assert_raises` | The test DSL; see [Testing](/docs/testing/) |
 
-`inspect(value)` and `to_string(value)` call the `Debug` and `Display`
-methods as functions, the same as `value.inspect()` and `value.to_string()`.
+`inspect(value)` and `to_string(value)` call the `Debug` and `Display` methods
+`value.inspect()` and `value.to_string()`.
 
 ## Pattern matching
 
@@ -242,39 +219,35 @@ end
 
 Supported patterns are:
 
-- wildcard `_`;
-- variable binding;
-- integer, float, string, atom, boolean, and `nil` literals;
-- negative numeric literals;
+- wildcard `_` and variable binding;
+- integer, float (including negative numbers), string, heredoc, atom, boolean,
+  and `nil` literals;
 - tuple patterns;
 - struct patterns such as `Point { x: 0, y }` and `Geo.Point { x }`: `field: pattern`
   matches a field, a field alone binds a variable of its name, and omitted
   fields match anything;
-- qualified and unqualified constructors;
-- constructor payload destructuring;
+- qualified or unqualified constructors and their payload patterns;
 - cons patterns such as `head :: tail`;
 - list patterns such as `[]` and `[a, b]`, which match exactly that length;
 - or-patterns such as `one | two`;
-- alias patterns such as `pattern as whole`;
-- optional `when` guards on function, closure, receive, and match arms.
+- alias patterns such as `pattern as whole`.
 
-Both sides of an or-pattern must bind the same names. A heredoc literal is also
-a pattern. `let` and `for` take any pattern that matches every value: names,
-`_`, and tuple and struct patterns of them.
+Both sides of an or-pattern must bind the same names. `let` and `for` require
+patterns that match every value: names, `_`, and tuples or structs of those
+patterns.
 
-An arm body is one expression, a `-> do ... end` block, or statements starting
-on the next line and indented under the arm. `return` is an expression, so
+An arm body is an expression, a `-> do ... end` block, or indented statements
+on the following lines. `return` is an expression, so
 `None -> return -1` leaves the function.
 
-A guard on a `case`, `match`, or `receive` arm, a function clause, or a
-multi-clause closure may be any `Bool` expression.
+`when` guards on `case`, `match`, `receive`, function clauses, and multi-clause
+closures accept any `Bool` expression.
 
-A `case` or `match` arm with no `->` is its pattern alone and passes the
-matched value through, rebuilt: `Ok(value)` means `Ok(value) -> Ok(value)`.
-The rebuilt value takes the type of the whole `case`, so another arm may change
-the rest of it, as `Err(e) -> Err(wrap(e))` changes the error type. The pattern
-must name a whole value: names, literals, constructors, and nullary
-constructors such as `None`; `_` and a bare `Ok` are rejected (E0056).
+A `case` or `match` arm without `->` rebuilds the matched value: `Ok(value)` means
+`Ok(value) -> Ok(value)`. The rebuilt value takes the type of the whole
+`case`, so `Err(e) -> Err(wrap(e))` can change the error type. The pattern
+must name a whole value (name, literal, or constructor, including `None`).
+`_` and bare `Ok` are errors (E0056).
 
 ## Control flow
 
@@ -290,12 +263,10 @@ constructors such as `None`; `_` and a bare `Ok` are rejected (E0056).
 | `break` | Exit the enclosing loop |
 | `continue` | Continue the enclosing loop |
 
-`for` supports ranges, lists, maps, sets, and user implementations of
-`Iterable`/`Iterator`. Ranges are end-exclusive: `0..5` yields `0` through `4`,
-and `a..b` is a `Range` value anywhere, not only in a `for` head. A map loop
-binds each entry with `{key, value}` or a tuple pattern `(key, value)`.
-
-An `if` without `else` has type `()`, so use it only for its effects.
+`for` accepts ranges, lists, maps, sets, and user implementations of
+`Iterable` and `Iterator`. An end-exclusive `Range` such as `0..5` yields
+`0` through `4`, even outside a loop. Map entries bind as `{key, value}`
+or `(key, value)`. See [Iterators](/docs/iterators/).
 
 ## Pipes and operators
 
@@ -315,18 +286,16 @@ Operators are listed from lower to higher precedence:
 | Prefix | `-`, `not`, `!` |
 | Postfix | call, field, `?` |
 
-`|>` supplies the left value as the first argument. `|N>` supplies it as
-argument position N; N begins at 2. Leading and trailing multiline pipe forms
-are both supported.
+`|>` supplies the first argument, `|N>` argument N (N >= 2). Multiline
+pipes may lead or end a line.
 
-Arithmetic and comparisons dispatch through built-in interfaces. `<>` and `++`
-are interchangeable: either joins two strings or two lists of the same type.
+Arithmetic and comparisons use built-in interfaces. Both `<>` and `++`
+join strings or lists of the same type.
 
-`Int` division truncates toward zero (`-7 / 2` is `-3`), and `%` takes the
-dividend's sign (`7 % -2` is `1`). Integer division or remainder by zero
-panics; `-9223372036854775808 / -1` wraps. `Float` follows IEEE 754, so NaN is
-unequal to itself. `Float.to_int`, `Math.floor`, `Math.ceil`, and `Math.round`
-saturate at the `Int` bounds and turn NaN into `0`.
+`Int` division truncates toward zero and `%` takes the dividend's sign.
+Division or remainder by zero panics; `-9223372036854775808 / -1` wraps.
+`Float` follows IEEE 754. Conversions to `Int` saturate and turn NaN into `0`.
+See [Integer and Float Arithmetic](/docs/language-basics/#integer-and-float-arithmetic).
 
 ## Structs, sum types, and aliases
 
@@ -373,21 +342,11 @@ impl Container<Int> for IntBox do
 end
 ```
 
-Interfaces support:
-
-- generic parameters;
-- required methods;
-- methods with default bodies;
-- instance and static methods;
-- associated types;
-- generic `where` constraints.
-
-Implementations must provide required methods and associated types with
-matching signatures. Extra associated types, duplicate structural
-implementations, and ambiguous method resolution are rejected.
-
-The declaration keyword is `interface`; `trait` is reserved but is not a
-supported declaration form.
+The `interface` keyword declares required or default instance and static
+methods, associated types, generics, and `where` bounds. Implementations must
+match required method signatures and supply associated types. Extra associated
+types, duplicate structural implementations, and ambiguous method resolution
+are errors. See [Traits](/docs/type-system/#traits).
 
 ## Built-in interfaces
 
@@ -400,18 +359,14 @@ supported declaration form.
 | Conversion | `From`, `Into`, `TryFrom`, `TryInto` |
 | Generated serialization | `ToJson`, `FromJson`, `FromRow`, and schema metadata behind derives |
 
-Implementing `From<Source>` synthesizes the matching `Into<Target>`.
-Implementing `TryFrom<Source>` synthesizes `TryInto<Target>`. Result
-propagation may use `From` to convert an error into the enclosing function's
-error type.
+Implementing `From<Source>` synthesizes `Into<Target>`; implementing
+`TryFrom<Source>` synthesizes `TryInto<Target>`.
 
 ## Deriving
 
-An explicit `deriving(...)` clause is selective, and `deriving()` selects
-nothing. For backward compatibility, omitting the clause derives
-`Debug`, `Eq`, `Ord`, and `Hash` for a struct, and `Debug`, `Eq`, and `Ord`
-for a sum type. `Display`, `Json`, `Row`, and `Schema` are never enabled by
-omission.
+An explicit `deriving(...)` selects only the listed derives. `deriving()`
+selects none. Without a clause, structs derive `Debug`, `Eq`, `Ord`, and
+`Hash`; sum types derive `Debug`, `Eq`, and `Ord`.
 
 | Type kind | Supported derives | Constraints |
 | --- | --- | --- |
@@ -432,23 +387,16 @@ fn load() -> Account!AppError do
 end
 ```
 
-- `T?` is shorthand for `Option<T>`.
-- `T!E` is shorthand for `Result<T, E>`.
-- `?` unwraps `Some`/`Ok`.
-- `?` returns `None`/`Err` early.
-- A `Result` error may be converted through `From`.
-- Use `case`/`match` for explicit handling.
-- `panic(message)` (`String -> Never`) reports `message` as an `R0001`
-  diagnostic on standard error and ends the current actor, which a supervisor
-  can restart, or ends the program with exit status 101 when called from
-  `main`.
-- Runtime errors are panics: `List.get` out of range, `Map.get` of a missing
-  key, a call no function clause matches, and integer division by zero.
-- Recursion deeper than the stack ends the whole program with an `R0002`
-  stack overflow diagnostic.
-- A runtime diagnostic is a JSON line when `MESH_DIAGNOSTICS=json` is set.
+`?` unwraps `Some` or `Ok` and returns `None` or `Err` early, converting
+errors through `From` if necessary. See [The Try Operator](/docs/language-basics/#the-try-operator)
+for propagation and explicit handling with `case` or `match`.
 
-See [Panics](/docs/language-basics/#panics).
+`panic(message)` (`String -> Never`) reports the message as an `R0001`
+diagnostic on standard error. It ends the actor (restartable by a supervisor),
+or the program from `main` (exit 101).
+Runtime errors panic too. Stack overflow ends the whole program with `R0002`.
+Diagnostics are JSON lines with `MESH_DIAGNOSTICS=json`.
+See [Panics](/docs/language-basics/#panics) for runtime error cases.
 
 ## Actors and concurrent processes
 
@@ -469,12 +417,11 @@ See [Panics](/docs/language-basics/#panics).
 | `Timer` | Sleep and delayed message delivery |
 | `Channel` | Bounded, nonblocking queues between actors |
 
-Actor definitions accept arguments. Receive arms match the next message like
-`case` arms: patterns, guards, and multi-line bodies are allowed, and the arms
-must cover the whole message type. An actor that calls itself continues with
-new arguments; in tail position that call is a loop. See [Concurrency](/docs/concurrency/) for service syntax,
-supervisor strategies, channel policies, jobs, registries, and graceful
-shutdown.
+Receive arms match the next message like
+`case` arms, with patterns, guards, multi-line bodies, and exhaustiveness.
+Actor self-calls continue with new arguments; tail calls become loops.
+See [Concurrency](/docs/concurrency/) for services, supervisors, channels,
+jobs, registries, and shutdown.
 
 ## Cluster declarations
 
@@ -490,17 +437,12 @@ pub fn replicated_read() -> String do
 end
 ```
 
-`@cluster` and `@cluster(N)` may decorate `fn` or `def`. The target must resolve
-to one uniquely named public work function. The omitted replication count is
-currently 2.
-
-`HTTP.clustered(...)` adapts declared work to an HTTP route. It does not make
-an arbitrary private closure remotely executable. Runtime bootstrap,
-continuity, identity, admission, routing, and capacity policy are documented
-under [Distributed Actors](/docs/distributed/) and
-[Autonomous Clusters](/docs/autonomous-clusters/).
-
-The removed `clustered(work)` declaration form is rejected; use the decorator.
+`@cluster` and `@cluster(N)` decorate a uniquely named public zero-argument
+`fn` or `def`. The count defaults to `[cluster].default_replicas`, or 2.
+`clustered(work)` is no longer a declaration. `HTTP.clustered(...)` adapts
+declared work to a route, not arbitrary private closures.
+See [Distributed Actors](/docs/distributed/) and
+[Autonomous Clusters](/docs/autonomous-clusters/) for runtime policy.
 
 ## Native declarations
 
@@ -509,20 +451,13 @@ The removed `clustered(work)` declaration form is rejected; use the decorator.
 pub fn add(left :: Int, right :: Int) -> Int
 ```
 
-A native declaration must be:
+A native declaration binds one literal C identifier in a manifest-listed
+bindings file. It must be public, bodyless, fully type-annotated, and concrete
+(no generics, `where`, or guards).
 
-- in a manifest-listed bindings file;
-- `pub`;
-- bodyless;
-- fully annotated, including an explicit return type;
-- concrete, without generic parameters, `where`, or guards;
-- bound to one literal C identifier.
-
-ABI 1 value types are `Int`, `Float`, `Bool`, `String`, `Bytes`, `U64`,
-`U128`, and `I128`. A return may additionally be `Option<T>` or
-`Result<T, E>` when every payload is an ABI value. User structs, collections,
-tuples, closures, actors, and generic native functions do not have ABI 1
-layouts.
+ABI 1 passes `Int`, `Float`, `Bool`, `String`, `Bytes`, `U64`, `U128`,
+and `I128`. Returns may also be `Option<T>` or `Result<T, E>` of those types.
+Other types lack ABI 1 layouts.
 
 See [Native Packages](/docs/native-packages/) for manifests, archive
 verification, ownership, errors, and target selection.
@@ -536,19 +471,17 @@ pub fn echo(request :: Bytes) -> Bytes!String do
 end
 ```
 
-`@export("c_symbol")` exposes a function under a C symbol when the project is
-built with `meshc build --artifact staticlib` or `--artifact cdylib`. The
-function must be `pub`, the symbol a C identifier, and the signature exactly
-`(Bytes) -> Bytes!String`, without generic parameters, `where`, or a guard;
-anything else is error E0055. An export marked `@display` (before or after
-`@export`) may use `Plaintext<Bytes>` for either `Bytes`, and only such an
-export may carry plaintext (E0093); see [Plaintext](/docs/type-system/#plaintext).
+`@export("c_symbol")` exposes a public function in
+`meshc build --artifact staticlib` or `--artifact cdylib`. The symbol must
+be a C identifier and the signature exactly `(Bytes) -> Bytes!String`,
+without generics, `where`, or guards (E0055). Only exports marked `@display`
+(before or after `@export`) may replace either `Bytes` with
+`Plaintext<Bytes>` (E0093). See [Plaintext](/docs/type-system/#plaintext).
 See [Library Builds](/docs/library-builds/).
 
 ## Standard-library module index
 
-This table lists every compiler-recognized built-in module on the current
-branch.
+Compiler-recognized built-in modules:
 
 | Area | Modules | Detailed guide |
 | --- | --- | --- |
@@ -564,8 +497,7 @@ branch.
 | Databases | `Sqlite`, `Pg`, `Pool`, `Orm`, `Expr`, `Query`, `Repo`, `Changeset`, `Migration` | [Databases](/docs/databases/) |
 | Distribution | `Node`, `Global`, `Continuity`, `Cluster` | [Distributed Actors](/docs/distributed/), [Autonomous Clusters](/docs/autonomous-clusters/) |
 
-`JSON` and `Json` address the same module family; `Json` is the conventional
-name in new examples.
+`JSON` and `Json` are equivalent. New examples use `Json`.
 
 ## Official packages
 
@@ -604,9 +536,9 @@ provenance, and explicit non-goals.
 | `meshpkg publish` | Publish an immutable package version |
 | `meshpkg update` | Refresh the toolchain |
 
-See [Developer Tools](/docs/tooling/) for arguments, output paths, supported
-targets, editor integration, and limitations, [Library Builds](/docs/library-builds/)
-for `--artifact staticlib|cdylib`, and
+See [Developer Tools](/docs/tooling/) for flags, paths, targets, and
+editor integration, [Library Builds](/docs/library-builds/) for
+`--artifact staticlib|cdylib`, and
 [Environment Variables](/docs/environment-variables/) for the variables the
 tools and runtime read.
 
@@ -620,8 +552,7 @@ These words are reserved and cannot name a variable or function:
 `pub`, `receive`, `return`, `self`, `send`, `service`, `spawn`, `struct`,
 `supervisor`, `terminate`, `true`, `type`, `when`, `where`, `while`.
 
-Some words have a meaning only in one position and remain ordinary names
-elsewhere:
+Contextual keywords remain ordinary names elsewhere:
 
 | Word | Position |
 | --- | --- |
@@ -636,41 +567,30 @@ elsewhere:
 
 ### Words from other languages
 
-`alias`, `cond`, `trait`, `trap`, `with`, and `monitor` are ordinary names in
-Mesh. For what they do elsewhere, use:
+`alias`, `cond`, `trait`, `trap`, `with`, and `monitor` are ordinary names.
 
-- `import` or `from ... import` instead of `alias`;
-- `if`, `case`, or `match` instead of `cond`;
-- `interface` instead of `trait`;
-- `Result`, supervision, links, and monitors for the corresponding error and
-  process flows;
-- `Process.monitor` and `Node.monitor`, or `from Process import monitor`, to
-  monitor a process.
+- For aliases and imports: `import` or `from ... import`.
+- For conditionals: `if`, `case`, or `match`.
+- For traits: `interface`.
+- For errors and process failures: `Result`, supervision, links, and monitors.
+- For monitoring: `Process.monitor`, `Node.monitor`, or `from Process import monitor`.
 
 ## Current intentional limits
 
 - Variables and collections are immutable.
-- There are no module-level bindings: a `let` outside a function is error E0080
-  in a build. Use a function, such as `fn limit() -> Int do 10 end`. The REPL
-  keeps its `let` bindings between inputs.
-- A program runs `main` and what it calls: an expression outside every
-  function, such as `println("hi")` at the top of a file, would never run, and
-  is error E0087 in a build. The REPL runs each one it is given.
-- Functions, types, imports and other definitions go at the top level of a
-  module; inside a function, only `let` binds, and a definition there is
-  error E0084. Bind a closure instead: `let helper = fn x -> x + 1 end`.
+- No module-level `let` (E0080) or standalone expression (E0087) in a build.
+  Use a function such as `fn limit() -> Int do 10 end`; the program runs
+  `main` and its calls. The REPL retains bindings and runs expressions.
+- Definitions belong at module level (E0084 inside functions). Use a local
+  closure instead: `let helper = fn x -> x + 1 end`.
 - There is no bracket indexing: an index expression is error E0078. Use
   module functions such as `List.get`, `Map.get`, `Tuple.nth`, and
   `Json.array_get`.
-- Methods are not generic: an `impl` method, or an interface's default
-  method, is compiled once for each type implementing the interface, so each
-  parameter needs a type, from an annotation in the interface or the `impl`,
-  or from how the body uses it. A parameter nothing
-  fixes is error E0082. A top-level function with an unannotated parameter
-  is generic and compiled for each argument type. Likewise, calling
-  `value.method()` needs the method's return type: when neither an
-  annotation nor the body fixes it (`[]`, whose elements nothing names), the
-  call is error E0088.
+- Methods are not generic. Each implementation or default method compiles
+  once per implementing type. An interface annotation, implementation
+  annotation, or the body must fix each parameter's type (E0082) and a called
+  method's return type (E0088, such as an untyped empty list). Top-level
+  functions may instead infer generic parameters and compile per argument type.
 - Wide integers use checked module functions instead of ordinary literal
   operators.
 - `Random` is deterministic, not cryptographic.
@@ -679,6 +599,3 @@ Mesh. For what they do elsewhere, use:
 - Native packages supply prebuilt, exact-target static archives.
 - `meshc test --coverage` is explicitly unsupported.
 - `mesh-solana` does not sign or submit transactions.
-
-These are boundaries of the current public surface, not implied future
-commitments.

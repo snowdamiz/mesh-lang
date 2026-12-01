@@ -5,21 +5,13 @@ description: Complete meshc and meshpkg command reference, including builds, dep
 
 # Developer Tools
 
-Mesh ships a developer toolchain centered on the `meshc` compiler plus the
-companion `meshpkg` registry CLI. This page is the command reference for
-building projects, resolving dependencies, running migrations and tests,
-formatting code, exploring in the REPL, integrating editors, operating
-clusters, and running release proof gates.
-
-> **Autonomous cluster proof:** This page stays focused on the public day-one CLI workflow. Use [Autonomous Clusters](/docs/autonomous-clusters/) for capacity configuration and [Distributed Proof](/docs/distributed-proof/) for the repository-owned release gates.
+Mesh ships two CLI tools: the `meshc` compiler and the `meshpkg` registry
+client. See [Tool Summary](#tool-summary) for a command index.
 
 ## Install the CLI tools
 
-The staged release proof covers that installer pair for both `meshc` and `meshpkg` on these targets:
-
-- macOS `x86_64` and `arm64`
-- Linux `x86_64` and `arm64` (GNU libc)
-- Windows `x86_64`
+The installers support macOS and GNU libc Linux
+(`x86_64` and `arm64`), and Windows `x86_64`.
 
 **macOS and Linux:**
 
@@ -33,51 +25,46 @@ curl -sSf https://meshlang.dev/install.sh | sh
 irm https://meshlang.dev/install.ps1 | iex
 ```
 
-Verify the installed binaries before using the tooling below:
+Verify both binaries:
 
 ```bash
 meshc --version
 meshpkg --version
 ```
 
-The installers put both commands in `~/.mesh/bin` and the runtime libraries
-that every program links against in `~/.mesh/lib` (`libmesh_rt.a` and
-`libmesh_test_rt.a`; `mesh_rt.lib` and `mesh_test_rt.lib` on Windows). `meshc`
-finds them in the `lib` directory beside its own `bin` directory, so keep the
-two together if you move the installation.
+When built from a Git checkout, `meshc --version` includes the commit if the
+build could verify it. Local edits can differ from that commit. Source archives
+and `meshc -V` report only the package version.
 
-If you extract the compiler archive manually, place the `meshc` executable in
-`<prefix>/bin` and the two runtime archives in `<prefix>/lib`. The executable
-and archives need this layout for `meshc build` and `meshc test`.
+The installers put the binaries in `~/.mesh/bin` and the runtime archives
+(`libmesh_rt.a` and `libmesh_test_rt.a`, or `mesh_rt.lib` and
+`mesh_test_rt.lib` on Windows) in `~/.mesh/lib`. If you move the
+installation or extract the archive manually, keep `bin/meshc` and the
+archives in `lib/` under the same prefix for `meshc build` and `meshc test`.
 
 `meshc build` links with the system C compiler driver: `cc` on macOS and Linux
 (the Xcode Command Line Tools, or `build-essential` and its equivalents), and
 `clang` from LLVM 21 on Windows, taken from `LLVM_SYS_211_PREFIX\bin` when that
 variable is set and from `PATH` otherwise.
 
-The installers check both archives against the release's `SHA256SUMS`. A
-manifest entry can use the archive basename or prefix it with `./`. A checksum
-mismatch stops the install. Set `MESH_INSTALL_STRICT_PROOF=1` to require a valid
-checksum entry for each archive. See [installer environment variables](/docs/environment-variables/#installers-and-updates).
+The installers check both archives against `SHA256SUMS`, using the basename
+with or without a `./` prefix. A mismatch fails the install. Set
+`MESH_INSTALL_STRICT_PROOF=1` to require a valid checksum entry for both.
+See [installer environment variables](/docs/environment-variables/#installers-and-updates).
 
 ### Update an installed toolchain
 
-If you installed Mesh through the public installers, refresh both binaries in place with either command:
+To update both binaries through the installer, run either command:
 
 ```bash
 meshc update
 meshpkg update
 ```
 
-Both commands rerun the canonical installer path and refresh both `meshc` and `meshpkg` together.
-`meshc update --json` runs the installer without showing its output, and a
-failed installer is an `X0301` whose note holds the last lines the installer
-wrote.
+`meshc update --json` hides installer output. On failure, diagnostic
+`X0301` includes the last lines of that output.
 
-For the clustered release proof behind this install contract, see [Distributed Proof](/docs/distributed-proof/).
-
-The installer also supports a specific version, non-interactive confirmation,
-uninstallation, and help. Download it first when you need those controls:
+For a specific version or to uninstall, download the installer:
 
 ```bash
 curl -sSf https://meshlang.dev/install.sh -o /tmp/mesh-install.sh
@@ -85,35 +72,32 @@ sh /tmp/mesh-install.sh --version <version>
 sh /tmp/mesh-install.sh --uninstall
 ```
 
+Use `--yes` for unattended installation or `--help` for options.
 On Windows, invoke the downloaded PowerShell script with `-Version`,
 `-Uninstall`, `-Yes`, or `-Help`. Uninstall removes the whole `~/.mesh`
 directory (both commands, the runtime libraries, and the `meshpkg` registry
 credentials) and the PATH changes managed by the installer.
 
-If you are contributing to Mesh or need an unsupported target, see the
+For contributions and unsupported targets, see the
 [source-build prerequisites](/docs/getting-started/#alternative-build-from-source).
-Source builds require LLVM 21 and a working native linker; they are an
-alternative workflow, not the primary public install contract.
 
 ## Read the offline guide and install the Mesh skill
 
 Run `meshc guide` to list topics or `meshc guide syntax` for examples such as
-the slot pipe. The guide comes from the running compiler and works offline
-with just the executable. Its SHA-256 identifies the guide content, including
-when two builds report the same compiler version.
+the slot pipe. The guide works offline from the compiler executable. Its
+SHA-256 identifies its content even when compiler versions match.
 
-After an interactive installation, Mesh offers to set up its skill for your
-coding tools. You can run the picker at any time, including with a
-source-built or manually extracted compiler.
+Interactive installation offers skill setup for your coding tools. Open the picker at any time,
+including from a source-built or manually extracted compiler:
 
 ```bash
 meshc skills setup
 ```
 
-Choose one or more hosts, select account or project scope, then confirm the
-displayed destinations. Project scope uses the nearest enclosing Mesh
-project or Git repository, falling back to the current directory. Hosts
-that share a directory can discover the same installed copy.
+Choose hosts and account or project scope, then confirm the destinations.
+Project scope uses the nearest enclosing Mesh project or Git repository,
+otherwise the current directory. Hosts that use the same directory discover
+the same copy.
 
 | Host | Project directory | Account directory |
 | --- | --- | --- |
@@ -126,25 +110,23 @@ that share a directory can discover the same installed copy.
 On Windows, `~` refers to `%USERPROFILE%`. Your coding tool manages its own
 workspace trust and permissions.
 
-Fresh unattended installs, including `--yes` and `-Yes`, leave skill setup
-optional. Upgrades refresh account copies that Mesh installed and whose
-files match the recorded digest. Mesh reports paths with local edits, extra
-files, symlinks, or an existing skill managed by another tool. Project
-copies stay pinned until you rerun setup and confirm the project scope.
+Fresh unattended installs (`--yes`, `-Yes`) leave skill setup optional.
+Upgrades refresh only Mesh-installed account copies that match their recorded
+digest. Mesh reports paths with local edits, extra files, symlinks, or copies
+managed by another tool. Project copies stay pinned until you confirm setup
+again at project scope.
 
 For unattended project setup, run `meshc skills setup --yes --target <agent>`.
 Repeat `--target` to select multiple hosts. Run `meshc skills setup --help`
 for the supported agent IDs.
 
-Run `meshc skills refresh` to apply the same account refresh with your current
-compiler without reinstalling it.
+Run `meshc skills refresh` to refresh account copies without reinstalling Mesh.
 
 ## Verify laws and proofs {#verify-a-pure-policy}
 
-Use `meshc verify` to check pure code against laws and mathematical proofs.
-See the dedicated [Laws and Proofs guide](/docs/laws-and-proofs/) for an
-introduction, examples, checker setup, and verification limits. This is
-distinct from the repository's [release proof commands](#proof-commands).
+`meshc verify` checks pure code against laws and mathematical proofs, distinct
+from the [release proof commands](#proof-commands). See [Laws and Proofs](/docs/laws-and-proofs/)
+for examples, checker setup, and verification limits.
 
 | Command | Purpose |
 | --- | --- |
@@ -156,8 +138,7 @@ distinct from the repository's [release proof commands](#proof-commands).
 | `meshc verify [dir] --emit-proof <dir>` | Export checked proof artifacts |
 | `meshc guide verification` | Read the offline verification guide |
 
-The verification tutorials have moved. Follow these links to the
-corresponding sections in the new guide:
+Verification tutorials:
 
 - <span id="run-the-retry-law"></span>[Run the retry law](/docs/laws-and-proofs/#run-the-retry-law)
 - <span id="prove-a-recursive-list-function"></span>[Prove a recursive list function](/docs/laws-and-proofs/#prove-a-recursive-list-function)
@@ -171,10 +152,6 @@ corresponding sections in the new guide:
 - <span id="preserve-requirements-in-ci"></span>[Preserve requirements in CI](/docs/laws-and-proofs/#preserve-requirements-in-ci)
 
 ## Create a project
-
-Mesh includes a built-in package manager for creating and managing projects.
-
-Keep the public CLI workflow explicit and examples-first: hello world first, then the clustered scaffold, then the honest local SQLite starter or the serious shared/deployable PostgreSQL starter, and only after that the maintainer-facing backend proof page. SQLite stays local-only and single-node only here; the generated PostgreSQL starter is the serious shared/deployable path and the handoff into the staged deploy + failover proof chain, with the repo-boundary product handoff beginning only once you leave the public starter ladder.
 
 ### Creating a New Project
 
@@ -192,8 +169,7 @@ my_app/
   main.mpl
 ```
 
-Use the supported top-level `println` function for the minimal
-`main.mpl` program:
+The minimal `main.mpl` program:
 
 ```mesh
 fn main() do
@@ -205,39 +181,49 @@ end
 `--template` cannot be combined, `todo-api` is the only template, and
 `--db sqlite|postgres` applies only to that template (default `sqlite`).
 
-Use `meshc init --clustered` when you want the public clustered-app scaffold instead of the hello-world starter:
+Generate a minimal clustered app:
 
 ```bash
 meshc init --clustered my_clustered_app
 ```
 
-That scaffold adds:
+The scaffold uses a package-only `mesh.toml`, `Node.start_from_env()` in
+`main.mpl`, and `@cluster pub fn add()` in `work.mpl`. Its README explains
+[node bootstrap variables](/docs/environment-variables/#node-bootstrap) and
+the runtime CLI, and links to the Todo examples below.
+Follow the [Clustered Example](/docs/getting-started/clustered-example/) to run it.
 
-- a package-only `mesh.toml`
-- an `@cluster pub fn add()` boundary in `work.mpl`
-- the generic `MESH_CLUSTER_COOKIE`, `MESH_NODE_NAME`, `MESH_DISCOVERY_SEED`, `MESH_CLUSTER_PORT`, `MESH_CONTINUITY_ROLE`, and `MESH_CONTINUITY_PROMOTION_EPOCH` contract in the generated README
-- built-in operator guidance that points at the runtime-owned CLI instead of app-authored control-plane surfaces
-- follow-on guidance that points at [`examples/todo-postgres/README.md`](https://github.com/hyperpush-org/mesh-lang/blob/main/examples/todo-postgres/README.md) for the serious shared/deployable starter and [`examples/todo-sqlite/README.md`](https://github.com/hyperpush-org/mesh-lang/blob/main/examples/todo-sqlite/README.md) for the honest local starter instead of internal proof fixtures
+To migrate older code, replace `clustered(work)` with source-declared
+`@cluster`, remove the placement stanza, and use ordinary function names
+instead of `execute_declared_work(...)` or `Work.execute_declared_work`.
+The manifest configures deployment policy, not handler identity.
+See [Cluster migration](/docs/cluster-migration/).
 
-If you are migrating older clustered code, move `clustered(work)` into source-first `@cluster`, delete the removed placement stanza, and rename helper-shaped entries such as `execute_declared_work(...)` / `Work.execute_declared_work` to ordinary verbs like `add()` or `sync_todos()`. Keep source-declared `@cluster` surfaces canonical: the PostgreSQL Todo starter clusters `GET /todos`, `GET /todos/:id`, and idempotent `POST /todos`; `GET /health` plus unsafe-keyless `PUT` and `DELETE` stay local. The autonomous cluster manifest owns deployment policy rather than handler identity.
-
-If you want the honest local Todo starter, generate SQLite explicitly:
+Generate a local Todo API:
 
 ```bash
 meshc init --template todo-api --db sqlite my_local_todo
 ```
 
-The SQLite Todo starter is the honest local-only starter: a single-node SQLite Todo API with generated package tests, local `/health`, actor-backed write rate limiting, and Docker packaging around `meshc build .`. It keeps SQLite single-node only and does not claim `work.mpl`, `HTTP.clustered(...)`, `meshc cluster`, or clustered/operator proof surfaces.
+The [SQLite Todo starter](https://github.com/hyperpush-org/mesh-lang/blob/main/examples/todo-sqlite/README.md)
+is single-node only, with package tests, local `/health`, actor-backed write
+rate limiting, and Docker packaging of `meshc build .`. It has no
+`work.mpl`, `HTTP.clustered(...)`, or `meshc cluster` workflow.
 
-When you need the serious shared or deployable Todo starter, generate Postgres instead:
+For a shared or deployable Todo API, use PostgreSQL:
 
 ```bash
 meshc init --template todo-api --db postgres my_shared_todo
 ```
 
-The PostgreSQL Todo starter keeps the clustered-function contract source-first: `work.mpl` stays on `@cluster pub fn sync_todos()`, `main.mpl` boots through `Node.start_from_env()`, shared reads and idempotent `POST /todos` use `HTTP.clustered(...)`, `GET /health` plus unsafe-keyless `PUT` and `DELETE` stay local, and the Dockerfile packages the binary produced by `meshc build .`. It is also the generated starter that owns the staged deploy + failover proof chain once you leave this first-contact tooling page for the proof pages. Keep the SQLite starter on its honest single-node contract instead of treating it as a clustered/operator proof surface.
+The [PostgreSQL Todo starter](https://github.com/hyperpush-org/mesh-lang/blob/main/examples/todo-postgres/README.md)
+declares `@cluster pub fn sync_todos()` in `work.mpl` and boots through
+`Node.start_from_env()` in `main.mpl`. It uses `HTTP.clustered(...)` for
+`GET /todos`, `GET /todos/:id`, and idempotent `POST /todos`. `GET /health`
+and unsafe-keyless `PUT` and `DELETE` stay local. Its Dockerfile packages the
+binary from `meshc build .`.
 
-Inspect a running clustered app with the same operator order used by the scaffold and [`examples/todo-postgres/README.md`](https://github.com/hyperpush-org/mesh-lang/blob/main/examples/todo-postgres/README.md):
+Inspect a running clustered app:
 
 ```bash
 meshc cluster status <node-name@host:port> --json
@@ -246,19 +232,14 @@ meshc cluster continuity <node-name@host:port> <request_key> --json
 meshc cluster diagnostics <node-name@host:port> --json
 ```
 
-Use the list form first to discover startup or request keys, then inspect a single continuity record. Continue with:
-
-- [Clustered Example](/docs/getting-started/clustered-example/) — the scaffold-first clustered app story
-- [SQLite Todo starter](https://github.com/hyperpush-org/mesh-lang/blob/main/examples/todo-sqlite/README.md) — the honest local-only single-node starter
-- [PostgreSQL Todo starter](https://github.com/hyperpush-org/mesh-lang/blob/main/examples/todo-postgres/README.md) — the serious shared/deployable starter and the proof-page handoff for staged deploy + failover
-- [Autonomous Clusters](/docs/autonomous-clusters/) — production routing, continuity, and capacity configuration
-- [Distributed Proof](/docs/distributed-proof/) — Docker/PostgreSQL and release-gate verification
-
-Keep the starter split explicit here too: [`examples/todo-sqlite/README.md`](https://github.com/hyperpush-org/mesh-lang/blob/main/examples/todo-sqlite/README.md) is the honest local starter with no `work.mpl`, `HTTP.clustered(...)`, or `meshc cluster` story, while [`examples/todo-postgres/README.md`](https://github.com/hyperpush-org/mesh-lang/blob/main/examples/todo-postgres/README.md) is the shared/deployable starter with clustered reads and an idempotent clustered mutation.
+List continuity records first to find startup or request keys.
+See [Autonomous Clusters](/docs/autonomous-clusters/) for production routing,
+continuity, and capacity, or [Distributed Proof](/docs/distributed-proof/) for
+the Docker/PostgreSQL release verification.
 
 ### Project Manifest
 
-Every Mesh project has a `mesh.toml` file that describes the package and its dependencies:
+Declare the package and its dependencies in `mesh.toml`:
 
 ```toml
 [package]
@@ -268,7 +249,8 @@ version = "0.1.0"
 [dependencies]
 ```
 
-`main.mpl` stays the default executable entrypoint. When you need a different startup file, add the optional project-root-relative `[package].entrypoint = "lib/start.mpl"` override:
+To override the default `main.mpl` entrypoint, set
+`[package].entrypoint = "lib/start.mpl"`:
 
 ```toml
 [package]
@@ -291,13 +273,10 @@ in `.mpl`.
 | `license` | no | License identifier, such as `"MIT"` |
 | `entrypoint` | no | Executable entry file; default `main.mpl` |
 
-Other keys under `[package]` and unknown top-level tables are ignored. Two
-further tables have pages of their own: `[native]` declares a package's native
-libraries ([Native Packages](/docs/native-packages/)), and `[cluster]` holds
-autonomous-cluster deployment policy
-([Autonomous Clusters](/docs/autonomous-clusters/)); unknown keys inside
-`[cluster]` are errors, as are the removed `[cluster]` keys `enabled` and
-`declarations`.
+Mesh ignores unknown `[package]` keys and top-level tables. The `[native]`
+table declares [native libraries](/docs/native-packages/). The `[cluster]`
+table holds [autonomous-cluster deployment policy](/docs/autonomous-clusters/)
+and rejects unknown keys, including the removed `enabled` and `declarations`.
 
 The manifest supports registry, git, and path dependencies:
 
@@ -309,26 +288,22 @@ my_lib = { path = "../my_lib" }
 some_pkg = { git = "https://github.com/user/some_pkg", tag = "v1.0.0" }
 ```
 
-Registry versions must be exact, written as a string or as
-`{ version = "..." }`. Git dependencies support `rev` (a hex commit id),
-`branch`, and `tag`; with none of them the remote's default branch is used.
-Prefer an immutable `rev` for a release.
+Registry versions must be exact. Git selectors include `rev`, `branch`,
+and `tag`. See [Declare dependencies](/docs/packages/#declare-dependencies)
+for version and ref selection.
 
 ### Lockfile
 
 `mesh.lock` records exact registry versions and checksums, git commits, and
-local path entries. `meshc deps` writes the git and path entries and
-`meshpkg install` the registry ones; each keeps the entries the other wrote,
-so run them in either order:
+local paths. Resolve dependencies with these commands in either order:
 
 ```bash
 meshc deps
 meshpkg install
 ```
 
-Commit `mesh.lock`. `meshc build` consumes installed and fetched dependencies
-but does not fetch missing code. See [Packages and Registry](/docs/packages/)
-for the complete dependency and publishing workflow.
+Commit `mesh.lock`. `meshc build` never fetches missing code. See
+[Install and lock](/docs/packages/#install-and-lock) for resolution details.
 
 ## Build projects
 
@@ -339,17 +314,16 @@ meshc build .
 ./output
 ```
 
-The directory must contain the entrypoint: `main.mpl`, or the file
-`[package].entrypoint` names. `mesh.toml` is optional for a program with no
-dependencies; without it the build compiles the directory's `.mpl` files and
-nothing else. Every `.mpl` file under the directory is compiled, except hidden
-files and directories, the top-level `tests/` directory, `*.test.mpl` files,
-and `*.test-support.mpl` fragments. An executable build fails with
-"`main.mpl` has no `fn main()`" when the entrypoint defines no `main`.
+The directory must contain `main.mpl` or the entrypoint named in
+`[package].entrypoint`. Without `fn main()` there, an executable build fails
+with "`main.mpl` has no `fn main()`". For programs without dependencies,
+`mesh.toml` is optional.
 
-When the directory argument is `.`, the default output is `./output`. When it
-is a named directory such as `apps/api`, the default is `apps/api/api`. Prefer
-an explicit output when a script depends on the name:
+Mesh compiles the directory's `.mpl` files recursively, excluding hidden
+paths, top-level `tests/`, `*.test.mpl`, and `*.test-support.mpl` files.
+
+The default output for `.` is `./output`, or `apps/api/api` for a named
+directory such as `apps/api`. Set an explicit name in scripts:
 
 ```bash
 meshc build . --output my_app
@@ -371,14 +345,14 @@ Build options:
 | `--no-color` | Disable color in human-readable diagnostics |
 | `--plaintext-report <path>` | After the build, write the [plaintext report](#plaintext-report) there |
 
-The build reports `  Compiled: <path>` (and `  LLVM IR: <path>` with
-`--emit-llvm`) on standard error. Human-readable diagnostics are colored only
-when standard error is a terminal and `NO_COLOR` is unset.
+The build prints `  Compiled: <path>` (and `  LLVM IR: <path>` with
+`--emit-llvm`) to standard error. It colors human-readable diagnostics only
+on a terminal with `NO_COLOR` unset.
 
 ### Plaintext report
 
-Every `declassify` call and every `@display` export of a project (see
-[Plaintext](/docs/type-system/#plaintext)) is listed by
+List every `declassify` call and `@display` export in a project
+(see [Plaintext](/docs/type-system/#plaintext)):
 
 ```bash
 meshc plaintext-report .                                  # print it
@@ -386,32 +360,29 @@ meshc plaintext-report . --output plaintext-report.json   # write it
 meshc plaintext-report . --check plaintext-report.json    # compare with a committed one
 ```
 
-The report is JSON, sorted by file and line, so the same source gives the same
-bytes. `--check` exits `1` when a site was added
-(``+ declassify in `f` (main.mpl): reason``) or removed (`-`), and passes when
-only line numbers moved.
-Commit the report and run the check in CI, so no disclosure is added without
-review. The command type-checks the project as `meshc build` does, and fails
-on the same errors.
+The report is JSON sorted by file and line. Identical source produces
+identical bytes. `--check` exits 1 for an added
+site (``+ declassify in `f` (main.mpl): reason``) or a removed site (`-`),
+but ignores line-number changes. Commit the report and check it in CI to
+review changes to disclosures. The command type-checks like `meshc build`
+and fails on the same errors.
 
 ### Check and explain diagnostics
 
-Run `meshc check [path]` to parse and type-check a project or a standalone
-source file without generating a binary. The path defaults to the current
-directory. Add `--tests` to check the project's `*.test.mpl` files without
-running them. Add `--json` for machine-readable diagnostics.
+`meshc check [path]` parses and type-checks a project or file without
+generating a binary. The default path is the current directory. Add
+`--tests` to check test files without running them, or `--json` for
+machine-readable diagnostics.
 
-Run `meshc explain <CODE>` for the catalog entry, including the repair and
-any examples. You can also look up a diagnostic by its kebab-case name.
-Run `meshc explain` to list the codes. `meshc explain --json` writes the
-catalog object to standard output. Pass a code or name to get one entry
-in that format.
+`meshc explain` lists diagnostic codes. Pass a code or kebab-case name for a
+repair and examples. With `--json`, it writes the catalog or selected entry
+to standard output.
 
 ### JSON diagnostics
 
-With `--json`, the v2 diagnostic stream writes one JSON object per line to
-standard error. For `let x :: Int = "abc"` inside `fn main()` in `main.mpl`,
-`meshc build . --json` reports the following diagnostic.
+With `--json`, the v2 diagnostic stream writes one object per line to
+standard error. For `let x :: Int = "abc"` in `fn main()` in `main.mpl`,
+`meshc build . --json` reports:
 
 ```json
 {"code":"E0001","severity":"error","message":"type mismatch: expected `Int`, found `String`","file":"./main.mpl","spans":[{"start":21,"end":27,"label":"expected Int from annotation","file":"./main.mpl","line":2,"col":9,"end_line":2,"end_col":15}],"fix":"Convert the value (`Int.to_float(...)`, `Some(...)`, `Ok(...)`), change it, or change the annotation so both sides name one type.","line":2,"col":9,"name":"type-mismatch","category":"semantic","notes":[],"guide":{"explain":"meshc explain E0001","skill":"references/diagnostics.md#e0001","topic":"types"},"docs_url":"https://meshlang.dev/docs/errors/#e0001","edits":[]}
@@ -426,32 +397,31 @@ standard error. For `let x :: Int = "abc"` inside `fn main()` in `main.mpl`,
 | `guide`, `docs_url` | The `meshc explain` command, local skill reference, optional guide topic, and website entry. |
 | `edits` | Suggested edits, each with `file`, `start`, `end`, `replacement`, and `applicability`. |
 
-Offsets are zero-based UTF-8 bytes. End positions are exclusive. Lines and
-columns are one-based, and columns count Unicode scalar values. Apply
-`machine-applicable` edits to the source that produced them. Review
-`maybe-incorrect` edits before applying them.
+Offsets are zero-based UTF-8 bytes, with exclusive end positions. Lines and
+columns are one-based. Columns count Unicode scalar values. Apply
+`machine-applicable` edits only to the source that produced them. Review
+`maybe-incorrect` edits first.
 
-Every failure reports its specific code. A failed build exits with status 1,
-and the stream contains the individual diagnostics without a final summary
-object. A command that fails exits with status 1. A command line that `meshc`
-or `meshpkg` cannot parse is an `X0001` in either format, and exits with
-status 2. `--help` and `--version` print to standard output and exit 0. The [diagnostic catalog](/docs/errors/) covers syntax (`P`),
+Failed commands exit 1. A failed build emits individual diagnostic codes
+with no JSON summary object. Unparseable `meshc` or `meshpkg` arguments give `X0001`
+in either format and exit 2. `--help` and `--version` print to standard
+output and exit 0. The [diagnostic catalog](/docs/errors/) covers syntax (`P`),
 semantic errors and warnings (`E`, `W`), lint (`L`), project and cluster
 configuration (`M`, `CFG`), verification (`V`), build and linking (`B`),
 internal compiler diagnostics (`I`), runtime (`R`), tests (`T`), and
 command-line tools (`X`). Run `meshc explain <CODE>` to look up any active code.
 
-For example:
+Example build commands:
 
 ```bash
 meshc build . --opt-level 2 --emit-llvm --output dist/my_app
 meshc build . --target x86_64-unknown-linux-gnu --output dist/my_app-linux
 ```
 
-`--target` selects code generation and native-package archives; it does not
-install a cross-linker, sysroot, C runtime, or target system libraries. Supply
-those separately. A native dependency must declare a checksummed archive for
-the exact effective target. See [Native Packages](/docs/native-packages/).
+`--target` selects code generation and native-package archives. Supply the
+cross-linker, sysroot, C runtime, and system libraries separately. Native
+dependencies need an archive with a checksum for the exact target.
+See [Native Packages](/docs/native-packages/).
 
 The linker depends on the target:
 
@@ -462,18 +432,15 @@ The linker depends on the target:
 | `*-linux-android` | `<triple>26-clang` and `llvm-ar` from the NDK in `ANDROID_NDK_HOME` or `ANDROID_NDK_ROOT` |
 | `*-windows-msvc` | `clang.exe` from `LLVM_SYS_211_PREFIX\bin`, or `clang` on `PATH` |
 
-Other Windows triples are rejected. A cross build also needs the Mesh runtime
-compiled for that target: `meshc` looks for it in `lib/<triple>/` beside the
-installed toolchain, then in a Cargo target directory (`CARGO_TARGET_DIR`, or a
-`target/` above the `meshc` binary) under `<triple>/release` and
-`<triple>/debug`. `MESH_RT_LIB_PATH` names the runtime library explicitly
-(`MESH_TEST_RT_LIB_PATH` for `meshc test`); its file name must be the target's
-(`libmesh_rt.a`, or `mesh_rt.lib` for Windows MSVC). See
-[Environment Variables](/docs/environment-variables/) for the rest.
+Mesh rejects other Windows triples. A cross build needs a Mesh runtime for
+that target. Mesh searches `lib/<triple>/` beside the installed toolchain, then
+Cargo's `<triple>/release` and `<triple>/debug` target directories.
+See [compiler environment variables](/docs/environment-variables/#compiler-and-tools)
+for `CARGO_TARGET_DIR`, `MESH_RT_LIB_PATH`, and `MESH_TEST_RT_LIB_PATH`.
 
 ### Resolve git and path dependencies
 
-Run the source dependency resolver from the project root:
+Resolve git and path dependencies from the project root:
 
 ```bash
 meshc deps
@@ -485,22 +452,16 @@ Pass another project directory when needed:
 meshc deps apps/api
 ```
 
-The resolver walks transitive git and path dependencies, checks git packages
-out into `.mesh/deps/<name>/`, and writes their commits and the local path
-entries to `mesh.lock`, keeping the registry entries already there. It prints
-`Resolved N dependencies` or `No dependencies`. When the manifest is not newer
-than the lockfile and every git dependency is checked out, it prints
-`Dependencies up to date` and fetches nothing.
+`meshc deps` resolves transitive git and path dependencies, checks out git
+packages in `.mesh/deps/<name>/`, and updates `mesh.lock` without changing registry
+entries. It prints `Resolved N dependencies` or `No dependencies`.
+If the manifest is no newer than the lockfile and all checkouts exist, it
+fetches nothing and prints `Dependencies up to date`.
 
-A git dependency is fetched at its `rev`, the head of its `branch`, its `tag`,
-or the remote's default branch. The build compiles each checkout like a path
-dependency; building before `meshc deps` has fetched one fails with `M0103`
-("Git dependency `name` is not fetched at '...'") and suggests running
-`meshc deps`. A dependency name
-reached from two different sources, or a cycle, is an error.
-
-Registry downloads belong to `meshpkg install`, which `meshc deps` leaves
-alone. For a mixed project, run both:
+Building before a checkout exists fails with `M0103` ("Git dependency
+`name` is not fetched at '...'"). Resolving a dependency name from two
+different sources, or a dependency cycle, fails. For mixed projects run both
+resolvers:
 
 ```bash
 meshc deps
@@ -509,17 +470,16 @@ meshpkg install
 
 ## Database migrations
 
-`meshc migrate` manages PostgreSQL migrations stored as timestamped `.mpl`
-modules. Generate a migration from the project root:
+Generate a PostgreSQL migration from the project root:
 
 ```bash
 meshc migrate generate create_users
 ```
 
-Names may contain lowercase ASCII letters, digits, and underscores. The command
-creates `migrations/YYYYMMDDHHMMSS_create_users.mpl` with public `up` and
-`down` functions that return `Ok(0)`, with example `Migration.*` and `Pg.*`
-calls commented out inside them. Fill them in:
+Names may contain lowercase ASCII letters, digits, and underscores. The
+generated `migrations/YYYYMMDDHHMMSS_create_users.mpl` contains public
+`up` and `down` functions returning `Ok(0)`, with commented-out
+`Migration.*` and `Pg.*` examples. Fill them in:
 
 ```mesh
 pub fn up(pool :: PoolHandle) -> Int!String do
@@ -546,8 +506,7 @@ meshc migrate up
 meshc migrate down
 ```
 
-Use an explicit project directory before the action when invoking the command
-from elsewhere:
+From elsewhere, put the project path before the action:
 
 ```bash
 meshc migrate apps/api status
@@ -562,17 +521,14 @@ meshc migrate apps/api up
 | `down` | Compile and run `down` for the most recently applied migration |
 | no action | Same as `up` |
 
-The runner creates and maintains `_mesh_migrations` (`version BIGINT PRIMARY
-KEY`, `name`, `applied_at`) in PostgreSQL. Only files named
-`<digits>_<name>.mpl` in `migrations/` are migrations; others are ignored.
-Each migration is compiled on its own, as a program of that one file and a
-generated `main`, so it cannot import the project's modules, and runs with a
-pool of one to two connections (`Pool.open(url, 1, 2, 5000)`). Without
-`DATABASE_URL`, `status`, `up`, and `down` fail with
-`DATABASE_URL environment variable is required`. `down` needs the
-corresponding source file to remain present. Use neutral `Migration.*` helpers
-for portable DDL and explicit `Pg.*` helpers for PostgreSQL-only features. See
-[Databases](/docs/databases/).
+The runner maintains `_mesh_migrations` (`version BIGINT PRIMARY KEY`,
+`name`, `applied_at`). It recognizes only `migrations/<digits>_<name>.mpl`.
+Each migration compiles alone with a generated `main`, so it cannot import
+project modules. Its pool has one to two connections
+(`Pool.open(url, 1, 2, 5000)`). Without `DATABASE_URL`, `status`, `up`, and
+`down` fail with `DATABASE_URL environment variable is required`.
+`down` needs the original source file. Use `Migration.*` for portable DDL
+and `Pg.*` for PostgreSQL-only features. See [Databases](/docs/databases/).
 
 ## Cluster operator commands
 
@@ -592,15 +548,14 @@ commands are:
 | `meshc cluster events <target>` | The same ordered log as `diagnostics`: control, drain, scaling, startup, and continuity transitions |
 | `meshc cluster explain <target> <request-key>` | Retained placement and current candidates |
 
-All read commands accept `--cookie-file <path>`, `--timeout-ms <number>`
-(default `5000`), and `--json`. Without `--cookie-file`, the CLI reads
-`MESH_CLUSTER_COOKIE`.
-Continuity lists, diagnostics, and events also accept `--limit <number>`;
-`continuity` rejects `--limit` together with a request key.
+All read commands accept `--cookie-file <path>` (otherwise
+`MESH_CLUSTER_COOKIE`), `--timeout-ms <number>` (default `5000`), and
+`--json`. Continuity lists, diagnostics, and events also accept
+`--limit <number>`. A continuity query with a request key rejects `--limit`.
 
-A cookie or operator-key file must be a regular file, not a symbolic link,
-with no group or other permission bits (mode `0600`), and must not be blank;
-the environment-variable fallbacks must not be blank either.
+Cookie and operator-key files must be non-blank, regular files (no symlinks)
+with no group or other permission bits (mode `0600`). Environment fallbacks
+must also be non-blank.
 
 Authenticated mutation commands are:
 
@@ -625,12 +580,10 @@ Mutation options:
 | `--timeout-ms <number>` | Bound the remote request; default `5000` |
 | `--json` | Machine-readable result |
 
-Each mutation is a signed request that expires 30 seconds after the CLI
-creates it. Literal secret flags are intentionally unsupported. Put cookies
-and signing keys in owner-only files or the documented environment variables.
-Follow the
-[Cluster Operations](/docs/cluster-operations/) runbook before changing live
-capacity or drain state.
+Signed mutation requests expire after 30 seconds. Use owner-only files or
+[environment variables](/docs/environment-variables/#cluster-cli-and-proofs);
+there are no literal secret flags. Follow [Cluster Operations](/docs/cluster-operations/)
+before changing live capacity or drain state.
 
 ## Proof commands
 
@@ -638,7 +591,7 @@ capacity or drain state.
 
 | Command | Purpose |
 | --- | --- |
-| `docker-autoscaling` | Mandatory local Docker/PostgreSQL autonomous scaling and failover proof |
+| `docker-autoscaling` | Test autoscaling and failover locally with Docker and PostgreSQL |
 | `continuity-soak` | Bounded-retention soak; release default is 24 hours |
 | `autonomous-performance` | Deterministic performance budgets |
 | `autonomous-chaos` | Repeated deterministic fault/model suite |
@@ -673,22 +626,21 @@ meshc proof autonomous-chaos --rounds 5
 meshc proof continuity-soak
 ```
 
-All three accept `--evidence-dir`; without it, evidence goes to
-`target/proof/<kind>/<unix-millis>`. Performance also accepts `--iterations`
-(default `10000`) and `--budget` (default
-`proof/autonomous-gates/performance-budget.json`); chaos accepts `--rounds`
-(default `5`, from 1 to 100). The soak accepts `--duration-seconds` (default
-`86400`), `--cycle-millis` (default `100`), and `--allow-short`, which a
-duration under 24 hours requires. A shortened soak is a harness smoke result,
-never a 24-hour release pass.
+All three accept `--evidence-dir` (default `target/proof/<kind>/<unix-millis>`).
 
-Proof deadlines stretch on slower machines: by 3 on four cores or fewer, by 2
-on five to eight, and not at all above that. Set `MESH_PROOF_TIME_SCALE` (1 to
-10) to choose the factor.
+| Command | Additional options and defaults |
+| --- | --- |
+| Performance | `--iterations 10000`, `--budget proof/autonomous-gates/performance-budget.json` |
+| Chaos | `--rounds 5` (1–100) |
+| Soak | `--duration-seconds 86400`, `--cycle-millis 100`, `--allow-short` |
+
+A soak under 24 hours requires `--allow-short` and cannot qualify a release.
+Proof deadlines are multiplied by 3 on up to four CPUs, 2 on five to eight,
+and 1 above that. Override with `MESH_PROOF_TIME_SCALE` (1–10).
 
 ## Test Runner
 
-Run all `*.test.mpl` files from a project root, a tests directory, or a specific test file with `meshc test`:
+Run tests from a project, a directory inside it, or a single `*.test.mpl` file:
 
 ```bash
 meshc test .
@@ -696,8 +648,9 @@ meshc test tests
 meshc test tests/example.test.mpl
 ```
 
-The path defaults to the current directory and must lie inside a project (a
-directory with `mesh.toml`). The test runner discovers all files ending in `.test.mpl` under the requested target, skipping hidden directories and `target/`, compiles and executes each independently, and prints a line per test, the failures again, and each file's count:
+The path defaults to the current directory and must be inside a project with
+`mesh.toml`. The runner skips hidden directories and `target/`, compiles and
+runs each test file independently, and prints the results:
 
 ```
   ✓ arithmetic is correct
@@ -717,78 +670,62 @@ Failures:
 1 test file failed, 0 passed in 1.52s
 ```
 
-Output is colored on a terminal, unless `NO_COLOR` is set.
+Output is colored on a terminal unless `NO_COLOR` is set. Any failed test,
+compile error, or empty suite (`T0103`) exits 1. An all-pass suite exits 0,
+even if a test reports an intentional actor crash. Test failures also print
+diagnostics to standard error, in JSON lines with `--json`. See
+[Running Tests](/docs/testing/#running-tests) for output and diagnostic codes.
 
-For private implementation setup, a colocated `foo.test-support.mpl` fragment
-is merged into `foo.mpl` only in the temporary test project. Tests can import
-`pub` bridge helpers from `Foo`; normal builds and bindings never see the
-fragment. See the [Testing guide](/docs/testing/#private-module-test-support)
-for the exact naming and isolation rules.
-
-Exit code is 1 if any test fails or a test file does not compile, making `meshc test` suitable for CI pipelines; a run that finds no test files reports `T0103` and exits 1, so a CI step pointed at the wrong directory fails. Each test failure is also a diagnostic on standard error at its line of the test file (`T0001` to `T0005` for the assertions, a panic's own `R0001`), and `meshc test --json` writes them as JSON lines there. A run whose tests all pass exits 0 even when a test crashes an actor on purpose: the crash is still reported, without an error tally under the passing summary.
-
-Use compact output for a large suite, a `.` per passing test and an `F` per failing one, with the failures listed after them:
+For compact output (`.` for pass, `F` for fail, then failures):
 
 ```bash
 meshc test . --quiet
 ```
 
-Coverage requests are intentionally honest today:
+`meshc test --coverage` exits with an error.
 
-```bash
-meshc test --coverage .
-```
-
-`--coverage` currently exits non-zero with an explicit unsupported message instead of claiming a stub report.
-
-See the [Testing guide](/docs/testing/) for the full assertion API, grouping, mock actors, and receive expectations.
+See [Testing](/docs/testing/) for assertions, grouping, mock actors, and
+receive expectations. For `*.test-support.mpl` fragments that expose private
+helpers to tests only, see [Private module test support](/docs/testing/#private-module-test-support).
 
 ## Formatter
 
-The Mesh formatter canonically formats your source code, enforcing a consistent style across your project:
+Format one file:
 
 ```bash
 meshc fmt main.mpl
 ```
 
-To format a project directory:
+Format a directory recursively:
 
 ```bash
 meshc fmt .
 ```
 
-To fail fast in CI or before committing if any file would change:
+Check formatting without changing files:
 
 ```bash
 meshc fmt --check .
 ```
 
-The path is required and may be one `.mpl` file or a directory. Directory
-formatting walks nested directories recursively and skips hidden files and
-directories, such as `.git` and the packages installed under `.mesh`. Override
-the default 100-column width or two-space indentation when a project needs it:
+The path is required. The formatter skips hidden files and directories,
+including `.git` and packages under `.mesh`. Override the default 100-column
+width and two-space indent:
 
 ```bash
 meshc fmt . --line-width 120 --indent-size 4
 meshc fmt . --check --line-width 120 --indent-size 4
 ```
 
-The formatter uses the **Wadler-Lindig** pretty-printing algorithm with a CST-based approach. This means:
+The formatter uses the concrete syntax tree and the Wadler-Lindig algorithm.
+It preserves comment placement, rewrites whitespace and indentation, moves
+`;`-separated statements onto separate lines, and may drop trailing commas.
+Formatting is idempotent and preserves meaning. Files it cannot reproduce
+exactly (`I0001`) or parse (`P` codes) fail the entire run before any writes.
 
-- **Comments are preserved** -- the formatter works on the concrete syntax tree, so comments stay exactly where you put them
-- **Whitespace and indentation are rewritten** canonically according to Mesh style conventions
-- **Formatting is idempotent** -- running the formatter twice produces the same output as running it once
-
-Beyond whitespace, the formatter puts `;`-separated statements on lines of
-their own and may drop trailing commas. It never changes what the code means:
-it refuses a file it cannot reproduce exactly (an `I0001`), and a file with
-parse errors (its `P` codes). Either refusal fails the whole run before any
-file is written.
-
-`meshc fmt` prints `Formatted N file(s)`, counting every file it read. With
-`--check`, it writes no file: each file that would change is an `X0201`
-diagnostic on standard error, a JSON line under `--json`, and the run exits
-with status 1 when any would change.
+`meshc fmt` prints `Formatted N file(s)`, counting every file it reads.
+`--check` writes nothing and exits 1 if any file would change, reporting
+`X0201` for each on standard error (JSON lines with `--json`).
 
 ### Example
 
@@ -810,7 +747,9 @@ end
 
 ### Format on Save
 
-Mesh only publishes repo-owned format-on-save guidance for the first-class editors in the [support tiers](#support-tiers) below. In VS Code, the Mesh extension routes document formatting through `meshc lsp`. In Neovim, the repo-owned pack attaches the native `meshc lsp` client, so save-time formatting should use your normal Neovim LSP formatting hook. Best-effort editors should invoke `meshc fmt <file>` directly and treat that integration as user-maintained.
+In VS Code, enable format on save with the Mesh extension. In Neovim, use
+the pack’s LSP formatting hook. For other editors, configure a save hook
+that runs `meshc fmt <file>`.
 
 Formatting through the language server uses the editor's tab size as the
 indent and a 100-column width, and leaves a document with parse errors
@@ -818,13 +757,17 @@ unchanged.
 
 ## Linter
 
-`meshc lint` reports code that compiles but is harder to follow than it needs to be:
+Check for readability issues:
 
 ```bash
 meshc lint .
 ```
 
-The path may be one `.mpl` file or a directory, walked recursively, and defaults to the current directory. Each finding is an `L` warning from the [error index](/docs/errors/), reported on standard error in the format `meshc check` and `meshc build` use, and the run ends with a tally. The command exits with status 1 when it reports anything, warnings included, so it can gate CI next to `meshc fmt --check`. A file that does not parse is reported with its parse errors (`P` codes) and is not linted.
+The path is a `.mpl` file or directory (default `.`, recursive). Findings
+are `L` warnings from the [error index](/docs/errors/), printed with a tally
+to standard error in the build diagnostic format. Any finding exits 1, so
+you can use lint alongside `meshc fmt --check` in CI. Invalid source reports
+parse errors (`P` codes) instead of lint findings.
 
 ```text
 [L0004] Warning: comparison with the Bool literal `true`
@@ -847,35 +790,31 @@ warning: 1 warning (L0004)
 | [`L0003`](/docs/errors/#l0003) `pass-through-arm` | An arm that returns exactly what it matched, such as `Ok(value) -> Ok(value)` | The pattern on its own: `Ok(value)` |
 | [`L0004`](/docs/errors/#l0004) `bool-comparison` | A comparison with `true` or `false`, such as `ready == true` or `done != false` | The value itself, or `not` it |
 
-Nesting is counted from each named function, service handler, `terminate`
-clause, actor body, and top-level `test`, `describe`, `setup`, or `teardown`
-block. An `else if` chain stays at the level of its first `if`; a trailing
-`do |x| ... end` closure counts as a level. Only the outermost construct past
-the limit is reported, labelled with each level it is nested in, so fixing it
-may reveal a deeper one.
+Nesting starts at each named function, service handler, `terminate` clause,
+actor body, or top-level `test`, `describe`, `setup`, or `teardown` block.
+An `else if` chain adds no levels beyond its first `if`. A trailing
+`do |x| ... end` closure adds one. The outermost violation is labelled with
+its enclosing levels. Fixing it may reveal another.
 
-`pass-through-arm` fires only where the pattern alone would compile as the
-arm's value: a name, a literal, or a constructor of those. A tuple or list
-pattern such as `(0, b) -> (0, b)` is left alone.
+`pass-through-arm` requires the pattern alone to compile as the value: a
+name, literal, or constructor of those. Tuple and list patterns such as
+`(0, b) -> (0, b)` are exempt.
 
-`meshc lint --json` writes one JSON object per finding to standard error, in
-the schema of [`--json`](#json-diagnostics) diagnostics, and nothing to
-standard output. A `bool-comparison` finding carries a machine-applicable edit
-that replaces the comparison, which the language server offers as a quick fix.
-The language server reports the same findings as `meshc lint` while you edit.
-Like the formatter, the linter skips hidden files and directories. It has no
-options, configuration file, or suppression comments yet.
+`meshc lint --json` writes only [JSON diagnostics](#json-diagnostics) to
+standard error, one per finding, and nothing to standard output. The LSP
+reports the same findings and offers the machine-applicable
+`bool-comparison` edit as a quick fix. Lint skips hidden files and directories.
+There are no lint-specific options, configuration file, or suppression comments.
 
 ## REPL
 
-The Mesh REPL provides JIT-compiled interactive exploration for expressions and
-definitions:
+Evaluate expressions and definitions interactively:
 
 ```bash
 meshc repl
 ```
 
-This starts an interactive session where you can evaluate expressions, define functions, and explore the language:
+For example:
 
 ```
 mesh> 1 + 2
@@ -896,18 +835,16 @@ mesh> double(21)
 42 :: Int
 ```
 
-The REPL runs parsing, type checking, MIR lowering, and LLVM JIT compilation for
-each expression. It is not a separate interpreted language. Its current value
-printer is narrower than compiled application output: `Int`, `Bool`, `Float`,
-`String` (quoted, as in `"ab" :: String`), and `Unit` render as values, while
-other pointer-backed values such as `Bytes`, collections, and structs render as
-`<Type at 0x...>` placeholders. Use ordinary functions such as `println`,
-`inspect`, `Bytes.to_hex`, or a package-specific renderer when inspecting those
-values.
+The REPL parses, type-checks, lowers to MIR, and JIT-compiles each expression
+with LLVM. It prints `Int`, `Bool`, `Float`, `String` (quoted, as in
+`"ab" :: String`), and
+`Unit` values directly. Pointer-backed values such as `Bytes`, collections,
+and structs display as `<Type at 0x...>`. Use `println`, `inspect`,
+`Bytes.to_hex`, or a package-specific renderer for those values.
 
-Input that starts with `fn`, `def`, `let`, `type`, `struct`, `module`, `actor`,
-`service`, `interface`, `trait`, `impl`, or `supervisor` is kept as a
-definition for the rest of the session; anything else is evaluated.
+The REPL keeps input starting with `fn`, `def`, `let`, `type`, `struct`,
+`module`, `actor`, `service`, `interface`, `trait`, `impl`, or `supervisor`
+as a definition for the session. It evaluates other input.
 
 The REPL initializes the actor runtime, but it does not replace a project build
 for manifest-gated native packages or deployment configuration.
@@ -925,7 +862,7 @@ for manifest-gated native packages or deployment configuration.
 
 ### Multi-line Input
 
-The REPL automatically detects incomplete input. If you open a `do` block without closing it with `end`, the REPL switches to continuation mode (shown by `...`) until all blocks are balanced:
+Incomplete input switches to the `...` prompt until blocks are balanced:
 
 ```
 mesh> fn greet(name) do
@@ -943,7 +880,9 @@ is set. `Ctrl-C` cancels the current input without exiting; `Ctrl-D`,
 
 ## meshpkg — Package Registry CLI
 
-The `meshpkg` binary provides commands for publishing and consuming packages from the Mesh package registry.
+The [Packages and Registry guide](/docs/packages/) covers the dependency
+workflow, publishing rules, and package APIs. Every registry-aware command
+uses `https://api.packages.meshlang.dev` unless you pass `--registry <url>`.
 
 ### Authentication
 
@@ -954,13 +893,10 @@ in with GitHub, and save the generated token:
 meshpkg login --token <your-token>
 ```
 
-Without `--token`, `meshpkg login` prompts on standard input. The token is
-stored in `~/.mesh/credentials` (`[registry]` / `token = "..."`), readable by
-its owner only. `meshpkg publish` sends it as a bearer token to whichever
-registry it publishes to, so point `--registry` only at a registry you trust.
-
-Every command talks to `https://api.packages.meshlang.dev` unless given
-`--registry <url>`.
+Without `--token`, login prompts on standard input. It stores the token in
+owner-only `~/.mesh/credentials` under `[registry]` as `token = "..."`.
+`meshpkg publish` sends it as a bearer token. Use `--registry` only with a
+registry you trust.
 
 ### Publishing a Package
 
@@ -970,19 +906,15 @@ Publish the current directory as a package:
 meshpkg publish
 ```
 
-This reads `mesh.toml`, creates a `.tar.gz` tarball, computes the SHA-256 checksum, and uploads to the registry. Publishing the same name+version twice is rejected (HTTP 409).
+The client reads `mesh.toml` and uploads a checksummed `.tar.gz` archive.
+Package scope must match your authenticated GitHub login (such as
+`your-login/your-package`). Versions are immutable (duplicate publish
+returns HTTP 409) and uploads cannot exceed 50 MiB.
 
-The authenticated GitHub login must match the package-name scope, such as
-`your-login/your-package`. Versions are immutable and uploads are limited to
-50 MiB.
-
-The publish archive preserves package-relative `.mpl` paths, including nested
-modules and an override entrypoint. Hidden paths, `*.test.mpl` files, and
-`*.test-support.mpl` fragments are excluded. The archive includes `.law` files
-selected by [law discovery](/docs/laws-and-proofs/#choose-which-laws-to-check), plus all explicitly
-configured law roots. Manifest-declared native bindings and static libraries
-are included and their hashes are verified before upload.
-`README.md` is not currently included by `meshpkg publish`.
+See the [publishing rules](/docs/packages/#publish-a-package) for archive
+contents, including selected [law files](/docs/laws-and-proofs/#choose-which-laws-to-check),
+native libraries, and excluded paths. The archive keeps package-relative
+`.mpl` paths, including an override entrypoint, but omits `README.md`.
 
 Target another compatible registry with `--registry`:
 
@@ -992,44 +924,40 @@ meshpkg publish --registry https://registry.example.com
 
 ### Installing a Package
 
-Install the latest release of a package from the registry into the current project:
+Install one package's latest release:
 
 ```bash
 meshpkg install your-login/your-package
 ```
 
-This fetches the latest published release, verifies its SHA-256 checksum, extracts it into `.mesh/packages/<name>@<version>/`, and updates mesh.lock to pin the exact version. Named install does not edit mesh.toml; add the dependency yourself when you want it declared in the manifest. A named install always takes the latest release; to use another version, declare it in `mesh.toml` and run `meshpkg install` without a name.
+Named install verifies the SHA-256 checksum, extracts to
+`.mesh/packages/<name>@<version>/`, and updates mesh.lock to pin the version.
+It does not edit mesh.toml.
+Add the dependency yourself to keep it in the manifest.
+To pin a specific version, declare it in `mesh.toml`.
 
-Omit the name to install every exact registry dependency already declared in
-`mesh.toml`:
+Install all declared registry dependencies:
 
 ```bash
 meshpkg install
 ```
 
-A dependency whose `mesh.lock` entry pins the declared version is downloaded
-at that pin and checked against its recorded checksum; after you change the
-version in `mesh.toml`, the next install resolves the new version and updates
-the pin. Installing a version removes any other installed version of the same
-package.
-
-`meshc build` compiles every package installed under `.mesh/packages`, whether
-or not `mesh.toml` declares it, so a named install is importable at once.
-Registry dependencies support exact versions only. `meshpkg install` leaves
-git and path dependencies to `meshc deps`.
+With no name, install reuses checksums for matching lock entries and
+resolves changed versions. Each package has only one installed version.
+`meshc build` compiles every installed package, declared or not. For details,
+see [Install and lock](/docs/packages/#install-and-lock).
 
 ### Searching
 
-Search the registry by name or keyword:
+Search by name or keyword:
 
 ```bash
 meshpkg search json
 ```
 
-Prints a `NAME`, `VERSION`, `DESCRIPTION` table of the matching packages.
+The output is a `NAME`, `VERSION`, `DESCRIPTION` table.
 
-Search, install, and publish accept `--registry <url>`. Every meshpkg command
-except `update` accepts the global `--json` flag:
+Every meshpkg command except `update` accepts global `--json`:
 
 ```bash
 meshpkg --json search json
@@ -1044,93 +972,67 @@ meshpkg --json install
 | `publish` | `{"status": "ok", "name", "version", "sha256"}` |
 | `login` | `{"status": "ok", "message"}` |
 
-A failure is one catalog diagnostic on standard error, a JSON line in the
-shape `meshc --json` writes, and exits with status 1. A command line meshpkg
-cannot parse is an `X0001` and exits with status 2. `meshpkg update` refuses
-`--json` with an `X0001` and exits with status 1, because it hands over to
-the installer.
+Failures exit 1 with one [diagnostic](#json-diagnostics) on standard error.
+Invalid arguments exit 2 with `X0001`. `meshpkg update` delegates to the
+installer and rejects `--json` with `X0001` and exit 1.
 
 ### mesh.toml with Registry Dependencies
 
-Declare registry dependencies in `mesh.toml`:
-
-```toml
-[package]
-name = "my_app"
-version = "1.0.0"
-description = "A Mesh application"
-license = "MIT"
-
-[dependencies]
-"your-login/your-package" = "1.0.0"                         # registry: exact version (quoted because scoped names contain '/')
-my_lib = { path = "../my_lib" }                              # local path
-utils = { git = "https://github.com/user/utils", tag = "v1.0.0" }  # git
-```
-
-Scoped registry package names include `/`, so TOML keys must be quoted in `mesh.toml`.
+Registry dependencies require exact versions. Quote TOML keys for scoped
+names containing `/`. See the [manifest example](#project-manifest).
 
 Browse and search available packages at [packages.meshlang.dev](https://packages.meshlang.dev).
-See [Packages and Registry](/docs/packages/) for publishing rules, lockfile
-behavior, native archives, and the shipped `mesh-borsh`, `mesh-anchor`, and
-`mesh-solana` surfaces.
+See [Packages and Registry](/docs/packages/) for the shipped `mesh-borsh`,
+`mesh-anchor`, and `mesh-solana` APIs.
 
 ## Language Server (LSP)
 
-Mesh includes a Language Server Protocol implementation that provides real-time feedback in your editor:
+Start the language server (LSP):
 
 ```bash
 meshc lsp
 ```
 
-This starts the language server on **stdin/stdout** using the **JSON-RPC** protocol (standard LSP transport). The server is built on the `tower-lsp` framework and provides:
+The server uses JSON-RPC over standard input and output.
+`meshc lsp` takes no arguments; do not pass `--stdio`.
 
 ### LSP capabilities
-
-The transport-level regression suite for `meshc lsp` exercises these
-editor-facing behaviors over real stdio JSON-RPC:
 
 | Feature | Description |
 |---------|-------------|
 | **Diagnostics** | Project, syntax, type, and lint diagnostics as you edit |
 | **Quick fixes** | Code actions that apply a diagnostic's suggested edits |
-| **Hover** | Hover over identifiers to see inferred type information |
+| **Hover** | Inferred type of the expression under your cursor |
 | **Go-to-definition** | Jump to definitions in the current document |
 | **Completion** | Keywords, built-in types, snippets, and names visible in the current scope |
 | **Document symbols** | Functions, types, and other declarations for editor outline/symbol views |
 | **Document formatting** | Format the current document through the same formatter used by `meshc fmt` |
 | **Signature help** | Parameter hints for function calls, including active-parameter tracking |
 
-The language server receives full-document changes and runs the same
-`frontend::check` as `meshc check`. It also runs `mesh-lint` on files that
-parse. It checks a file under `mesh.toml` in its project context, including
-imports from path and git dependencies and installed packages. It uses the
-unsaved text of other open documents. Files outside a project are checked
-individually.
+The server takes full-document updates. It checks unsaved edits in their
+`mesh.toml` project, including path dependencies, Git dependencies, and
+installed packages. It checks standalone files individually and lints files
+that parse.
 
-The server publishes each diagnostic to the file it concerns. Editing one
-file can refresh or clear diagnostics in other files. The diagnostic
-message includes `help:` for the repair and `note:` for each note. Its
-`code_description` links to the catalog entry, and `related_information`
-points to secondary labels, including labels in other files.
+The server publishes diagnostics to the files they concern. Editing one
+file can refresh or clear diagnostics in others. Diagnostics
+include `help:` for the repair, `note:` for notes, `code_description` linking
+to the catalog, and `related_information` for secondary labels, even across
+files.
 
-For diagnostics with applicable source edits, the server offers a
-`QuickFix` code action that applies the edits together. Editors can mark
-the action as preferred when all edits are `machine-applicable`.
+The `QuickFix` code action applies applicable diagnostic edits together.
+Editors can prefer it when all edits are `machine-applicable`.
 
-Hover shows the inferred type of the expression under the cursor. Completion
-has no trigger characters, so request it explicitly or let the editor ask as
-you type; signature help triggers on `(` and `,`. Document symbols cover
-functions, structs, sum types, type aliases, modules, actors, services, their
-call and cast handlers, supervisors, interfaces, impls, and top-level `let`
-bindings. References, rename, workspace symbols, and semantic
-tokens are not implemented.
-
-`meshc lsp` takes no arguments and always speaks over stdio; configure clients
-not to pass `--stdio`.
+Completion has no trigger characters, so request it explicitly or let the
+editor ask as you type. Signature help triggers on `(` and `,`.
+Document symbols include functions, structs, sum types, type aliases,
+modules, actors, services and their call and cast handlers, supervisors,
+interfaces, impls, and top-level `let` bindings. References, rename,
+workspace symbols, and semantic tokens are unsupported.
 
 ### LSP client configuration
 
-The JSON-RPC transport is shared across editors, but Mesh only publishes repo-owned editor-host guidance for VS Code and Neovim. VS Code starts `meshc lsp` through the Mesh extension. Neovim uses the repo-owned pack in `tools/editors/neovim-mesh/`. Best-effort editors that support LSP can point their client at:
+Configure an LSP client to start this command over standard input and output.
 
 ```json
 {
@@ -1143,90 +1045,38 @@ The JSON-RPC transport is shared across editors, but Mesh only publishes repo-ow
 
 ### Support tiers
 
-| Tier | Editors | Mesh-owned contract |
-|------|---------|---------------------|
-| First-class | VS Code and Neovim | Public docs, editor-specific READMEs, and repo-owned proof cover the published install/run path. |
-| Best-effort | Emacs, Helix, Zed, Sublime Text, TextMate reuse, and similar setups | Reuse the shared `meshc lsp` transport or VS Code TextMate grammar, but Mesh does not publish repo-owned editor-host smoke for these integrations. |
+| Support | Editors | Integration |
+| --- | --- | --- |
+| First-class | VS Code and Neovim | Install the Mesh extension or Neovim pack for highlighting, formatting, and LSP support. |
+| Best-effort | Emacs, Helix, Zed, Sublime Text, TextMate, and other editors | Configure the language server or import the TextMate grammar yourself. |
 
 ### Syntax-highlighting model
 
-VS Code and this documentation site use the same repo-owned TextMate grammar:
-`tools/editors/vscode-mesh/syntaxes/mesh.tmLanguage.json`, with a small
-`mesh-law.tmLanguage.json` wrapper for standalone law files. VitePress loads
-both into Shiki, so fenced `mesh` and `law` examples and VS Code are checked
-against the same scopes. Neovim does not consume those files; its repo-owned support pack
-uses a separate classic Vim grammar at
-`tools/editors/neovim-mesh/syntax/mesh.vim`.
+VS Code and this site share a TextMate grammar. Neovim uses Vim syntax.
+Both highlight Mesh programs, embedded proofs, and standalone `.law` files.
 
-Both editor grammars cover the current audited language surface:
-
-- every compiler keyword and every visible operator, delimiter, and punctuation
-  token, with regression probes derived from
-  `compiler/mesh-common/src/token.rs`; the significant `Newline` punctuation
-  token is tracked as vocabulary but has no visible glyph to scope
-- declarations, imports and multi-segment module paths, calls, Unicode
-  identifiers, current built-in types, and constructors
-- [laws and proofs](/docs/laws-and-proofs/), including standalone `.law`
-  files, embedded `logic do` blocks, theorem declarations, quantifiers,
-  and contextual proof tactics such as `induction`, `cases`, and `refl`
-- `@cluster`, `@cluster(N)`, and `@native(...)`
-- ORM schema clauses and relationships, supervisor clauses and values, maps and
-  struct updates, result and optional types, patterns and wildcards, pipes and
-  slot pipes, atoms, single- and physical-multiline regular expressions, nested
-  block comments, and string interpolation
-
-Qualified calls are recognized by their structure, not by an exhaustive list
-of module or method names. This gives calls such as `Query.where(...)` and
-`Repo.one(...)` appropriate module/function scopes and also accommodates the
-database, web, concurrency, distributed-runtime, numeric, binary, and
-multi-segment official or user package namespaces as their APIs evolve.
-
-These are lexical grammars. `meshc lsp` does not currently advertise a
-semantic-tokens provider, so syntax colors do not resolve whether a name is a
-compiler built-in, an official package, a user module, or another symbol with
-the same spelling. Mesh also does not currently ship a Tree-sitter grammar.
-Diagnostics, hover, navigation, completion, symbols, formatting, and signature
-help remain the separate LSP capabilities listed above.
-
-An unterminated multiline token such as `~r/...` remains open to the end of the
-document in these lexical grammars; `meshc lsp` supplies the corresponding
-compiler diagnostic.
-
-Declaration-name scoping is deliberately conservative where item and expression
-contexts have the same token shape. Private parameterless forms beginning
-`fn name do`, `fn name when ...`, or `fn name -> ...` keep the name's ordinary
-identifier scope, while uppercase `fn Name(...)` forms that overlap
-constructor-pattern closures retain non-declaration constructor/type scopes.
-Their keywords, guards, annotations, types,
-operators, and bodies are still highlighted, and the compiler/LSP parse them
-normally. Public functions, `def` declarations, interface methods,
-conventional lowercase private `fn name(...)` declarations, generic
-declarations, and direct `fn name = ...` declarations receive declaration-name
-scopes.
+Highlighting is lexical. A name can have the same color as a built-in even
+when it refers to a local variable. Some function declarations look like
+constructor patterns and receive the same color. An unterminated multiline
+token can affect highlighting through the end of the file. Check the LSP
+diagnostic for its location. Mesh ships no Tree-sitter grammar or semantic
+token provider.
 
 ### VS Code
 
-VS Code is a first-class editor host in the public Mesh tooling contract. The
-official Mesh extension provides syntax highlighting, diagnostics, hover,
-same-file go-to-definition, completion, document symbols, document formatting,
-and signature help. Its shared grammar provides the TextMate side of the
-syntax-highlighting model described above.
-
 #### VS Code features
 
-- **Syntax highlighting** via the shared TextMate grammar used by VS Code and the docs, including the compiler-derived token vocabulary and the current core, ORM, supervisor, native-package, and namespaced-module forms
-- **Language configuration** for line and nested-block comment commands, bracket matching, auto-closing pairs, and automatic indentation and folding of multiline `do`/`end` blocks
-- **LSP integration** that starts `meshc lsp` automatically and exposes
-  diagnostics, hover, go-to-definition, completion, document symbols,
-  formatting, and signature help
+- Syntax highlighting through the shared TextMate grammar.
+- Line and nested-block comment commands, bracket matching, auto-closing
+  pairs, and automatic indentation and folding of multiline `do`/`end` blocks.
+- Automatic `meshc lsp` startup and all [LSP capabilities](#lsp-capabilities).
 
 #### VS Code installation
 
-Install Mesh first so `meshc lsp` is already available. Install
-[Mesh Language from the VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=OpenWorthTechnologies.mesh-lang)
-for the normal editor path.
+Install Mesh first, then install
+[Mesh Language from the VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=OpenWorthTechnologies.mesh-lang).
 
-To build and install the current extension source instead:
+To build from source instead:
 
 ```bash
 cd tools/editors/vscode-mesh
@@ -1235,21 +1085,14 @@ npm run compile
 npm run package
 ```
 
-The package step writes `dist/mesh-lang-<version>.vsix`. To install that freshly built artifact into your local VS Code profile, run:
+Install the resulting `dist/mesh-lang-<version>.vsix` into your local profile:
 
 ```bash
 npm run install-local
 ```
 
-Or open the `tools/editors/vscode-mesh/` folder in VS Code and press F5 to launch an Extension Development Host with the extension loaded.
-
-When you need the full repo-root public proof chain instead of only the VS Code packaging/install loop, run:
-
-```bash
-bash scripts/verify-m036-s03.sh
-```
-
-That verifier keeps the public tooling contract honest by replaying the docs contract, VitePress build, existing VSIX/public README proof, real VS Code editor-host smoke, and the Neovim replay from one named-phase command.
+Or open `tools/editors/vscode-mesh/` in VS Code and press F5 to launch an
+Extension Development Host.
 
 #### VS Code configuration
 
@@ -1263,11 +1106,12 @@ Without an explicit override, the extension checks workspace-local
 
 ### Neovim
 
-Neovim is a first-class editor host in the public Mesh tooling contract for the audited classic syntax plus native `meshc lsp` path already proven in `scripts/verify-m036-s02.sh`. That audited syntax now covers the current structural language surface described above. Its separate classic Vim grammar is not the shared TextMate grammar used by VS Code and the docs. The repo-owned support pack lives in `tools/editors/neovim-mesh/` and requires **Neovim 0.11+**.
+The pack at `tools/editors/neovim-mesh/` requires **Neovim 0.11+**.
 
 #### Neovim installation
 
-Install Mesh first so `meshc` is available, then place `tools/editors/neovim-mesh/` on an active `packpath` as `pack/*/start/mesh-nvim`. A direct repo-local install looks like this:
+Install Mesh first, then place `tools/editors/neovim-mesh/` on an active
+`packpath` as `pack/*/start/mesh-nvim`:
 
 ```bash
 mkdir -p "${XDG_DATA_HOME:-$HOME/.local/share}/nvim/site/pack/mesh/start"
@@ -1276,9 +1120,9 @@ ln -s \
   "${XDG_DATA_HOME:-$HOME/.local/share}/nvim/site/pack/mesh/start/mesh-nvim"
 ```
 
-After installation, opening any `*.mpl` file should load the classic syntax runtime files and auto-enable the native `meshc lsp` config when the binary is available.
-Standalone `*.law` files load Mesh law syntax without attaching the ordinary
-`.mpl` language server. Use `meshc verify` for their verification diagnostics.
+Open a `*.mpl` file to load syntax and automatically attach `meshc lsp` if
+available. Standalone `*.law` files load syntax without the language server.
+Use `meshc verify` for law diagnostics.
 
 Override binary discovery with either:
 
@@ -1290,75 +1134,21 @@ vim.g.mesh_lsp_path = "/absolute/path/to/meshc"
 require("mesh").setup({ lsp_path = "/absolute/path/to/meshc" })
 ```
 
-The pack searches workspace-local debug/release builds, the same well-known
-installer locations as the VS Code extension, and then `PATH`. Project root
-selection prefers `mesh.toml`, then root `main.mpl`, then `.git`; otherwise the
-client attaches in single-file mode.
+Binary discovery follows the [VS Code search paths](#vs-code-configuration).
+Project root selection prefers `mesh.toml`, then root `main.mpl`, then `.git`.
+Otherwise the client attaches in single-file mode.
 
-#### Verification
-
-For the full repo-root public tooling/editor proof chain, run:
-
-```bash
-bash scripts/verify-m036-s03.sh
-```
-
-Use the Neovim-specific verifier below when you only need to replay this pack's bounded proof surface:
-
-```bash
-NEOVIM_BIN="${NEOVIM_BIN:-nvim}" bash scripts/verify-m036-s02.sh
-```
-
-That proof exercises the interpolation/decorator corpus, the current language-surface fixture, compiler-derived keyword/operator/delimiter/visible-punctuation probes, and the native `meshc lsp` path. It does not imply semantic-token or Tree-sitter support, or support for third-party Neovim plugin-manager packaging.
+<span id="verification"></span>
+In a `.mpl` buffer, run `:lua =vim.lsp.get_clients({bufnr = 0})` to list attached clients.
 
 ### Best-effort editors
 
-Editors outside the first-class tier can still reuse the shared Mesh surfaces, but those integrations are best-effort. For syntax highlighting, reuse `tools/editors/vscode-mesh/syntaxes/mesh.tmLanguage.json` anywhere that can ingest a TextMate grammar. For LSP, point your editor at `meshc lsp` over stdin/stdout JSON-RPC.
+Use the [LSP client configuration](#lsp-client-configuration) for diagnostics
+and completion. Editors with TextMate support can load
+`tools/editors/vscode-mesh/syntaxes/mesh.tmLanguage.json` for highlighting.
 
-Best-effort examples include Emacs, Helix, Zed, Sublime Text, and TextMate-style consumers of the shared grammar. Mesh does not publish repo-owned editor-host smoke, packaging, or troubleshooting guides for those setups.
-
-## Routine compatibility workflow
-
-Normal PRs and `main` pushes now also fan out through `compatibility-matrix.yml`.
-That workflow is the compile-only cross-platform signal: it builds `meshc` across the release target matrix and builds `meshpkg` everywhere except the musl-only lane, but it does **not** replace the tag/manual release packaging flow.
-Use it when you want early platform breakage visibility without waiting for a version tag.
-
-## Release Assembly Runbook
-
-When you need the full public-release acceptance flow instead of an individual tool check, run the assembled verifier from the repo root with the repo `.env` loaded:
-
-```bash
-set -a && source .env && set +a && bash scripts/verify-m034-s05.sh
-```
-
-The candidate identity stays split on purpose:
-
-- Binary release candidate tag: `v<Cargo version>` from `compiler/meshc/Cargo.toml` and `compiler/meshpkg/Cargo.toml`
-- VS Code extension release candidate tag: `ext-v<extension version>` from `tools/editors/vscode-mesh/package.json`
-
-Hosted rollout evidence must exist for these exact workflows:
-
-- `deploy.yml`
-- `deploy-services.yml`
-- `authoritative-verification.yml`
-- `release.yml`
-- `extension-release-proof.yml`
-- `publish-extension.yml`
-
-The runbook stays tied to these exact public URLs:
-
-- `https://meshlang.dev/install.sh`
-- `https://meshlang.dev/install.ps1`
-- `https://meshlang.dev/docs/getting-started/`
-- `https://meshlang.dev/docs/tooling/`
-- `https://packages.meshlang.dev/packages/snowdamiz/mesh-registry-proof`
-- `https://packages.meshlang.dev/search?q=snowdamiz%2Fmesh-registry-proof`
-- `https://api.packages.meshlang.dev/api/v1/packages?search=snowdamiz%2Fmesh-registry-proof`
-
-The verifier persists the candidate and hosted-run evidence under:
-
-- `.tmp/m034-s05/verify/candidate-tags.json`
-- `.tmp/m034-s05/verify/remote-runs.json`
+<span id="routine-compatibility-workflow"></span><span id="release-assembly-runbook"></span>
+For release packaging and verification, see the [contributor guide](https://github.com/hyperpush-org/mesh-lang/blob/main/CONTRIBUTING.md#releasing).
 
 ## Tool Summary
 
