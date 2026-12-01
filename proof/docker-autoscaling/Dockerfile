@@ -17,9 +17,12 @@ RUN curl --fail --silent --show-error --location --retry 5 --retry-all-errors \
     && apt-get -o Acquire::Retries=5 install -y llvm-21-dev libpolly-21-dev clang-21 \
     && rm -rf /var/lib/apt/lists/* /tmp/llvm-snapshot.gpg.key
 
+# Use the Rust release qualified for the current compiler/runtime build.
+# Rust 1.92 cannot compile the runtime's Atomic*::try_update calls.
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- \
-    -y --default-toolchain 1.92.0
+    -y --default-toolchain 1.99.0
 ENV PATH="/root/.cargo/bin:${PATH}"
+RUN rustc --version && cargo --version
 ENV LLVM_SYS_211_PREFIX=/usr/lib/llvm-21
 ENV LLVM_LINK_LLVM_DYLIB=1
 ENV CARGO_TARGET_DIR=/app/target
