@@ -1308,6 +1308,7 @@ end
 
     #[test]
     fn inferred_private_nominal_resource_types_keep_semantic_metadata() {
+        use mesh_typeck::ty::Ty;
         use mesh_typeck::{ExportedSymbols, ImportContext, ModuleExports};
 
         let check = |name: &str, source: &str, dependency: Option<(&str, &ExportedSymbols)>| {
