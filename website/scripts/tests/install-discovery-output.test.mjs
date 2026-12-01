@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 
 const dist = fileURLToPath(new URL('../../docs/.vitepress/dist/', import.meta.url))
 const read = (file) => fs.readFileSync(path.join(dist, file), 'utf8')
-const unixHuman = 'curl -sSf https://meshlang.dev/install.sh | sh'
+const unixHuman = `sh -c 'script=$(curl -fsSL https://meshlang.dev/install.sh) && test -n "$script" && sh -c "$script" mesh-install "$@"' --`
 const windowsHuman = '& ([scriptblock]::Create((irm -UseBasicParsing -ErrorAction Stop https://meshlang.dev/install.ps1)))'
 const unixAgent = `sh -c 'script=$(curl -fsSL https://meshlang.dev/install.sh) && test -n "$script" && sh -c "$script" mesh-install --agent "$@"' --`
 const windowsAgent = '& ([scriptblock]::Create((irm -UseBasicParsing -ErrorAction Stop https://meshlang.dev/install.ps1))) -Agent'

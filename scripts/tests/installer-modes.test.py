@@ -116,10 +116,10 @@ def run_pipe(env, *args):
     return result.returncode, result.stdout
 
 
-def bootstrap_command():
-    index = (ROOT / "website/docs/public/llms.txt").read_text()
+def bootstrap_command(agent):
+    index = (ROOT / "website/docs/docs/getting-started/index.md").read_text()
     return next(line for line in index.splitlines()
-                if line.startswith("sh -c ") and "--agent" in line)
+                if line.startswith("sh -c ") and ("--agent" in line) == agent)
 
 
 def test_bootstrap(root, url):
@@ -138,24 +138,25 @@ esac
 exec "$MESH_BOOTSTRAP_REAL_CURL" "$@"
 """)
     fake.chmod(0o755)
-    for name, status, payload in (("failed", 22, SCRIPT),
-                                  ("empty", 0, Path(os.devnull)),
-                                  ("ok", 0, SCRIPT)):
-        home = root / f"bootstrap-{name}"
-        env = environment(home, url, PATH=str(bin_dir) + os.pathsep + os.environ["PATH"],
-                          MESH_BOOTSTRAP_FIXTURE_SCRIPT=str(payload),
-                          MESH_BOOTSTRAP_FIXTURE_STATUS=str(status),
-                          MESH_BOOTSTRAP_REAL_CURL=curl)
-        result = subprocess.run(["sh", "-c", bootstrap_command() + " --no-modify-path"],
-                                env=env, capture_output=True, timeout=15)
-        if name != "ok":
-            assert result.returncode != 0, result
-            if status:
-                assert result.returncode == status, result
-            unchanged(home)
-        else:
-            success((result.returncode, result.stdout + result.stderr), agent=True)
-            installed(home, path=False)
+    for mode, agent in (("guided", False), ("agent", True)):
+        for name, status, payload in (("failed", 22, SCRIPT),
+                                      ("empty", 0, Path(os.devnull)),
+                                      ("ok", 0, SCRIPT)):
+            home = root / f"bootstrap-{mode}-{name}"
+            env = environment(home, url, PATH=str(bin_dir) + os.pathsep + os.environ["PATH"],
+                              MESH_BOOTSTRAP_FIXTURE_SCRIPT=str(payload),
+                              MESH_BOOTSTRAP_FIXTURE_STATUS=str(status),
+                              MESH_BOOTSTRAP_REAL_CURL=curl)
+            result = subprocess.run(["sh", "-c", bootstrap_command(agent) + " --no-modify-path"],
+                                    env=env, capture_output=True, timeout=15)
+            if name != "ok":
+                assert result.returncode != 0, result
+                if status:
+                    assert result.returncode == status, result
+                unchanged(home)
+            else:
+                success((result.returncode, result.stdout + result.stderr), agent=agent)
+                installed(home, path=False)
 
 
 def run_terminal(env, args=(), dialogue=()):
@@ -340,7 +341,8 @@ def test(root, url):
     home = root / "help"
     env = environment(home, url)
     output = success(run_pipe(env, "--help"))
-    assert ("Agent: " + bootstrap_command()).encode() in output
+    assert ("Guided: " + bootstrap_command(False)).encode() in output
+    assert ("Agent: " + bootstrap_command(True)).encode() in output
     unchanged(home)
 
 

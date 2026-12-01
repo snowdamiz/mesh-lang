@@ -307,7 +307,7 @@ const COPY: Copy = {
     firstRun: ['meshc init hello_mesh', 'cd hello_mesh', 'meshc build .', './output'],
   },
   install: [
-    { id: 'unix', label: 'macOS & Linux', commands: { human: 'curl -sSf https://meshlang.dev/install.sh | sh', agent: `sh -c 'script=$(curl -fsSL https://meshlang.dev/install.sh) && test -n "$script" && sh -c "$script" mesh-install --agent "$@"' --` }, pathCommand: 'export PATH="$HOME/.mesh/bin:$PATH"', note: 'macOS and Linux (glibc), x86_64 and arm64.' },
+    { id: 'unix', label: 'macOS & Linux', commands: { human: `sh -c 'script=$(curl -fsSL https://meshlang.dev/install.sh) && test -n "$script" && sh -c "$script" mesh-install "$@"' --`, agent: `sh -c 'script=$(curl -fsSL https://meshlang.dev/install.sh) && test -n "$script" && sh -c "$script" mesh-install --agent "$@"' --` }, pathCommand: 'export PATH="$HOME/.mesh/bin:$PATH"', note: 'macOS and Linux (glibc), x86_64 and arm64.' },
     { id: 'win', label: 'Windows', commands: { human: '& ([scriptblock]::Create((irm -UseBasicParsing -ErrorAction Stop https://meshlang.dev/install.ps1)))', agent: '& ([scriptblock]::Create((irm -UseBasicParsing -ErrorAction Stop https://meshlang.dev/install.ps1))) -Agent' }, pathCommand: '$env:Path = "$env:USERPROFILE\\.mesh\\bin;$env:Path"', note: 'Windows x86_64, in PowerShell.' },
   ],
   features: {

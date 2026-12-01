@@ -1,6 +1,6 @@
 #!/bin/sh
 # Install script for meshc and meshpkg - the Mesh CLI tools
-# Usage: curl -sSf https://meshlang.dev/install.sh | sh
+# Usage: sh -c 'script=$(curl -fsSL https://meshlang.dev/install.sh) && test -n "$script" && sh -c "$script" mesh-install "$@"' --
 # Agent: sh -c 'script=$(curl -fsSL https://meshlang.dev/install.sh) && test -n "$script" && sh -c "$script" mesh-install --agent "$@"' --
 set -eu
 
@@ -599,9 +599,10 @@ usage() {
     say ""
     say "The wizard requires a foreground terminal. Otherwise, use defaults."
     say ""
-    cat <<'AGENTEOF'
+    cat <<'COMMANDSEOF'
+Guided: sh -c 'script=$(curl -fsSL https://meshlang.dev/install.sh) && test -n "$script" && sh -c "$script" mesh-install "$@"' --
 Agent: sh -c 'script=$(curl -fsSL https://meshlang.dev/install.sh) && test -n "$script" && sh -c "$script" mesh-install --agent "$@"' --
-AGENTEOF
+COMMANDSEOF
 }
 
 main() {

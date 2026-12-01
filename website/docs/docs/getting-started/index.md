@@ -19,7 +19,7 @@ before the installer changes any files.
 **macOS and Linux** (x86_64 or arm64, GNU libc on Linux)
 
 ```bash
-curl -sSf https://meshlang.dev/install.sh | sh
+sh -c 'script=$(curl -fsSL https://meshlang.dev/install.sh) && test -n "$script" && sh -c "$script" mesh-install "$@"' --
 ```
 
 **Windows** (x86_64, PowerShell)

@@ -22,7 +22,7 @@ the installer changes any files.
 **macOS and Linux:**
 
 ```bash
-curl -sSf https://meshlang.dev/install.sh | sh
+sh -c 'script=$(curl -fsSL https://meshlang.dev/install.sh) && test -n "$script" && sh -c "$script" mesh-install "$@"' --
 ```
 
 **Windows x86_64 (PowerShell):**
@@ -121,7 +121,7 @@ sh /tmp/mesh-install.sh --uninstall
 Use `--agent` for plain, unattended installation or `--yes` to accept
 default choices without prompts. Pass `--no-modify-path` to leave existing PATH
 configuration unchanged. Use `--help` for options.
-Append installer options after the final `--` in the Unix agent command.
+Append installer options after the final `--` in either Unix command.
 On Windows, invoke the downloaded PowerShell script with `-Version`,
 `-Uninstall`, `-Agent`, `-Yes`, `-NoModifyPath`, or `-Help`. Uninstall removes the whole `~/.mesh`
 directory (both commands, the runtime libraries, and the `meshpkg` registry

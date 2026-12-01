@@ -26,7 +26,7 @@ Install the [Mesh toolchain](https://meshlang.dev/docs/tooling/#install-the-cli-
 **macOS and Linux**
 
 ```sh
-curl -sSf https://meshlang.dev/install.sh | sh
+sh -c 'script=$(curl -fsSL https://meshlang.dev/install.sh) && test -n "$script" && sh -c "$script" mesh-install "$@"' --
 ```
 
 **Windows x86_64 (PowerShell)**
