@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Syntax highlighting for standalone `.law` files and embedded Mesh logic, theorem declarations, and proof tactics. LSP attachment remains limited to `.mpl` programs.
+
 ## [0.3.1] - 2026-07-29
 
 ### Added

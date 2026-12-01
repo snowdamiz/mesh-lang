@@ -14,8 +14,8 @@ reported counterexamples on the executable.
 | Require proof evidence in ordinary code | `logic do ... end` in a `.mpl` file and `Proof<...>` annotations | Lean 4.36.0 during build and test |
 
 Set `MESH_VERIFY_Z3` or `MESH_VERIFY_LEAN` to the trusted executable, or
-put the pinned checker on `PATH`. For `--verdict`, install the full Lean
-toolchain with `leanexport` and `con-leche` alongside `lean`.
+put the pinned checker on `PATH`. Independent proof replay with
+`--verdict` also requires `leanexport` and `con-leche` alongside `lean`.
 
 ## State a scalar policy independently
 
@@ -82,10 +82,8 @@ required type. `witness` supplies the value in an existential. Proofs can
 apply theorems from other discovered `logic` files in the package.
 
 The existential still holds at budget `1` if you cap the implementation at
-`8`. The result law catches the regression outside that witness. In this
-example, `case status` keeps the compiled model within Lean's permitted
-axioms. Replacing it with `status == 429 || status == 503` can leave the
-theorems `unverified` even when Z3 verifies the result law.
+`8`. The result law catches the regression outside that witness. Both
+checkers support the scalar equality and Boolean expressions in this policy.
 
 Use `induction` for structural recursion, `cases` to split a value or
 hypothesis, and `rewrite` with a proved equality. `intro` binds a quantified
@@ -103,10 +101,10 @@ indices explicitly, as in `copy(T, n, values)`. Use `Type.Variant(...)` for
 sum constructors and `Type.mk(...)` for struct construction in logic.
 
 For checked examples of typed data, induction, dependent pairs, and user
-inductives, follow the [proof tutorial](https://github.com/snowdamiz/mesh-lang/blob/main/website/docs/docs/laws-and-proofs/index.md#state-a-theorem-and-reuse-its-proof).
-The [recursive result-law example](https://github.com/snowdamiz/mesh-lang/blob/main/website/docs/docs/laws-and-proofs/index.md#prove-a-recursive-list-function)
+inductives, follow the [proof tutorial](https://meshlang.dev/docs/laws-and-proofs/#state-a-theorem-and-reuse-its-proof).
+The [recursive result-law example](https://meshlang.dev/docs/laws-and-proofs/#prove-a-recursive-list-function)
 shows legacy `law` and `proof` syntax for structural list recursion. The
-[compiled sort example](https://github.com/snowdamiz/mesh-lang/blob/main/compiler/meshc/tests/fixtures/proofs/sort/requirements.law)
+[compiled sort example](https://meshlang.dev/docs/laws-and-proofs/#prove-a-compiled-sort)
 proves signed order and preservation of element multiplicity.
 
 ## Use checked proof evidence in ordinary Mesh
@@ -142,7 +140,7 @@ with static Nat arguments and any required proof premises. Use
 declare a parameter such as `n :: Nat` and constructor results such as
 `Vec<T, Succ<n>>`. Mesh checks these indices at compile time. The Nat index
 and proof evidence carry no native payload. Expressions that compute an
-evidence argument still run. See the [indexed vector and evidence tutorial](https://github.com/snowdamiz/mesh-lang/blob/main/website/docs/docs/laws-and-proofs/index.md#use-proofs-in-a-mesh-program).
+evidence argument still run. See the [indexed vector and evidence tutorial](https://meshlang.dev/docs/laws-and-proofs/#use-proofs-in-a-mesh-program).
 
 ## Discover, preserve, and replay requirements
 
@@ -151,10 +149,11 @@ evidence argument still run. See the [indexed vector and evidence tutorial](http
   `[verify].law_roots` in `mesh.toml` to select sidecar directories. Hidden
   directories, build output, and nested packages are excluded by default.
 - To protect a baseline in CI, use the same trusted compiler to inventory
-  the trusted checkout, then verify the candidate with `--preserve` and
-  that inventory. Store the inventory outside the candidate's writable
-  checkout. A moved file can retain the same requirement. Dropping the law,
-  rebinding its target, or changing its requirement digest fails preservation.
+  the trusted checkout with `meshc verify . --list --json`, then verify
+  the candidate with `meshc verify . --preserve <inventory.json>`. Store the
+  inventory outside the candidate's writable checkout. A moved file can
+  retain the same requirement. Dropping the law, rebinding its target, or
+  changing its requirement digest fails preservation.
 - Run `meshc verify . --verdict --emit-proof .proof-artifacts` to check
   required theorem exports with ConLeche. `--emit-proof` writes `.lean`
   files and, with `--verdict`, `.ndjson` exports. Replay each export with
@@ -172,12 +171,13 @@ unsupported expressions. `MESH_VERIFY_TIMEOUT_MS` controls the checker's
 budget. Verification succeeds when it checks at least one law and every
 discovered law verifies.
 
-Model only admitted pure, total operations. An effect or foreign call in
+Model only supported pure, total operations. An effect or foreign call in
 a transitive dependency can prevent verification. The compiled proof model
 supports dependent cases with one Nat index and explicit, unguarded
-constructor arms. Mesh `Int` models signed 64-bit arithmetic and proof-side
-`Nat` represents natural numbers. The proof check permits Lean's `propext`
-axiom. A report naming other axiom dependencies is `unverified`. A
-verified proof applies to the translated checked code, with native behavior
-depending on the runtime and lowering. Keep the [verification limits and CI workflow](https://github.com/snowdamiz/mesh-lang/blob/main/website/docs/docs/laws-and-proofs/index.md#recheck-and-export-proofs)
+constructor arms. Mesh `Int` uses wrapping 64-bit arithmetic and signed
+comparisons. Proof-side `Nat` represents natural numbers. The proof check
+permits Lean's `propext` axiom. A report naming other axiom dependencies
+is `unverified`. A verified proof applies to the translated checked code,
+with native behavior
+depending on the runtime and lowering. Keep the [verification limits and CI workflow](https://meshlang.dev/docs/laws-and-proofs/#recheck-and-export-proofs)
 at hand when deciding what a result proves.

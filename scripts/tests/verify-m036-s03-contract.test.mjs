@@ -101,25 +101,26 @@ function validateSupportContract(baseRoot) {
   requireIncludes(errors, vscodeReadmePath, vscodeReadme, [
     'VS Code is a **first-class** editor host in the public Mesh tooling contract.',
     'https://meshlang.dev/docs/tooling/',
-    'keeps this README scoped to the VS Code install, packaging, and run path.',
-    'real stdio JSON-RPC against a small backend-shaped Mesh project',
+    'Automatic `meshc lsp` startup for `.mpl` programs',
+    'Standalone `.law` files use language ID `mesh-law` and do not attach the LSP.',
     'same-file go-to-definition inside backend-shaped project code',
     'manifest-first override-entry fixture rooted by `mesh.toml` + `lib/start.mpl`',
     '## Verification',
     'bash scripts/verify-m036-s03.sh',
-    'this real Extension Development Host smoke',
+    'npm run test:smoke',
+    'Extension Development Host smoke',
   ])
   requireExcludes(errors, vscodeReadmePath, vscodeReadme, [
   ])
 
   requireIncludes(errors, neovimReadmePath, neovimReadme, [
-    'Together with VS Code, Neovim is a **first-class** editor host in the public Mesh tooling contract:',
+    'Together with VS Code, Neovim is a **first-class** editor host in the public Mesh tooling contract.',
     'https://meshlang.dev/docs/tooling/',
-    'stays intentionally bounded to the audited classic syntax plus native `meshc lsp` path proven in this repository',
-    'No claims beyond the classic syntax plus native `meshc lsp` path proven in `scripts/verify-m036-s02.sh`.',
+    '`.mpl` files use `filetype=mesh` with syntax highlighting and native `meshc lsp` integration.',
+    '`.law` files use `filetype=meshlaw` with law and proof highlighting but no LSP.',
     'backend-shaped manifest-rooted fixture',
     'bash scripts/verify-m036-s03.sh',
-    "Use the Neovim-specific verifier below when you only need to replay this pack's bounded proof surface:",
+    'bash scripts/verify-m036-s02.sh',
   ])
   requireExcludes(errors, neovimReadmePath, neovimReadme, [
     'No public support-tier promise beyond the repo-local proof in `scripts/verify-m036-s02.sh`.',

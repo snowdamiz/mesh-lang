@@ -12,13 +12,15 @@ Run `meshc test .` from a project with `mesh.toml`, or select a directory or
 a single `*.test.mpl` file. Write `test("literal name") do ... end` and use
 `assert`, `assert_eq`, or `assert_ne`. Put reusable test helpers under
 `tests/`. The runner replaces the executable entrypoint, so import
-production code from a regular module. For group setup and teardown,
-mock actors, receive assertions, or temporary files, use the
-[testing guide](https://meshlang.dev/docs/testing/).
+production code from a regular module. Tests can run without an executable
+entrypoint. The runner checks embedded proofs in the original entry, and
+lemmas from that entry remain available to proofs in test builds.
+For group setup and teardown, mock actors, receive assertions, or temporary
+files, use the [testing guide](https://meshlang.dev/docs/testing/).
 
-Check the named test and the file count. An empty test discovery exits
-successfully. A compile error differs from an assertion failure after the
-program runs.
+Check the named test and the file count. Finding no `*.test.mpl` files
+is an error (T0103). A compile error differs from an assertion failure
+after the program runs.
 
 ## Add HTTP 429 to a retry policy
 
