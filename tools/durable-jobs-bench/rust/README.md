@@ -1,13 +1,14 @@
 # Rust durable Jobs adapter
 
-**SETUP complete for Apalis.** The Linux x86-64 release passed the
+**November 23 Apalis setup receipt.** The Linux x86-64 release passed the
 functional and trace-off `sparse` smokes on the Linode with PostgreSQL
 17.11. The smoke and all five frozen profiles also passed on macOS
 arm64. The matrix owner controls official timing.
 
 ## Linode matrix handoff
 
-Use this command prefix on the Linode. Append the profile
+The original handoff used this command prefix on the Linode. For a new
+series, use the approved adapter and build paths. Append the profile
 (`noop`, `slow`, `sparse`, `short`, or `large`) and the absolute evidence
 directory. Use `nobody` as `run_as` and the `--scratch` value as
 `postgres_storage`.
@@ -18,10 +19,11 @@ directory. Use `nobody` as `run_as` and the `--scratch` value as
   --scratch /var/lib/durable-jobs-bench/apalis/scratch
 ```
 
-The native build manifest is under
+The original build manifest was under
 `/var/lib/durable-jobs-bench/apalis/source-v1/target/linode-apalis/build/release/`.
-Set `version` to `apalis 1.2.0 / apalis-postgres 1.2.0` and
-`artifact_sha256` to `b3c2fb2b472d7c8b2706e13c38281a46958b669f9d4cf22ca252636d083e7e66`.
+Its inventory recorded `version` as `apalis 1.2.0 / apalis-postgres 1.2.0` and
+`artifact_sha256` as `b3c2fb2b472d7c8b2706e13c38281a46958b669f9d4cf22ca252636d083e7e66`.
+Use the approved build's actual digest for a new series.
 The native lane can reuse the verified Rust 1.99.0 installation at
 `/var/lib/durable-jobs-bench/native/toolchain/rust-1.99.0/bin`.
 The shared PostgreSQL 17.11 installation includes `pg_stat_statements`,
@@ -35,8 +37,9 @@ The peak was four connections against the cap of five.
 
 On the Linode, the raw evidence is under
 `/var/lib/durable-jobs-bench/apalis/runs/{functional-v1,sparse-trace-off-v1}/`.
-The original archives, staged source hashes, and an offline replay are
-tracked with the receipt. [Replay the native evidence](../results/2026-11-23-apalis-smoke/README.md)
+The receipt identifies the original archives, staged source hashes, and
+offline replay. The raw evidence is local to the measurement owner.
+[Replay the native evidence](../results/2026-11-23-apalis-smoke/README.md)
 
 ## Build during setup
 

@@ -4,8 +4,8 @@ Run this suite to compare the four implementations of a fixed workload. The
 [workload contract](contract.md) defines which work each program completes.
 Use the correctness run before collecting performance data.
 
-The [Linode results](results.md) record the latest Mesh matrix alongside the
-earlier four-language results.
+The [Linode results](results.md) record the November 2026 Mesh and
+four-language matrices at their measured source revisions.
 
 ## Build and check the suite
 
@@ -63,7 +63,8 @@ On Linux the runner pins subjects when `taskset` and four CPUs are available.
 
 To measure the compiler's grouped receive optimization in isolation, build
 the same program twice against one release runtime. Use the Rust executable
-from `build.sh`. Both Mesh executables use the same placement in this run.
+from `build.sh`. The example assumes Cargo's default `target/` directory.
+Both Mesh executables use the same placement in this run.
 
 ```sh
 export MESH_RT_LIB_PATH="$PWD/target/release/libmesh_rt.a"

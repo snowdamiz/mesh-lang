@@ -21,7 +21,7 @@ contain base-ten integers. The runner gives each trial a fresh process.
   the coordinator exits so the timed workload runs before scheduler shutdown.
 - `cpu` reads a JSON array of records from `PERF_FIXTURES` and decodes it before
   starting the timer. Visit `PERF_ITERS` records in array order, wrapping at the
-  end. The checksum is the sum of their scores. Each record contains a
+  end. The checksum is the sum of their scores. Each record contains an
   integer `id` from 0 through 1,000,000 and an array `values` of at most 256
   integers from -1,000,000 through 1,000,000. Accept integral JSON numbers
   such as `1.0`. Use distinct keys and ignore other fields.
@@ -46,8 +46,9 @@ contain base-ten integers. The runner gives each trial a fresh process.
 trial, per pair for `actor` and in total for `cpu`. Keep the timed actor
 counters separate from warm-up counters. Use at most 100,000,000 iterations
 and 64 pairs so scores and checksums fit in a signed 64-bit integer.
-`PERF_WORKERS` gives the runtime's scheduler worker count where applicable.
-The runner sets the startup flags and applies CPU affinity independently.
+`PERF_WORKERS` gives Go and Rust their worker counts. The runner also sets
+Mesh scheduler variables and Erlang startup flags. It applies CPU affinity
+independently.
 
 ## Results
 

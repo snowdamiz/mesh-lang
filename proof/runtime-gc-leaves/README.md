@@ -110,8 +110,10 @@ check passed. The PostgreSQL series ran in a fresh wrapper.
 
 ## Replay
 
-The local scripts, link manifests, raw samples, gate logs, and retained
-archives are in `target/general-gc-string-leaves`. Run the commands in
+The original measurement workstation retained the replay script, link
+manifests, raw samples, gate logs, and archives in
+`target/general-gc-string-leaves`. A clean checkout contains only the
+receipt and this report. With the retained assets, follow
 `target/general-gc-string-leaves/REPLAY.md` from the checkout root. The
 replay uses the guest assets pinned by
 [the integrated uncut proof](../jobs-parity/linux-integrated-uncut/README.md).

@@ -1,12 +1,19 @@
 # Native durable Jobs comparison
 
-For the current pause point, the next Linode booking, and the fresh-session prompt, open [Resume the comparison](RESUME.md).
+Compare Mesh, Oban, River, and Apalis across five frozen workloads. The
+[four-engine scorecard](results/2026-11-23-iteration-comparison/four-engine-scorecard.md)
+reports both submit-to-settlement and commit-to-settlement throughput. The
+[landing-page figures](results/2026-11-26-landing-summary/README.md) identify
+the selected later series.
 
-Compare Mesh, Oban, River, and Apalis across all five workloads. The scorecard reports both submission through final settlement and enqueue commit through final settlement. [Four-engine scorecard](results/2026-11-23-iteration-comparison/four-engine-scorecard.md) · [Interactive chart and per-rotation results](results/2026-11-23-iteration-comparison/chart.html)
+The results describe the recorded builds, not the current checkout. Git
+tracks the Markdown reports and landing-page summary. Raw ledgers, charts,
+and controller state stay on the measurement owner's workstation. See the
+[November 2026 campaign notes](RESUME.md) for historical context.
 
 ## Adapter handoff
 
-Run every performance measurement for this comparison on the Linode through the matrix owner. This includes component benchmarks, runtime microbenchmarks, tuning pilots, and all four-engine rotations. Use the workstation for source changes, builds, untimed correctness checks and offline replay. The archived workstation diagnostics retain their original platform labels. Keep builders and functional smokes off the Linode during timing. While setting up, each lane should publish its host command, build identity, and ready state in its own README. For the active assignment and handoff protocol, see `target/linode-jobs-stepchange/requests/STATUS.md` and `README.md` in the same directory.
+Run every performance measurement for this comparison on the Linode through the matrix owner. This includes component benchmarks, runtime microbenchmarks, tuning pilots, and all four-engine rotations. Use the workstation for source changes, builds, untimed correctness checks and offline replay. The archived workstation diagnostics retain their original platform labels. Keep builders and functional smokes off the Linode during timing. While setting up, each lane should publish its host command, build identity, and ready state in its own README. For a continuation of the original campaign, confirm the assignment with the matrix owner. Its workstation-local controller journal was stored in `target/linode-jobs-stepchange/requests/`.
 
 The [reversed controls](results/2026-11-23-controls/README.md) and [four-engine baseline](results/2026-11-23-baseline/README.md) are sealed. The due-query improvement has a [four-engine repeat](results/2026-11-23-due-range-repeat/README.md), [alternating dense pairs](results/2026-11-23-due-range-focused/README.md), and an [integrated product proof](results/2026-11-23-mesh-due-range/README.md). The [ordered-enqueue repeat](results/2026-11-23-ordered-enqueue-repeat/README.md) measured a short-profile regression and held the patch. The [worker attribution capture](results/2026-11-23-native-worker-cost/README.md) closed without qualifying a worker candidate.
 
@@ -34,7 +41,13 @@ Keep credentials and private keys out of evidence. Prefer a public/safe manifest
 
 ## Run the matrix
 
-The [November 23 checkpoint](results/2026-11-23-native/README.md) records the current SSH and Mesh platform blockers. Start the commands below after the native setup owner has pinned the Linode host key and all four adapters have passed native functional smokes. Set up PostgreSQL on disk with verified loopback TLS. Finish all builds before the timing owner reserves the host.
+The [November 23 checkpoint](results/2026-11-23-native/README.md) records
+the original host setup. `run.py` is tied to that campaign's host and
+workstation-local SSH setup. A clean checkout alone cannot dispatch or
+replay its measured arms. Only the authorized matrix owner should run the
+commands below, after confirming the host, adapter identities, and
+functional smokes. Set up PostgreSQL on disk with verified loopback TLS.
+Finish all builds before reserving the host.
 
 Write `tools/durable-jobs-bench/inventory.local.json` from the adapter handoffs. Set `cpus` to a list of two Linux CPU IDs. Under `engines`, add `mesh`, `oban`, `go`, and `rust`. Each entry has these fields.
 
@@ -48,19 +61,26 @@ Write `tools/durable-jobs-bench/inventory.local.json` from the adapter handoffs.
 | `verified_files` | Map from absolute remote paths to SHA-256 digests for wrapper files. Required for the replacement River adapter. |
 | `evidence_globs` | Reviewed relative globs for safe text exports. Include the adapter's build, SQL and process evidence, failure logs, and receipts. The export always includes `ledger.json` when present. |
 
-From the checkout root, run the reversed controls, then the baseline. The dispatcher checks each arm, records failures, and continues with the other arms. The final CSV requires all four engines in each of 25 blocks. It reports the median and range across the five groups for each profile and engine.
+From the checkout root, run the reversed controls, then the baseline. Set
+fresh series names for a new comparison rather than reusing the recorded
+November 23 series. The dispatcher checks each arm, records failures, and
+continues with the other arms. The final CSV requires all four engines in
+each of 25 blocks and reports the median and range across five groups per
+profile.
 
 Use the River build whose native setup receipt confirms that the submit timer starts before batch file input. The dispatcher rejects the original predecoded River binary for controls, baseline, and repeat runs. Copy the replacement wrapper digests from its superseding `READY.json` into `verified_files`.
 
 ```sh
 bench=tools/durable-jobs-bench
-python3 -B "$bench/run.py" check-host --series 2026-11-23-native
-python3 -B "$bench/run.py" dispatch --kind controls --series 2026-11-23-controls \
+controls=my-controls
+baseline=my-baseline
+python3 -B "$bench/run.py" check-host --series "$controls"
+python3 -B "$bench/run.py" dispatch --kind controls --series "$controls" \
     --inventory "$bench/inventory.local.json"
-python3 -B "$bench/run.py" dispatch --kind baseline --series 2026-11-23-baseline \
-    --controls-series 2026-11-23-controls --inventory "$bench/inventory.local.json"
-python3 -B "$bench/run.py" summarize --series 2026-11-23-baseline \
-    > "$bench/results/2026-11-23-baseline/comparison.csv"
+python3 -B "$bench/run.py" dispatch --kind baseline --series "$baseline" \
+    --controls-series "$controls" --inventory "$bench/inventory.local.json"
+python3 -B "$bench/run.py" summarize --series "$baseline" \
+    > "$bench/results/$baseline/comparison.csv"
 ```
 
 The controller uses the same host boot, disk, and two-CPU mask for the controls and all measured arms. The adapter and the PostgreSQL process it starts inherit the mask. The host recorder runs on a spare CPU and samples `/proc/stat`, disk counters, I/O pressure, and known build processes every 200 ms. The scorer rejects windows with a gap above one second, CPU steal above 1%, or a detected build. CPU percentages cover the samples that bracket the submit window. The raw samples preserve the exact bounds. For dense no-op, slow, and large, the controller runs a full workload in an unmeasured arm before each measured block. Each invocation starts a fresh database instance or uses its adapter's equivalent isolation procedure.
@@ -69,16 +89,20 @@ The measured throughput denominators end at the latest PostgreSQL terminal commi
 
 Each attempt is written on the Linode under `/var/tmp/mesh-durable-jobs-matrix/`, with an immediate sanitized `raw.tar.gz` copy under the local `results/` series. Re-run `dispatch` with the same series and inventory to retry an incomplete block. If the SSH reply or transfer failed after the adapter started, run `recover --series SERIES` first. A retry keeps the earlier attempts and the scorer uses the first complete valid block in attempt order. Use a fresh series for any build, driver, or inventory change. Add `--group` and `--profile` to narrow a resumption. Use `--kind diagnostic` in a separate series for instrumented runs.
 
-To exercise the scheduler, evidence rules, and archive replay without SSH, run `python3 -B tools/durable-jobs-bench/test_matrix.py -v`. The tests use the five frozen inputs with synthetic timestamps and resource counters.
+To exercise the scheduler, evidence rules, and archive replay without SSH,
+run `python3 -B tools/durable-jobs-bench/test_matrix.py -v` with Python 3.11
+or later. The tests use the five frozen inputs with synthetic timestamps
+and resource counters.
 
 After changing Mesh, use a fresh inventory and series to repeat the affected profiles. The repeat requires a complete archived baseline and reuses its CPU mask, peer artifacts, and host disk. Each selected profile runs all five rotated groups. Repeat `--profile` for each affected profile. Keep the same profile list if you resume the series.
 
 ```sh
-python3 -B "$bench/run.py" dispatch --kind repeat --series 2026-11-23-mesh-repeat \
-    --reference-series 2026-11-23-baseline --inventory "$bench/inventory.local.json" \
+repeat=my-mesh-repeat
+python3 -B "$bench/run.py" dispatch --kind repeat --series "$repeat" \
+    --reference-series "$baseline" --inventory "$bench/inventory.local.json" \
     --profile noop
-python3 -B "$bench/run.py" summarize --series 2026-11-23-mesh-repeat \
-    > "$bench/results/2026-11-23-mesh-repeat/comparison.csv"
+python3 -B "$bench/run.py" summarize --series "$repeat" \
+    > "$bench/results/$repeat/comparison.csv"
 ```
 
 ## Interleave pinned artifacts
