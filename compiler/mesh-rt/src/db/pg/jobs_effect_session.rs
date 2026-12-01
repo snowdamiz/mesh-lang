@@ -19,6 +19,7 @@ const MAX_ASYNC: usize = 32;
 const BOOL_COLUMN: &[u8] = b"\0\x01receipt\0\0\0\0\0\0\0\0\0\0\x10\0\x01\xff\xff\xff\xff\0\0";
 
 pub(crate) struct EffectSession {
+    #[cfg_attr(not(mesh_jobs_effects), allow(dead_code))]
     tls: super::StreamOwned<super::ClientConnection, TcpStream>,
 }
 
@@ -174,17 +175,20 @@ impl EffectSession {
         })
     }
 
+    #[cfg_attr(not(mesh_jobs_effects), allow(dead_code))]
     pub(crate) fn check(&mut self, sql: &str, params: &[&str]) -> bool {
         self.query(sql, params, Instant::now() + IO_TIMEOUT, None)
             == Ok(EffectReceipt::Confirmed(true))
     }
 
+    #[cfg_attr(not(mesh_jobs_effects), allow(dead_code))]
     pub(crate) fn checkout(&self, owner: &EffectAuthority) -> Result<(), EffectFailure> {
         owner.attach(&self.tls.sock)
     }
 
     // The caller owns this checkout until reset and release succeed. Any error
     // after attachment retires the connection and revokes the attempt channel.
+    #[cfg_attr(not(mesh_jobs_effects), allow(dead_code))]
     pub(crate) fn invoke(
         &mut self,
         sql: &str,
@@ -200,6 +204,7 @@ impl EffectSession {
         }
     }
 
+    #[cfg_attr(not(mesh_jobs_effects), allow(dead_code))]
     pub(crate) fn reset(&mut self, deadline: Instant, owner: Option<&EffectAuthority>) -> bool {
         let mut io = DeadlineSocket::new(&self.tls.sock, deadline, owner);
         let mut tls = rustls::Stream::new(&mut self.tls.conn, &mut io);
@@ -208,6 +213,7 @@ impl EffectSession {
             && Frames::new(&mut tls, deadline).reset()
     }
 
+    #[cfg_attr(not(mesh_jobs_effects), allow(dead_code))]
     fn query(
         &mut self,
         sql: &str,

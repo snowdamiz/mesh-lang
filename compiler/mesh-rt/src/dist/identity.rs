@@ -69,7 +69,7 @@ impl RequestIdGenerator {
     pub fn next(&self) -> Result<RequestId, String> {
         let counter = self
             .next_counter
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current.checked_add(1)
             })
             .map_err(|_| "request_id_counter_exhausted".to_string())?;

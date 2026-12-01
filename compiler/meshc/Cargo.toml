@@ -17,6 +17,7 @@ mesh-lint = { path = "../mesh-lint" }
 mesh-pkg = { path = "../mesh-pkg" }
 mesh-repl = { path = "../mesh-repl" }
 mesh-rt = { path = "../mesh-rt" }
+# Build the companion static archive when building only meshc.
 mesh-test-rt = { path = "../mesh-test-rt" }
 clap = { workspace = true }
 tempfile = "3"
@@ -30,7 +31,7 @@ libc = "0.2"
 
 [target.'cfg(target_env = "musl")'.dependencies]
 mimalloc = { workspace = true }
-openssl-sys = { version = "0.9", features = ["vendored"] }
+mesh-pkg = { path = "../mesh-pkg", features = ["vendored-openssl"] }
 
 [dev-dependencies]
 base64 = "0.22"

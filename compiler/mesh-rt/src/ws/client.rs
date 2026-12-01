@@ -133,7 +133,7 @@ struct ConnectWorkerPermit;
 impl ConnectWorkerPermit {
     fn reserve() -> Option<Self> {
         ACTIVE_CONNECT_WORKERS
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
                 (active < MAX_CONNECT_WORKERS).then_some(active + 1)
             })
             .ok()

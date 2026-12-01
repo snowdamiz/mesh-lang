@@ -407,6 +407,7 @@ pub(crate) fn format() -> Format {
 
 /// `diagnostic` as `format` writes it: a person's lines with the footer
 /// for its code, or one JSON object and a newline.
+#[cfg(any(unix, test))]
 pub(crate) fn render_as(format: Format, diagnostic: &Diagnostic) -> String {
     rendered(format, diagnostic, true)
 }

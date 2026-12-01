@@ -2373,7 +2373,7 @@ fn finalize_managed_process(
         return;
     }
     let previous = active_count
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
             Some(count.saturating_sub(1))
         })
         .expect("active-count update cannot fail");
