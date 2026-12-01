@@ -33,7 +33,7 @@ This Code of Conduct applies within all project spaces and in public spaces when
 
 ## Reporting
 
-Instances of abusive, harassing, or otherwise unacceptable behavior may be reported to the project maintainers through GitHub's reporting and moderation channels or another private channel available through the repository maintainers.
+Report unacceptable behavior to a project maintainer through a private channel. For abuse on GitHub, use the reporting menu on the content or contact GitHub Support. [How to report abuse on GitHub](https://docs.github.com/en/communities/maintaining-your-safety-on-github/reporting-abuse-or-spam)
 
 All complaints will be reviewed and investigated promptly and fairly.
 

@@ -1,180 +1,114 @@
 # Contributing to Mesh
 
-Thanks for contributing.
-
-This repository contains the Mesh language, compiler/runtime/tooling crates, starter templates, examples, docs, and release verification scripts. Good changes here are usually small, explicit, and backed by the smallest truthful verification command.
-
-## Before you start
-
-- Search existing issues and pull requests first.
-- For larger changes, behavior changes, or design changes, open an issue before writing a large PR.
-- Keep changes scoped. Separate refactors from behavior changes unless they are inseparable.
-- If you change public behavior, update the relevant docs, examples, starter templates, or release surfaces in the same PR.
-- Follow the expectations in [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
-- For security issues, do **not** open a public issue. See [SECURITY.md](SECURITY.md).
+Start with the behavior you want to change. For a bug, a small Mesh program,
+its actual output, and the output you expected give reviewers a reproducible case.
+Search existing issues first. Discuss larger changes to the language, runtime,
+or public APIs in an issue before writing the implementation.
+See [Support](SUPPORT.md) for issue forms, [Security](SECURITY.md) for private
+reports, and the [Code of Conduct](CODE_OF_CONDUCT.md) for community standards.
 
 ## Development setup
 
-### Required
+For compiler work, install Git, stable Rust, LLVM 21.1, and a C compiler and
+linker. Set `LLVM_SYS_211_PREFIX` to your LLVM installation. On macOS with
+Homebrew, use `export LLVM_SYS_211_PREFIX="$(brew --prefix llvm@21)"`.
+The [compatibility workflow](.github/workflows/compatibility-matrix.yml)
+has setup commands for Linux, Windows, and macOS.
 
-- Rust toolchain
-- Git
-
-### Commonly needed
-
-- Node.js and npm for `website/` and `packages-website/`
-- Docker for starter, Postgres, and clustered/container verification flows
-
-### Recommended repo hook setup
-
-Install the repo-owned pre-commit hook once per clone:
-
-```bash
-bash scripts/install-git-hooks.sh
+```sh
+cargo build --workspace --locked
+./target/debug/meshc --version
 ```
 
-That hook runs `scripts/verify-whitespace.sh --staged --fix` before each commit. It trims safe staged trailing whitespace automatically, then fails closed if whitespace errors remain.
+Use the compiler from this checkout to run your examples. An installed
+`meshc` on your PATH may be a different version. To enable the pre-commit
+hook, run `bash scripts/install-git-hooks.sh` once from the primary clone.
+It rejects filesystem sidecar files and fixes staged trailing whitespace
+where safe.
 
-Git cannot force local hooks from a clone, so GitHub enforcement also lives in CI. Pull requests and `main` pushes run the same whitespace guard on the incoming diff.
+## Working with a coding agent
+
+Give the agent the reproducer or desired behavior, the relevant files, and a
+command that demonstrates success. If several agents work in parallel, give
+each a distinct task and verify their combined diff. Point the agent to [AGENTS.md](AGENTS.md) for
+repository rules. When editing Mesh programs, `meshc guide` serves the
+compiler’s bundled language guide. `meshc skills setup` can install the same
+guidance for your coding tool. [Setup and supported tools](https://meshlang.dev/docs/tooling/#read-the-offline-guide-and-install-the-mesh-skill)
+
+You own the patch you submit, including generated code and tests. Read the
+diff and check new API names and examples against the implementation. For a
+bug fix, try the reproducer before and after the change. For example, if a
+change fixes an incorrect diagnostic, run the same `.mpl` file through both
+compilers and compare the output. If the patch also changes a test expectation
+or a `.law` file, check the new expectation against the original requirement.
+Keep private reports, credentials, and local `.env` values out of prompts,
+test fixtures, logs, and pull requests.
 
 ## Common commands
 
-Use the lightest command that truthfully proves your change.
+Run the checks for the area you changed. The
+[authoritative verification workflow](.github/workflows/authoritative-verification.yml)
+defines the workspace tests, pinned Z3 and Lean tools, and integration checks.
 
-### Rust workspace
+| Change | Run from the repository root |
+| --- | --- |
+| Rust code | `cargo fmt --all -- --check`, then the affected crate’s tests, for example `cargo test --locked -p mesh-parser` |
+| Laws and proofs | Configure `MESH_VERIFY_Z3` and `MESH_VERIFY_LEAN` as in the workflow, then run `cargo test --locked -p meshc --test e2e_laws` |
+| Language docs and examples | `cargo test --locked -p mesh-lint --test website_examples` and `cargo test --locked -p mesh-fmt --test corpus` |
+| Docs website | `npm --prefix website ci` then `npm --prefix website run build` |
+| Package website | `npm --prefix packages-website ci`, `npm --prefix packages-website test`, then `npm --prefix packages-website run build` |
 
-```bash
-cargo build
-cargo test -p <crate>
-```
-
-Examples:
-
-```bash
-cargo test -p meshc -- --nocapture
-cargo test -p mesh-lsp -- --nocapture
-cargo test -p mesh-rt -- --nocapture
-```
-
-### Docs site
-
-```bash
-npm --prefix website ci
-npm --prefix website run build
-```
-
-### Packages website
-
-```bash
-npm --prefix packages-website ci
-npm --prefix packages-website run build
-```
-
-To work on both sites together, run `npm --prefix website run dev` (port 5173)
-and `npm --prefix packages-website run dev` (port 5174); the dev servers link
-to each other. A production build links to meshlang.dev and
-packages.meshlang.dev unless you set `VITE_PACKAGES_URL` (docs site) or
-`VITE_SITE_URL` (packages website) when you build it, for example to preview
-both builds locally.
-
-### Repo-owned verification scripts
-
-This repo also carries many targeted verification rails under `scripts/verify-*.sh` and `scripts/verify-*.ps1`.
-
-If your change touches a retained proof surface, starter template, editor integration, or release workflow, rerun the relevant verifier instead of relying only on broad workspace tests.
+For both sites, use Node.js 22.12 or later in the 22.x series with npm.
+Use `npm --prefix website run dev` and `npm --prefix packages-website run dev`
+to preview them on ports 5173 and 5174. Override their cross-site links with
+`VITE_PACKAGES_URL` and `VITE_SITE_URL`, respectively.
 
 ## Pull request guidelines
 
-A good PR usually includes:
+Explain what changes for a user, link the related issue if there is one, and
+include the exact commands you ran with their results. Flag any check you
+couldn’t run and why. If an agent drafted a fix or a test, tell reviewers
+about assumptions or parts that still need independent verification. A
+short example or before-and-after result is more useful than a chat transcript.
 
-- a clear summary of what changed and why
-- a linked issue when the change is non-trivial
-- the exact verification commands that were run
-- docs/example/template updates when public behavior changed
-- focused diffs without unrelated churn
-
-Use the pull request template and paste the exact commands you ran.
-
-## Code and docs expectations
-
-- Follow the surrounding style of the crate, package, or docs area you are editing.
-- Prefer targeted tests over broad incidental rewrites.
-- Keep starter and docs workflows honest: do not document a command path that the repo does not actually verify.
-- Do not commit secrets, local `.env` files, generated release artifacts, or transient `.tmp/` output.
+Update affected examples, starter templates, and docs in the same PR as a
+public behavior change. Call out breaking changes and migration steps in the
+[pull request template](.github/pull_request_template.md). Contributions are
+licensed under the [project license](LICENSE).
 
 ## Releasing
 
-Everything ships from the `release` branch:
+Maintainers can run `git push origin main:release` from an up-to-date local
+`main`, or manually run the [Release workflow](.github/workflows/release-branch.yml).
+The push defaults to a patch bump. Put `[minor]` or `[major]` in the pushed
+commit’s subject for a larger bump, or choose the bump in the manual workflow.
+The workflow tags the version and dispatches binary publication and site
+deployments. It also tries to fast-forward `main` to the release commit. If
+`main` advanced meanwhile, merge the release commit back into `main`.
+The [VS Code extension](.github/workflows/publish-extension.yml) publishes separately.
 
-```bash
-git push origin main:release
-```
+### Historical release verification
 
-That bumps the language version, tags it, builds and publishes the GitHub
-release (binaries for every target, plus cryptographic evidence), and deploys
-the registry, the packages website and the docs site.
-
-- The version is the newest `vX.Y.Z` tag plus a **patch** bump.
-- Put `[minor]` or `[major]` in the **subject line** of the pushed commit to
-  bump those instead. The body is ignored on purpose: it is where a commit
-  explains itself, so it is where a marker turns up by accident.
-- Or run the **Release** workflow from the Actions tab and pick the bump.
-- The version bump is committed back to `main`, so the next
-  `main:release` push fast-forwards. If `main` moved during a release, the run
-  warns and you merge `release` into `main` yourself.
-
-The workflow is `.github/workflows/release-branch.yml`. It pushes with the
-built-in `GITHUB_TOKEN`, which starts no workflows, so it dispatches the release
-and deploy workflows explicitly rather than relying on the tag push.
-
-On pull requests and pushes to `main`, `compatibility-matrix.yml` builds
-`meshc` for each release target and `meshpkg` for all except the musl-only
-target.
-
-### Verify a release
-
-Verify a public release from the repository root with `.env` loaded:
+The [release assembly verifier](scripts/verify-m034-s05.sh) checks a specific
+tag-push workflow and publishes a proof package to the live registry. Its
+remote evidence check expects GitHub `push` events. A successful manual
+dispatch can therefore fail this check. Maintainers reproducing that workflow
+with the required credentials can run it from the repository root.
 
 ```bash
 set -a && source .env && set +a && bash scripts/verify-m034-s05.sh
 ```
 
-Candidate tags:
+The verifier derives `v<Cargo version>` and `ext-v<extension version>` from
+the manifests. It checks `deploy.yml`, `deploy-services.yml`,
+`authoritative-verification.yml`, `release.yml`, `extension-release-proof.yml`,
+and `publish-extension.yml`. It records the selected tags in
+`.tmp/m034-s05/verify/candidate-tags.json` and the matched workflow runs in
+`.tmp/m034-s05/verify/remote-runs.json`.
 
-- Binary release candidate tag: `v<Cargo version>` from `compiler/meshc/Cargo.toml` and `compiler/meshpkg/Cargo.toml`
-- VS Code extension release candidate tag: `ext-v<extension version>` from `tools/editors/vscode-mesh/package.json`
-
-Hosted rollout evidence must exist for these exact workflows:
-
-- `deploy.yml`
-- `deploy-services.yml`
-- `authoritative-verification.yml`
-- `release.yml`
-- `extension-release-proof.yml`
-- `publish-extension.yml`
-
-Public endpoints checked:
-
-- `https://meshlang.dev/install.sh`
-- `https://meshlang.dev/install.ps1`
-- `https://meshlang.dev/docs/getting-started/`
-- `https://meshlang.dev/docs/tooling/`
-- `https://packages.meshlang.dev/packages/snowdamiz/mesh-registry-proof`
-- `https://packages.meshlang.dev/search?q=snowdamiz%2Fmesh-registry-proof`
-- `https://api.packages.meshlang.dev/api/v1/packages?search=snowdamiz%2Fmesh-registry-proof`
-
-Evidence files:
-
-- `.tmp/m034-s05/verify/candidate-tags.json`
-- `.tmp/m034-s05/verify/remote-runs.json`
-
-## Where to file what
-
-- Reproducible defects: use the **Bug report** issue form.
-- New capabilities or workflow improvements: use the **Feature request** issue form.
-- Docs problems: use the **Documentation issue** form.
-- Security reports: use the private path described in [SECURITY.md](SECURITY.md).
-
-## License
-
-By contributing, you agree that your contributions will be licensed under the project license in [LICENSE](LICENSE).
+The public checks cover the [shell](https://meshlang.dev/install.sh) and
+[PowerShell](https://meshlang.dev/install.ps1) installers, [Getting Started](https://meshlang.dev/docs/getting-started/),
+[Developer Tools](https://meshlang.dev/docs/tooling/), and the proof package’s
+[detail page](https://packages.meshlang.dev/packages/snowdamiz/mesh-registry-proof),
+[search result](https://packages.meshlang.dev/search?q=snowdamiz%2Fmesh-registry-proof),
+and [registry API result](https://api.packages.meshlang.dev/api/v1/packages?search=snowdamiz%2Fmesh-registry-proof).
