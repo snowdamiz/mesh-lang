@@ -232,6 +232,8 @@ jobs:
           # a global LIB override (which previously caused duplicate symbols).
           $dest = "$env:USERPROFILE\llvm\lib\libxml2s.lib"
           if (Test-Path $dest) { exit 0 }
+          # Match LLVM 21.1.8's /MT CRT. The upstream LLVM/Rust CRT conflict
+          # cannot be resolved by changing libxml2 alone.
           vcpkg install libxml2:x64-windows-static
           $vcpkgLib = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows-static\lib"
           # vcpkg names it libxml2.lib; LLVM expects libxml2s.lib
