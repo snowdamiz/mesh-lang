@@ -1124,7 +1124,12 @@ try {
         try {
             $currentPath = $userEnvironment.GetValue('Path', $null, $pathOptions)
             if ($currentPath) {
-                $proofBins = @('good', 'no-console', 'accept', 'decline' | ForEach-Object { Join-Path $HomeRoot "$_\.mesh\bin" })
+                # Include every isolated install home, including failed guided
+                # runs that may have reached a PATH write before reporting failure.
+                $proofBins = @('good', 'no-console', 'agent',
+                    'interactive-cancel', 'interactive-decline', 'interactive-accept',
+                    'interactive-agent', 'interactive-fail' |
+                    ForEach-Object { Join-Path $HomeRoot "$_\.mesh\bin" })
                 $restoredPath = ($currentPath -split ';' | Where-Object { $_ -notin $proofBins }) -join ';'
                 if ($restoredPath -cne $currentPath) {
                     if ($restoredPath -ceq [string]$originalReadPath) {
