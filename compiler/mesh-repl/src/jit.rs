@@ -482,6 +482,14 @@ fn runtime_symbols() -> Vec<(&'static str, *const ())> {
             mesh_rt::dist::cluster_api::mesh_cluster_telemetry as *const (),
         ),
         (
+            "mesh_codec_decoder_finish",
+            mesh_rt::codec::mesh_codec_decoder_finish as *const (),
+        ),
+        (
+            "mesh_codec_decoder_push",
+            mesh_rt::codec::mesh_codec_decoder_push as *const (),
+        ),
+        (
             "mesh_continuity_acknowledge_replica",
             mesh_rt::dist::continuity::mesh_continuity_acknowledge_replica as *const (),
         ),
@@ -856,6 +864,18 @@ fn runtime_symbols() -> Vec<(&'static str, *const ())> {
             "mesh_global_whereis",
             mesh_rt::actor::mesh_global_whereis as *const (),
         ),
+        (
+            "mesh_gzip_decode",
+            mesh_rt::codec::mesh_gzip_decode as *const (),
+        ),
+        (
+            "mesh_gzip_decoder",
+            mesh_rt::codec::mesh_gzip_decoder as *const (),
+        ),
+        (
+            "mesh_gzip_encode",
+            mesh_rt::codec::mesh_gzip_encode as *const (),
+        ),
         ("mesh_hash_bool", mesh_rt::mesh_hash_bool as *const ()),
         ("mesh_hash_combine", mesh_rt::mesh_hash_combine as *const ()),
         ("mesh_hash_float", mesh_rt::mesh_hash_float as *const ()),
@@ -1041,8 +1061,16 @@ fn runtime_symbols() -> Vec<(&'static str, *const ())> {
         ),
         ("mesh_http_serve", mesh_rt::mesh_http_serve as *const ()),
         (
+            "mesh_http_serve_on",
+            mesh_rt::mesh_http_serve_on as *const (),
+        ),
+        (
             "mesh_http_serve_tls",
             mesh_rt::http::server::mesh_http_serve_tls as *const (),
+        ),
+        (
+            "mesh_http_serve_tls_on",
+            mesh_rt::mesh_http_serve_tls_on as *const (),
         ),
         (
             "mesh_http_stage_timeout",
@@ -2693,6 +2721,18 @@ fn runtime_symbols() -> Vec<(&'static str, *const ())> {
         (
             "mesh_x25519_private_key_unseal_from_storage",
             mesh_rt::storage_wrapping::mesh_x25519_private_key_unseal_from_storage as *const (),
+        ),
+        (
+            "mesh_zstd_decode",
+            mesh_rt::codec::mesh_zstd_decode as *const (),
+        ),
+        (
+            "mesh_zstd_decoder",
+            mesh_rt::codec::mesh_zstd_decoder as *const (),
+        ),
+        (
+            "mesh_zstd_encode",
+            mesh_rt::codec::mesh_zstd_encode as *const (),
         ),
     ]
 }

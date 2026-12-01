@@ -342,6 +342,52 @@ The `mesh-binary` package declares these variants. Use
 without the package. Its bounded, immutable `BinaryReader` uses canonical
 unsigned 32-bit big-endian vector lengths; `finish` rejects trailing bytes.
 
+## Compression
+
+`Gzip` and `Zstd` operate on binary `Bytes`, with fallible one-shot
+encoding and decoding and a shared move-only incremental decoder.
+
+| Function | Returns | Description |
+|----------|---------|-------------|
+| `Gzip.encode(bytes)` / `Zstd.encode(bytes)` | `Result<Bytes, String>` | Encode one member or frame |
+| `Gzip.decode(bytes, limit)` / `Zstd.decode(bytes, limit)` | `Result<Bytes, String>` | Decode and validate a complete stream |
+| `Gzip.decoder(limit)` / `Zstd.decoder(limit)` | `Result<CodecDecoder, String>` | Create an actor-local incremental decoder |
+| `CodecDecoder.push(decoder, chunk)` | `Result<Bytes, String>` | Borrow decoder, consume the entire compressed chunk, return newly decoded bytes (possibly empty) |
+| `CodecDecoder.finish(decoder)` | `Result<Unit, String>` | Consume decoder and check that it ended at a complete member/frame boundary |
+
+`limit` is a required cumulative decoded-byte ceiling, inclusive (zero
+through 16 MiB). Encoding accepts at most 16 MiB. Decoding additionally
+limits total compressed bytes to 32 MiB and zstd windows to 16 MiB;
+at most four incremental decoders may be open in one actor. Concatenated
+gzip members and zstd frames share one limit. An empty *encoded* stream
+(for example `Gzip.encode(Bytes.empty())`) is valid, but no compressed
+input at all is not a complete stream. Malformed input, trailing non-frame
+bytes, truncation, and an exceeded limit return `Err(String)`.
+
+An incremental decoder does not retain the whole compressed stream or
+previous output. Input chunks may split headers, bodies, and trailers
+at any byte. **Output from push is provisional**: a later push or finish
+can fail (for example if a trailer is incomplete). Do not commit effects
+based on decoded data until finish succeeds. On a push error the decoder
+is unusable; finish always consumes it, even on error. Unfinished
+decoders are also destroyed on scope cleanup and actor exit.
+
+```mesh
+fn unpack(packed :: Bytes) -> Bytes ! String do
+  Gzip.decode(packed, 65536)
+end
+
+fn streamed(first :: Bytes, second :: Bytes) -> Bytes ! String do
+  let decoder = Zstd.decoder(65536) ?
+  let a = CodecDecoder.push(decoder, first) ?
+  let b = CodecDecoder.push(decoder, second) ?
+  case CodecDecoder.finish(decoder) do
+    Err(error)
+    Ok(_) -> Bytes.concat(a, b)
+  end
+end
+```
+
 ## Protobuf wire primitives
 
 `Protobuf` works on ordinary `Bytes`, independent of message schemas. It
