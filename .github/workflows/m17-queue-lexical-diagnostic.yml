@@ -1,0 +1,556 @@
+# TEMPORARY DIAGNOSTIC ONLY. Never merge this file or use this run as an
+# authoritative check. The coordinator's first publication of the exact
+# reviewed diagnostic commit to this named branch is the one-shot dispatch.
+# Push is intentional: a new branch-only workflow need not exist on main.
+name: M17 Queue lexical diagnostic (temporary)
+
+on:
+  push:
+    branches:
+      - t3/m17-composed-queue-lexical-diagnostic-80
+
+permissions:
+  contents: read
+
+concurrency:
+  group: m17-queue-lexical-diagnostic-80
+  cancel-in-progress: false
+
+env:
+  LANDED_SHA: ebd49fece6a0d000604eb2c4c7e4b1b20c587469
+  LANDED_TREE: 4f4b122a4fd32193d7f2c0acefecb32e0a4e248a
+  QUEUE_SHA: 7ac4184627d3f9b658de43543520d20c8f2473f6
+  QUEUE_TREE: 30977106f7215869c48fa0f7decf86d3671594b9
+  LEXICAL_SHA: 1f98b1cea4ce3d7cf432bc49d3e9fd50b4651bd2
+  LEXICAL_TREE: 7c24e079f808fa2ff7fb4d5afedff9a2566c78f2
+  RUSTUP_TOOLCHAIN: '1.99.0'
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: '2'
+  LC_ALL: C
+
+jobs:
+  focused:
+    name: Temporary exact-source M17 diagnostic (not authoritative)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Assert one-shot dispatch identity, case-sensitively
+        id: event
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -u nocasematch
+          receipt="$RUNNER_TEMP/m17-diagnostic-receipts"
+          mkdir -p "$receipt"
+          test "$GITHUB_REPOSITORY" = 'snowdamiz/mesh-lang'
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF_TYPE" = branch
+          test "$GITHUB_REF" = 'refs/heads/t3/m17-composed-queue-lexical-diagnostic-80'
+          test "$GITHUB_WORKFLOW" = 'M17 Queue lexical diagnostic (temporary)'
+          test "$GITHUB_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/m17-queue-lexical-diagnostic.yml@$GITHUB_REF"
+          test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          python3 -I - "$receipt/event.json" <<'PY'
+          import json, os, sys
+          with open(os.environ["GITHUB_EVENT_PATH"]) as f:
+              event = json.load(f)
+          assert event["ref"] == os.environ["GITHUB_REF"]
+          assert event["after"] == os.environ["GITHUB_SHA"]
+          assert event["before"] == "0" * 40
+          assert event["created"] is True and event["deleted"] is False and event["forced"] is False
+          assert event["repository"]["full_name"] == os.environ["GITHUB_REPOSITORY"]
+          keys = ["ref", "before", "after", "created", "deleted", "forced"]
+          receipt = {k: event[k] for k in keys}
+          receipt.update({k: os.environ[k] for k in ("GITHUB_REPOSITORY", "GITHUB_EVENT_NAME", "GITHUB_WORKFLOW_REF", "GITHUB_WORKFLOW_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT")})
+          with open(sys.argv[1], "w") as f:
+              json.dump(receipt, f, sort_keys=True, indent=2)
+          PY
+
+      - name: Checkout the diagnostic commit and its reviewed ancestors
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 20
+          persist-credentials: false
+
+      - name: Verify exact parent, ancestry, trees and diagnostic-only diff
+        id: identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          receipt="$RUNNER_TEMP/m17-diagnostic-receipts"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$LEXICAL_SHA"
+          test "$(git diff-tree --no-commit-id --name-status -r "$LEXICAL_SHA" HEAD)" = $'A\t.github/workflows/m17-queue-lexical-diagnostic.yml'
+          test "$(git rev-parse "$LANDED_SHA^{tree}")" = "$LANDED_TREE"
+          test "$(git rev-parse "$QUEUE_SHA^{tree}")" = "$QUEUE_TREE"
+          test "$(git rev-parse "$LEXICAL_SHA^{tree}")" = "$LEXICAL_TREE"
+          git merge-base --is-ancestor "$LANDED_SHA" "$QUEUE_SHA"
+          git merge-base --is-ancestor "$QUEUE_SHA" "$LEXICAL_SHA"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          git show -s --format='%H %T %P %s' "$LANDED_SHA" "$QUEUE_SHA" "$LEXICAL_SHA" HEAD | tee "$receipt/source-identities.txt"
+          git diff --check "$LANDED_SHA" "$LEXICAL_SHA"
+          git diff --check "$LEXICAL_SHA" HEAD
+          for policy in compiler/meshc/tests/fixtures/laws compiler/meshc/tests/fixtures/proofs/sort; do
+            test "$(git rev-parse "$LANDED_SHA:$policy")" = "$(git rev-parse "$QUEUE_SHA:$policy")"
+            test "$(git rev-parse "$LANDED_SHA:$policy")" = "$(git rev-parse "$LEXICAL_SHA:$policy")"
+            git rev-parse "$LANDED_SHA:$policy"
+          done > "$receipt/trusted-policy-trees.txt"
+          cat > "$receipt/scope.txt" <<'TEXT'
+          Supplemental diagnostic only: exact #80 baseline, reviewed Queue
+          checkpoint, reviewed lexical head. No proof-model expansion, no
+          closure adapter, no release or merge qualification. Later gates
+          still require same-candidate Authoritative verification (including
+          full native/reference/replay suites), and trusted policy inventories
+          built by the exact actual upstream ancestor at that time, plus
+          preservation by the exact candidate. Do not substitute this run's
+          #80 inventories if upstream advances. Never merge this workflow.
+          TEXT
+
+      - name: Install exact toolchain and pinned reference tools on disposable runner
+        id: tools
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set -euo pipefail
+          for checker in z3 lean leanexport con-leche; do
+            if command -v "$checker"; then
+              echo "Unexpected external checker on PATH: $checker" >&2
+              exit 1
+            fi
+          done
+          for variable in MESH_VERIFY_Z3 MESH_VERIFY_LEAN MESH_VERIFY_BUILD_BACKEND; do
+            if [[ -v $variable ]]; then
+              echo "Unexpected inherited verifier configuration: $variable" >&2
+              exit 1
+            fi
+          done
+          tools="$RUNNER_TEMP/m17-tools"
+          mkdir -p "$tools/llvm"
+          # These are the committed performance toolchain pins and the
+          # authoritative reference compiler's checked archive digests.
+          rustup toolchain install 1.99.0 --profile minimal --target x86_64-unknown-linux-gnu
+          rustc --version --verbose
+          cargo --version --verbose
+          test "$(rustc --version | cut -d ' ' -f2)" = 1.99.0
+          llvm_archive=LLVM-21.1.8-Linux-X64.tar.xz
+          curl -fsSL --retry 3 --max-time 600 "https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/$llvm_archive" -o "$tools/$llvm_archive"
+          printf '%s  %s\n' b3b7f2801d15d50736acea3c73982994d025b01c2f035b91ae3b49d1b575732b "$tools/$llvm_archive" | sha256sum --check
+          tar -xJf "$tools/$llvm_archive" --strip-components=1 -C "$tools/llvm"
+          rm "$tools/$llvm_archive"
+          test "$("$tools/llvm/bin/llvm-config" --version)" = 21.1.8
+          z3_archive=z3-4.15.7-x64-glibc-2.39.zip
+          curl -fsSL --retry 3 --max-time 180 "https://github.com/Z3Prover/z3/releases/download/z3-4.15.7/$z3_archive" -o "$tools/$z3_archive"
+          printf '%s  %s\n' 4436ab6381f0b9c68075a267ab13a5f3ad25f7c25f7626dec959c76805c9f2cb "$tools/$z3_archive" | sha256sum --check
+          unzip -q "$tools/$z3_archive" -d "$tools"
+          rm "$tools/$z3_archive"
+          lean_archive=lean-4.36.0-linux.tar.zst
+          curl -fsSL --retry 3 --max-time 300 "https://github.com/leanprover/lean4/releases/download/v4.36.0/$lean_archive" -o "$tools/$lean_archive"
+          printf '%s  %s\n' 2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb "$tools/$lean_archive" | sha256sum --check
+          tar --zstd -xf "$tools/$lean_archive" -C "$tools"
+          rm "$tools/$lean_archive"
+          z3="$tools/${z3_archive%.zip}/bin/z3"
+          lean_bin="$tools/${lean_archive%.tar.zst}/bin"
+          test -x "$z3"
+          test -x "$lean_bin/lean"
+          test -x "$lean_bin/leanexport"
+          test -x "$lean_bin/con-leche"
+          {
+            rustc --version --verbose
+            cargo --version --verbose
+            "$tools/llvm/bin/llvm-config" --version
+            "$tools/llvm/bin/clang" --version
+            "$tools/llvm/bin/ld.lld" --version
+            "$z3" --version
+            "$lean_bin/lean" --version
+            sha256sum "$tools/llvm/bin/llvm-config" "$tools/llvm/bin/clang" "$tools/llvm/bin/ld.lld" "$z3" "$lean_bin/lean" "$lean_bin/leanexport" "$lean_bin/con-leche"
+          } | tee "$RUNNER_TEMP/m17-diagnostic-receipts/toolchain.txt"
+          echo "LLVM_SYS_211_PREFIX=$tools/llvm" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=$GITHUB_WORKSPACE/scripts/ci-x86_64-linux-gnu-clang" >> "$GITHUB_ENV"
+          echo "MESH_VERIFY_Z3=$z3" >> "$GITHUB_ENV"
+          echo "MESH_VERIFY_LEAN=$lean_bin/lean" >> "$GITHUB_ENV"
+
+      - name: Prepare bounded diagnostic driver
+        id: driver
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Capture actual stdout and stderr separately; never mark a capped
+          # or timed-out stream as success. No build output/cache is uploaded.
+          cat > "$RUNNER_TEMP/m17-capture.py" <<'PY'
+          import hashlib, json, pathlib, subprocess, sys, threading
+
+          directory, label, seconds, *command = sys.argv[1:]
+          directory = pathlib.Path(directory)
+          directory.mkdir(parents=True, exist_ok=True)
+          limit = 2 * 1024 * 1024
+          proc = subprocess.Popen(
+              ["timeout", "--signal=TERM", "--kill-after=15s", seconds + "s", *command],
+              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+          )
+          streams = {}
+          def drain(pipe, name):
+              path = directory / (label + "." + name)
+              total = 0
+              with path.open("wb") as out:
+                  while chunk := pipe.read(65536):
+                      out.write(chunk[:max(0, limit - total)])
+                      total += len(chunk)
+              streams[name] = {
+                  "bytes": total, "captured": min(total, limit), "truncated": total > limit,
+                  "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+              }
+
+          threads = [threading.Thread(target=drain, args=(proc.stdout, "stdout")),
+                     threading.Thread(target=drain, args=(proc.stderr, "stderr"))]
+          for thread in threads:
+              thread.start()
+          rc = proc.wait()
+          for thread in threads:
+              thread.join()
+          assert set(streams) == {"stdout", "stderr"}
+          status = {"cwd": str(pathlib.Path.cwd()), "command": command, "exit": rc, "streams": streams}
+          (directory / (label + ".status.json")).write_text(json.dumps(status, sort_keys=True, indent=2) + "\n")
+          print(f"{label}: exit={rc}, stdout={streams['stdout']['bytes']} stderr={streams['stderr']['bytes']}")
+          if rc != 0 or any(s["truncated"] for s in streams.values()):
+              for name in ("stdout", "stderr"):
+                  print((directory / (label + "." + name)).read_bytes()[-4096:].decode(errors="replace"))
+          if any(s["truncated"] for s in streams.values()):
+              sys.exit(125)
+          sys.exit(rc if rc >= 0 else 128 - rc)
+          PY
+
+          cat > "$RUNNER_TEMP/m17-stage.sh" <<'BASH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          shopt -u nocasematch
+          stage="$1"
+          case "$stage" in
+            baseline) sha="$LANDED_SHA"; tree="$LANDED_TREE" ;;
+            queue) sha="$QUEUE_SHA"; tree="$QUEUE_TREE" ;;
+            lexical) sha="$LEXICAL_SHA"; tree="$LEXICAL_TREE" ;;
+            *) exit 2 ;;
+          esac
+          receipts="$RUNNER_TEMP/m17-diagnostic-receipts"
+          receipt="$receipts/$stage"
+          mkdir -p "$receipt"
+          cd "$GITHUB_WORKSPACE"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          target=$(mktemp -d "$RUNNER_TEMP/m17-$stage-target.XXXXXXXX")
+          project=$(mktemp -d "$RUNNER_TEMP/m17-$stage-project.XXXXXXXX")
+          cleanup() {
+            rc=$?
+            trap - EXIT
+            if ! test -z "$(git status --porcelain=v1 --untracked-files=all)"; then
+              git status --short
+              rc=1
+            fi
+            git switch --detach "$GITHUB_SHA" || rc=1
+            # Only these two fresh, disposable runner directories.
+            rm -rf -- "$target" "$project"
+            printf '%s\n' "$rc" > "$receipt/stage.exit"
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          git switch --detach "$sha"
+          test "$(git rev-parse HEAD)" = "$sha"
+          test "$(git rev-parse HEAD^{tree})" = "$tree"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          git show -s --format='%H %T %P %s' HEAD > "$receipt/source.txt"
+          sha256sum Cargo.lock > "$receipt/cargo-lock.sha256"
+          export CARGO_TARGET_DIR="$target"
+          unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC_WRAPPER MESH_VERIFY_BUILD_BACKEND MESH_VERIFY_TIMEOUT_MS MESH_RT_LIB_PATH MESH_TEST_RT_LIB_PATH
+          df -h "$RUNNER_TEMP" > "$receipt/free-space.txt"
+
+          cap() {
+            local label="$1" seconds="$2"
+            shift 2
+            python3 -I "$RUNNER_TEMP/m17-capture.py" "$receipt" "$label" "$seconds" "$@"
+          }
+
+          cap build 3600 cargo build --locked -p meshc -p mesh-rt -p mesh-test-rt
+          compiler="$target/debug/meshc"
+          runtime="$target/debug/libmesh_rt.a"
+          test_runtime="$target/debug/libmesh_test_rt.a"
+          test -x "$compiler"
+          test -s "$runtime"
+          test -s "$test_runtime"
+          export MESH_RT_LIB_PATH="$runtime" MESH_TEST_RT_LIB_PATH="$test_runtime"
+          cap initial-compiler-version 30 "$compiler" --version
+          grep -Fq "(git $sha)" "$receipt/initial-compiler-version.stdout"
+          sha256sum "$compiler" "$runtime" "$test_runtime" > "$receipt/initial-compiler-artifacts.sha256"
+          stat -c '%s %n' "$compiler" "$runtime" "$test_runtime" > "$receipt/initial-compiler-artifacts.size"
+          git diff --exit-code -- Cargo.lock
+
+          failed=0
+          # Every test is selected by its full libtest name. Zero tests,
+          # skipped/ignored controls, a wrong harness, and compilation
+          # without execution are failures, even if Cargo returned success.
+          exact_test() {
+            local label="$1" package="$2" test_name="$3"
+            shift 3
+            if cap "$label" 1800 cargo test --locked -p "$package" "$@" "$test_name" -- --exact --test-threads=1; then
+              if python3 -I - "$receipt" "$label" "$test_name" "$target" "$sha" "$package" "$@" <<'PY'
+          import hashlib, json, pathlib, re, subprocess, sys
+          receipt, label, name, target, source_sha, package, *selection = sys.argv[1:]
+          receipt = pathlib.Path(receipt)
+          out = (receipt / (label + ".stdout")).read_text()
+          err = (receipt / (label + ".stderr")).read_text()
+          assert re.findall(r"^running (\d+) tests?$", out, re.M) == ["1"]
+          assert f"test {name} ... ok" in out.splitlines()
+          assert re.search(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", out, re.M)
+          paths = re.findall(r"^\s*Running (?:unittests|tests) .+? \(([^)]+)\)\s*$", err, re.M)
+          assert len(paths) == 1, paths
+          artifact = pathlib.Path(paths[0]).resolve()
+          assert artifact.is_relative_to(pathlib.Path(target).resolve()) and artifact.is_file()
+          with artifact.open("rb") as f:
+              digest = hashlib.file_digest(f, "sha256").hexdigest()
+          record = {
+              "test": name, "source_sha": source_sha, "path": str(artifact), "sha256": digest,
+              "bytes": artifact.stat().st_size, "executed": 1, "passed": 1,
+          }
+          if package == "meshc" and selection == ["--test", "e2e_laws"]:
+              compiler = pathlib.Path(target) / "debug/meshc"
+              version = subprocess.check_output([compiler, "--version"], text=True, timeout=30).strip()
+              assert f"(git {source_sha})" in version, version
+              with compiler.open("rb") as f:
+                  compiler_digest = hashlib.file_digest(f, "sha256").hexdigest()
+              record["e2e_compiler"] = {"path": str(compiler), "version": version, "sha256": compiler_digest}
+          (receipt / (label + ".artifact.json")).write_text(json.dumps(record, indent=2) + "\n")
+          PY
+              then
+                printf '%s\tPASS\n' "$label" >> "$receipt/tests.tsv"
+              else
+                printf '%s\tHARNESS_RECEIPT_FAILED\n' "$label" >> "$receipt/tests.tsv"
+                failed=1
+              fi
+            else
+              printf '%s\tFAILED\n' "$label" >> "$receipt/tests.tsv"
+              failed=1
+            fi
+          }
+          meshc_unit() {
+            exact_test "$1" meshc "verify::contextual_admission_tests::$2" --bin meshc
+          }
+          e2e_laws() {
+            exact_test "$1" meshc "$2" --test e2e_laws
+          }
+
+          # Pinned #80 controls on its own exact artifact and on both
+          # composed artifacts, including native representation and replay.
+          exact_test layout-only-context mesh-typeck law_helper_binding_tests::isolated_context_withholds_only_an_unused_conflicting_variant_binding --lib
+          exact_test layout-only-negative mesh-typeck law_helper_binding_tests::unused_variant_exception_preserves_other_strict_context_collisions --lib
+          meshc_unit matcher-authentic authentic_matcher_binds_unused_conflicting_constructor_before_model_refusal
+          meshc_unit layout-only-proof-replay layout_only_constructor_binding_remains_ineligible_for_proof_and_replay
+
+          if [[ "$stage" != baseline ]]; then
+            # Public-helper, Queue, and earlier mixed-context boundaries.
+            exact_test parser-public-helper mesh-parser law::tests::public_helper_selection_is_distinct_from_targets_and_context --lib
+            exact_test module-visibility mesh-pkg project::tests::module_visibility_outside_file_retains_inline_visibility_authority --lib
+            exact_test helper-context mesh-typeck law_helper_binding_tests::checked_nominal_context_and_helpers_share_one_collision_checked_environment --lib
+            exact_test helper-local-only mesh-typeck law_helper_binding_tests::checked_helper_binds_only_in_law_environment --lib
+            exact_test queue-lowerer-origin mesh-codegen mir::lower::tests::queue_pop_emission_origin_is_not_a_known_function_cache_hit --lib
+            exact_test selected-nullary-argument meshc verify::private_helpers::checked_argument_tests::argument_equality_recognizes_only_selected_ordinary_struct_representation --bin meshc
+            meshc_unit public-helper-abi public_contextual_helper_refuses_stale_exports_and_malformed_actual_or_expected_representation
+            meshc_unit public-helper-call-span public_helper_requires_exact_independent_expected_mir_call_span_and_abi
+            meshc_unit public-helper-proof-replay modeled_public_helper_law_neither_proves_nor_accepts_matching_scalar_replay
+            meshc_unit mixed-queue-abi mixed_queue_helper_signature_alone_requires_model_refusal_after_representation
+            meshc_unit queue-origin-abi-nullary queue_pop_generated_origin_and_independent_use_are_checked_before_model_refusal
+            meshc_unit queue-wider-collision queue_pop_conflicting_wider_source_type_cannot_disappear_with_its_emission
+            e2e_laws actual-cache-context contextual_actual_retry_cache_checks_queue_without_exposing_helpers
+            e2e_laws actual-public-helper explicit_public_helper_binds_actual_retry_cache_delegation_without_proving_it
+            e2e_laws public-helper-module-visibility public_helper_selection_requires_module_visibility_outside_file
+            e2e_laws public-helper-target-refusals public_helper_selection_does_not_reinterpret_targets_or_overloaded_declarations
+            e2e_laws queue-direct-boundary checked_direct_queue_pop_helper_law_reaches_model_boundary
+            e2e_laws queue-actual-closure-refusal checked_queue_pop_only_does_not_admit_actual_retry_cache_closures
+          fi
+
+          if [[ "$stage" == lexical ]]; then
+            # All controls of the reviewed lexical source-only stage.
+            exact_test builtin-list-identity mesh-typeck env::tests::builtin_list_namespace_is_binding_identity_not_scheme_equality --lib
+            exact_test lexical-nearest-order mesh-typeck lexical_provenance::tests::exact_lexical_references_bind_the_nearest_declarations_in_source_order --lib
+            exact_test lexical-namespace-shadow mesh-typeck lexical_provenance::tests::builtin_namespace_requires_both_environment_identity_and_source --lib
+            exact_test lexical-declaration-inventory mesh-typeck lexical_provenance::tests::closure_declaration_inventory_requires_all_and_only_source_binders --lib
+            exact_test lexical-tuple-owner mesh-typeck lexical_provenance::tests::tuple_capture_owner_and_each_occurrence_are_checked --lib
+            exact_test lexical-unsupported-shapes mesh-typeck lexical_provenance::tests::unsupported_or_ambiguous_lexical_and_closure_shapes_are_refused --lib
+            meshc_unit lexical-actual-predicates authentic_retry_cache_predicates_have_checked_lexical_provenance_only
+          fi
+
+          # The test graph may relink the normal binary. Record its actual
+          # post-test bytes, verify the exact commit again, and use only
+          # these artifacts for all following direct CLI checks.
+          cap compiler-version 30 "$compiler" --version
+          grep -Fq "(git $sha)" "$receipt/compiler-version.stdout"
+          sha256sum "$compiler" "$runtime" "$test_runtime" > "$receipt/compiler-artifacts.sha256"
+          stat -c '%s %n' "$compiler" "$runtime" "$test_runtime" > "$receipt/compiler-artifacts.size"
+
+          # Real trusted-base inventories from the compiler at landed #80.
+          # These are not candidate self-generated inventories. Run both
+          # explicit reference preservation and checker-free native default.
+          for policy in laws proofs/sort; do
+            key="${policy##*/}"
+            root="compiler/meshc/tests/fixtures/$policy"
+            inventory="$receipts/baseline/$key.inventory.json"
+            verdict=()
+            if [[ "$policy" == proofs/sort ]]; then
+              verdict=(--verdict)
+            fi
+            if [[ "$stage" == baseline ]]; then
+              if cap "policy-$key-list" 120 "$compiler" verify "$root" --backend reference --list --json; then
+                if python3 -I - "$receipt/policy-$key-list.stdout" <<'PY'
+          import json, sys
+          report = json.load(open(sys.argv[1]))
+          assert report["laws"] and all(law["requirement_digest"] for law in report["laws"])
+          PY
+                then
+                  cp "$receipt/policy-$key-list.stdout" "$inventory"
+                  sha256sum "$inventory" > "$receipts/baseline/$key.inventory.sha256"
+                else failed=1; fi
+              else failed=1; fi
+            fi
+            if [[ ! -s "$inventory" ]] || ! sha256sum --check "$receipts/baseline/$key.inventory.sha256"; then
+              echo "Missing or changed actual #80 inventory for $root" >&2
+              failed=1
+              continue
+            fi
+            if ! cap "policy-$key-reference" 300 "$compiler" verify "$root" --backend reference --preserve "$inventory" --json "${verdict[@]}"; then failed=1; fi
+            # Do not put the pinned external tools on PATH for native.
+            for checker in z3 lean leanexport con-leche; do
+              if command -v "$checker"; then exit 1; fi
+            done
+            if ! cap "policy-$key-native" 300 env -u MESH_VERIFY_Z3 -u MESH_VERIFY_LEAN -u MESH_VERIFY_BUILD_BACKEND "$compiler" verify "$root" --preserve "$inventory" --json "${verdict[@]}"; then failed=1; fi
+            for backend in native reference; do
+              if ! python3 -I - "$receipt/policy-$key-$backend.stdout" <<'PY'
+          import json, sys
+          report = json.load(open(sys.argv[1]))
+          assert report["preservation"]["preserved"] is True
+          assert report["laws"] and all(law["status"] == "verified" for law in report["laws"])
+          PY
+              then failed=1; fi
+            done
+          done
+
+          if [[ "$stage" != baseline ]]; then
+            # Also retain the real CLI's raw report/diagnostics, independent
+            # of the test harness's assertions. Do not change the authentic
+            # law, digest, expected diagnostic or closure-obstruction reason.
+            fixture=compiler/meshc/tests/fixtures/context/actual_retry_cache
+            mkdir "$project/laws"
+            cp "$fixture/mesh.toml" "$project/mesh.toml"
+            cp "$fixture/sdk_retry_cache.mpl" "$project/sdk_retry_cache.mpl"
+            cp "$fixture/record_write_result.law" "$project/laws/record.law"
+            cmp "$fixture/mesh.toml" "$project/mesh.toml"
+            cmp "$fixture/sdk_retry_cache.mpl" "$project/sdk_retry_cache.mpl"
+            cmp "$fixture/record_write_result.law" "$project/laws/record.law"
+            test "$(git rev-parse "$sha:$fixture/mesh.toml")" = 4ce8f656d43737bdc6e8d52dcc69fe4fcf3d382e
+            test "$(git rev-parse "$sha:$fixture/sdk_retry_cache.mpl")" = 04c7e4c49d8f971bfd2999700779ca14ff03e3b6
+            test "$(git rev-parse "$sha:$fixture/record_write_result.law")" = 8e6ac542938201f27feaeade5681410fc39d3d2f
+            sha256sum "$project/mesh.toml" "$project/sdk_retry_cache.mpl" "$project/laws/record.law" > "$receipt/authentic-fixture.sha256"
+            if ! cap actual-list 120 "$compiler" verify "$project" --backend reference --list --json; then failed=1; fi
+            for backend in native reference; do
+              command=("$compiler")
+              if [[ "$backend" == native ]]; then
+                command=(env -u MESH_VERIFY_Z3 -u MESH_VERIFY_LEAN -u MESH_VERIFY_BUILD_BACKEND "$compiler")
+              fi
+              for mode in ordinary verdict; do
+                label="actual-$backend-$mode"
+                evidence="$project/.$label-proof"
+                extra=()
+                if [[ "$mode" == verdict ]]; then extra=(--verdict); fi
+                actual_rc=0
+                cap "$label" 180 "${command[@]}" verify "$project" --backend "$backend" --json --emit-proof "$evidence" "${extra[@]}" || actual_rc=$?
+                evidence_exists=false
+                if [[ -e "$evidence" ]]; then evidence_exists=true; fi
+                if [[ "$actual_rc" != 1 || "$evidence_exists" != false ]]; then failed=1; fi
+                printf '%s\t%s\t%s\n' "$label" "$actual_rc" "$evidence_exists" >> "$receipt/actual-exit-and-evidence.tsv"
+                if ! python3 -I - "$receipt/actual-list.stdout" "$receipt/$label.stdout" "$receipt/$label.stderr" <<'PY'
+          import json, sys
+          digest = "bf66e1c4c749bfea547c073dae5c7168fba5439095b3811def213cd09dcfe9bc"
+          inventory = json.load(open(sys.argv[1]))
+          report = json.load(open(sys.argv[2]))
+          assert len(inventory["laws"]) == len(report["laws"]) == 1
+          bound, refusal = inventory["laws"][0], report["laws"][0]
+          assert bound["target"]["function"] == "record_write_result"
+          assert bound["target"]["package"] == "bind-gatewaybatch"
+          assert bound["target"]["module"] == "SdkRetryCache"
+          assert bound["requirement_digest"] == refusal["requirement_digest"] == digest
+          assert refusal["target"] == bound["target"]
+          assert refusal["status"] == "unverified" and "assurance" not in refusal
+          reason = "unbound project function reference in expected helper MIR"
+          assert reason in refusal["reason"], refusal
+          errors = [json.loads(line) for line in open(sys.argv[3]) if line.strip()]
+          assert errors and errors[0]["code"] == "V0002"
+          assert all(error["code"] != "V0003" for error in errors)
+          assert reason in open(sys.argv[3]).read()
+          PY
+                then failed=1; fi
+              done
+            done
+          fi
+
+          # Prove the compiler and runtimes used for the direct CLI checks
+          # still have the exact recorded bytes.
+          sha256sum --check "$receipt/compiler-artifacts.sha256"
+          test "$(git rev-parse HEAD)" = "$sha"
+          test "$(git rev-parse HEAD^{tree})" = "$tree"
+          git diff --exit-code -- Cargo.lock
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          exit "$failed"
+          BASH
+
+      - name: Exact landed #80 compiler and focused trusted policy inventories
+        id: baseline
+        timeout-minutes: 75
+        shell: bash
+        run: bash "$RUNNER_TEMP/m17-stage.sh" baseline
+
+      - name: Exact Queue-only checkpoint compiler and controls
+        id: queue
+        if: always() && steps.event.outcome == 'success' && steps.identity.outcome == 'success' && steps.tools.outcome == 'success' && steps.driver.outcome == 'success'
+        timeout-minutes: 80
+        shell: bash
+        run: bash "$RUNNER_TEMP/m17-stage.sh" queue
+
+      - name: Exact final lexical compiler and controls
+        id: lexical
+        if: always() && steps.event.outcome == 'success' && steps.identity.outcome == 'success' && steps.tools.outcome == 'success' && steps.driver.outcome == 'success'
+        timeout-minutes: 80
+        shell: bash
+        run: bash "$RUNNER_TEMP/m17-stage.sh" lexical
+
+      - name: Require all exact-source stages; report remaining gates
+        if: always() && steps.identity.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          receipt="$RUNNER_TEMP/m17-diagnostic-receipts"
+          failed=0
+          for stage in baseline queue lexical; do
+            if [[ ! -f "$receipt/$stage/stage.exit" ]]; then
+              echo "$stage: missing or interrupted"
+            elif [[ "$(cat "$receipt/$stage/stage.exit")" != 0 ]]; then
+              echo "$stage: failed"
+            else
+              echo "$stage: passed focused diagnostic"
+            fi
+          done | tee "$receipt/summary.txt"
+          # Avoid pipeline subshell obscuring the gate: inspect exact receipts.
+          for stage in baseline queue lexical; do
+            test -f "$receipt/$stage/stage.exit" && test "$(cat "$receipt/$stage/stage.exit")" = 0 || failed=1
+          done
+          cat "$receipt/scope.txt"
+          test "$failed" = 0
+
+      - name: Retain bounded raw diagnostic logs and exact artifact receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: m17-queue-lexical-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/m17-diagnostic-receipts
+          if-no-files-found: error
+          retention-days: 7
