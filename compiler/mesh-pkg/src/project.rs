@@ -4,6 +4,7 @@
 //! and the language server analyses one through this one path, so an editor
 //! sees the program the compiler builds.
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 
 use mesh_common::module_graph::{self, CycleError, ModuleGraph, ModuleId};
@@ -289,6 +290,23 @@ fn import_declarations(source_file: &SyntaxFile) -> impl Iterator<Item = (String
     })
 }
 
+/// Provenance of an ordinary source-file module loaded through exactly one
+/// direct, declared relative path dependency. The resolved root is retained
+/// to check ownership in this session; portable consumers use the manifest
+/// edge and package-relative source path, not the absolute root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectPathContextOwner {
+    pub dependency_key: String,
+    pub declared_path: String,
+    pub parent_package: String,
+    pub parent_version: String,
+    pub package: String,
+    pub version: String,
+    pub root: PathBuf,
+    pub module: String,
+    pub relative_source: PathBuf,
+}
+
 /// Complete project data after discovery, parsing, and graph construction.
 ///
 /// All Vecs are indexed by ModuleId.0 -- the i-th entry corresponds to
@@ -302,6 +320,24 @@ pub struct ProjectData {
     pub module_sources: Vec<String>,
     /// Parsed AST for each module (indexed by ModuleId.0).
     pub module_parses: Vec<mesh_parser::Parse>,
+    direct_path_context_owners: HashMap<ModuleId, DirectPathContextOwner>,
+}
+
+impl ProjectData {
+    /// Authority minted only while discovering ordinary file modules; a
+    /// dependency root alone is not sufficient. Inline and native-only
+    /// modules are deliberately outside the contextual dependency slice.
+    pub fn direct_path_context_owner(&self, id: ModuleId) -> Option<&DirectPathContextOwner> {
+        let owner = self.direct_path_context_owners.get(&id)?;
+        let module = self.graph.modules.get(id.0 as usize)?;
+        (module.id == id
+            && module.name == owner.module
+            && !module.is_entry
+            && module.dependency_root.as_ref() == Some(&owner.root)
+            && module.path == owner.root.join(&owner.relative_source)
+            && self.graph.resolve(&owner.module) == Some(id))
+        .then_some(owner)
+    }
 }
 
 /// Read a project file from disk.
@@ -426,24 +462,26 @@ pub(crate) fn load_modules_from_package(
 
     // Phase 1b: Discover declared path and git dependencies and installed
     // package modules under .mesh/packages.
-    let mut package_roots = crate::manifest::source_dependency_roots(package)?;
+    let discovered = crate::manifest::discover_source_dependencies(package)?;
+    let mut package_roots: Vec<_> = discovered.packages.keys().cloned().collect();
     let packages_dir = package.join(".mesh").join("packages");
     if packages_dir.exists() {
         package_roots.extend(discover_installed_package_roots(&packages_dir)?);
     }
     package_roots.sort();
     package_roots.dedup();
-    for package_root in package_roots {
-        let pkg_files = discover_mesh_files(&package_root)?;
+    let mut dependency_files = Vec::new();
+    for package_root in &package_roots {
+        let pkg_files = discover_mesh_files(package_root)?;
         for relative_path in &pkg_files {
             if relative_path == Path::new(DEFAULT_ENTRYPOINT) {
                 continue;
             }
-            let name = project_module_name(&package_root, relative_path)?;
+            let name = project_module_name(package_root, relative_path)?;
             let full_path = package_root.join(relative_path);
             let source = read_source(&full_path)?;
             let parse = mesh_parser::parse(&source);
-            add_file_module(
+            let id = add_file_module(
                 project_root,
                 &mut graph,
                 name,
@@ -451,6 +489,7 @@ pub(crate) fn load_modules_from_package(
                 false,
                 Some(package_root.clone()),
             )?;
+            dependency_files.push((id, package_root.clone(), relative_path.clone()));
             module_sources.push(source);
             module_parses.push(parse);
         }
@@ -510,7 +549,90 @@ pub(crate) fn load_modules_from_package(
         module_parses.push(parse);
     }
 
-    link(project_root, graph, module_sources, module_parses)
+    let direct_path_context_owners = direct_path_context_owners(
+        package,
+        &graph,
+        &discovered,
+        &package_roots,
+        dependency_files,
+    );
+    let mut project = link(project_root, graph, module_sources, module_parses)?;
+    project.direct_path_context_owners = direct_path_context_owners;
+    Ok(project)
+}
+
+/// Retain authority only for uniquely owned packages reached by the actual
+/// direct path edge. Other source/installed packages still load normally,
+/// but may never supply a contextual owner merely by being present.
+fn direct_path_context_owners(
+    package: &Path,
+    graph: &ModuleGraph,
+    discovered: &crate::manifest::SourceDependencyDiscovery,
+    package_roots: &[PathBuf],
+    files: Vec<(ModuleId, PathBuf, PathBuf)>,
+) -> HashMap<ModuleId, DirectPathContextOwner> {
+    use crate::manifest::{Manifest, SourcePackageIdentity};
+
+    if discovered.direct_edges.is_empty() {
+        return HashMap::new();
+    }
+    let Ok(local_root) = package.canonicalize() else {
+        return HashMap::new();
+    };
+    let mut identities = discovered.packages.clone();
+    // Also account for installed and native-only roots for ambiguity checks.
+    // An unreadable identity cannot authorize another package by omission.
+    for root in package_roots.iter().chain(
+        graph
+            .modules
+            .iter()
+            .filter_map(|module| module.dependency_root.as_ref()),
+    ) {
+        if !identities.contains_key(root) {
+            let Ok(manifest) = Manifest::from_file(&root.join("mesh.toml")) else {
+                return HashMap::new();
+            };
+            identities.insert(root.clone(), SourcePackageIdentity::from(&manifest));
+        }
+    }
+    let mut name_counts = BTreeMap::<_, usize>::new();
+    for identity in identities.values() {
+        *name_counts.entry(identity.name.as_str()).or_default() += 1;
+    }
+    files
+        .into_iter()
+        .filter_map(|(id, root, relative_source)| {
+            let [Some(edge)] = discovered.direct_edges.get(&root)?.as_slice() else {
+                return None;
+            };
+            let identity = discovered.packages.get(&root)?;
+            if root == local_root
+                || edge.key.is_empty()
+                || identity.version.is_empty()
+                || edge.parent.name.is_empty()
+                || edge.parent.version.is_empty()
+                || edge.key != identity.name
+                || edge.parent.name == identity.name
+                || name_counts.get(identity.name.as_str()) != Some(&1)
+            {
+                return None;
+            }
+            Some((
+                id,
+                DirectPathContextOwner {
+                    dependency_key: edge.key.clone(),
+                    declared_path: edge.path.clone(),
+                    parent_package: edge.parent.name.clone(),
+                    parent_version: edge.parent.version.clone(),
+                    package: identity.name.clone(),
+                    version: identity.version.clone(),
+                    root,
+                    module: graph.get(id).name.clone(),
+                    relative_source,
+                },
+            ))
+        })
+        .collect()
 }
 
 fn add_file_module(
@@ -520,15 +642,14 @@ fn add_file_module(
     path: PathBuf,
     is_entry: bool,
     dependency_root: Option<PathBuf>,
-) -> Result<(), Diagnostic> {
+) -> Result<ModuleId, Diagnostic> {
     if let Some(existing) = graph.resolve(&name) {
         return Err(module_unreadable(
             &root.join(&path),
             format!("Ambiguous module `{name}`: '{}' and '{}'", graph.get(existing).path.display(), path.display()),
         ).with_repair(format!("Rename one of the files to give `{name}` a unique module name, then update its imports.")));
     }
-    graph.add_package_module(name, path, is_entry, dependency_root);
-    Ok(())
+    Ok(graph.add_package_module(name, path, is_entry, dependency_root))
 }
 
 /// A file outside any project, built as meshc builds a directory holding
@@ -720,6 +841,7 @@ fn link(
         compilation_order,
         module_sources,
         module_parses,
+        direct_path_context_owners: HashMap::new(),
     })
 }
 
@@ -1110,6 +1232,126 @@ mod tests {
             .collect();
 
         assert_eq!(relative_roots, vec!["acme/greeter@1.0.0", "flat@1.0.0"]);
+    }
+
+    #[test]
+    fn direct_path_context_authority_tracks_discovered_manifest_edges_and_file_modules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let write_package = |relative: &str, name: &str, dependencies: &str, file: &str| {
+            let root = tmp.path().join(relative);
+            fs::create_dir_all(&root).unwrap();
+            fs::write(
+                root.join("mesh.toml"),
+                format!(
+                "[package]\nname = \"{name}\"\nversion = \"1.2.3\"\n[dependencies]\n{dependencies}"
+            ),
+            )
+            .unwrap();
+            fs::write(root.join(file), "pub fn marker() -> Int = 1\n").unwrap();
+            root
+        };
+        let dep = write_package("record", "bind-record", "", "record_json.mpl");
+        let _parser = write_package(
+            "parser",
+            "bind-parser",
+            "bind-record = { path = \"../record\" }\n",
+            "parser.mpl",
+        );
+        let app = write_package(
+            "app",
+            "fixture",
+            "bind-parser = { path = \"../parser\" }\nbind-record = { path = \"../record\" }\n",
+            "target.mpl",
+        );
+        let load = || load_modules(&app, None, &[], false, &read_file).unwrap();
+        let mut project = load();
+        let id = project.graph.resolve("RecordJson").unwrap();
+        let owner = project.direct_path_context_owner(id).unwrap();
+        assert_eq!(owner.root, dep.canonicalize().unwrap());
+        assert_eq!(owner.parent_package, "fixture");
+        assert_eq!(owner.parent_version, "1.2.3");
+        assert_eq!(owner.dependency_key, "bind-record");
+        assert_eq!(owner.declared_path, "../record");
+        assert_eq!(owner.package, "bind-record");
+        assert_eq!(owner.version, "1.2.3");
+        assert_eq!(owner.module, "RecordJson");
+        assert_eq!(owner.relative_source, PathBuf::from("record_json.mpl"));
+        // The directly declared edge was found after DFS had already
+        // loaded record via parser. Do not lose that direct authority.
+        assert!(project
+            .direct_path_context_owner(project.graph.resolve("Parser").unwrap())
+            .is_some());
+        assert!(project
+            .direct_path_context_owner(project.graph.resolve("Target").unwrap())
+            .is_none());
+
+        project.graph.modules[id.0 as usize].dependency_root = Some(tmp.path().join("wrong"));
+        assert!(project.direct_path_context_owner(id).is_none());
+        let mut project = load();
+        let id = project.graph.resolve("RecordJson").unwrap();
+        project.graph.modules[id.0 as usize].path = dep.join("different.mpl");
+        assert!(project.direct_path_context_owner(id).is_none());
+
+        // A transitive-only package is checked, but not direct authority.
+        write_package(
+            "app",
+            "fixture",
+            "bind-parser = { path = \"../parser\" }\n",
+            "target.mpl",
+        );
+        let project = load();
+        let id = project.graph.resolve("RecordJson").unwrap();
+        assert!(project.direct_path_context_owner(id).is_none());
+
+        // The actual declared edge key must agree with its loaded manifest.
+        write_package(
+            "app",
+            "fixture",
+            "alias = { path = \"../record\" }\n",
+            "target.mpl",
+        );
+        let project = load();
+        assert!(project
+            .direct_path_context_owner(project.graph.resolve("RecordJson").unwrap())
+            .is_none());
+
+        // Two direct edges to one root are also ambiguous.
+        write_package(
+            "app",
+            "fixture",
+            "alias = { path = \"../record\" }\nbind-record = { path = \"../record\" }\n",
+            "target.mpl",
+        );
+        let project = load();
+        assert!(project
+            .direct_path_context_owner(project.graph.resolve("RecordJson").unwrap())
+            .is_none());
+
+        // An installed package may load normally, but it cannot mint
+        // direct-path contextual authority, or hide an ambiguous identity.
+        write_package(
+            "app/.mesh/packages/installed",
+            "bind-record",
+            "",
+            "installed.mpl",
+        );
+        write_package(
+            "app",
+            "fixture",
+            "bind-record = { path = \"../record\" }\n",
+            "target.mpl",
+        );
+        let project = load();
+        for name in ["RecordJson", "Installed"] {
+            assert!(project
+                .direct_path_context_owner(project.graph.resolve(name).unwrap())
+                .is_none());
+        }
+        write_package("app", "fixture", "", "target.mpl");
+        let project = load();
+        assert!(project
+            .direct_path_context_owner(project.graph.resolve("Installed").unwrap())
+            .is_none());
     }
 
     #[test]

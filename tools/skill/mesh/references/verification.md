@@ -111,7 +111,8 @@ implementation and rerun verification.
 ## Bind a result law that refers to a public nominal type
 
 A context import is distinct from a target import. Each context line selects
-one public type from its declaring module in the same package. It supplies
+one public type from its declaring module in the same package or a directly
+declared relative path dependency. It supplies
 the checked type definition, including its public constructors, to the
 expected expression:
 
@@ -139,8 +140,11 @@ exports, private declarations or functions.
 Contextual result laws first bind the exact checked source declarations
 and type-check the expected body. They accept unambiguous public,
 non-generic structs and ordinary sum types in importable modules of the
-target's package. For a type from another module, select its actual declaring
-module, not a module that merely imports it. The target's ordinary checked
+target's package or an ordinary source-file module of a direct, declared
+relative path dependency. For a type from another module, select its actual
+declaring module, not a module that merely imports it. A dependency selection
+must match its uniquely loaded manifest edge, package name and graph owner.
+The target's ordinary checked
 registry must contain the same layout. Fields and signatures may use
 `Int`, `Bool`, `String`, `Bytes`, `Float`, tuples, explicitly selected
 nominal types, and the concrete builtin applications `Option<T>`,
@@ -150,18 +154,22 @@ not matter. The law signature must exactly match the checked target.
 Use ordinary unqualified type and constructor spellings in the expected
 expression. Duplicate/ambiguous type or constructor names, aliases as
 context imports, resource types, plaintext types, schemas, indexed/generic
-types, dependency contexts, and function imports are not supported. Trait
+types, private or unauthorized dependency declarations, transitive-only,
+Git or registry dependency contexts, and function imports are not supported. Trait
 imports are not included. A private target still requires an explicit
 private *target* import; context imports are public-only.
 
 `meshc verify . --list --json` binds and checks the expected expression and
 includes the resolved module, type names and checked layouts in its
-requirement digest. Changing a selected field or constructor changes this
-digest; the existing digest for laws without context is unchanged.
+requirement digest. External selections also bind the declaring package
+identity and manifest edge, including its package-relative source path.
+Changing a selected field or constructor changes this digest; the existing
+digest for local-only contexts and laws without context is unchanged.
 
 Semantic binding does not extend the proof model. Valid cross-module
-nominal selections, concrete queues, and Float values can be listed, but
-the current contextual proof model does not admit them. A verification
+nominal selections (including direct dependency owners), concrete queues,
+and Float values can be listed, but the current contextual proof model does
+not admit them. A verification
 run must first
 validate the declaring module's real MIR layout, the target and isolated
 law's lowered signatures and layouts, and any selected checked premise.

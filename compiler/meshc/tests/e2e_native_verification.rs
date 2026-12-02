@@ -1867,6 +1867,82 @@ fn native_contextual_replay_cannot_reuse_a_proof_after_a_checked_layout_becomes_
 }
 
 #[test]
+fn native_contextual_dependency_owner_cannot_replay_local_nominal_proof() {
+    let dir = project();
+    let root = dir.path();
+    let declaration = "pub struct Marker do\n  value :: Int\nend\n";
+    let function = "pub fn keep(value :: Int) -> Int = value\n";
+    let requirement = "context from Policy import Marker\nfrom Policy import keep\nlaw keep(value :: Int) -> Int do value end\n";
+    let proof = "proof keep do refl end\n";
+    write(root, "policy.mpl", &format!("{declaration}{function}"));
+    write(root, CONTEXT_LAW, &format!("{requirement}{proof}"));
+    let old = report(&run(verify(root).arg("--list")), true);
+    let artifact = emit_checked(root, &root.join(".local-evidence"), 1);
+    let matched = run(replay(root, &artifact).arg("--project").arg(root));
+    replay_status(&report(&matched, true), "matched", "verified");
+
+    // An unrelated dependency by itself does not change a local context.
+    write(
+        root,
+        "mesh.toml",
+        &format!("{MANIFEST}\n[dependencies]\ndata = {{ path = \"data_dep\" }}\n"),
+    );
+    write(
+        root,
+        "data_dep/mesh.toml",
+        "[package]\nname = \"data\"\nversion = \"1.0.0\"\n",
+    );
+    write(
+        root,
+        "data_dep/data.mpl",
+        "pub struct Other do\n  value :: Int\nend\n",
+    );
+    let unchanged = report(&run(verify(root).arg("--list")), true);
+    assert_eq!(
+        only_law(&old)["requirement_digest"],
+        only_law(&unchanged)["requirement_digest"]
+    );
+
+    // Moving the same concrete scalar-layout type into a dependency
+    // creates a new binding, never an admitted contextual proof model.
+    write(root, "data_dep/data.mpl", declaration);
+    write(
+        root,
+        "policy.mpl",
+        &format!("from Data import Marker\n{function}"),
+    );
+    let external = requirement.replace("context from Policy", "context from Data");
+    write(root, CONTEXT_LAW, &format!("{external}{proof}"));
+    let changed = report(&run(verify(root).arg("--list")), true);
+    assert_eq!(only_law(&old)["target"], only_law(&changed)["target"]);
+    assert_ne!(
+        only_law(&old)["requirement_digest"],
+        only_law(&changed)["requirement_digest"]
+    );
+    let evidence = root.join(".dependency-evidence");
+    let refused = run(verify(root)
+        .arg("--verdict")
+        .arg("--emit-proof")
+        .arg(&evidence));
+    diagnostic(&refused, "V0002");
+    assert!(!evidence.exists());
+    let stale = run(replay(root, &artifact).arg("--project").arg(root));
+    replay_status(&report(&stale, false), "not_matched", "unverified");
+    diagnostic(&stale, "V0002");
+
+    write(root, CONTEXT_LAW, &external);
+    let refused = run(verify(root)
+        .arg("--verdict")
+        .arg("--emit-proof")
+        .arg(&evidence));
+    diagnostic(&refused, "V0003");
+    assert!(!evidence.exists());
+    let stale = run(replay(root, &artifact).arg("--project").arg(root));
+    replay_status(&report(&stale, false), "not_matched", "unverified");
+    diagnostic(&stale, "V0002");
+}
+
+#[test]
 fn native_contextual_result_and_legacy_result_replay_are_distinct_routes() {
     let dir = project();
     let root = dir.path();

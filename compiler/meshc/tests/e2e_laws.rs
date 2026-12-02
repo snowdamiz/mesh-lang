@@ -1688,7 +1688,7 @@ fn contextual_actual_retry_cache_checks_queue_without_exposing_helpers() {
 }
 
 #[test]
-fn contextual_actual_parser_float_is_not_a_helper_or_dependency_context_fix() {
+fn contextual_actual_parser_dependency_selection_does_not_grant_helpers() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     for (path, source) in [
@@ -1763,6 +1763,24 @@ fn contextual_actual_parser_float_is_not_a_helper_or_dependency_context_fix() {
     );
     assert_eq!(diagnostics(&unresolved)[0]["code"], "V0101");
 
+    // The exact additional selection closes the public recursive nominal
+    // layout. The unchanged actual law must still refuse its private helper.
+    let selected = format!(
+        "context from RecordJson import JsonValue\n{}",
+        include_str!("fixtures/context/actual_parser/pending/unix_integer.law")
+    );
+    write(&parser, path, &selected);
+    let unresolved = list(&parser);
+    fails(&unresolved, "undefined variable `int_value`");
+    assert_eq!(diagnostics(&unresolved)[0]["code"], "E0004");
+
+    // A separate semantic-only probe uses the unchanged production types;
+    // it is not a surrogate unix_integer obligation.
+    write(&parser, "dependency_probe.mpl",
+        "from ParserRuntime.Transform import FieldValue\nfrom RecordJson import JsonValue\npub fn keep(value :: FieldValue) -> FieldValue = value\n");
+    let probe = "context from ParserRuntime.Transform import FieldValue\ncontext from RecordJson import JsonValue\nfrom DependencyProbe import keep\nlaw keep(value :: FieldValue) -> FieldValue do value end\n";
+    assert_semantic_model_boundary(&parser, path, probe, "keep");
+
     write(
         &parser,
         path,
@@ -1771,6 +1789,474 @@ fn contextual_actual_parser_float_is_not_a_helper_or_dependency_context_fix() {
     let unresolved = list(&parser);
     fails(&unresolved, "undefined variable `decimal_integer`");
     assert_eq!(diagnostics(&unresolved)[0]["code"], "E0004");
+}
+
+#[test]
+fn contextual_actual_matcher_direct_path_scan_input_laws() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    for (path, source) in [
+        (
+            "matcher/hole_classes.mpl",
+            include_str!("fixtures/context/actual_matcher_dependency/matcher/hole_classes.mpl"),
+        ),
+        (
+            "matcher/match_time.mpl",
+            include_str!("fixtures/context/actual_matcher_dependency/matcher/match_time.mpl"),
+        ),
+        (
+            "matcher/match_tokens.mpl",
+            include_str!("fixtures/context/actual_matcher_dependency/matcher/match_tokens.mpl"),
+        ),
+        (
+            "matcher/matcher.mpl",
+            include_str!("fixtures/context/actual_matcher_dependency/matcher/matcher.mpl"),
+        ),
+        (
+            "matcher/mesh.toml",
+            include_str!("fixtures/context/actual_matcher_dependency/matcher/mesh.toml"),
+        ),
+        (
+            "parser/main.mpl",
+            include_str!("fixtures/context/actual_parser/parser/main.mpl"),
+        ),
+        (
+            "parser/mesh.toml",
+            include_str!("fixtures/context/actual_matcher_dependency/parser/mesh.toml"),
+        ),
+        (
+            "parser/parser.mpl",
+            include_str!("fixtures/context/actual_parser/parser/parser.mpl"),
+        ),
+        (
+            "parser/parser_runtime/address.mpl",
+            include_str!(
+                "fixtures/context/actual_parser/parser/parser_runtime/address.mpl"
+            ),
+        ),
+        (
+            "parser/parser_runtime/cursor.mpl",
+            include_str!(
+                "fixtures/context/actual_matcher_dependency/parser/parser_runtime/cursor.mpl"
+            ),
+        ),
+        (
+            "parser/parser_runtime/result_json.mpl",
+            include_str!(
+                "fixtures/context/actual_parser/parser/parser_runtime/result_json.mpl"
+            ),
+        ),
+        (
+            "parser/parser_runtime/scan.mpl",
+            include_str!(
+                "fixtures/context/actual_parser/parser/parser_runtime/scan.mpl"
+            ),
+        ),
+        (
+            "parser/parser_runtime/timestamp.mpl",
+            include_str!(
+                "fixtures/context/actual_parser/parser/parser_runtime/timestamp.mpl"
+            ),
+        ),
+        (
+            "parser/parser_runtime/transform.mpl",
+            include_str!(
+                "fixtures/context/actual_matcher_dependency/parser/parser_runtime/transform.mpl"
+            ),
+        ),
+        (
+            "parser/parser_runtime/value.mpl",
+            include_str!(
+                "fixtures/context/actual_matcher_dependency/parser/parser_runtime/value.mpl"
+            ),
+        ),
+        (
+            "record/mesh.toml",
+            include_str!("fixtures/context/actual_parser/record/mesh.toml"),
+        ),
+        (
+            "record/record.mpl",
+            include_str!("fixtures/context/actual_parser/record/record.mpl"),
+        ),
+        (
+            "record/record_json.mpl",
+            include_str!("fixtures/context/actual_parser/record/record_json.mpl"),
+        ),
+    ] {
+        write(root, path, source);
+    }
+    let matcher = root.join("matcher");
+    let path = "laws/provisional/scan.law";
+    for (target, law) in [
+        (
+            "collect_block",
+            include_str!(
+                "fixtures/context/actual_matcher_dependency/law_fixtures/collect_block.law"
+            ),
+        ),
+        (
+            "collect_tokens",
+            include_str!(
+                "fixtures/context/actual_matcher_dependency/law_fixtures/collect_tokens.law"
+            ),
+        ),
+        (
+            "next_token",
+            include_str!("fixtures/context/actual_matcher_dependency/law_fixtures/next_token.law"),
+        ),
+        (
+            "scan_end",
+            include_str!("fixtures/context/actual_matcher_dependency/law_fixtures/scan_end.law"),
+        ),
+        (
+            "separator_width",
+            include_str!(
+                "fixtures/context/actual_matcher_dependency/law_fixtures/separator_width.law"
+            ),
+        ),
+        (
+            "skip_separators",
+            include_str!(
+                "fixtures/context/actual_matcher_dependency/law_fixtures/skip_separators.law"
+            ),
+        ),
+        (
+            "tokenize",
+            include_str!("fixtures/context/actual_matcher_dependency/law_fixtures/tokenize.law"),
+        ),
+    ] {
+        assert_semantic_model_boundary(&matcher, path, law, target);
+    }
+}
+
+#[test]
+fn contextual_actual_registry_public_dependency_closure_does_not_import_private_parser_layouts_or_helpers(
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    for (path, source) in [
+        (
+            "parser/main.mpl",
+            include_str!("fixtures/context/actual_parser/parser/main.mpl"),
+        ),
+        (
+            "parser/mesh.toml",
+            include_str!("fixtures/context/actual_parser/parser/mesh.toml"),
+        ),
+        (
+            "parser/parser.mpl",
+            include_str!("fixtures/context/actual_parser/parser/parser.mpl"),
+        ),
+        (
+            "parser/parser_runtime/address.mpl",
+            include_str!(
+                "fixtures/context/actual_parser/parser/parser_runtime/address.mpl"
+            ),
+        ),
+        (
+            "parser/parser_runtime/cursor.mpl",
+            include_str!(
+                "fixtures/context/actual_parser/parser/parser_runtime/cursor.mpl"
+            ),
+        ),
+        (
+            "parser/parser_runtime/result_json.mpl",
+            include_str!(
+                "fixtures/context/actual_parser/parser/parser_runtime/result_json.mpl"
+            ),
+        ),
+        (
+            "parser/parser_runtime/scan.mpl",
+            include_str!(
+                "fixtures/context/actual_parser/parser/parser_runtime/scan.mpl"
+            ),
+        ),
+        (
+            "parser/parser_runtime/timestamp.mpl",
+            include_str!(
+                "fixtures/context/actual_parser/parser/parser_runtime/timestamp.mpl"
+            ),
+        ),
+        (
+            "parser/parser_runtime/transform.mpl",
+            include_str!(
+                "fixtures/context/actual_parser/parser/parser_runtime/transform.mpl"
+            ),
+        ),
+        (
+            "parser/parser_runtime/value.mpl",
+            include_str!(
+                "fixtures/context/actual_parser/parser/parser_runtime/value.mpl"
+            ),
+        ),
+        (
+            "parser_sql/mesh.toml",
+            include_str!("fixtures/context/actual_registry_dependency/parser_sql/mesh.toml"),
+        ),
+        (
+            "parser_sql/parser_sql/json_sql.mpl",
+            include_str!(
+                "fixtures/context/actual_registry_dependency/parser_sql/parser_sql/json_sql.mpl"
+            ),
+        ),
+        (
+            "parser_sql/parser_sql/text_sql.mpl",
+            include_str!(
+                "fixtures/context/actual_registry_dependency/parser_sql/parser_sql/text_sql.mpl"
+            ),
+        ),
+        (
+            "parser_sql/parser_sql/time_sql.mpl",
+            include_str!(
+                "fixtures/context/actual_registry_dependency/parser_sql/parser_sql/time_sql.mpl"
+            ),
+        ),
+        (
+            "parser_sql/parser_sql/values_sql.mpl",
+            include_str!(
+                "fixtures/context/actual_registry_dependency/parser_sql/parser_sql/values_sql.mpl"
+            ),
+        ),
+        (
+            "parser_sql/parser_sql.mpl",
+            include_str!("fixtures/context/actual_registry_dependency/parser_sql/parser_sql.mpl"),
+        ),
+        (
+            "record/mesh.toml",
+            include_str!("fixtures/context/actual_parser/record/mesh.toml"),
+        ),
+        (
+            "record/record.mpl",
+            include_str!("fixtures/context/actual_parser/record/record.mpl"),
+        ),
+        (
+            "record/record_json.mpl",
+            include_str!("fixtures/context/actual_parser/record/record_json.mpl"),
+        ),
+        (
+            "registry/mesh.toml",
+            include_str!("fixtures/context/actual_registry_dependency/registry/mesh.toml"),
+        ),
+        (
+            "registry/parser_check.mpl",
+            include_str!("fixtures/context/actual_registry_dependency/registry/parser_check.mpl"),
+        ),
+        (
+            "registry/parser_draft.mpl",
+            include_str!("fixtures/context/actual_registry_dependency/registry/parser_draft.mpl"),
+        ),
+        (
+            "registry/parser_result.mpl",
+            include_str!("fixtures/context/actual_registry_dependency/registry/parser_result.mpl"),
+        ),
+        (
+            "registry/publish.mpl",
+            include_str!("fixtures/context/actual_registry_dependency/registry/publish.mpl"),
+        ),
+    ] {
+        write(root, path, source);
+    }
+    let registry = root.join("registry");
+    let path = "laws/registry.law";
+    let draft = include_str!("fixtures/context/actual_registry_dependency/law_fixtures/draft.law");
+    let gate = include_str!("fixtures/context/actual_registry_dependency/law_fixtures/gate.law");
+    for law in [draft, gate] {
+        write(&registry, path, law);
+        let output = list(&registry);
+        fails(&output, "field `mesh` has unbound or inadmissible type");
+        assert_eq!(diagnostics(&output)[0]["code"], "V0101");
+    }
+    // Selecting the public ParserSpec and all direct public children of
+    // ParserDraft still cannot admit its private external layout.
+    let selected = format!("context from Parser import ParserSpec\ncontext from ParserDraft import DraftTest\ncontext from RecordJson import JsonValue\n{draft}");
+    write(&registry, path, &selected);
+    let output = list(&registry);
+    fails(&output, "unbound or inadmissible type List<Field>");
+    assert_eq!(diagnostics(&output)[0]["code"], "V0101");
+    write(
+        &registry,
+        path,
+        &format!("context from Parser import Field\n{selected}"),
+    );
+    let output = list(&registry);
+    fails(&output, "must name public types");
+    assert_eq!(diagnostics(&output)[0]["code"], "V0101");
+
+    for law in [
+        include_str!("fixtures/context/actual_registry_dependency/law_fixtures/projection.law"),
+        include_str!("fixtures/context/actual_registry_dependency/law_fixtures/typed_results.law"),
+    ] {
+        write(&registry, path, law);
+        let output = list(&registry);
+        fails(&output, "Invalid law body");
+        assert!(diagnostics(&output)
+            .iter()
+            .all(|diagnostic| diagnostic["code"] != "V0003"));
+    }
+
+    // The public SQL/Json types themselves are closed and come from two
+    // directly declared roots (record is also discovered transitively).
+    write(&registry, "dependency_probe.mpl",
+        "from ParserSql import CompiledParser, SqlField\nfrom RecordJson import JsonValue\npub fn keep(plan :: CompiledParser, value :: JsonValue) -> JsonValue = value\n");
+    let probe = "context from ParserSql import CompiledParser\ncontext from ParserSql import SqlField\ncontext from RecordJson import JsonValue\nfrom DependencyProbe import keep\nlaw keep(plan :: CompiledParser, value :: JsonValue) -> JsonValue do value end\n";
+    assert_semantic_model_boundary(&registry, path, probe, "keep");
+}
+
+#[test]
+fn contextual_dependency_digest_is_portable_and_binds_package_edge_and_layout() {
+    let source = "pub type Value do\n  Empty\n  Children(List<(String, Value)>)\nend\n";
+    let law = "context from Data import Value\nfrom Target import keep\nlaw keep(value :: Value) -> Value do value end\n";
+    let setup = |root: &Path, dep_path: &str, version: &str| {
+        let app = root.join("app");
+        let dep = root.join(dep_path);
+        write(&app, "mesh.toml", &format!("[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n[dependencies]\ndata = {{ path = \"../{dep_path}\" }}\n"));
+        write(
+            &dep,
+            "mesh.toml",
+            &format!("[package]\nname = \"data\"\nversion = \"{version}\"\n"),
+        );
+        write(&dep, "data.mpl", source);
+        write(
+            &app,
+            "target.mpl",
+            "from Data import Value\npub fn keep(value :: Value) -> Value = value\n",
+        );
+        write(&app, "laws/keep.law", law);
+        app
+    };
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let app = setup(first.path(), "dep", "1.0.0");
+    let relocated = setup(second.path(), "dep", "1.0.0");
+    let digest =
+        |root: &Path| read_json(&list(root), true)["laws"][0]["requirement_digest"].clone();
+    let original = digest(&app);
+    assert_eq!(original, digest(&relocated));
+
+    let changed = setup(second.path(), "dep", "1.0.1");
+    assert_ne!(original, digest(&changed));
+    let retargeted = setup(second.path(), "other_dep", "1.0.0");
+    assert_ne!(original, digest(&retargeted));
+
+    // Moving the module from a local declaration to a dependency-owned
+    // declaration (or vice versa) must not preserve requirement identity.
+    write(&retargeted, "mesh.toml", MANIFEST);
+    write(&retargeted, "data.mpl", source);
+    assert_ne!(original, digest(&retargeted));
+
+    // An actual checked type of the same short name and same ABI layout
+    // cannot be imported from a module that merely uses the declaration.
+    write(
+        &app,
+        "laws/keep.law",
+        &law.replace("context from Data", "context from Target"),
+    );
+    let output = list(&app);
+    fails(&output, "declared in the selected module");
+    assert_eq!(diagnostics(&output)[0]["code"], "V0101");
+
+    // Manifest-name mismatch is not source ownership, even with the same
+    // exact checked ordinary type and source module.
+    write(
+        &first.path().join("dep"),
+        "mesh.toml",
+        "[package]\nname = \"renamed\"\nversion = \"1.0.0\"\n",
+    );
+    write(&app, "laws/keep.law", law);
+    let output = list(&app);
+    fails(&output, "unique direct-declared-path dependency owner");
+    assert_eq!(diagnostics(&output)[0]["code"], "V0101");
+}
+
+#[test]
+fn contextual_dependency_scope_rejects_unselected_private_and_unauthorized_owners() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let app = root.join("app");
+    let dep = root.join("data");
+    let data_manifest = "[package]\nname = \"data\"\nversion = \"1.0.0\"\n";
+    let app_manifest = "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n";
+    let declare = |dependencies: &str| {
+        write(
+            &app,
+            "mesh.toml",
+            &format!("{app_manifest}\n[dependencies]\n{dependencies}"),
+        )
+    };
+    write(&dep, "mesh.toml", data_manifest);
+    write(&dep, "data.mpl",
+        "pub type PublicValue do\n  More(List<ChildValue>)\nend\ntype ChildValue do\n  Child(Int)\nend\n");
+    write(
+        &app,
+        "target.mpl",
+        "from Data import PublicValue\npub fn keep(value :: PublicValue) -> PublicValue = value\n",
+    );
+    let law = "context from Data import PublicValue\nfrom Target import keep\nlaw keep(value :: PublicValue) -> PublicValue do value end\n";
+    let path = "laws/keep.law";
+    declare("data = { path = \"../data\" }\n");
+    write(&app, path, law);
+    let missing = list(&app);
+    fails(&missing, "unbound or inadmissible type List<ChildValue>");
+    assert_eq!(diagnostics(&missing)[0]["code"], "V0101");
+    write(
+        &app,
+        path,
+        &format!("context from Data import ChildValue\n{law}"),
+    );
+    let private = list(&app);
+    fails(&private, "must name public types");
+    assert_eq!(diagnostics(&private)[0]["code"], "V0101");
+
+    // Public recursive type and exact ordinary import, but only a
+    // transitive manifest edge: presence in the checked graph is not enough.
+    let public = "pub type PublicValue do\n  More(List<PublicValue>)\nend\n";
+    write(&dep, "data.mpl", public);
+    write(&root.join("bridge"), "mesh.toml", "[package]\nname = \"bridge\"\nversion = \"1.0.0\"\n[dependencies]\ndata = { path = \"../data\" }\n");
+    write(
+        &root.join("bridge"),
+        "bridge.mpl",
+        "pub fn marker() -> Int = 1\n",
+    );
+    declare("bridge = { path = \"../bridge\" }\n");
+    write(&app, path, law);
+    let transitive = list(&app);
+    fails(&transitive, "unique direct-declared-path dependency owner");
+    assert_eq!(diagnostics(&transitive)[0]["code"], "V0101");
+
+    // Duplicate direct edges to the same root do not establish one owner.
+    declare("alias = { path = \"../data\" }\ndata = { path = \"../data\" }\n");
+    let ambiguous = list(&app);
+    fails(&ambiguous, "unique direct-declared-path dependency owner");
+    assert_eq!(diagnostics(&ambiguous)[0]["code"], "V0101");
+
+    // An installed but undeclared source module is also not authority.
+    declare("");
+    let installed = app.join(".mesh/packages/data@1.0.0");
+    write(&installed, "mesh.toml", data_manifest);
+    write(&installed, "data.mpl", public);
+    let unauthorized = list(&app);
+    fails(
+        &unauthorized,
+        "unique direct-declared-path dependency owner",
+    );
+    assert_eq!(diagnostics(&unauthorized)[0]["code"], "V0101");
+
+    // Even distinct package and module names cannot make ordinary short
+    // nominal identity ambiguous. Never pick one based on the law's
+    // apparent module spelling if another declaration has the same name.
+    fs::remove_dir_all(&installed).unwrap();
+    write(
+        &root.join("other"),
+        "mesh.toml",
+        "[package]\nname = \"other\"\nversion = \"1.0.0\"\n",
+    );
+    write(&root.join("other"), "other.mpl", public);
+    declare("data = { path = \"../data\" }\nother = { path = \"../other\" }\n");
+    let ambiguous = list(&app);
+    assert!(!ambiguous.status.success());
+    assert!(diagnostics(&ambiguous)
+        .iter()
+        .all(|diagnostic| diagnostic["code"] != "V0003"));
 }
 
 #[test]

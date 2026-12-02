@@ -1,0 +1,47 @@
+from MatchTokens import private separator_width
+context from ParserRuntime.Cursor import ScanInput
+
+# Provisional, unclassified. Intended domain, not a checked premise.
+# The retained helper is not changed by this patch. On a consistent
+# ScanInput of a valid UTF-8 String of size <= 65536, with -3 <= at
+# <= size, independently decode a scalar's numeric value if at is its
+# leading byte; exact member code points return their byte widths.
+# At continuation bytes, out-of-range cursors or EOF the width is zero.
+law separator_width(source :: ScanInput, at :: Int) -> Int do
+  let size = source.size
+  let bytes = source.bytes
+  let width = fn(pos) do
+    if pos < 0 || pos >= size do
+      0
+    else
+      let first = List.get(bytes, pos)
+      if first < 128 do
+        if List.contains([9, 10, 11, 12, 13, 32, 44, 61], first) do
+          1
+        else
+          0
+        end
+      else if first >= 192 && first < 224 && pos + 1 < size do
+        let scalar = (first - 192) * 64 + List.get(bytes, pos + 1) - 128
+        if scalar == 133 || scalar == 160 do
+          2
+        else
+          0
+        end
+      else if first >= 224 && first < 240 && pos + 2 < size do
+        let scalar = (first - 224) * 4096
+          + (List.get(bytes, pos + 1) - 128) * 64
+          + List.get(bytes, pos + 2) - 128
+        if (scalar >= 8192 && scalar <= 8202)
+          || List.contains([5760, 8232, 8233, 8239, 8287, 12288], scalar) do
+          3
+        else
+          0
+        end
+      else
+        0
+      end
+    end
+  end
+  width(at)
+end

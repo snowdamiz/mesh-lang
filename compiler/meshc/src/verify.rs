@@ -323,8 +323,14 @@ struct CheckedLawContext {
     owner: ModuleId,
     module: String,
     selected: mesh_typeck::TypeRegistry,
-    nominal_owners: BTreeMap<String, (ModuleId, String)>,
+    nominal_owners: BTreeMap<String, SelectedNominalOwner>,
     digest_bindings: BTreeMap<String, serde_json::Value>,
+}
+
+struct SelectedNominalOwner {
+    id: ModuleId,
+    module: String,
+    dependency: Option<mesh_pkg::project::DirectPathContextOwner>,
 }
 
 struct BoundPremise {
@@ -1525,6 +1531,7 @@ fn bind_law(
         })?;
     let (expected_types, context) = if contextual {
         let (types, context) = check_law_context(
+            package,
             project,
             checked,
             module_id,
@@ -1936,14 +1943,16 @@ fn check_premise_source(
 
 /// Ordinary Mesh nominal type equality is based on short names. This first
 /// slice permits only public, globally unambiguous, non-generic declarations
-/// in importable modules of the selected package. The declaring module's
-/// checked exports, not reconstructed source or the target's entire private
+/// in importable modules of the selected package or an authorized direct
+/// path dependency. The declaring module's checked exports, not reconstructed
+/// source or the target's entire private
 /// environment, seed inference. The target's checked registry must also
 /// contain the exact selected layouts.
 /// Selected fields and target signatures must be closed over these exact
 /// declarations and the admitted ordinary builtin value-type constructors.
 /// This is source binding, not proof-model admission.
 fn check_law_context(
+    package: &str,
     project: &ProjectData,
     checked: &CheckedProject,
     target: ModuleId,
@@ -1973,16 +1982,7 @@ fn check_law_context(
     // A checked ordinary nominal key is not module-qualified. Count actual
     // declaration owners, including private types and aliases, before any
     // comparison involving such keys. Also exclude shadowed scalar builtins.
-    let mut declared_names = BTreeMap::<String, usize>::new();
-    for item in project
-        .module_parses
-        .iter()
-        .flat_map(|parse| parse.syntax().descendants().filter_map(Item::cast))
-    {
-        if let Some(name) = nominal_name(&item) {
-            *declared_names.entry(name).or_default() += 1;
-        }
-    }
+    let declared_names = contextual_declared_names(project);
     if let Some(name) = ["Int", "Bool"]
         .into_iter()
         .find(|name| declared_names.contains_key(*name))
@@ -2005,13 +2005,28 @@ fn check_law_context(
             .resolve(&import.module)
             .ok_or_else(|| invalid("unknown checked module"))?;
         let owner = project.graph.get(id);
-        if [module, owner].iter().any(|module| {
-            module.dependency_root.is_some() || module.path.is_absolute() || module.is_entry
-        }) {
+        if module.dependency_root.is_some()
+            || module.path.is_absolute()
+            || module.is_entry
+            || owner.is_entry
+        {
             return Err(invalid(
-                "expected an importable same-package nominal declaration",
+                "expected an importable same-package law target and nominal owner",
             ));
         }
+        let dependency = if owner.dependency_root.is_some() || owner.path.is_absolute() {
+            Some(
+                project
+                    .direct_path_context_owner(id)
+                    .filter(|owner| owner.parent_package == package)
+                    .ok_or_else(|| {
+                        invalid("expected a unique direct-declared-path dependency owner")
+                    })?
+                    .clone(),
+            )
+        } else {
+            None
+        };
         let owner_idx = id.0 as usize;
         if bindings.contains_key(&import.name) {
             return Err(invalid("duplicate context import"));
@@ -2113,19 +2128,40 @@ fn check_law_context(
             }
             _ => unreachable!("only public nominal declarations passed the filter"),
         };
-        nominal_owners.insert(import.name.clone(), (id, owner.name.clone()));
-        bindings.insert(
+        let mut identity = serde_json::json!({
+            "module": &owner.name,
+            "name": &import.name,
+            "layout": layout,
+        });
+        if let Some(dependency) = &dependency {
+            // Retain the stable logical edge, not the canonical checkout
+            // root or the session-local module ID. Local-only digests keep
+            // exactly their previous serialization.
+            let relative_source =
+                portable_path(&dependency.relative_source).map_err(|reason| invalid(&reason))?;
+            identity["dependency"] = serde_json::json!({
+                "parent_package": &dependency.parent_package,
+                "parent_version": &dependency.parent_version,
+                "key": &dependency.dependency_key,
+                "path": &dependency.declared_path,
+                "package": &dependency.package,
+                "version": &dependency.version,
+                "source": relative_source,
+            });
+        }
+        nominal_owners.insert(
             import.name.clone(),
-            serde_json::json!({
-                "module": &owner.name,
-                "name": &import.name,
-                "layout": layout,
-            }),
+            SelectedNominalOwner {
+                id,
+                module: owner.name.clone(),
+                dependency,
+            },
         );
+        bindings.insert(import.name.clone(), identity);
     }
     // Check the transitive field-type closure only after every explicit
     // import is resolved. Import order cannot affect name binding. A field
-    // mentioning a private, dependency-owned, ambiguous or unselected type
+    // mentioning a private, unauthorized, ambiguous or unselected type
     // must not be smuggled into the standalone environment via layout data.
     let fields = contextual_fields(&selected.struct_defs, &selected.sum_type_defs);
     // Only newly admitted builtins that actually occur in the bound types
@@ -2155,7 +2191,7 @@ fn check_law_context(
                 span,
                 format!(
                     "Invalid context import `{}.{name}`: field `{field}` has unbound or inadmissible type {ty}",
-                    nominal_owners[name].1
+                    nominal_owners[name].module
                 ),
             ));
         }
@@ -2163,9 +2199,9 @@ fn check_law_context(
     // Only the exact owner may contribute a selected layout. In particular
     // a law context cannot introduce a foreign type that was not visible in
     // the ordinary target's checked registry.
-    for (name, (id, _)) in &nominal_owners {
-        if *id != target {
-            let registry = &checked.typeck[id.0 as usize].type_registry;
+    for (name, owner) in &nominal_owners {
+        if owner.id != target {
+            let registry = &checked.typeck[owner.id.0 as usize].type_registry;
             verify_proof::model::check_contextual_nominal_layout(name, &selected, registry)
                 .and_then(|()| verify_proof::model::check_contextual_nominal_layout(
                     name, &selected, &checked.typeck[idx].type_registry,
@@ -2221,6 +2257,20 @@ fn check_law_context(
             digest_bindings: bindings,
         },
     ))
+}
+
+fn contextual_declared_names(project: &ProjectData) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::<String, usize>::new();
+    for item in project
+        .module_parses
+        .iter()
+        .flat_map(|parse| parse.syntax().descendants().filter_map(Item::cast))
+    {
+        if let Some(name) = nominal_name(&item) {
+            *counts.entry(name).or_default() += 1;
+        }
+    }
+    counts
 }
 
 fn nominal_name(item: &Item) -> Option<String> {
@@ -2341,16 +2391,19 @@ fn contextual_model_limitation(law: &BoundLaw, context: &CheckedLawContext) -> O
     {
         return Some(format!(
             "contextual proof model does not support checked field `{}.{name}.{field}` of type `{ty}`",
-            context.nominal_owners[name].1
+            context.nominal_owners[name].module
         ));
     }
     context
         .nominal_owners
         .iter()
-        .find(|(_, (owner, _))| *owner != context.owner)
-        .map(|(name, (_, module))| format!(
-            "contextual proof model does not support checked cross-module nominal `{module}.{name}`"
-        ))
+        .find(|(_, owner)| owner.id != context.owner)
+        .map(|(name, owner)| {
+            format!(
+                "contextual proof model does not support checked cross-module nominal `{}.{name}`",
+                owner.module
+            )
+        })
 }
 
 fn parameter_count(function: &FnDef) -> usize {
@@ -2464,25 +2517,35 @@ fn contextual_nominal_owners<'a>(
     BTreeMap<String, verify_proof::model::ContextualNominalOwner<'a>>,
     verify_solver::EncodingError,
 > {
+    let declared_names = contextual_declared_names(project);
     context
         .nominal_owners
         .iter()
-        .map(|(name, (id, module))| {
+        .map(|(name, selection)| {
+            if declared_names.get(name) != Some(&1) {
+                return Err(format!(
+                    "contextual nominal `{name}` has no unique checked declaration"
+                )
+                .into());
+            }
+            let id = selection.id;
+            let module = &selection.module;
             let owner = project
                 .graph
                 .modules
                 .get(id.0 as usize)
                 .ok_or("missing contextual nominal source owner")?;
-            if owner.name != *module
-                || owner.dependency_root.is_some()
-                || owner.path.is_absolute()
-                || owner.is_entry
-            {
+            let correct_package = if let Some(dependency) = &selection.dependency {
+                project.direct_path_context_owner(id) == Some(dependency)
+            } else {
+                owner.dependency_root.is_none() && !owner.path.is_absolute()
+            };
+            if owner.name != *module || owner.is_entry || !correct_package {
                 return Err(
                     "contextual nominal source owner disagrees with checked binding".into(),
                 );
             }
-            if project.graph.resolve(module) != Some(*id) {
+            if project.graph.resolve(module) != Some(id) {
                 return Err("contextual nominal module resolution disagrees".into());
             }
             let idx = id.0 as usize;
@@ -2516,8 +2579,9 @@ fn contextual_nominal_owners<'a>(
             Ok((
                 name.clone(),
                 verify_proof::model::ContextualNominalOwner {
-                    id: *id,
+                    id,
                     module,
+                    dependency: selection.dependency.as_ref(),
                     registry,
                 },
             ))
@@ -3313,13 +3377,35 @@ mod contextual_admission_tests {
         requirement: &str,
         other_sources: &[(&str, &str)],
     ) -> Fixture {
+        fixture_with_dependency(file, implementation, requirement, other_sources, None)
+    }
+
+    fn fixture_with_dependency(
+        file: &str,
+        implementation: &str,
+        requirement: &str,
+        other_sources: &[(&str, &str)],
+        dependency_source: Option<&str>,
+    ) -> Fixture {
         let directory = tempfile::tempdir().unwrap();
-        let root = directory.path();
-        fs::write(
-            root.join("mesh.toml"),
-            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
+        let mut manifest = "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n".to_owned();
+        let root = if let Some(source) = dependency_source {
+            let root = directory.path().join("app");
+            let dependency = directory.path().join("record");
+            fs::create_dir_all(&root).unwrap();
+            fs::create_dir_all(&dependency).unwrap();
+            fs::write(
+                dependency.join("mesh.toml"),
+                "[package]\nname = \"bind-record\"\nversion = \"0.1.0\"\n",
+            )
+            .unwrap();
+            fs::write(dependency.join("record_json.mpl"), source).unwrap();
+            manifest.push_str("[dependencies]\nbind-record = { path = \"../record\" }\n");
+            root
+        } else {
+            directory.path().to_path_buf()
+        };
+        fs::write(root.join("mesh.toml"), manifest).unwrap();
         // Force dependency order to differ from module-id order. The target
         // file sorts before Zzz, but its ordinary import makes Zzz lower first.
         fs::write(root.join("aaa.mpl"), "fn unused() -> Int = 1\n").unwrap();
@@ -3336,7 +3422,7 @@ mod contextual_admission_tests {
         for (file, source) in other_sources {
             fs::write(root.join(file), source).unwrap();
         }
-        let project = load_modules(root, None, &[], false, &read_file).unwrap();
+        let project = load_modules(&root, None, &[], false, &read_file).unwrap();
         let mut checked = check_project(&project, false);
         for result in &checked.typeck {
             assert!(result.errors.is_empty(), "{:?}", result.errors);
@@ -3547,9 +3633,14 @@ end
         // A retained selection pointing at an importer rather than the
         // declaration must fail before the model-domain limitation.
         let context = fixture.law.context.as_mut().unwrap();
-        context
-            .nominal_owners
-            .insert("QueueEntry".into(), (context.owner, context.module.clone()));
+        context.nominal_owners.insert(
+            "QueueEntry".into(),
+            SelectedNominalOwner {
+                id: context.owner,
+                module: context.module.clone(),
+                dependency: None,
+            },
+        );
         assert_refused(
             &fixture,
             Code::LawUnverified,
@@ -3866,6 +3957,331 @@ end
                 "{name}"
             );
         }
+    }
+
+    const JSON_DEPENDENCY: &str =
+        include_str!("../tests/fixtures/context/actual_parser/record/record_json.mpl");
+    const JSON_TARGET: &str = "from RecordJson import JsonValue
+pub fn keep(note :: String, value :: JsonValue) -> JsonValue = value
+";
+    const JSON_REQUIREMENT: &str = "context from RecordJson import JsonValue
+from ContextJson import keep
+law keep(note :: String, value :: JsonValue) -> JsonValue do value end
+";
+
+    fn json_dependency_fixture() -> Fixture {
+        fixture_with_dependency(
+            "context_json.mpl",
+            JSON_TARGET,
+            JSON_REQUIREMENT,
+            &[],
+            Some(JSON_DEPENDENCY),
+        )
+    }
+
+    #[test]
+    fn contextual_dependency_owner_and_recursive_layout_are_checked_before_unsupported() {
+        let mut fixture = json_dependency_fixture();
+        assert_refused(
+            &fixture,
+            Code::LawUnsupported,
+            "checked signature type `String`",
+        );
+        let owner_id = fixture.project.graph.resolve("RecordJson").unwrap();
+        let index = fixture
+            .project
+            .compilation_order
+            .iter()
+            .position(|id| *id == owner_id)
+            .unwrap();
+        let original = fixture.modules[index].clone();
+        let layout = fixture.modules[index]
+            .sum_types
+            .iter_mut()
+            .find(|def| def.name == "JsonValue")
+            .unwrap();
+        assert_eq!(layout.variants[4].fields, vec![MirType::Ptr]);
+        assert_eq!(layout.variants[5].fields, vec![MirType::Ptr]);
+        layout.variants[5].tag = 4;
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "native MIR layout disagree for `JsonValue`",
+        );
+        fixture.modules[index] = original.clone();
+
+        fixture.modules[index]
+            .sum_types
+            .iter_mut()
+            .find(|def| def.name == "JsonValue")
+            .unwrap()
+            .variants[5]
+            .fields[0] = MirType::Int;
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "native MIR layout disagree for `JsonValue`",
+        );
+        fixture.modules[index] = original.clone();
+
+        assert!(fixture.modules[index]
+            .sum_types
+            .iter_mut()
+            .find(|def| def.name == "JsonValue")
+            .unwrap()
+            .variants
+            .pop().is_some());
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "native MIR layout disagree for `JsonValue`",
+        );
+        fixture.modules[index] = original.clone();
+        fixture.modules[index]
+            .structs
+            .push(mesh_codegen::mir::MirStructDef {
+                name: "JsonValue".into(),
+                fields: Vec::new(),
+            });
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "native MIR layout disagree for `JsonValue`",
+        );
+        fixture.modules[index] = original.clone();
+
+        fixture.modules[index]
+            .sum_types
+            .retain(|def| def.name != "JsonValue");
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "native MIR layout disagree for `JsonValue`",
+        );
+        fixture.modules[index] = original;
+
+        // Corrupt a pointee type while leaving every pointer-sized MIR field
+        // unchanged. A different checked layout is still a refusal.
+        let registry = &mut fixture.checked.typeck[owner_id.0 as usize].type_registry;
+        let def = registry.sum_type_defs.get_mut("JsonValue").unwrap();
+        let original = def.variants[5].fields[0].clone();
+        def.variants[5].fields[0] =
+            mesh_typeck::VariantFieldInfo::Positional(Ty::list(Ty::Tuple(vec![
+                Ty::bool(),
+                Ty::Con(mesh_typeck::ty::TyCon::new("JsonValue")),
+            ])));
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "checked contextual nominal layout disagrees",
+        );
+        fixture.checked.typeck[owner_id.0 as usize]
+            .type_registry
+            .sum_type_defs
+            .get_mut("JsonValue")
+            .unwrap()
+            .variants[5]
+            .fields[0] = original;
+
+        let expected = &mut fixture
+            .law
+            .expected_types
+            .type_registry
+            .sum_type_defs
+            .get_mut("JsonValue")
+            .unwrap()
+            .variants[5]
+            .fields[0];
+        let original = expected.clone();
+        *expected = mesh_typeck::VariantFieldInfo::Positional(Ty::list(Ty::int()));
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "checked contextual nominal layout disagrees",
+        );
+        fixture
+            .law
+            .expected_types
+            .type_registry
+            .sum_type_defs
+            .get_mut("JsonValue")
+            .unwrap()
+            .variants[5]
+            .fields[0] = original;
+
+        let target = owner_index(&fixture);
+        let original = fixture.modules[target].clone();
+        fixture.modules[target]
+            .functions
+            .iter_mut()
+            .find(|f| f.name == fixture.law.symbol)
+            .unwrap()
+            .params[1]
+            .1 = MirType::Ptr;
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "native MIR representation disagree",
+        );
+        fixture.modules[target] = original;
+
+        // The retained checked owner is not just a package/module spelling.
+        let binding = fixture
+            .law
+            .context
+            .as_mut()
+            .unwrap()
+            .nominal_owners
+            .get_mut("JsonValue")
+            .unwrap();
+        binding.dependency.as_mut().unwrap().root = PathBuf::from("/wrong/record");
+        assert_refused(&fixture, Code::LawUnverified, "source owner disagrees");
+    }
+
+    #[test]
+    fn contextual_dependency_requires_independent_expected_lowering() {
+        let fixture = json_dependency_fixture();
+        let law = &fixture.law;
+        let context = law.context.as_ref().unwrap();
+        let (mut expected_module, entries) =
+            mesh_codegen::mir::lower::lower_contextual_law_to_mir_with_signatures(
+                &law.expected,
+                &law.expected_types,
+                &context.selected,
+                MirSourceId(fixture.project.module_parses.len()),
+            )
+            .unwrap();
+        let declarations = verify_proof::nominal_declarations(&fixture.project, &fixture.checked);
+        let callees = verify_proof::checked_callees(
+            &fixture.project,
+            &fixture.checked,
+            &fixture.modules,
+            &fixture.signatures,
+        );
+        let actual = callees[law.symbol.as_str()];
+        let session = verify_proof::ModelSession::new(&fixture.modules, &declarations)
+            .with_callees(callees)
+            .with_project_owners(&fixture.project, &law.entry.target.package);
+        let mut owners =
+            contextual_nominal_owners(context, &fixture.project, &fixture.checked).unwrap();
+        let entry = entries
+            .iter()
+            .find(|entry| entry.source_name == "keep")
+            .unwrap();
+        let check = |module: &MirModule, owners: &BTreeMap<String, verify_proof::model::ContextualNominalOwner<'_>>| {
+            let expected = verify_proof::CheckedCallee {
+                function: lowered_function(module, &entry.symbol).unwrap(),
+                signature: &entry.signature,
+                registry: &law.expected_types.type_registry,
+                lowering: Some(entry),
+            };
+            session.check_contextual_result(
+                context.owner, &context.module, &law.entry.target.package,
+                &context.selected, owners, actual, expected, None, module,
+            ).map(|_| ())
+        };
+        check(&expected_module, &owners).unwrap();
+        // A correct checked source owner does not license a wrong isolated
+        // native sum layout or a wrong function ABI.
+        let mut wrong = expected_module.clone();
+        wrong
+            .sum_types
+            .iter_mut()
+            .find(|def| def.name == "JsonValue")
+            .unwrap()
+            .variants[4]
+            .fields[0] = MirType::Int;
+        assert!(check(&wrong, &owners)
+            .unwrap_err()
+            .reason
+            .contains("native MIR layout disagree"));
+        wrong = expected_module.clone();
+        wrong
+            .functions
+            .iter_mut()
+            .find(|f| f.name == entry.symbol)
+            .unwrap()
+            .params[1]
+            .1 = MirType::Ptr;
+        assert!(check(&wrong, &owners)
+            .unwrap_err()
+            .reason
+            .contains("native MIR representation disagree"));
+        expected_module
+            .sum_types
+            .retain(|def| def.name != "JsonValue");
+        assert!(check(&expected_module, &owners)
+            .unwrap_err()
+            .reason
+            .contains("native MIR layout disagree"));
+        owners.get_mut("JsonValue").unwrap().dependency = None;
+        assert!(check(&wrong, &owners)
+            .unwrap_err()
+            .reason
+            .contains("different checked owner"));
+    }
+
+    #[test]
+    fn contextual_dependency_checks_actual_premise_before_refusing_model() {
+        let source = "from RecordJson import JsonValue
+pub fn eligible(ready :: Bool) -> Bool = ready
+pub fn keep(ready :: Bool) -> JsonValue = JsonNull
+";
+        let requirement = "context from RecordJson import JsonValue
+premise keep from ContextJson import eligible
+from ContextJson import keep
+law keep(ready :: Bool) -> JsonValue do JsonNull end
+";
+        let mut fixture = fixture_with_dependency(
+            "context_json.mpl",
+            source,
+            requirement,
+            &[],
+            Some(JSON_DEPENDENCY),
+        );
+        assert_refused(&fixture, Code::LawUnsupported, "checked field");
+        let target = owner_index(&fixture);
+        let premise = &fixture.law.premise.as_ref().unwrap().symbol;
+        fixture.modules[target]
+            .functions
+            .iter_mut()
+            .find(|f| &f.name == premise)
+            .unwrap()
+            .body = mesh_codegen::mir::MirExpr::IntLit(1, MirType::Int);
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "native MIR representation disagree",
+        );
+    }
+
+    #[test]
+    fn contextual_dependency_rejects_unsized_mixed_aggregate_cycle_before_model_limitation() {
+        let dependency = "pub struct CycleRecord do
+  note :: String
+  payload :: CycleSum
+end
+pub type CycleSum do
+  Again(CycleRecord)
+  Done
+end
+";
+        let source = "from RecordJson import CycleRecord, CycleSum
+pub fn keep(note :: String, value :: CycleRecord) -> CycleRecord = value
+";
+        let requirement = "context from RecordJson import CycleRecord
+context from RecordJson import CycleSum
+from ContextJson import keep
+law keep(note :: String, value :: CycleRecord) -> CycleRecord do value end
+";
+        let fixture = fixture_with_dependency(
+            "context_json.mpl",
+            source,
+            requirement,
+            &[],
+            Some(dependency),
+        );
+        assert_refused(&fixture, Code::LawUnverified, "holds itself by value");
     }
 
     #[test]
