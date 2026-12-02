@@ -7,6 +7,7 @@ use proc_macro2::{Delimiter, Span, TokenStream, TokenTree};
 use syn::parse::discouraged::Speculative;
 use syn::parse::{Parse, ParseStream, Parser};
 use syn::punctuated::Punctuated;
+use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{Meta, Token};
 
@@ -148,43 +149,35 @@ fn requires_test(meta: &Meta) -> bool {
     }
 }
 
-/// Consume exactly one attributed Rust construct on a successful fork.
-/// List entries must end at a comma or the end of their enclosing group:
-/// e.g. a variant parser accepting the name of a named field is not enough.
-fn consume_prefix<T>(
-    input: ParseStream<'_>,
-    parse: fn(ParseStream<'_>) -> syn::Result<T>,
-    list_entry: bool,
-) -> bool {
+/// Consume exactly one ordinary item, statement or explicit match arm
+/// on a successful fork. List entries use their parsed AST extent instead.
+fn consume_prefix<T>(input: ParseStream<'_>, parse: fn(ParseStream<'_>) -> syn::Result<T>) -> bool {
     let fork = input.fork();
-    if parse(&fork).is_err() || (list_entry && !fork.is_empty() && !fork.peek(Token![,])) {
+    if parse(&fork).is_err() {
         return false;
     }
     input.advance_to(&fork);
     true
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Construct {
-    Arm,
-    Variant,
-    NamedField,
-    UnnamedField,
-    FieldValue,
-}
+type Location = (usize, usize);
 
-/// Attribute locations come from the enclosing parsed Rust syntax, not
-/// from guessing whether the following tokens look like a type or an
-/// expression. Preserve the token walk (including opaque macro tokens).
+/// List-entry extents come from the enclosing parsed Rust syntax, not
+/// from guessing a prefix grammar. Preserve the original token walk.
 #[derive(Default)]
 struct Constructs {
-    by_attribute: HashMap<(usize, usize), Construct>,
+    by_attribute: HashMap<Location, Location>,
     conflict: Option<syn::Error>,
 }
 
-fn span_key(span: Span) -> (usize, usize) {
+fn span_key(span: Span) -> Location {
     let start = span.start();
     (start.line, start.column)
+}
+
+fn span_end(span: Span) -> Location {
+    let end = span.end();
+    (end.line, end.column)
 }
 
 // Do not build an AST index when there is no outer test-only attribute
@@ -216,70 +209,132 @@ impl Constructs {
         Ok(constructs)
     }
 
-    fn record(&mut self, attrs: &[syn::Attribute], construct: Construct) {
+    fn record(&mut self, attrs: &[syn::Attribute], node: &impl Spanned) {
+        if attrs.is_empty() {
+            return;
+        }
+        // Outside procedural macros, the source token stream has actual
+        // joined spans. The walker checks that the end matches an original
+        // token boundary in the same group before using this extent.
+        let end = span_end(node.span());
         for attr in attrs {
             let span = attr.pound_token.span;
             if self
                 .by_attribute
-                .insert(span_key(span), construct)
-                .is_some_and(|previous| previous != construct)
+                .insert(span_key(span), end)
+                .is_some_and(|previous| previous != end)
             {
                 self.conflict = Some(syn::Error::new(span, "ambiguous attributed construct"));
             }
         }
     }
+
+    // A literal item sequence inside a macro has concrete grammar too.
+    // Do not guess the meaning of a partial macro template: if the entire
+    // group is not an item sequence, look only for nested complete groups.
+    fn literal_items(&mut self, tokens: TokenStream) {
+        if !has_test_attribute(tokens.clone()) {
+            return;
+        }
+        if let Ok(file) = syn::parse2::<syn::File>(tokens.clone()) {
+            self.visit_file(&file);
+        } else {
+            for token in tokens {
+                if let TokenTree::Group(group) = token {
+                    self.literal_items(group.stream());
+                }
+            }
+        }
+    }
 }
 
+// These are concrete attributed list entries for which ordinary statement
+// parsing does not establish the boundary. Use the same extent rule for
+// declared types, initializer expressions, patterns, and parameters.
 impl<'ast> Visit<'ast> for Constructs {
     fn visit_arm(&mut self, node: &'ast syn::Arm) {
-        self.record(&node.attrs, Construct::Arm);
+        self.record(&node.attrs, node);
         visit::visit_arm(self, node);
     }
 
     fn visit_variant(&mut self, node: &'ast syn::Variant) {
-        self.record(&node.attrs, Construct::Variant);
+        self.record(&node.attrs, node);
         visit::visit_variant(self, node);
     }
 
     fn visit_field(&mut self, node: &'ast syn::Field) {
-        let construct = if node.ident.is_some() {
-            Construct::NamedField
-        } else {
-            Construct::UnnamedField
-        };
-        self.record(&node.attrs, construct);
+        self.record(&node.attrs, node);
         visit::visit_field(self, node);
     }
 
     fn visit_field_value(&mut self, node: &'ast syn::FieldValue) {
-        self.record(&node.attrs, Construct::FieldValue);
+        self.record(&node.attrs, node);
         visit::visit_field_value(self, node);
+    }
+
+    fn visit_field_pat(&mut self, node: &'ast syn::FieldPat) {
+        self.record(&node.attrs, node);
+        visit::visit_field_pat(self, node);
+    }
+
+    fn visit_pat_type(&mut self, node: &'ast syn::PatType) {
+        self.record(&node.attrs, node);
+        visit::visit_pat_type(self, node);
+    }
+
+    fn visit_receiver(&mut self, node: &'ast syn::Receiver) {
+        self.record(&node.attrs, node);
+        visit::visit_receiver(self, node);
+    }
+
+    fn visit_bare_fn_arg(&mut self, node: &'ast syn::BareFnArg) {
+        self.record(&node.attrs, node);
+        visit::visit_bare_fn_arg(self, node);
+    }
+
+    fn visit_variadic(&mut self, node: &'ast syn::Variadic) {
+        self.record(&node.attrs, node);
+        visit::visit_variadic(self, node);
+    }
+
+    fn visit_bare_variadic(&mut self, node: &'ast syn::BareVariadic) {
+        self.record(&node.attrs, node);
+        visit::visit_bare_variadic(self, node);
+    }
+
+    fn visit_type_param(&mut self, node: &'ast syn::TypeParam) {
+        self.record(&node.attrs, node);
+        visit::visit_type_param(self, node);
+    }
+
+    fn visit_const_param(&mut self, node: &'ast syn::ConstParam) {
+        self.record(&node.attrs, node);
+        visit::visit_const_param(self, node);
+    }
+
+    fn visit_lifetime_param(&mut self, node: &'ast syn::LifetimeParam) {
+        self.record(&node.attrs, node);
+        visit::visit_lifetime_param(self, node);
+    }
+
+    fn visit_pat_rest(&mut self, node: &'ast syn::PatRest) {
+        self.record(&node.attrs, node);
+        visit::visit_pat_rest(self, node);
+    }
+
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        self.literal_items(node.tokens.clone());
+        visit::visit_macro(self, node);
     }
 }
 
-fn split_test_construct(
-    input: ParseStream<'_>,
-    construct: Option<Construct>,
-) -> syn::Result<TokenStream> {
-    // A list entry's parser is chosen from its actual AST node. A comma
-    // alone is not a sufficient boundary: it may be a generic type comma
-    // where an expression parser accepts a shorter comparison.
-    let parsed = match construct {
-        Some(Construct::Arm) => consume_prefix(input, syn::Arm::parse, false),
-        Some(Construct::Variant) => consume_prefix(input, syn::Variant::parse, true),
-        Some(Construct::NamedField) => consume_prefix(input, syn::Field::parse_named, true),
-        Some(Construct::UnnamedField) => consume_prefix(input, syn::Field::parse_unnamed, true),
-        Some(Construct::FieldValue) => consume_prefix(input, syn::FieldValue::parse, true),
-        // Ordinary items/statements and unambiguous fat-arrow arms inside
-        // opaque macro groups retain their original prefix handling.
-        // Never guess a field or variant grammar without enclosing context.
-        None => {
-            consume_prefix(input, syn::Arm::parse, false)
-                || consume_prefix(input, syn::Item::parse, false)
-                || consume_prefix(input, syn::Stmt::parse, false)
-        }
-    };
-    if parsed {
+fn split_test_construct(input: ParseStream<'_>) -> syn::Result<TokenStream> {
+    // Ordinary items/statements and explicit fat-arrow arms inside opaque
+    // macro groups retain their prefix handling. No ambiguous field parse.
+    if consume_prefix(input, syn::Arm::parse)
+        || consume_prefix(input, syn::Item::parse)
+        || consume_prefix(input, syn::Stmt::parse)
+    {
         input.parse()
     } else {
         Err(input.error("expected cfg(test) construct in its Rust syntactic context"))
@@ -311,24 +366,26 @@ fn walk_tokens(
         let tail = &tokens[idx..];
         if !test_only && is_punct(token, '#') {
             if tail.get(1).is_some_and(is_cfg_test) {
-                let rest: TokenStream = tail[2..].iter().cloned().collect();
-                let construct = constructs
-                    .by_attribute
-                    .get(&span_key(token.span()))
-                    .copied();
-                let rest: Vec<_> =
-                    (|input: ParseStream<'_>| split_test_construct(input, construct))
-                        .parse2(rest)?
-                        .into_iter()
-                        .collect();
-                let end = tail.len() - rest.len();
+                let end = if let Some(&end) = constructs.by_attribute.get(&span_key(token.span())) {
+                    // The AST extent must end on one original token in this
+                    // group. Never consume a prefix based on a generic comma.
+                    tail[2..]
+                        .iter()
+                        .position(|next| span_end(next.span()) == end)
+                        .map(|last| last + 3)
+                        .ok_or_else(|| syn::Error::new(token.span(), "invalid cfg(test) extent"))?
+                } else {
+                    let rest: TokenStream = tail[2..].iter().cloned().collect();
+                    let rest = split_test_construct.parse2(rest)?;
+                    tail.len() - rest.into_iter().count()
+                };
                 walk_tokens(
                     tail[2..end].iter().cloned().collect(),
                     true,
                     constructs,
                     visit,
                 )?;
-                tokens = rest;
+                tokens = tail[end..].to_vec();
                 idx = 0;
                 continue;
             }
@@ -752,5 +809,91 @@ fn cfg_test_opaque_macro_tokens_remain_visible() {
         "#,
         &["Before", "After"],
         &["Test"],
+    );
+}
+
+#[test]
+fn cfg_test_function_parameters_preserve_adjacent_parameters() {
+    assert_cfg_scope(
+        r#"
+        fn free(
+            before: [u8; Code::Before as usize],
+            #[cfg(test)] x: [u8; Code::Test as usize],
+            after: [u8; Code::Live as usize],
+        ) {}
+        impl Named {
+            fn method(&self,
+                #[cfg(test)] x: Pair<u8, [u8; Code::TestMethod as usize]>,
+                after: [u8; Code::LiveMethod as usize],
+            ) {}
+        }
+        "#,
+        &["Before", "Live", "LiveMethod"],
+        &["Test", "TestMethod"],
+    );
+}
+
+#[test]
+fn cfg_test_struct_pattern_fields_preserve_adjacent_patterns() {
+    assert_cfg_scope(
+        r#"
+        fn choose(x: Named) {
+            match x {
+                Named {
+                    before: Code::Before,
+                    #[cfg(test)] only: Code::Test | Code::TestAlt,
+                    after: Code::Live,
+                    #[cfg(test)] ref shorthand,
+                    ..
+                } => Code::LiveBody,
+            }
+        }
+        "#,
+        &["Before", "Live", "LiveBody"],
+        &["Test", "TestAlt"],
+    );
+}
+
+#[test]
+fn cfg_test_type_parameters_and_bare_function_parameters() {
+    assert_cfg_scope(
+        r#"
+        struct Generic<
+            #[cfg(test)] T = Pair<u8, [u8; Code::TestType as usize]>,
+            U = [u8; Code::LiveType as usize],
+            #[cfg(test)] V = [u8; Code::TestLast as usize]
+        > { live: [u8; Code::LiveField as usize] }
+        type F = fn(
+            #[cfg(test)] x: [u8; Code::TestBare as usize],
+            y: [u8; Code::LiveBare as usize],
+        );
+        "#,
+        &["LiveType", "LiveField", "LiveBare"],
+        &["TestType", "TestLast", "TestBare"],
+    );
+}
+
+#[test]
+fn cfg_test_literal_macro_item_fields_preserve_adjacent_fields() {
+    assert_cfg_scope(
+        r#"
+        macro_rules! example {
+            () => {
+                struct Named {
+                    #[cfg(test)] only: Pair<u8, [u8; Code::TestStruct as usize]>,
+                    after: [u8; Code::LiveStruct as usize],
+                }
+                enum Choice {
+                    Named {
+                        #[cfg(test)] only: [u8; Code::TestEnum as usize],
+                        after: [u8; Code::LiveEnum as usize],
+                    },
+                    Live([u8; Code::LiveVariant as usize]),
+                }
+            };
+        }
+        "#,
+        &["LiveStruct", "LiveEnum", "LiveVariant"],
+        &["TestStruct", "TestEnum"],
     );
 }
