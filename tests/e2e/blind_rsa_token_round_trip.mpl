@@ -64,7 +64,11 @@ fn round_trip() -> Int!CryptoError do
   # Redeemer: verifies and records the nullifier.
   let nullifier = redeem(issuer_key, token)?
   println("nullifier:#{Bytes.length(nullifier)}")
-  let forged = joined(slice(token, 0, 97)?, bytes_of("ff")?)?
+  let replacement = if Bytes.to_hex(slice(input, 97, 1)?) == "ff" do "00" else "ff" end
+  let forged = joined(slice(input, 0, 97)?, bytes_of(replacement)?)?
+  if Bytes.to_hex(forged) == Bytes.to_hex(input) do
+    return Err(InternalFailure)
+  end
   case redeem(issuer_key, joined(forged, authenticator)?) do
     Err(InvalidSignature) -> println("forged:refused")
     _ -> println("forged:accepted")
