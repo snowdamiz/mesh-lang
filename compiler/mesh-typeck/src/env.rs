@@ -15,6 +15,7 @@ pub(crate) struct Binding {
     pub scheme: Scheme,
     pub function: Option<FunctionReference>,
     pub let_definition: Option<TextRange>,
+    pub lexical_definition: Option<TextRange>,
 }
 
 /// A type environment: a stack of scopes mapping names to type schemes.
@@ -74,8 +75,22 @@ impl TypeEnv {
                     scheme,
                     function,
                     let_definition,
+                    lexical_definition: None,
                 },
             );
+    }
+
+    // Only attach provenance to the binding just inserted in this scope.
+    // Unsupported binding forms use the ordinary insert path and have no
+    // lexical-definition identity.
+    pub(crate) fn mark_lexical_definition(
+        &mut self,
+        name: &str,
+        declaration: TextRange,
+    ) -> Option<&Scheme> {
+        let binding = self.scopes.last_mut()?.get_mut(name)?;
+        binding.lexical_definition = Some(declaration);
+        Some(&binding.scheme)
     }
 
     /// Look up a name, searching from the innermost scope outward.

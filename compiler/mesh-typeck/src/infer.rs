@@ -33,6 +33,7 @@ use crate::exhaustiveness::{
     self, ConstructorSig, LitKind as AbsLitKind, Pat as AbsPat, TypeInfo as AbsTypeInfo,
     TypeRegistry as AbsTypeRegistry,
 };
+use crate::lexical_provenance::{BindingKind, BindingSite};
 use crate::ownership::source_function_name;
 use crate::traits::{
     AssocTypeDef as TraitAssocTypeDef, ImplDef as TraitImplDef, ImplMethodSig, ImplProblem,
@@ -4832,6 +4833,7 @@ fn infer_with_imports_impl(
     law_helpers: &[(String, String, Ty)],
 ) -> Result<TypeckResult, (String, String)> {
     let mut ctx = InferCtx::new();
+    ctx.lexical_provenance = crate::lexical_provenance::LexicalProvenance::for_parse(parse);
     ctx.project_modules = import_ctx.project_modules.clone();
     ctx.current_module = import_ctx.current_module.clone();
     ctx.test_builtins = import_ctx.test_builtins;
@@ -5749,8 +5751,11 @@ fn infer_with_imports_impl(
         .map(|(mod_name, functions)| (mod_name.clone(), functions.keys().cloned().collect()))
         .collect();
 
+    let mut lexical_provenance = std::mem::take(&mut ctx.lexical_provenance);
+    lexical_provenance.resolve_types(&mut ctx);
     Ok(TypeckResult {
         layout_only_nominal_constructors,
+        lexical_provenance,
         proof_values: local_proof_values,
         types: resolved_types,
         errors: ctx.errors,
@@ -9192,6 +9197,33 @@ fn infer_let_binding(
                     binding_span: let_.syntax().text_range(),
                 },
             )?;
+            // This is the actual just-installed pattern environment. Do
+            // not infer binder identity from an occurrence or from MIR.
+            if let (Some(block), Pattern::Tuple(tuple)) = (lexical_let_scope(env, let_), pat) {
+                let parts: Vec<_> = tuple.patterns().collect();
+                if parts
+                    .iter()
+                    .all(|part| matches!(part, Pattern::Ident(_) | Pattern::Wildcard(_)))
+                {
+                    for (index, part) in parts.iter().enumerate() {
+                        if let Pattern::Ident(ident) = part {
+                            if let Some(name) = ident.name() {
+                                note_lexical_binding(
+                                    ctx,
+                                    env,
+                                    name.text(),
+                                    BindingSite {
+                                        declaration: ident.syntax().text_range(),
+                                        owner: let_.syntax().text_range(),
+                                        scope: block,
+                                        kind: BindingKind::TupleLet(index),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
         None => {
             // The parser reads an initializer only after a pattern or a name.
@@ -9203,7 +9235,22 @@ fn infer_let_binding(
                 .function_references
                 .get(&init_expr.syntax().text_range())
                 .cloned();
-            env.insert_binding(name, scheme, function, Some(let_.syntax().text_range()));
+            let range = let_.syntax().text_range();
+            let scope = lexical_let_scope(env, let_);
+            env.insert_binding(name.clone(), scheme, function, Some(range));
+            if let Some(block) = scope {
+                note_lexical_binding(
+                    ctx,
+                    env,
+                    &name,
+                    BindingSite {
+                        declaration: range,
+                        owner: range,
+                        scope: block,
+                        kind: BindingKind::NamedLet,
+                    },
+                );
+            }
         }
     }
 
@@ -9211,6 +9258,20 @@ fn infer_let_binding(
     types.insert(let_.syntax().text_range(), resolved.clone());
 
     Ok(resolved)
+}
+
+fn lexical_let_scope(env: &TypeEnv, binding: &LetBinding) -> Option<TextRange> {
+    let parent = binding.syntax().parent()?;
+    (env.depth() > 1 && parent.kind() == SyntaxKind::BLOCK).then(|| parent.text_range())
+}
+
+fn note_lexical_binding(ctx: &mut InferCtx, env: &mut TypeEnv, name: &str, site: BindingSite) {
+    if !ctx.lexical_provenance.enabled() {
+        return;
+    }
+    if let Some(scheme) = env.mark_lexical_definition(name, site.declaration) {
+        ctx.lexical_provenance.record_binding(site, name, scheme);
+    }
 }
 
 fn validate_let_destructuring_pattern(pattern: &Pattern) -> Result<(), TypeError> {
@@ -9344,7 +9405,7 @@ fn infer_fn_def(
                 }
             }
         }
-        for param in param_list.params() {
+        for (index, param) in param_list.params().enumerate() {
             let (param_ty, tp_name) = if let Some(ann) = param.type_annotation() {
                 if let Some(name) = annotation_type_param(&ann, &type_params) {
                     (type_params[&name].clone(), Some(name))
@@ -9359,7 +9420,27 @@ fn infer_fn_def(
 
             if let Some(name_tok) = param.name() {
                 let name_text = name_tok.text().to_string();
-                env.insert(name_text, Scheme::mono(param_ty.clone()));
+                env.insert(name_text.clone(), Scheme::mono(param_ty.clone()));
+                if !is_native
+                    && !is_export
+                    && fn_.guard().is_none()
+                    && fn_
+                        .syntax()
+                        .parent()
+                        .is_some_and(|parent| parent.kind() == SyntaxKind::SOURCE_FILE)
+                {
+                    note_lexical_binding(
+                        ctx,
+                        env,
+                        &name_text,
+                        BindingSite {
+                            declaration: param.syntax().text_range(),
+                            owner: fn_.syntax().text_range(),
+                            scope: fn_.syntax().text_range(),
+                            kind: BindingKind::FunctionParameter(index),
+                        },
+                    );
+                }
             }
             param_types.push(param_ty);
             param_type_param_names.push(tp_name);
@@ -10387,7 +10468,12 @@ fn infer_name_ref(ctx: &mut InferCtx, env: &TypeEnv, name_ref: &NameRef) -> Resu
         return monitor_type(ctx, env, &module, name_ref.syntax().text_range());
     }
 
-    match env.binding(&name) {
+    let binding = env.binding(&name);
+    ctx.lexical_provenance.record_reference(
+        name_ref.syntax().text_range(),
+        binding.and_then(|binding| binding.lexical_definition),
+    );
+    match binding {
         Some(binding) => {
             let scheme = &binding.scheme;
             if scheme.ty.is_callable_theorem() {
@@ -12789,7 +12875,18 @@ fn infer_closure(
             };
             if let Some(name_tok) = param.name() {
                 let name_text = name_tok.text().to_string();
-                env.insert(name_text, Scheme::mono(param_ty.clone()));
+                env.insert(name_text.clone(), Scheme::mono(param_ty.clone()));
+                note_lexical_binding(
+                    ctx,
+                    env,
+                    &name_text,
+                    BindingSite {
+                        declaration: param.syntax().text_range(),
+                        owner: closure.syntax().text_range(),
+                        scope: closure.syntax().text_range(),
+                        kind: BindingKind::ClosureParameter(param_idx),
+                    },
+                );
             }
             param_types.push(param_ty);
         }
@@ -14068,6 +14165,10 @@ fn infer_field_access(
         {
             if base_name == "Queue" && field_name == "pop" {
                 ctx.queue_pop_references.insert(fa.syntax().text_range());
+            }
+            if base_name == "List" && field_name == "any" {
+                ctx.lexical_provenance
+                    .record_list_any(fa.syntax().text_range());
             }
             if base_name == "Jobs"
                 && matches!(field_name.as_str(), "start" | "start_effects" | "drain")
