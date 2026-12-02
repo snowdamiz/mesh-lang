@@ -239,6 +239,7 @@ fn native_bind_utc_day_exact_law_and_definedness_replay() {
     );
     assert_eq!(matched["project_match"], "matched");
     assert_eq!(matched["assurance"], "native_second_checker");
+    artifacts::ensure_mesh_rt_staticlib();
     let compiled = run(cli(root).arg("test").arg(root));
     assert!(
         compiled.status.success(),
@@ -300,6 +301,7 @@ fn native_bind_round_up_exact_law_admits_arithmetic_but_does_not_waive_budget() 
         "tests/round_up.test.mpl",
         include_str!("fixtures/laws/bind-quota-arithmetic/round_up.test.mpl"),
     );
+    artifacts::ensure_mesh_rt_staticlib();
     let compiled = run(cli(behavior_root).arg("test").arg(behavior_root));
     assert!(
         compiled.status.success(),
