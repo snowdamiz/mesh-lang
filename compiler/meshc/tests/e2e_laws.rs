@@ -5731,6 +5731,10 @@ fn checked_queue_pop_only_does_not_admit_actual_retry_cache_closures() {
         inventory["laws"][0]["target"]["function"],
         "record_write_result"
     );
+    assert_eq!(
+        inventory["laws"][0]["requirement_digest"],
+        "bf66e1c4c749bfea547c073dae5c7168fba5439095b3811def213cd09dcfe9bc"
+    );
     for backend in ["native", "reference"] {
         let output = Command::new(env!("CARGO_BIN_EXE_meshc"))
             .arg("verify")

@@ -381,6 +381,10 @@ fn check_wrapper(function: &MirFunction, item: &Element) -> Result<(), Failure> 
     Ok(())
 }
 
+fn contains_self_type(ty: &Ty) -> bool {
+    matches!(ty, Ty::Con(con) if con.name == "Self") || ty.parts().any(contains_self_type)
+}
+
 // A checked use of the same possible specialization must not disappear
 // along with its MIR call/metadata. The emitted label is only a conservative
 // collision filter here; checked_use establishes the full identity.
@@ -388,25 +392,40 @@ fn relevant_checked_uses(
     types: &TypeckResult,
     symbol: &str,
     source: MirSourceId,
-) -> Vec<MirSourceSpan> {
-    types
-        .queue_pop_references
-        .iter()
-        .filter_map(|range| {
-            let Ty::Fun(_, result) = types.types.get(range)? else {
-                return None;
-            };
-            // Use exactly the lowerer's element extraction and complete
-            // spelling here, including types outside our admitted fragment.
-            // A wider checked type may flatten to a selected nominal's
-            // symbol even when the conflicting MIR emission is absent.
-            let element = result.parts().next()?;
-            (queue_pop_specialization_symbol(element) == symbol).then_some(MirSourceSpan {
+) -> Result<Vec<MirSourceSpan>, Failure> {
+    let mut uses = Vec::new();
+    for range in &types.queue_pop_references {
+        let Some(callable @ Ty::Fun(_, result)) = types.types.get(range) else {
+            return Err("missing checked Queue.pop callable for collision scan".into());
+        };
+        // get_ty prefers spec_types: function and closure specialization
+        // can replace any inference variable in the checked callable, and
+        // default-method lowering can replace a Self constructor. Emission
+        // records cannot prove the absence of such an effective use when
+        // the emission itself is missing. Only invariant spellings can
+        // exclude a collision in this concrete, check-only slice.
+        if callable.has_type_vars() || contains_self_type(callable) {
+            return Err(
+                "specialization-dependent checked Queue.pop callable cannot establish noncollision"
+                    .into(),
+            );
+        }
+        // Use the same element and full spelling as the lowerer, including
+        // concrete types outside the admitted fragment.
+        let Ty::Tuple(parts) = result.as_ref() else {
+            return Err("missing checked Queue.pop pair for collision scan".into());
+        };
+        let [element, _] = parts.as_slice() else {
+            return Err("invalid checked Queue.pop pair for collision scan".into());
+        };
+        if queue_pop_specialization_symbol(element) == symbol {
+            uses.push(MirSourceSpan {
                 file: source,
                 span: Span::new(range.start().into(), range.end().into()),
-            })
-        })
-        .collect()
+            });
+        }
+    }
+    Ok(uses)
 }
 
 fn native_or_source_collision(
@@ -518,7 +537,7 @@ fn validate_definition(
         }
         spans.push((span, operand));
     }
-    if relevant_checked_uses(types, &origin.symbol, source)
+    if relevant_checked_uses(types, &origin.symbol, source)?
         .iter()
         .any(|site| {
             origin
@@ -715,7 +734,7 @@ pub(in crate::verify) fn check(
                     context,
                     None,
                 )?;
-            } else if has_definition || !relevant_checked_uses(actual_types, &origin.symbol, actual_source).is_empty() || module.functions.iter().any(|function| {
+            } else if has_definition || !relevant_checked_uses(actual_types, &origin.symbol, actual_source)?.is_empty() || module.functions.iter().any(|function| {
                 function.body.descendants().into_iter().any(|expr| {
                     matches!(expr, MirExpr::Var(name, _) if name == &origin.symbol)
                         || matches!(expr, MirExpr::MakeClosure { fn_name, .. } if fn_name == &origin.symbol)

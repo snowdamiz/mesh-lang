@@ -5290,11 +5290,68 @@ end
             .find(|entry| entry.source_name == "other")
             .unwrap()
             .source_file = original_source;
+        let copy_id = fixture.project.compilation_order[copy].0 as usize;
+        let copy_range = *fixture.checked.typeck[copy_id]
+            .queue_pop_references
+            .iter()
+            .next()
+            .unwrap();
+        let wrong_item = Ty::Con(mesh_typeck::ty::TyCon::with_module("Entry", "WrongOwner"));
+        let wrong_queue = Ty::queue(wrong_item.clone());
+        let original_type = fixture.checked.typeck[copy_id]
+            .types
+            .insert(
+                copy_range,
+                Ty::fun(
+                    vec![wrong_queue.clone()],
+                    Ty::Tuple(vec![wrong_item, wrong_queue]),
+                ),
+            )
+            .unwrap();
+        reject(&fixture, &expected, "nominal element owner or kind");
+        fixture.checked.typeck[copy_id]
+            .types
+            .insert(copy_range, original_type);
+        let entry_index = fixture.signatures[copy]
+            .iter()
+            .position(|entry| entry.source_name == "other")
+            .unwrap();
+        let original_entry = fixture.signatures[copy][entry_index].clone();
+        let call_span = fixture.modules[copy]
+            .functions
+            .iter()
+            .find(|function| function.name == "other")
+            .unwrap()
+            .body
+            .descendants()
+            .into_iter()
+            .find_map(|expr| match expr {
+                MirExpr::Call {
+                    source_span, func, ..
+                } if func.var_name() == Some("__queue_pop_Entry") => *source_span,
+                _ => None,
+            })
+            .unwrap();
+        let (_, recorded) = fixture.signatures[copy][entry_index]
+            .expression_types
+            .iter_mut()
+            .find(|(range, _)| {
+                u32::from(range.start()) == call_span.span.start
+                    && u32::from(range.end()) == call_span.span.end
+            })
+            .unwrap();
+        *recorded = Ty::Tuple(vec![Ty::bool(), Ty::queue(Ty::bool())]);
+        reject(
+            &fixture,
+            &expected,
+            "checked Queue.pop result element identity disagrees",
+        );
+        fixture.signatures[copy][entry_index] = original_entry;
         let original = fixture.modules[copy].clone();
         // This is an independent actual caller, not the law target or
         // selected helper. Keep its source binding, Queue.pop call and
         // recorded checked expression type untouched for each mutation.
-        let caller_mutations: [fn(&mut MirFunction); 5] = [
+        let caller_mutations: [fn(&mut MirFunction); 6] = [
             |caller| caller.params[0].1 = MirType::Int,
             |caller| caller.return_type = MirType::Int,
             |caller| caller.is_closure_fn = true,
@@ -5307,6 +5364,15 @@ end
                 caller.body = MirExpr::Block(
                     vec![caller.body.clone(), MirExpr::IntLit(0, MirType::Int)],
                     MirType::Int,
+                )
+            },
+            |caller| {
+                caller.body = MirExpr::Block(
+                    vec![
+                        MirExpr::Return(Box::new(MirExpr::IntLit(0, MirType::Int)), None),
+                        caller.body.clone(),
+                    ],
+                    MirType::Ptr,
                 )
             },
         ];
@@ -5465,6 +5531,114 @@ end
             &fixture,
             Code::LawUnverified,
             "actual Queue.pop specialization lacks checked emission origin",
+        );
+        let types = &mut fixture.checked.typeck[actual_id.0 as usize];
+        let range = *types.queue_pop_references.iter().next().unwrap();
+        let original_type = types.types.remove(&range).unwrap();
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "missing checked Queue.pop callable for collision scan",
+        );
+        fixture.checked.typeck[actual_id.0 as usize]
+            .types
+            .insert(range, Ty::int());
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "missing checked Queue.pop callable for collision scan",
+        );
+        // Default method overlays also substitute a named Self constructor,
+        // independent of inference variables. Exercise that scan boundary.
+        let item = Ty::Con(mesh_typeck::ty::TyCon::new("Self"));
+        let queue = Ty::queue(item.clone());
+        let callable = Ty::fun(vec![queue.clone()], Ty::Tuple(vec![item, queue]));
+        assert!(!callable.has_type_vars());
+        fixture.checked.typeck[actual_id.0 as usize]
+            .types
+            .insert(range, callable);
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "specialization-dependent checked Queue.pop callable cannot establish noncollision",
+        );
+        fixture.checked.typeck[actual_id.0 as usize]
+            .types
+            .insert(range, original_type);
+
+        // The original checker spelling of this generic Queue.pop is
+        // different, but the ordinary call to generic_tail causes lowering
+        // to specialize its body to List<Int> and emit the colliding label.
+        const GENERIC: &str = r#"fn generic_tail<T>(queue :: Queue<List<T>>) -> Queue<List<T>> do
+  let (_, tail) = Queue.pop(queue)
+  tail
+end
+pub fn other(queue :: Queue<List<Int>>) -> Queue<List<Int>> = generic_tail(queue)
+"#;
+        let mut generic = fixture_with_sources("rule.mpl", SOURCE, LAW, &[("copy.mpl", GENERIC)]);
+        let copy = generic
+            .project
+            .compilation_order
+            .iter()
+            .position(|id| generic.project.graph.get(*id).name == "Copy")
+            .unwrap();
+        let actual_id = generic.project.compilation_order[copy].0 as usize;
+        let types = &generic.checked.typeck[actual_id];
+        assert_eq!(types.queue_pop_references.len(), 1);
+        let range = *types.queue_pop_references.iter().next().unwrap();
+        let Ty::Fun(_, result) = &types.types[&range] else {
+            panic!("expected checked generic callable")
+        };
+        let original_element = result.parts().next().unwrap();
+        assert!(original_element.has_type_vars());
+        let symbol = "__queue_pop_List_of_Int_end";
+        assert_ne!(
+            mesh_codegen::mir::lower::queue_pop_specialization_symbol(original_element),
+            symbol
+        );
+        assert_eq!(generic.modules[copy].queue_pop_origins.len(), 1);
+        let origin = &generic.modules[copy].queue_pop_origins[0];
+        assert_eq!(origin.symbol, symbol);
+        assert_eq!(origin.element, Ty::list(Ty::int()));
+        assert_eq!(origin.uses.len(), 1);
+        assert_eq!(origin.uses[0].element, Ty::list(Ty::int()));
+        let generated = origin.definition_index;
+        let entry = generic.signatures[copy]
+            .iter()
+            .find(|entry| entry.source_name == "generic_tail")
+            .unwrap();
+        let queue = Ty::queue(Ty::list(Ty::int()));
+        assert_eq!(entry.signature, Ty::fun(vec![queue.clone()], queue));
+        let caller = entry.symbol.clone();
+        assert_refused(
+            &generic,
+            Code::LawUnverified,
+            "unsupported checked Queue element type",
+        );
+
+        generic.modules[copy].functions.remove(generated);
+        generic.modules[copy].queue_pop_origins.clear();
+        generic.modules[copy]
+            .functions
+            .iter_mut()
+            .find(|function| function.name == caller)
+            .unwrap()
+            .body = MirExpr::Var("queue".into(), MirType::Ptr);
+        assert!(generic.modules[copy].queue_pop_origins.is_empty());
+        assert!(generic.modules[copy].functions.iter().all(|function| {
+            function.name != symbol
+                && function.body.descendants().into_iter().all(|expr| {
+                    !matches!(expr, MirExpr::Var(name, _) | MirExpr::MakeClosure { fn_name: name, .. } if name == symbol)
+                })
+        }));
+        assert_eq!(
+            generic.checked.typeck[actual_id].queue_pop_references.len(),
+            1
+        );
+        assert_refused(
+            &generic,
+            Code::LawUnverified,
+            "specialization-dependent checked Queue.pop callable cannot establish noncollision",
         );
     }
 
