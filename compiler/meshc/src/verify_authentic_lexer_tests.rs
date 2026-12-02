@@ -284,6 +284,195 @@ fn assert_get_sites(
     }
 }
 
+fn assert_declared_callee(
+    fixture: &Fixture,
+    owner: ModuleId,
+    declaration: &FnDef,
+    callee: verify_proof::CheckedCallee<'_>,
+) {
+    let entry = callee.lowering.unwrap();
+    let id = owner.0 as usize;
+    let module = &fixture.modules[module_index(fixture, owner)];
+    let name = declaration.name().unwrap();
+    let source_name = name.text().unwrap();
+    let range = name.syntax().text_range();
+    assert_eq!(entry.source_name, source_name);
+    assert_eq!(entry.source_file, Some(MirSourceId(id)));
+    assert_eq!(entry.declaration, declaration.syntax().text_range());
+    assert_eq!(
+        fixture.checked.typeck[id].types.get(&entry.declaration),
+        Some(callee.signature)
+    );
+    assert_eq!(&entry.signature, callee.signature);
+    assert!(std::ptr::eq(
+        callee.registry,
+        &fixture.checked.typeck[id].type_registry
+    ));
+    assert!(std::ptr::eq(
+        callee.function,
+        lowered_function(module, &entry.symbol).unwrap()
+    ));
+    verify_proof::require_unambiguous_definition(&fixture.modules, callee.function).unwrap();
+    let symbol = &module.symbols[&entry.symbol];
+    assert_eq!(
+        symbol.source_name,
+        format!("{}.{}", fixture.project.graph.get(owner).name, source_name)
+    );
+    assert_eq!(
+        symbol.definition,
+        Some(MirSourceSpan {
+            file: MirSourceId(id),
+            span: Span::new(range.start().into(), range.end().into())
+        })
+    );
+}
+
+fn assert_hex_end_call_chain(fixture: &Fixture, cursor: ModuleId) {
+    use mesh_typeck::FunctionReference;
+
+    let law = &fixture.law;
+    let scan_id = law.module_id;
+    let scan = scan_id.0 as usize;
+    let cursor_id = cursor.0 as usize;
+    let scan_parse = &fixture.project.module_parses[scan];
+    let cursor_parse = &fixture.project.module_parses[cursor_id];
+    let scan_typeck = &fixture.checked.typeck[scan];
+    let cursor_typeck = &fixture.checked.typeck[cursor_id];
+    let cursor_exports = fixture.checked.exports[cursor_id].as_ref().unwrap();
+    assert_eq!(cursor_exports.module_name, "ParserRuntime.Cursor");
+    assert!(fixture
+        .project
+        .graph
+        .get(scan_id)
+        .dependencies
+        .contains(&cursor));
+    let callees = verify_proof::checked_callees(
+        &fixture.project,
+        &fixture.checked,
+        &fixture.modules,
+        &fixture.signatures,
+    );
+    let root = callees[law.symbol.as_str()];
+    let entry = root.lowering.unwrap();
+    let declaration = scan_parse
+        .tree()
+        .fn_defs()
+        .find(|f| f.syntax().text_range() == entry.declaration)
+        .unwrap();
+    assert_eq!(entry.source_name, "hex_end");
+    assert_eq!(
+        u32::from(entry.declaration.start()),
+        law.entry.declaration.start
+    );
+    assert_eq!(
+        u32::from(entry.declaration.end()),
+        law.entry.declaration.end
+    );
+    assert_eq!(root.signature, &law.signature);
+    assert_declared_callee(fixture, scan_id, &declaration, root);
+
+    for (name, count) in [("byte", 2), ("scan_while", 1)] {
+        let imports = scan_parse
+            .tree()
+            .items()
+            .filter_map(|item| {
+                let Item::FromImportDecl(import) = item else {
+                    return None;
+                };
+                import
+                    .import_list()?
+                    .names()
+                    .any(|n| n.text().as_deref() == Some(name))
+                    .then(|| import.module_path().unwrap().segments().join("."))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(imports, [cursor_exports.module_name.clone()]);
+        let definitions = cursor_parse
+            .tree()
+            .fn_defs()
+            .filter(|f| f.name().and_then(|n| n.text()).as_deref() == Some(name))
+            .collect::<Vec<_>>();
+        let [definition] = definitions.as_slice() else {
+            panic!("expected one Cursor declaration for {name}")
+        };
+        assert!(definition.visibility().is_some());
+        let export = &cursor_exports.functions[name];
+        assert!(export.vars.is_empty());
+        assert_eq!(
+            cursor_typeck.types.get(&definition.syntax().text_range()),
+            Some(&export.ty)
+        );
+
+        let calls = declaration
+            .syntax()
+            .descendants()
+            .filter_map(|node| {
+                let Expr::CallExpr(call) = Expr::cast(node)? else {
+                    return None;
+                };
+                let Expr::NameRef(callee) = call.callee()? else {
+                    return None;
+                };
+                (callee.text().as_deref() == Some(name)).then_some((call, callee))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(calls.len(), count);
+        for (call, source_callee) in calls {
+            let range = call.syntax().text_range();
+            let callee_range = source_callee.syntax().text_range();
+            assert!(
+                matches!(scan_typeck.function_references.get(&callee_range), Some(FunctionReference::Imported(imported)) if imported == name)
+            );
+            assert_eq!(scan_typeck.types.get(&callee_range), Some(&export.ty));
+            assert_eq!(scan_typeck.types.get(&range), Some(&Ty::int()));
+            assert_eq!(entry.expression_types.get(&range), Some(&Ty::int()));
+            let span = MirSourceSpan {
+                file: MirSourceId(scan),
+                span: Span::new(range.start().into(), range.end().into()),
+            };
+            let nodes = root
+                .function
+                .body
+                .descendants()
+                .into_iter()
+                .filter(|expr| {
+                    matches!(expr, MirExpr::Call { .. }) && expr.source_span() == Some(span)
+                })
+                .collect::<Vec<_>>();
+            let [MirExpr::Call { func, args, ty, .. }] = nodes.as_slice() else {
+                panic!("expected exactly one lowered call to {name} at {range:?}");
+            };
+            // Follow the recorded call edge, not an invented MIR spelling.
+            let target = callees[func.var_name().unwrap()];
+            assert_declared_callee(fixture, cursor, definition, target);
+            assert_eq!(target.signature, &export.ty);
+            assert_eq!(
+                func.ty(),
+                &MirType::FnPtr(
+                    target
+                        .function
+                        .params
+                        .iter()
+                        .map(|(_, ty)| ty.clone())
+                        .collect(),
+                    Box::new(target.function.return_type.clone()),
+                )
+            );
+            assert_eq!(args.len(), call.args().len());
+            assert_eq!(args.len(), target.function.params.len());
+            assert_eq!(ty, &MirType::Int);
+            assert_eq!(&target.function.return_type, ty);
+            assert_get_sites(
+                cursor_parse,
+                cursor_typeck,
+                target.lowering.unwrap(),
+                target.function,
+                1,
+            );
+        }
+    }
+}
+
 #[test]
 fn authentic_hex_end_observes_checked_list_field_and_get_without_admission() {
     assert!(exact_source(
@@ -367,6 +556,7 @@ fn authentic_hex_end_observes_checked_list_field_and_get_without_admission() {
         lowered_function(&fixture.modules[cursor_index], &byte.symbol).unwrap(),
         1,
     );
+    assert_hex_end_call_chain(&fixture, context.nominal_owners["ScanInput"].id);
     let registry = &mut fixture.law.expected_types.type_registry;
     let original = registry.struct_defs["ScanInput"].fields[1].1.clone();
     let wrong = Ty::list(Ty::bool());
