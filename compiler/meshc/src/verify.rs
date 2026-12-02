@@ -2864,6 +2864,19 @@ fn prove(
     if !law.helpers.is_empty() {
         return private_helpers::prove(law, project, checked, modules, signatures, mode);
     }
+    // A corrupted or stale binding must not reach a context-only model
+    // limitation with an unchecked law-local function reference.
+    if law
+        .expected_types
+        .function_references
+        .values()
+        .any(|reference| matches!(reference, mesh_typeck::FunctionReference::LawHelper(_)))
+    {
+        return Err(verify_solver::EncodingError::new(
+            Code::LawUnverified,
+            "Expected law has private helper references without bound selections",
+        ));
+    }
     if let Some(context) = &law.context {
         // Admission remains ahead of every contextual proof/replay route.
         // Only the explicit type-domain boundary can produce V0003.
@@ -3974,6 +3987,13 @@ end
 "#;
         let mut fixture = fixture("mixed_rule.mpl", SOURCE, LAW);
         assert_refused(&fixture, Code::LawUnsupported, "checked signature type");
+        let selections = std::mem::take(&mut fixture.law.helpers);
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "references without bound selections",
+        );
+        fixture.law.helpers = selections;
         let index = owner_index(&fixture);
         let original = fixture.modules[index].clone();
 

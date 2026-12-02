@@ -708,7 +708,18 @@ mod law_helper_binding_tests {
 
     #[test]
     fn checked_nominal_context_and_helpers_share_one_collision_checked_environment() {
-        let source = mesh_parser::parse("pub type Reading do Sample(Int) end\nfn read(value :: Reading) -> Int do case value do Sample(n) -> n end end");
+        let source = mesh_parser::parse(
+            r#"
+pub type Reading do
+  Sample(Int)
+end
+fn read(value :: Reading) -> Int do
+  case value do
+    Sample(n) -> n
+  end
+end
+"#,
+        );
         let types = check(&source);
         assert!(types.errors.is_empty());
         let mut imports = ImportContext::empty();

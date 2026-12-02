@@ -4963,7 +4963,21 @@ end
 fn mixed_private_helper_with_modeled_signature_is_unverified_not_unsupported() {
     let dir = project();
     let root = dir.path();
-    write(root, "mixed_rule.mpl", "pub type Flag do Enabled(Bool) end\nfn local(value :: Flag) -> Bool do case value do Enabled(b) -> b end end\npub fn target(value :: Flag) -> Bool = local(value)\n");
+    write(
+        root,
+        "mixed_rule.mpl",
+        r#"
+pub type Flag do
+  Enabled(Bool)
+end
+fn local(value :: Flag) -> Bool do
+  case value do
+    Enabled(b) -> b
+  end
+end
+pub fn target(value :: Flag) -> Bool = local(value)
+"#,
+    );
     write(root, "law.law", "context from MixedRule import Flag\nfrom MixedRule import private local\nfrom MixedRule import target\nlaw target(value :: Flag) -> Bool do local(value) end\n");
     read_json(&list(root), true);
     let output = on_cli("verify", root).arg("--json").output().unwrap();
