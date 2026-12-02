@@ -1,0 +1,95 @@
+{
+  "archive_sha256": "98606b1412185213fe7d39721fa89b32879d60ed1f94797704144b58d501ce50",
+  "projects": {
+    "reserve_budget": {
+      "files": {
+        "ingest_quota.mpl": {
+          "fixture": "reserve_budget.mpl",
+          "sha256": "04f1b2e030f32e2949892b8817252c8ac234a24bc7de391ca7424a5e0da711b7"
+        },
+        "laws/actual.law": {
+          "fixture": "reserve_budget.law",
+          "sha256": "6d651e0b9943585f968f70c1a755f07769585d26728ae4208a0685f70c744d22"
+        },
+        "mesh.toml": {
+          "literal": "[package]\nname = \"m17-reserve-budget\"\nversion = \"0.1.0\"\ndescription = \"Exact Bind quota arithmetic law reproduction\"\n\n[verify]\nlaw_roots = [\"laws\"]\n",
+          "sha256": "a0ada85b8ffae1d2e928c8091dbadaf007659c687a908a5b4ee6df8cfc4181d6"
+        },
+        "tests/actual.test.mpl": {
+          "fixture": "reserve_budget.test.mpl",
+          "sha256": "5b4ea048bee3e4c50885fb390358355b84095dc4bafe4536dc282d50887593dd"
+        }
+      },
+      "historical_proof": {
+        "bytes": 8556069,
+        "evidence_kind": "scalar-bdd-factored-equivalence",
+        "evidence_version": 3,
+        "obligation_digest": "27544ad7412e6c0a64466d110cab79ee50f22d4fd806939204c66464a78ada4c",
+        "requirement_digest": "f248e4a2456d3a06854eeb1dba3efdeaab22138d60946e6a0cb558f50a63a0f4",
+        "sha256": "9203f0776d4f85107aa1e25b5e996b0159e7116fb91ee6942c3faa9dc15bb429",
+        "verifier_version": 3
+      },
+      "inventory_sha256": "39789d566d18a508e341d001a0c80374e8a9f4829c28fe53a3dc80640d6ec242",
+      "trusted_inventory": "{\"law_roots\":[\"laws\"],\"laws\":[{\"access\":\"public\",\"declaration\":{\"column\":1,\"end\":214,\"line\":1,\"path\":\"ingest_quota.mpl\",\"start\":0},\"location\":{\"column\":1,\"end\":250,\"line\":3,\"path\":\"laws/actual.law\",\"start\":40},\"requirement_digest\":\"f248e4a2456d3a06854eeb1dba3efdeaab22138d60946e6a0cb558f50a63a0f4\",\"target\":{\"arity\":3,\"function\":\"reserve_budget\",\"module\":\"IngestQuota\",\"package\":\"m17-reserve-budget\",\"signature\":\"(Int, Int, Int) -> Int\"}}],\"preservation\":null,\"schema_version\":1}\n"
+    },
+    "round_up": {
+      "files": {
+        "ingest_quota.mpl": {
+          "fixture": "round_up.mpl",
+          "sha256": "d653af6ba1de738f7bb4214a88371aa9f365e4f6268a78f4c6e20800598552f1"
+        },
+        "laws/actual.law": {
+          "fixture": "round_up.law",
+          "sha256": "382fab92444062c329da7bfb5bd8ce0320be5931f6c9e64858c041eaca0d3e98"
+        },
+        "mesh.toml": {
+          "literal": "[package]\nname = \"m17-round-up\"\nversion = \"0.1.0\"\ndescription = \"Exact Bind quota arithmetic law reproduction\"\n\n[verify]\nlaw_roots = [\"laws\"]\n",
+          "sha256": "9bf617ebfcf949c5981cb0cc40e3ce42a4bbb100248d7aa9b308d24f9eef2c70"
+        },
+        "tests/actual.test.mpl": {
+          "fixture": "round_up.test.mpl",
+          "sha256": "27a97326fb4009556aeebc88a5c5070bef7f9fe4d45f10fb1898b3cf4f6eeade"
+        }
+      },
+      "inventory_sha256": "7136b8f4c8404350f5e3878e73355b9ffb83cb185ebce9783207606c0b71d26d",
+      "trusted_inventory": "{\"law_roots\":[\"laws\"],\"laws\":[{\"access\":\"public\",\"declaration\":{\"column\":1,\"end\":134,\"line\":1,\"path\":\"ingest_quota.mpl\",\"start\":0},\"location\":{\"column\":1,\"end\":207,\"line\":3,\"path\":\"laws/actual.law\",\"start\":34},\"requirement_digest\":\"8caa4e07e57b2a1b38a2d92f62f0b82011d76910a44a2ba9a7102cfd6dd42622\",\"target\":{\"arity\":2,\"function\":\"round_up\",\"module\":\"IngestQuota\",\"package\":\"m17-round-up\",\"signature\":\"(Int, Int) -> Int\"}}],\"preservation\":null,\"schema_version\":1}\n"
+    },
+    "utc_day": {
+      "files": {
+        "ingest_quota.mpl": {
+          "fixture": "utc_day.mpl",
+          "sha256": "4e1375b249b6ac6bfb488a304c3e7e1671cbe96354ade1e41b029ef95bb4de74"
+        },
+        "laws/utc_day.law": {
+          "fixture": "utc_day.law",
+          "sha256": "344fe6cf91bf810649f092dcf4606ca72881fbf0cb42d0b9b4293732b852e7cf"
+        },
+        "main.mpl": {
+          "literal": "fn main() do nil end\n",
+          "sha256": "8916925fefe1ef5110a7124daf571a3c9f551f7490f48798b456241ade8c9fea"
+        },
+        "mesh.toml": {
+          "literal": "[package]\nname = \"native-law-fixture\"\nversion = \"0.1.0\"\n",
+          "sha256": "abe9aace5ad0dc44e5497e8f9dfd290ff506ecced0041d08b0810db4832b117f"
+        },
+        "tests/utc_day.test.mpl": {
+          "fixture": "utc_day.test.mpl",
+          "sha256": "4e6933907c7741d239bc6ecd488ba5123fe8ebe3d27e46f637c7eb65bc8e6ebc"
+        }
+      },
+      "historical_proof": {
+        "bytes": 1328,
+        "evidence_kind": "scalar-bdd-equivalence",
+        "evidence_version": 2,
+        "obligation_digest": "deb40bb2a0addf19a4ec34fb93b9eed210bf51209a9fbf761486c3e7af3dfc74",
+        "requirement_digest": "8e86cd7fc126f2a479900509b30f8b411f719e5762cb4bed8dbce8162cfeafac",
+        "sha256": "d4aaca3ea38d84cbf90291265dc33204a13c36aca019b94b88dbe18d671b47ef",
+        "verifier_version": 2
+      },
+      "inventory_sha256": "e9ad487d4842bf47b52821f3419ffa19b4221a00f3def6931b47613ab1b5c8ec",
+      "trusted_inventory": "{\"law_roots\":[\".\"],\"laws\":[{\"access\":\"public\",\"declaration\":{\"column\":1,\"end\":106,\"line\":2,\"path\":\"ingest_quota.mpl\",\"start\":40},\"location\":{\"column\":1,\"end\":95,\"line\":3,\"path\":\"laws/utc_day.law\",\"start\":33},\"requirement_digest\":\"8e86cd7fc126f2a479900509b30f8b411f719e5762cb4bed8dbce8162cfeafac\",\"target\":{\"arity\":1,\"function\":\"utc_day\",\"module\":\"IngestQuota\",\"package\":\"native-law-fixture\",\"signature\":\"(Int) -> Int\"}}],\"preservation\":null,\"schema_version\":1}\n"
+    }
+  },
+  "source": "8e4f4f055904efd563dc79f6f57f992895781655",
+  "trusted_base": "ebd49fece6a0d000604eb2c4c7e4b1b20c587469"
+}
