@@ -419,6 +419,20 @@ pub(crate) fn crypto_functions() -> Vec<(&'static str, Scheme)> {
                 crypto_result(Ty::plaintext(Ty::bytes())),
             )),
         ),
+        (
+            "rs256_sign",
+            Scheme::mono(Ty::fun(
+                vec![Ty::secret_bytes(), Ty::bytes()],
+                crypto_result(Ty::bytes()),
+            )),
+        ),
+        (
+            "rs256_verify",
+            Scheme::mono(Ty::fun(
+                vec![Ty::bytes(), Ty::bytes(), Ty::bytes()],
+                crypto_result(Ty::bool()),
+            )),
+        ),
         // Blind RSA, profile BR1 (RFC 9474 RSABSSA-SHA384-PSS-Deterministic).
         (
             "blind_rsa_generate",

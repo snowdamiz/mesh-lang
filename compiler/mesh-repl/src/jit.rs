@@ -642,6 +642,14 @@ fn runtime_symbols() -> Vec<(&'static str, *const ())> {
             mesh_rt::crypto::mesh_crypto_random_bytes as *const (),
         ),
         (
+            "mesh_crypto_rs256_sign",
+            mesh_rt::crypto::mesh_crypto_rs256_sign as *const (),
+        ),
+        (
+            "mesh_crypto_rs256_verify",
+            mesh_rt::crypto::mesh_crypto_rs256_verify as *const (),
+        ),
+        (
             "mesh_crypto_sha256",
             mesh_rt::crypto::mesh_crypto_sha256 as *const (),
         ),

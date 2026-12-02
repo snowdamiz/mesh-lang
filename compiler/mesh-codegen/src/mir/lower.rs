@@ -2342,6 +2342,14 @@ impl<'a> Lowerer<'a> {
             MirType::FnPtr(vec![MirType::Ptr, MirType::Ptr], Box::new(MirType::Ptr)),
         );
         self.known_functions.insert(
+            "mesh_crypto_rs256_sign".to_string(),
+            MirType::FnPtr(vec![MirType::Ptr, MirType::Ptr], Box::new(MirType::Ptr)),
+        );
+        self.known_functions.insert(
+            "mesh_crypto_rs256_verify".to_string(),
+            MirType::FnPtr(vec![MirType::Ptr; 3], Box::new(MirType::Ptr)),
+        );
+        self.known_functions.insert(
             "mesh_crypto_hkdf_sha256".to_string(),
             MirType::FnPtr(
                 vec![MirType::Ptr, MirType::Ptr, MirType::Ptr, MirType::Int],
@@ -15218,6 +15226,8 @@ fn map_builtin_name(name: &str) -> String {
         "crypto_random_bytes" => "mesh_crypto_random_bytes".to_string(),
         "crypto_hmac_sha256" => "mesh_crypto_hmac_sha256".to_string(),
         "crypto_hmac_sha256_tag" => "mesh_crypto_hmac_sha256_tag".to_string(),
+        "crypto_rs256_sign" => "mesh_crypto_rs256_sign".to_string(),
+        "crypto_rs256_verify" => "mesh_crypto_rs256_verify".to_string(),
         "crypto_hkdf_sha256" => "mesh_crypto_hkdf_sha256".to_string(),
         "crypto_argon2id" => "mesh_crypto_argon2id".to_string(),
         "crypto_x25519_generate" => "mesh_crypto_x25519_generate".to_string(),
@@ -18412,6 +18422,12 @@ end
             "fn hmac(key :: borrow SecretBytes, message :: Bytes) -> Result<SecretBytes, CryptoError> do\n\
                Crypto.hmac_sha256(key, message)\n\
              end\n\
+             fn rs_sign(key :: borrow SecretBytes, message :: Bytes) -> Result<Bytes, CryptoError> do\n\
+               Crypto.rs256_sign(key, message)\n\
+             end\n\
+             fn rs_verify(key :: Bytes, message :: Bytes, signature :: Bytes) -> Result<Bool, CryptoError> do\n\
+               crypto_rs256_verify(key, message, signature)\n\
+             end\n\
              fn derive(password :: borrow SecretBytes, salt :: Bytes) -> Result<SecretBytes, CryptoError> do\n\
                Crypto.argon2id(password, salt, 32, 3, 1, 32)\n\
              end\n\
@@ -18458,6 +18474,36 @@ end
             MirExpr::Call { args, ty: MirType::SumType(name), .. }
                 if name == "Result_SecretBytes_CryptoError"
                     && matches!(args.first(), Some(MirExpr::ResourceBorrow { .. }))
+        ));
+
+        let rs_sign = find_call(
+            &mir.functions
+                .iter()
+                .find(|function| function.name == "rs_sign")
+                .unwrap()
+                .body,
+            "mesh_crypto_rs256_sign",
+        )
+        .expect("RS256 sign runtime call");
+        assert!(matches!(
+            rs_sign,
+            MirExpr::Call { args, ty: MirType::SumType(name), .. }
+                if name == "Result_Ptr_CryptoError"
+                    && args.len() == 2
+                    && matches!(args.first(), Some(MirExpr::ResourceBorrow { .. }))
+        ));
+        let rs_verify = find_call(
+            &mir.functions
+                .iter()
+                .find(|function| function.name == "rs_verify")
+                .unwrap()
+                .body,
+            "mesh_crypto_rs256_verify",
+        )
+        .expect("RS256 verify runtime call");
+        assert!(matches!(
+            rs_verify,
+            MirExpr::Call { args, ty: MirType::SumType(_), .. } if args.len() == 3
         ));
 
         let argon2id = find_call(

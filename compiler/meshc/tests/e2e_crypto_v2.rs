@@ -590,3 +590,117 @@ fn blind_rsa_agrees_with_the_openssl_cli() {
         value("raw-signature")
     );
 }
+
+/// Ordinary RS256 interoperability on freshly generated local keys. OpenSSL
+/// and compiled Mesh each sign the same binary message and verify the other's
+/// signature. Exercise both historical private and public PEM encodings.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn rs256_agrees_with_the_openssl_cli() {
+    for bits in [2048, 4096] {
+        let temp = tempfile::tempdir().expect("local test key directory");
+        let path = |name: &str| temp.path().join(name).to_str().unwrap().to_string();
+        let checked = |arguments: &[&str]| {
+            // All outputs are local test artifacts. Never print private
+            // material or the environment of a subprocess.
+            let result = run_openssl(arguments);
+            assert!(
+                result.status.success(),
+                "OpenSSL test operation failed: {}",
+                arguments[0]
+            );
+        };
+        checked(&[
+            "genpkey",
+            "-algorithm",
+            "RSA",
+            "-pkeyopt",
+            &format!("rsa_keygen_bits:{bits}"),
+            "-out",
+            &path("private.pem"),
+        ]);
+        checked(&[
+            "rsa",
+            "-in",
+            &path("private.pem"),
+            "-traditional",
+            "-out",
+            &path("pkcs1.pem"),
+        ]);
+        checked(&[
+            "pkey",
+            "-in",
+            &path("private.pem"),
+            "-pubout",
+            "-out",
+            &path("public.pem"),
+        ]);
+        checked(&[
+            "rsa",
+            "-in",
+            &path("private.pem"),
+            "-RSAPublicKey_out",
+            "-out",
+            &path("public-pkcs1.pem"),
+        ]);
+
+        // Null, non-UTF8 and newline bytes: this is not a text/JSON API.
+        let message = b"mesh rs256 interoperability\0\xff\n";
+        fs::write(path("message.bin"), message).unwrap();
+        checked(&[
+            "dgst",
+            "-sha256",
+            "-sigopt",
+            "rsa_padding_mode:pkcs1",
+            "-sign",
+            &path("private.pem"),
+            "-out",
+            &path("reference.sig"),
+            &path("message.bin"),
+        ]);
+        let reference = fs::read(path("reference.sig")).unwrap();
+        assert_eq!(reference.len(), bits / 8);
+        let read_hex = |name: &str| encode_hex(&fs::read(path(name)).unwrap());
+        let source = fs::read_to_string(fixture("rs256_differential.mpl"))
+            .expect("RS256 differential fixture")
+            .replace("__PUBLIC_SPKI_PEM_HEX__", &read_hex("public.pem"))
+            .replace("__PUBLIC_PKCS1_PEM_HEX__", &read_hex("public-pkcs1.pem"))
+            .replace("__MESSAGE_HEX__", &encode_hex(message))
+            .replace("__OPENSSL_SIGNATURE_HEX__", &encode_hex(&reference));
+        let private = read_hex("private.pem");
+        let traditional = read_hex("pkcs1.pem");
+        let output = build_and_run(
+            "rs256-differential",
+            &source,
+            &[
+                ("MESH_TEST_RS256_PRIVATE_PEM_HEX", &private),
+                ("MESH_TEST_RS256_PKCS1_PEM_HEX", &traditional),
+            ],
+        );
+        let expected = format!(
+            "signature:{}\ndifferent-message:ok\nsignature-length:ok\npublic-key:ok\n",
+            encode_hex(&reference)
+        );
+        assert_eq!(output, expected);
+        let signature = decode_hex(
+            output
+                .lines()
+                .next()
+                .unwrap()
+                .strip_prefix("signature:")
+                .unwrap(),
+        );
+        fs::write(path("mesh.sig"), signature).unwrap();
+        checked(&[
+            "dgst",
+            "-sha256",
+            "-sigopt",
+            "rsa_padding_mode:pkcs1",
+            "-verify",
+            &path("public.pem"),
+            "-signature",
+            &path("mesh.sig"),
+            &path("message.bin"),
+        ]);
+    }
+}

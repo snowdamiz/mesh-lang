@@ -358,6 +358,18 @@ pub(crate) fn check(
     );
     register_crypto_signature(
         &mut signatures,
+        "rs256_sign",
+        vec![ParamOwnership::Borrow, ParamOwnership::Move],
+        vec![Ty::secret_bytes(), Ty::bytes()],
+    );
+    register_crypto_signature(
+        &mut signatures,
+        "rs256_verify",
+        vec![ParamOwnership::Move; 3],
+        vec![Ty::bytes(), Ty::bytes(), Ty::bytes()],
+    );
+    register_crypto_signature(
+        &mut signatures,
         "hkdf_sha256",
         vec![
             ParamOwnership::Borrow,

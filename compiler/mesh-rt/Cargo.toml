@@ -53,6 +53,11 @@ rustls-pki-types = "1"
 # Phase 64: ring for ECDSA key generation (ephemeral TLS certs for node connections)
 # Already compiled as transitive dep of rustls -- zero additional compile time.
 ring = "=0.17.14"
+# Strict PEM, PKCS#1 public keys and rsaEncryption SubjectPublicKeyInfo.
+# No PEM heap decoding or private-key parser feature is enabled.
+pem-rfc7468 = { version = "=0.7.0", default-features = false }
+pkcs1 = { version = "=0.7.5", default-features = false }
+spki = { version = "=0.7.3", default-features = false }
 zeroize = "1.8"
 argon2 = { version = "=0.5.3", default-features = false, features = ["zeroize"] }
 x25519-dalek = { version = "=3.0.0", default-features = false, features = ["static_secrets", "zeroize"] }

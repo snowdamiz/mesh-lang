@@ -732,6 +732,46 @@ implicit rejection means a modified ciphertext still decapsulates to `Ok`
 with a different secret. Authenticate the result before trusting it, for
 example with AEAD as above.
 
+### RSA PKCS#1 v1.5 (RS256)
+
+These operations implement RSASSA-PKCS1-v1_5 with SHA-256 (RFC 8017 and
+RFC 7518's RS256 algorithm) on ordinary binary messages. They do not handle
+JWTs or any application-level token format or validation.
+
+| Function | Returns | Targets |
+|----------|---------|---------|
+| `Crypto.rs256_sign(private_key, message)` | `Result<Bytes, CryptoError>` | Linux and macOS |
+| `Crypto.rs256_verify(public_key, message, signature)` | `Result<Bool, CryptoError>` | All |
+
+The signing key is a borrowed `SecretBytes` containing an unencrypted
+RFC 7468 PEM document: PKCS#8 (`PRIVATE KEY`, RSA) or PKCS#1
+(`RSA PRIVATE KEY`). It remains owned by the calling actor on success or
+failure, just like a borrowed HMAC key. Signing does not export private
+material. Signing requires a calling actor. It checks message length, then
+validates the borrowed resource, including its ownership and kind. After
+those checks, a target without the server RSA provider returns
+`UnsupportedTarget` before checking private PEM length or format, even for
+private PEM inputs over 8 KiB.
+
+Verification accepts public PEM bytes containing a PKCS#1 `RSA PUBLIC KEY`
+or `PUBLIC KEY` (rsaEncryption SubjectPublicKeyInfo). A well-formed key and
+correct-length signature return `Ok(true)` for a valid signature and
+`Ok(false)` otherwise. No public key or token is discovered or fetched by
+these functions.
+
+Both functions limit messages to 64 KiB on every target. Signing on Linux
+and macOS and verification on all targets limit PEM input to 8 KiB and the
+actual modulus size to 2,048–4,096 bits. Signing permits odd public exponents
+between 65,537 and 2^33−1; verification additionally permits legacy odd
+exponents starting at 3. Signatures are raw bytes of modulus length
+(256–512 bytes). Inputs beyond an applicable byte bound return
+`InvalidLength`, subject to the signing check order above;
+malformed or unsupported key encodings and parameters return
+`InvalidKey` or `InvalidPublicKey`. A signature within the overall
+size bound but not matching the modulus length returns `InvalidSignature`.
+The API does not accept caller-supplied digests, algorithm selectors or
+padding modes.
+
 ### Blind RSA
 
 Blind RSA (RFC 9474) lets an issuer sign a blinded message without seeing it.
@@ -820,7 +860,7 @@ the length. `BlindRsaSecretKey`, `BlindRsaBlindingState`, and
 | `ResourceLimitExceeded` | A resource quota, a `SecretMap` capacity, or a storage-key counter is exhausted |
 | `UnsupportedOperation` | A storage blob or context has an unknown version, algorithm, or purpose, or the purpose does not match the sealed value |
 | `InternalFailure` | An unexpected runtime failure, including a platform storage key without host callbacks |
-| `UnsupportedTarget` | A server-only operation (blind RSA key generation, import, signing and storage) on iOS, Android or Windows |
+| `UnsupportedTarget` | A server-only operation (RS256 signing, blind RSA key generation, import, signing and storage) on iOS, Android or Windows |
 
 ```mesh
 fn describe(error :: CryptoError) -> String do
