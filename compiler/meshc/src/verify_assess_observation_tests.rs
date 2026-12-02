@@ -597,6 +597,32 @@ fn authentic_assess_actual_premise_and_stale_checked_binding() {
     );
 }
 
+// The caller has already checked the exact concrete nominal declaration and
+// owner. Mirror only the zero-argument nominal representation equivalence
+// in typeck's unifier; never use general unification for this assertion.
+fn checked_return_payload_matches(actual: Option<&Ty>, result: &Ty) -> bool {
+    let (Some(Ty::Tuple(actual)), Ty::Tuple(expected)) = (actual, result) else {
+        return false;
+    };
+    actual.len() == 2
+        && expected.len() == 2
+        && actual.iter().zip(expected).all(|(actual, expected)| {
+            let Ty::Con(expected) = expected else {
+                return false;
+            };
+            if expected.indexed_origin.is_some() {
+                return false;
+            }
+            match actual {
+                Ty::Con(actual) => actual == expected,
+                Ty::App(head, args) if args.is_empty() => {
+                    matches!(head.as_ref(), Ty::Con(actual) if actual == expected)
+                }
+                _ => false,
+            }
+        })
+}
+
 /// Local checked Return ownership and payload shape, without interpreting a
 /// return or constructing an executable/proof model. In particular Never is
 /// the exit expression's type, not the type of the value being returned.
@@ -636,7 +662,11 @@ fn checked_return_payloads(
         );
         let value = ret.value().expect("explicit Return payload");
         let range = value.syntax().text_range();
-        assert_eq!(typeck.types.get(&range), Some(result));
+        let actual = typeck.types.get(&range);
+        assert!(
+            checked_return_payload_matches(actual, result),
+            "checked Return payload type {actual:?} does not match declared {result:?}"
+        );
         assert!(
             payload
                 .descendants()
@@ -738,4 +768,67 @@ fn authentic_assess_checked_return_payload_and_law_continuation_boundary() {
         },
     )
     .unwrap();
+}
+
+#[test]
+fn authentic_assess_return_payload_representation_is_exact() {
+    use mesh_typeck::ty::TyCon;
+
+    let state = Ty::Con(TyCon::new("ProjectState"));
+    let decision = Ty::Con(TyCon::new("QuotaDecision"));
+    let empty = |head: &Ty| Ty::App(Box::new(head.clone()), vec![]);
+    let tuple = |state: Ty, decision: Ty| Ty::Tuple(vec![state, decision]);
+    let expected = tuple(state.clone(), decision.clone());
+    for actual in [
+        expected.clone(),
+        tuple(empty(&state), empty(&decision)), // exact observed first failure
+        tuple(empty(&state), decision.clone()),
+        tuple(state.clone(), empty(&decision)),
+    ] {
+        assert!(
+            checked_return_payload_matches(Some(&actual), &expected),
+            "{actual:?}"
+        );
+    }
+    let mut different_origin = TyCon::new("ProjectState");
+    different_origin.indexed_origin = Some(std::sync::Arc::new("other-owner".into()));
+    let indexed = Ty::Con(different_origin);
+    for actual in [
+        Ty::Never,
+        state.clone(),
+        Ty::Tuple(vec![]),
+        Ty::Tuple(vec![state.clone()]),
+        Ty::Tuple(vec![state.clone(), decision.clone(), decision.clone()]),
+        tuple(decision.clone(), state.clone()),
+        tuple(Ty::Con(TyCon::new("OtherState")), decision.clone()),
+        tuple(state.clone(), empty(&Ty::Con(TyCon::new("OtherDecision")))),
+        tuple(indexed.clone(), decision.clone()),
+        tuple(empty(&indexed), decision.clone()),
+        tuple(
+            Ty::App(Box::new(state.clone()), vec![Ty::int()]),
+            decision.clone(),
+        ),
+        tuple(
+            state.clone(),
+            Ty::App(Box::new(decision.clone()), vec![Ty::int()]),
+        ),
+        tuple(empty(&empty(&state)), decision.clone()),
+        tuple(empty(&Ty::Never), decision.clone()),
+        tuple(Ty::Never, decision.clone()),
+        tuple(state.clone(), Ty::Never),
+    ] {
+        assert!(
+            !checked_return_payload_matches(Some(&actual), &expected),
+            "{actual:?}"
+        );
+    }
+    // The expected side is the original bare non-indexed declaration, not
+    // a second inferred shape or an indexed/unknown constructor registry.
+    assert!(!checked_return_payload_matches(None, &expected));
+    let indexed = tuple(indexed, decision.clone());
+    assert!(!checked_return_payload_matches(Some(&indexed), &indexed));
+    assert!(!checked_return_payload_matches(
+        Some(&expected),
+        &tuple(empty(&state), decision)
+    ));
 }
