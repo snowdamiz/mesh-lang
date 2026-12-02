@@ -339,7 +339,8 @@ fn assert_hex_end_call_chain(fixture: &Fixture, cursor: ModuleId) {
     let scan_typeck = &fixture.checked.typeck[scan];
     let cursor_typeck = &fixture.checked.typeck[cursor_id];
     let cursor_exports = fixture.checked.exports[cursor_id].as_ref().unwrap();
-    assert_eq!(cursor_exports.module_name, "ParserRuntime.Cursor");
+    let cursor_module = fixture.project.graph.get(cursor);
+    assert_eq!(cursor_module.name, "ParserRuntime.Cursor");
     assert!(fixture
         .project
         .graph
@@ -386,7 +387,7 @@ fn assert_hex_end_call_chain(fixture: &Fixture, cursor: ModuleId) {
                     .then(|| import.module_path().unwrap().segments().join("."))
             })
             .collect::<Vec<_>>();
-        assert_eq!(imports, [cursor_exports.module_name.clone()]);
+        assert_eq!(imports, [cursor_module.name.clone()]);
         let definitions = cursor_parse
             .tree()
             .fn_defs()
