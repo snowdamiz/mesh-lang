@@ -5397,6 +5397,115 @@ end
             "actual Queue.pop specialization lacks checked emission origin",
         );
         fixture.modules[copy] = original.clone();
+        // Remove the actual Copy emission, including the body and every MIR
+        // reference. The remaining checked callable/argument/result are the
+        // only evidence for excluding this source use from the selected name.
+        let symbol = original.queue_pop_origins[0].symbol.as_str();
+        let generated = original.queue_pop_origins[0].definition_index;
+        fixture.modules[copy].functions.remove(generated);
+        fixture.modules[copy].queue_pop_origins.clear();
+        fixture.modules[copy]
+            .functions
+            .iter_mut()
+            .find(|function| function.name == "other")
+            .unwrap()
+            .body = MirExpr::Var("queue".into(), MirType::Ptr);
+        assert!(fixture.modules[copy].functions.iter().all(|function| {
+            function.name != symbol
+                && function.body.descendants().into_iter().all(|expr| {
+                    !matches!(expr, MirExpr::Var(name, _) | MirExpr::MakeClosure { fn_name: name, .. } if name == symbol)
+                })
+        }));
+        reject(
+            &fixture,
+            &expected,
+            "actual Queue.pop specialization lacks checked emission origin",
+        );
+
+        let call = fixture.project.module_parses[copy_id]
+            .syntax()
+            .descendants()
+            .filter_map(mesh_parser::ast::expr::CallExpr::cast)
+            .find(|call| {
+                call.callee()
+                    .is_some_and(|callee| callee.syntax().text_range() == copy_range)
+            })
+            .unwrap();
+        let arg_range = call.args()[0].syntax().text_range();
+        let call_range = call.syntax().text_range();
+        let records = [copy_range, arg_range, call_range];
+        let saved = records.map(|range| fixture.checked.typeck[copy_id].types[&range].clone());
+        let con = original.queue_pop_origins[0].element.clone();
+        assert!(matches!(&con, Ty::Con(_)));
+        let app = Ty::App(Box::new(con.clone()), vec![]);
+        let spelling = mesh_codegen::mir::lower::queue_pop_specialization_symbol;
+        assert_eq!(spelling(&con), symbol);
+        assert_ne!(spelling(&app), symbol);
+        assert_eq!(spelling(&app), "__queue_pop_Entry_of__end");
+
+        // First change just the actual checked callable's first result. The
+        // original argument and call result remain independently checked.
+        let mut inconsistent = saved[0].clone();
+        let Ty::Fun(_, result) = &mut inconsistent else {
+            unreachable!()
+        };
+        let Ty::Tuple(parts) = result.as_mut() else {
+            unreachable!()
+        };
+        assert_eq!(spelling(&parts[0]), symbol);
+        parts[0] = app.clone();
+        fixture.checked.typeck[copy_id]
+            .types
+            .insert(copy_range, inconsistent);
+        reject(
+            &fixture,
+            &expected,
+            "element spelling cannot establish noncollision",
+        );
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "element spelling cannot establish noncollision",
+        );
+
+        // Repeat in both directions and independently at every position
+        // supporting the effective element: callable input/front/tail and
+        // argument/result front/tail. All remain the same selected nominal.
+        for (base, alternate) in [(&con, &app), (&app, &con)] {
+            for differing in 0..6 {
+                let elements: [Ty; 6] = std::array::from_fn(|index| {
+                    if index == differing {
+                        (*alternate).clone()
+                    } else {
+                        (*base).clone()
+                    }
+                });
+                let [input, front, tail, arg, result, result_tail] = elements;
+                let front_matches = spelling(&front) == symbol;
+                for (range, ty) in records.into_iter().zip([
+                    Ty::fun(
+                        vec![Ty::queue(input)],
+                        Ty::Tuple(vec![front, Ty::queue(tail)]),
+                    ),
+                    Ty::queue(arg),
+                    Ty::Tuple(vec![result, Ty::queue(result_tail)]),
+                ]) {
+                    fixture.checked.typeck[copy_id].types.insert(range, ty);
+                }
+                let reason = if front_matches {
+                    "actual Queue.pop specialization lacks checked emission origin"
+                } else {
+                    "element spelling cannot establish noncollision"
+                };
+                reject(&fixture, &expected, reason);
+            }
+        }
+
+        for (range, ty) in records.into_iter().zip(saved) {
+            fixture.checked.typeck[copy_id].types.insert(range, ty);
+        }
+        fixture.modules[copy] = original.clone();
+        assert_eq!(check(&fixture, &expected).unwrap().len(), 1);
         let index = original.queue_pop_origins[0].definition_index;
         fixture.modules[copy].functions[index].return_type = MirType::Int;
         assert_refused(&fixture, Code::LawUnverified, "wrapper ABI");
@@ -5681,6 +5790,24 @@ end
             Code::LawUnverified,
             "specialization-dependent checked Queue.pop callable cannot establish noncollision",
         );
+        // Rebuilding an index term in the default-method overlay can
+        // normalize a successor even without a free variable or Self.
+        use mesh_typeck::ty::NatIndex;
+        let indexed = Ty::App(
+            Box::new(Ty::Con(mesh_typeck::ty::TyCon::new("Indexed"))),
+            vec![Ty::Nat(NatIndex::Succ(Box::new(NatIndex::Literal(1))))],
+        );
+        let queue = Ty::queue(indexed.clone());
+        let callable = Ty::fun(vec![queue.clone()], Ty::Tuple(vec![indexed, queue]));
+        assert!(!callable.has_type_vars());
+        fixture.checked.typeck[actual_id.0 as usize]
+            .types
+            .insert(range, callable);
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "specialization-dependent checked Queue.pop callable cannot establish noncollision",
+        );
         fixture.checked.typeck[actual_id.0 as usize]
             .types
             .insert(range, original_type.clone());
@@ -5738,6 +5865,70 @@ end
         fixture.checked.typeck[actual_id.0 as usize]
             .types
             .insert(range, original_type);
+
+        // A nested ordinary nominal also changes the flattened symbol
+        // when its nullary representation changes. Use a real wider Copy
+        // source whose original concrete List<Entry> label collides.
+        let source = format!(
+            "pub struct Entry do\n  value :: Int\nend\n{}",
+            SOURCE.replace("List_of_Int_end", "List_of_Entry_end")
+        );
+        let law = format!(
+            "context from Rule import Entry\n{}",
+            LAW.replace("List_of_Int_end", "List_of_Entry_end")
+        );
+        let copy_source = format!(
+            "from Rule import Entry\n{}",
+            WIDER.replace("List<Int>", "List<Entry>")
+        );
+        let mut nested =
+            fixture_with_sources("rule.mpl", &source, &law, &[("copy.mpl", &copy_source)]);
+        let id = nested.project.graph.resolve("Copy").unwrap();
+        let copy = nested
+            .project
+            .compilation_order
+            .iter()
+            .position(|module| *module == id)
+            .unwrap();
+        let symbol = "__queue_pop_List_of_Entry_end";
+        let origin = &nested.modules[copy].queue_pop_origins[0];
+        assert_eq!(origin.symbol, symbol);
+        let generated = origin.definition_index;
+        nested.modules[copy].functions.remove(generated);
+        nested.modules[copy].queue_pop_origins.clear();
+        nested.modules[copy]
+            .functions
+            .iter_mut()
+            .find(|function| function.name == "other")
+            .unwrap()
+            .body = MirExpr::Var("queue".into(), MirType::Ptr);
+        assert_refused(
+            &nested,
+            Code::LawUnverified,
+            "actual Queue.pop specialization lacks checked emission origin",
+        );
+        let types = &mut nested.checked.typeck[id.0 as usize];
+        let range = *types.queue_pop_references.iter().next().unwrap();
+        let Ty::Fun(_, result) = types.types.get_mut(&range).unwrap() else {
+            unreachable!()
+        };
+        let Ty::Tuple(parts) = result.as_mut() else {
+            unreachable!()
+        };
+        let Ty::App(_, args) = &mut parts[0] else {
+            unreachable!()
+        };
+        assert!(matches!(&args[0], Ty::Con(_)));
+        args[0] = Ty::App(Box::new(args[0].clone()), vec![]);
+        assert_ne!(
+            mesh_codegen::mir::lower::queue_pop_specialization_symbol(&parts[0]),
+            symbol
+        );
+        assert_refused(
+            &nested,
+            Code::LawUnverified,
+            "callable and call element identity disagree",
+        );
 
         // The original checker spelling of this generic Queue.pop is
         // different, but the ordinary call to generic_tail causes lowering
@@ -5864,6 +6055,84 @@ pub fn other(queue :: Queue<List<Int>>) -> Queue<List<Int>> = generic_tail(queue
             );
         assert_refused(
             &generic,
+            Code::LawUnverified,
+            "Queue.pop source lacks checked builtin identity",
+        );
+
+        // Specialization of a let-bound polymorphic closure is a separate
+        // spec_types overlay from the generic function above. Require an
+        // actual emitted closure caller before removing its evidence.
+        const CLOSURE: &str = r#"pub fn other(queue :: Queue<List<Int>>) -> Queue<List<Int>> do
+  let pop = fn q -> Queue.pop(q) end
+  let (_, tail) = pop(queue)
+  tail
+end
+"#;
+        let mut closure = fixture_with_sources("rule.mpl", SOURCE, LAW, &[("copy.mpl", CLOSURE)]);
+        let id = closure.project.graph.resolve("Copy").unwrap();
+        let copy = closure
+            .project
+            .compilation_order
+            .iter()
+            .position(|module| *module == id)
+            .unwrap();
+        let actual_id = id.0 as usize;
+        let types = &closure.checked.typeck[actual_id];
+        assert_eq!(types.queue_pop_references.len(), 1);
+        let range = *types.queue_pop_references.iter().next().unwrap();
+        assert!(types.types[&range].has_type_vars());
+        let symbol = "__queue_pop_List_of_Int_end";
+        let origin = closure.modules[copy]
+            .queue_pop_origins
+            .iter()
+            .find(|origin| origin.symbol == symbol)
+            .unwrap();
+        assert_eq!(origin.element, Ty::list(Ty::int()));
+        assert_eq!(origin.uses.len(), 1);
+        assert_eq!(
+            origin.uses[0].callee,
+            Some(MirSourceSpan {
+                file: MirSourceId(actual_id),
+                span: Span::new(range.start().into(), range.end().into()),
+            })
+        );
+        let generated = origin.definition_index;
+        let caller = closure.modules[copy]
+            .functions
+            .iter()
+            .find(|function| {
+                function.is_closure_fn
+                    && function.body.descendants().into_iter().any(|expr| {
+                        matches!(expr, MirExpr::Call { func, .. } if func.var_name() == Some(symbol))
+                    })
+            })
+            .unwrap()
+            .name
+            .clone();
+        closure.modules[copy].functions.remove(generated);
+        closure.modules[copy].queue_pop_origins.clear();
+        closure.modules[copy]
+            .functions
+            .iter_mut()
+            .find(|function| function.name == caller)
+            .unwrap()
+            .body = MirExpr::Var("q".into(), MirType::Ptr);
+        assert!(closure.modules[copy].functions.iter().all(|function| {
+            function.name != symbol
+                && function.body.descendants().into_iter().all(|expr| {
+                    !matches!(expr, MirExpr::Var(name, _) | MirExpr::MakeClosure { fn_name: name, .. } if name == symbol)
+                })
+        }));
+        assert_refused(
+            &closure,
+            Code::LawUnverified,
+            "specialization-dependent checked Queue.pop callable cannot establish noncollision",
+        );
+        assert!(closure.checked.typeck[actual_id]
+            .queue_pop_references
+            .remove(&range));
+        assert_refused(
+            &closure,
             Code::LawUnverified,
             "Queue.pop source lacks checked builtin identity",
         );

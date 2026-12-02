@@ -439,14 +439,24 @@ fn check_wrapper(function: &MirFunction, item: &Element) -> Result<(), Failure> 
     Ok(())
 }
 
-fn contains_self_type(ty: &Ty) -> bool {
-    matches!(ty, Ty::Con(con) if con.name == "Self") || ty.parts().any(contains_self_type)
+// Function/closure overlays substitute variables; default-method overlays
+// replace Self and can rebuild Nat terms. Outside this structural slice
+// the original checker spelling is not an absence witness.
+fn invariant_specialization_spelling(ty: &Ty) -> bool {
+    match ty {
+        Ty::Con(con) => con.name != "Self",
+        Ty::App(..) | Ty::Tuple(..) | Ty::Fun(..) => {
+            ty.parts().all(invariant_specialization_spelling)
+        }
+        Ty::Never => true,
+        Ty::Var(_) | Ty::Nat(_) => false,
+    }
 }
 
-// The closed admitted nominal slice already resolves declaration identity
-// (including the ordinary nullary struct representations). For wider types
-// used only to exclude a collision, require exact checked structural identity
-// and do not ignore contradictory constructor display owners.
+// This comparison establishes semantic agreement, not symbol agreement.
+// In particular an admitted ordinary nominal may be a constructor or a
+// nullary application. For wider elements require structural identity too,
+// without ignoring contradictory constructor display owners.
 fn collision_types_agree(
     left: &Ty,
     right: &Ty,
@@ -558,7 +568,7 @@ fn relevant_checked_uses(
         // records cannot prove the absence of such an effective use when
         // the emission itself is missing. Only invariant spellings can
         // exclude a collision in this concrete, check-only slice.
-        if callable.has_type_vars() || contains_self_type(callable) {
+        if !invariant_specialization_spelling(callable) {
             return Err(
                 "specialization-dependent checked Queue.pop callable cannot establish noncollision"
                     .into(),
@@ -587,24 +597,44 @@ fn relevant_checked_uses(
         let [call_front, call_tail] = call_parts.as_slice() else {
             return Err("invalid checked Queue.pop call pair for collision scan".into());
         };
-        if [argument, call_result]
-            .iter()
-            .any(|ty| ty.has_type_vars() || contains_self_type(ty))
-            || !agrees(queue_item(input, registry)?, front)
-            || !agrees(queue_item(tail, registry)?, front)
-            || !agrees(queue_item(argument, registry)?, front)
-            || !agrees(call_front, front)
-            || !agrees(queue_item(call_tail, registry)?, front)
+        if !invariant_specialization_spelling(argument)
+            || !invariant_specialization_spelling(call_result)
         {
+            return Err(
+                "specialization-dependent checked Queue.pop argument or result cannot establish noncollision"
+                    .into(),
+            );
+        }
+        let corroborating_elements = [
+            queue_item(input, registry)?,
+            queue_item(tail, registry)?,
+            queue_item(argument, registry)?,
+            call_front,
+            queue_item(call_tail, registry)?,
+        ];
+        if corroborating_elements.iter().any(|ty| !agrees(ty, front)) {
             return Err(
                 "checked Queue.pop callable and call element identity disagree for collision scan"
                     .into(),
             );
         }
-        // Only now may the full lowering spelling exclude a collision,
-        // including concrete types outside the admitted fragment.
-        if queue_pop_specialization_symbol(front) == symbol {
+        // The qualified lowerer reads the first returned element of the
+        // effective callable. A matching label requires exact emission
+        // validation, never an absence inference. To exclude a label,
+        // independently corroborate its spelling as well as its identity
+        // across all parameter/result/argument element representations.
+        // Semantic agreement alone can equate Con(Entry) and App(Entry, [])
+        // even though the lowerer flattens them differently.
+        let spelling = queue_pop_specialization_symbol(front);
+        if spelling == symbol {
             uses.push(MirSourceSpan { file: source, span });
+        } else if corroborating_elements
+            .iter()
+            .any(|ty| queue_pop_specialization_symbol(ty) != spelling)
+        {
+            return Err(
+                "ambiguous checked Queue.pop element spelling cannot establish noncollision".into(),
+            );
         }
     }
     Ok(uses)
