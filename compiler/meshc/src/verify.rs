@@ -1594,8 +1594,13 @@ fn bind_law(
         .at(location.span(), ""));
     }
     if !helpers.is_empty() {
-        private_helpers::check_references(&law.expected, &expected_types, &helpers)
-            .map_err(|reason| binding(law.span, reason))?;
+        private_helpers::check_references(
+            &law.expected,
+            &expected_types,
+            &helpers,
+            context.as_ref().map(|context| &context.selected),
+        )
+        .map_err(|reason| binding(law.span, reason))?;
     }
     let expected_type = expected_types
         .types
@@ -4368,6 +4373,60 @@ law keep(note :: String, value :: CycleRecord) -> CycleRecord do value end
         assert_refused(&fixture, Code::LawUnverified, "holds itself by value");
     }
 
+    // Exercise the actual checked type entries at the failed call sites,
+    // not reconstructed or ABI-derived type strings.
+    fn assert_selected_struct_literal_argument(law: &BoundLaw, symbol: &str, nominal: &str) {
+        use mesh_parser::ast::expr::CallExpr;
+        let types = &law.expected_types;
+        let (range, _) = types
+            .function_references
+            .iter()
+            .find(|(_, reference)| {
+                matches!(reference,
+                mesh_typeck::FunctionReference::LawHelper(name) if name == symbol)
+            })
+            .unwrap();
+        let call = law
+            .expected
+            .syntax()
+            .descendants()
+            .filter_map(CallExpr::cast)
+            .find(|call| {
+                call.callee()
+                    .is_some_and(|callee| callee.syntax().text_range() == *range)
+            })
+            .unwrap();
+        let Ty::Fun(params, _) = types.types.get(range).unwrap() else {
+            panic!("missing checked helper callable signature");
+        };
+        let arg = call.args().into_iter().next().unwrap();
+        let actual = types.types.get(&arg.syntax().text_range()).unwrap();
+
+        assert!(matches!(&params[0], Ty::Con(con) if con.name == nominal));
+        assert!(matches!(actual, Ty::App(head, args)
+            if args.is_empty() && matches!(head.as_ref(), Ty::Con(con) if con.name == nominal)));
+        assert_ne!(
+            actual, &params[0],
+            "the checked expression retains the zero-argument App representation"
+        );
+
+        let selected = &law.context.as_ref().unwrap().selected;
+        assert!(private_helpers::check_references(
+            &law.expected,
+            types,
+            &law.helpers,
+            Some(selected)
+        )
+        .is_ok());
+        let refused = private_helpers::check_references(&law.expected, types, &law.helpers, None)
+            .unwrap_err();
+        assert!(
+            refused.contains("private helper call does not match its checked signature"),
+            "{refused}"
+        );
+        assert!(refused.contains("argument 1 type"), "{refused}");
+    }
+
     #[test]
     fn mixed_cross_module_nominal_helper_requires_the_declaring_layout_and_helper_abi() {
         let mut fixture = fixture_with_sources(
@@ -4379,6 +4438,7 @@ law keep(note :: String, value :: CycleRecord) -> CycleRecord do value end
                 include_str!("../tests/fixtures/context/mixed_helper_shapes.mpl"),
             )],
         );
+        assert_selected_struct_literal_argument(&fixture.law, "MixedRule__local", "Reading");
         assert_refused(
             &fixture,
             Code::LawUnsupported,
@@ -4428,6 +4488,7 @@ law keep(note :: String, value :: CycleRecord) -> CycleRecord do value end
             include_str!("../tests/fixtures/context/mixed_queue_helper.mpl"),
             include_str!("../tests/fixtures/context/mixed_queue_helper.law"),
         );
+        assert_selected_struct_literal_argument(&fixture.law, "MixedRule__make_queue", "Marker");
         let context = fixture.law.context.as_ref().unwrap();
         // Neither the target's Int -> Int signature nor the same-module
         // Marker(Int) context is unsupported. Only the checked helpers'

@@ -259,6 +259,61 @@ pub(super) fn check_expected(
     )
 }
 
+/// Source annotations and struct expressions have two representations of a
+/// concrete ordinary struct: Con(name) and App(Con(name), []). Inference
+/// treats them as the same nominal type, but retains the expression's
+/// original representation in the checked type map. Admit that identity
+/// only for a struct explicitly selected by the owning law context.
+///
+/// Keep raw signature identity, and compare all other type constructors
+/// and arities structurally. Never use general unification or native ABI
+/// equality here: those also admit conversions that are not law bindings.
+fn checked_argument_matches(actual: &Ty, expected: &Ty, selected: Option<&TypeRegistry>) -> bool {
+    if actual == expected {
+        return true;
+    }
+    let Some(selected) = selected else {
+        return false;
+    };
+    match (actual, expected) {
+        (Ty::Con(con), Ty::App(head, args)) | (Ty::App(head, args), Ty::Con(con)) => {
+            args.is_empty()
+                && con.indexed_origin.is_none()
+                && matches!(head.as_ref(), Ty::Con(other) if other == con)
+                && selected.struct_defs.get(&con.name).is_some_and(|def| {
+                    def.name == con.name && def.generic_params.is_empty() && def.schema.is_none()
+                })
+                && !selected.sum_type_defs.contains_key(&con.name)
+                && !selected.type_aliases.contains_key(&con.name)
+                && !selected.resource_types.contains(&con.name)
+                && !selected.plaintext_types.contains(&con.name)
+        }
+        (Ty::App(head, args), Ty::App(other, expected_args)) => {
+            // These are the contextual value applications with nonzero,
+            // fixed arity. Their heads and arities must remain identical.
+            matches!(head.as_ref(), Ty::Con(con) if con.indexed_origin.is_none()
+            && match con.name.as_str() {
+                "Option" | "List" | "Set" | "Queue" => args.len() == 1,
+                "Result" | "Map" => args.len() == 2,
+                _ => false,
+            }) && head == other
+                && args.len() == expected_args.len()
+                && args
+                    .iter()
+                    .zip(expected_args)
+                    .all(|(arg, expected)| checked_argument_matches(arg, expected, Some(selected)))
+        }
+        (Ty::Tuple(args), Ty::Tuple(expected_args)) => {
+            args.len() == expected_args.len()
+                && args
+                    .iter()
+                    .zip(expected_args)
+                    .all(|(arg, expected)| checked_argument_matches(arg, expected, Some(selected)))
+        }
+        _ => false,
+    }
+}
+
 // Verify that every explicitly selected helper is used as a direct call,
 // with the checked callable, argument and result types, not as an alias or
 // accidentally shadowed source name. Return the precise expected call spans.
@@ -266,6 +321,7 @@ pub(super) fn check_references(
     parse: &mesh_parser::Parse,
     types: &TypeckResult,
     helpers: &[BoundHelper],
+    selected: Option<&TypeRegistry>,
 ) -> Result<Vec<(Span, usize)>, String> {
     let mut calls = Vec::new();
     let mut seen = BTreeSet::new();
@@ -286,16 +342,44 @@ pub(super) fn check_references(
             return Err("invalid checked helper signature".into());
         };
         let call_range = call.syntax().text_range();
-        if types.types.get(range) != Some(&helper.signature)
-            || types.types.get(&call_range) != Some(result.as_ref())
-            || call.args().len() != params.len()
-            || !call
-                .args()
-                .into_iter()
-                .zip(params)
-                .all(|(arg, ty)| types.types.get(&arg.syntax().text_range()) == Some(ty))
-        {
-            return Err("private helper call does not match its checked signature".into());
+        let mismatch = |detail: String| {
+            format!(
+                "private helper call does not match its checked signature: `{}` {detail}",
+                helper.name
+            )
+        };
+        if types.types.get(range) != Some(&helper.signature) {
+            return Err(mismatch(format!(
+                "callable type expected {:?}, found {:?}",
+                helper.signature,
+                types.types.get(range)
+            )));
+        }
+        if types.types.get(&call_range) != Some(result.as_ref()) {
+            return Err(mismatch(format!(
+                "result type expected {:?}, found {:?}",
+                result,
+                types.types.get(&call_range)
+            )));
+        }
+        let args = call.args();
+        if args.len() != params.len() {
+            return Err(mismatch(format!(
+                "expected {} arguments, found {}",
+                params.len(),
+                args.len()
+            )));
+        }
+        for (index, (arg, expected)) in args.into_iter().zip(params).enumerate() {
+            let actual = types.types.get(&arg.syntax().text_range());
+            if !actual.is_some_and(|actual| checked_argument_matches(actual, expected, selected)) {
+                return Err(mismatch(format!(
+                    "argument {} type expected {:?}, found {:?}",
+                    index + 1,
+                    expected,
+                    actual
+                )));
+            }
         }
         seen.insert(index);
         calls.push((
@@ -676,7 +760,12 @@ pub(super) fn prove(
                 &declarations,
             )?;
         }
-        let refs = check_references(&law.expected, &law.expected_types, &law.helpers)?;
+        let refs = check_references(
+            &law.expected,
+            &law.expected_types,
+            &law.helpers,
+            law.context.as_ref().map(|context| &context.selected),
+        )?;
         check_calls(
             &expected_module,
             expected,
@@ -719,5 +808,98 @@ pub(super) fn prove(
             Err(verify_solver::EncodingError::new(Code::LawUnsupported, reason)),
         _ => Err(verify_solver::EncodingError::new(Code::LawUnverified,
             "Checked private helper admission succeeded; proof of the selected helper law is not implemented")),
+    }
+}
+
+#[cfg(test)]
+mod checked_argument_tests {
+    use super::*;
+    use mesh_typeck::ty::TyCon;
+
+    #[test]
+    fn argument_equality_recognizes_only_selected_ordinary_struct_representation() {
+        let parsed = mesh_parser::parse(
+            "pub struct Reading do\n  value :: Int\nend\npub struct Other do\n  value :: Int\nend\n",
+        );
+        let checked = mesh_typeck::check(&parsed);
+        assert!(checked.errors.is_empty());
+        let mut selected = TypeRegistry::default();
+        selected.struct_defs.insert(
+            "Reading".into(),
+            checked.type_registry.struct_defs["Reading"].clone(),
+        );
+
+        let bare = Ty::Con(TyCon::new("Reading"));
+        let literal = Ty::App(
+            Box::new(Ty::Con(TyCon::with_module("Reading", "Shapes"))),
+            vec![],
+        );
+        let exact = |actual: &Ty, expected: &Ty| {
+            checked_argument_matches(actual, expected, Some(&selected))
+        };
+        assert_ne!(bare, literal);
+        assert!(exact(&bare, &literal));
+        assert!(exact(&literal, &bare));
+        assert!(!checked_argument_matches(&literal, &bare, None));
+        assert!(!checked_argument_matches(
+            &literal,
+            &bare,
+            Some(&TypeRegistry::default())
+        ));
+
+        // Nested applications retain their exact heads, arities, and
+        // element identities. Only the selected struct leaf may differ
+        // by its zero-argument representation.
+        assert!(exact(&Ty::queue(literal.clone()), &Ty::queue(bare.clone())));
+        assert!(exact(
+            &Ty::Tuple(vec![literal.clone(), Ty::int()]),
+            &Ty::Tuple(vec![bare.clone(), Ty::int()]),
+        ));
+        assert!(!exact(&Ty::queue(literal.clone()), &Ty::list(bare.clone())));
+        assert!(!exact(&Ty::queue(Ty::int()), &Ty::queue(Ty::bool())));
+        assert!(!exact(
+            &Ty::App(Box::new(bare.clone()), vec![Ty::int()]),
+            &bare
+        ));
+        assert!(!exact(&literal, &Ty::Con(TyCon::new("Other"))));
+        let other = Ty::Con(TyCon::new("Other"));
+        assert!(!exact(&Ty::App(Box::new(other.clone()), vec![]), &other));
+
+        // Do not admit the more permissive conversions in ordinary
+        // unification or erase distinct nominal/indexed identities.
+        assert!(!exact(&Ty::Con(TyCon::new("Ptr")), &Ty::iter(Ty::int())));
+        assert!(!exact(&Ty::Con(TyCon::new("Json")), &Ty::string()));
+        assert!(!exact(&Ty::Never, &Ty::int()));
+        let queue_head = Ty::Con(TyCon::new("Queue"));
+        assert!(!exact(
+            &Ty::App(Box::new(queue_head.clone()), vec![]),
+            &queue_head
+        ));
+        let mut indexed = TyCon::new("Reading");
+        indexed.indexed_origin = Some(std::sync::Arc::new("Shapes".into()));
+        let indexed = Ty::Con(indexed);
+        assert!(!exact(
+            &Ty::App(Box::new(indexed.clone()), vec![]),
+            &indexed
+        ));
+
+        // Even stale/inconsistent selected registry metadata must not turn
+        // an affine or plaintext nominal into an ordinary value match.
+        selected.resource_types.insert("Reading".into());
+        assert!(!checked_argument_matches(&literal, &bare, Some(&selected)));
+        selected.resource_types.remove("Reading");
+        selected.plaintext_types.insert("Reading".into());
+        assert!(!checked_argument_matches(&literal, &bare, Some(&selected)));
+        selected.plaintext_types.remove("Reading");
+
+        // A matching short name must not make a generic declaration an
+        // eligible zero-argument ordinary struct.
+        selected
+            .struct_defs
+            .get_mut("Reading")
+            .unwrap()
+            .generic_params
+            .push("T".into());
+        assert!(!checked_argument_matches(&literal, &bare, Some(&selected)));
     }
 }
