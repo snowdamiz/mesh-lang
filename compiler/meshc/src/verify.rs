@@ -3987,6 +3987,132 @@ mod contextual_admission_tests {
         assert!(crate::diagnostic_reason(&error).contains("Checked premise source refused"));
     }
 
+    #[test]
+    fn guarded_probe_checked_selected_rhs_and_distinct_branch_values() {
+        for (op, rhs_true) in [("/", 4), ("%", 0)] {
+            for (logical, conjunction) in [("&&", true), ("||", false)] {
+                let body = format!(
+                    "if input.numerator != 0 {logical} 8 {op} input.denominator == {rhs_true} do\n  17\nelse\n  29\nend"
+                );
+                let fixture = guarded_fixture(&body, "17", None);
+                let model = guarded_model(&fixture.law, &fixture).unwrap();
+                let cases = if conjunction {
+                    [
+                        (0, 0, Some(29)),
+                        (1, 0, None),
+                        (1, 2, Some(17)),
+                        (0, 2, Some(29)),
+                        (1, 3, Some(29)),
+                    ]
+                } else {
+                    [
+                        (1, 0, Some(17)),
+                        (0, 0, None),
+                        (0, 2, Some(17)),
+                        (1, 3, Some(17)),
+                        (0, 3, Some(29)),
+                    ]
+                };
+                for (n, d, expected_actual) in cases {
+                    let expected = match expected_actual {
+                        Some(n) => Ok(probe::Observation::Compared {
+                            actual: probe::Value::Scalar(mesh_verify_core::scalar::Value::Int(n)),
+                            expected: probe::Value::Scalar(mesh_verify_core::scalar::Value::Int(
+                                17,
+                            )),
+                        }),
+                        None => Err(probe::Error::Undefined(probe::Root::Actual)),
+                    };
+                    assert_eq!(
+                        model.observe(model.identity(), &guarded_args(n, d)),
+                        expected,
+                        "{logical} with {op}, input ({n}, {d})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn guarded_probe_refuses_stale_owner_after_checked_project_rebinding() {
+        const DECLARATION: &str =
+            "pub struct Reading do\n  numerator :: Int\n  denominator :: Int\nend\n";
+        const FUNCTION: &str =
+            "pub fn calc(input :: Reading) -> Int = input.numerator / input.denominator\n";
+        const REQUIREMENT: &str = "context from GuardedProbe import Reading\nfrom GuardedProbe import calc\nlaw calc(input :: Reading) -> Int do 7 end\n";
+        let original = fixture_with_sources(
+            "guarded_probe.mpl",
+            &format!("{DECLARATION}{FUNCTION}"),
+            REQUIREMENT,
+            &[("shapes.mpl", "fn placeholder() -> Int = 0\n")],
+        );
+        let model = guarded_model(&original.law, &original).unwrap();
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(7, 1)),
+            Ok(guarded_same(7))
+        );
+
+        // Move the same public nominal declaration to a genuinely different
+        // checked module. Keep the target module, signature, native symbol,
+        // body and byte span unchanged. No mutation of BoundLaw or input.
+        let import = "from Shapes import Reading\n";
+        let rebound_source = format!(
+            "{import}{}{FUNCTION}",
+            "\n".repeat(DECLARATION.len() - import.len()),
+        );
+        let rebound_requirement = REQUIREMENT.replace(
+            "context from GuardedProbe import Reading",
+            "context from Shapes import Reading",
+        );
+        let rebound = fixture_with_sources(
+            "guarded_probe.mpl",
+            &rebound_source,
+            &rebound_requirement,
+            &[("shapes.mpl", DECLARATION)],
+        );
+        assert_eq!(original.law.module_id, rebound.law.module_id);
+        assert_eq!(original.law.symbol, rebound.law.symbol);
+        assert_eq!(original.law.signature, rebound.law.signature);
+        assert_eq!(
+            original.law.entry.declaration.start,
+            rebound.law.entry.declaration.start
+        );
+        assert_eq!(
+            original.law.entry.declaration.end,
+            rebound.law.entry.declaration.end
+        );
+        assert_ne!(
+            original.law.entry.requirement_digest,
+            rebound.law.entry.requirement_digest
+        );
+        let old_context = original.law.context.as_ref().unwrap();
+        let new_context = rebound.law.context.as_ref().unwrap();
+        let owners =
+            contextual_nominal_owners(new_context, &rebound.project, &rebound.checked).unwrap();
+        assert_eq!(owners["Reading"].module, "Shapes");
+        assert_ne!(
+            old_context.nominal_owners["Reading"].id,
+            new_context.nominal_owners["Reading"].id
+        );
+        let reason =
+            "contextual nominal `GuardedProbe.Reading` has no unique checked public declaration";
+        let stale = contextual_nominal_owners(old_context, &rebound.project, &rebound.checked)
+            .err()
+            .expect("old owner cannot bind to the rebuilt project");
+        assert!(stale.reason.contains(reason), "{}", stale.reason);
+        let stale = guarded_model(&original.law, &rebound)
+            .err()
+            .expect("stale checked nominal owner must refuse model extraction");
+        assert!(stale.reason.contains(reason), "{}", stale.reason);
+        // Even a newly bound lawful owner remains outside the current
+        // production cross-module model slice; no admission is added.
+        assert_refused(
+            &rebound,
+            Code::LawUnsupported,
+            "checked cross-module nominal",
+        );
+    }
+
     const TEXT: &str = include_str!("../tests/fixtures/context/context_text.mpl");
     const TEXT_LAW: &str = include_str!("../tests/fixtures/context/context_text.law");
     const STATUS_LAW: &str = include_str!("../tests/fixtures/context/context_result.law");

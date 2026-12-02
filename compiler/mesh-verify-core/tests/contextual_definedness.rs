@@ -290,3 +290,66 @@ fn stale_identity_and_invalid_unselected_subtree_are_refused() {
         Err(Error::InvalidModel)
     ));
 }
+
+#[test]
+fn selected_short_circuit_rhs_checks_definedness_and_branch_value() {
+    for op in [DivisionOp::Quotient, DivisionOp::Remainder] {
+        let rhs_true = match op {
+            DivisionOp::Quotient => 4,
+            DivisionOp::Remainder => 0,
+        };
+        for conjunction in [true, false] {
+            let rhs = binary(BinaryOp::Eq, div(op, int(8), parameter(1)), int(rhs_true));
+            let condition = if conjunction {
+                select(parameter(0), rhs, boolean(false))
+            } else {
+                select(parameter(0), boolean(true), rhs)
+            };
+            let model = Model::new(
+                identity(),
+                vec![
+                    definition(vec![BOOL, INT], INT, select(condition, int(17), int(29))),
+                    definition(vec![BOOL, INT], INT, int(17)),
+                ],
+                0,
+                1,
+                None,
+            )
+            .unwrap();
+            // Same zero denominator, but toggle the LHS to select or skip
+            // the undefined RHS. Both defined RHS truth values are also
+            // exercised, so a constant branch cannot satisfy the controls.
+            let cases = if conjunction {
+                [
+                    (false, 0, Some(29)),
+                    (true, 0, None),
+                    (true, 2, Some(17)),
+                    (false, 2, Some(29)),
+                    (true, 3, Some(29)),
+                ]
+            } else {
+                [
+                    (true, 0, Some(17)),
+                    (false, 0, None),
+                    (false, 2, Some(17)),
+                    (true, 3, Some(17)),
+                    (false, 3, Some(29)),
+                ]
+            };
+            for (lhs, divisor, expected_actual) in cases {
+                let args = [
+                    Value::Scalar(Scalar::Bool(lhs)),
+                    Value::Scalar(Scalar::Int(divisor)),
+                ];
+                let expected = match expected_actual {
+                    Some(n) => Ok(Observation::Compared {
+                        actual: Value::Scalar(Scalar::Int(n)),
+                        expected: Value::Scalar(Scalar::Int(17)),
+                    }),
+                    None => Err(Error::Undefined(Root::Actual)),
+                };
+                assert_eq!(model.observe(model.identity(), &args), expected);
+            }
+        }
+    }
+}
