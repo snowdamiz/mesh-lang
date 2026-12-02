@@ -491,6 +491,17 @@ pub fn check_with_law_helpers(
     infer::infer_with_law_helpers(parse, helpers)
 }
 
+/// Check one isolated expected law with both explicitly selected checked
+/// nominal layouts and law-local helper signatures. The helper bindings do
+/// not enter the ordinary module export table.
+pub fn check_with_nominal_context_and_law_helpers(
+    parse: &mesh_parser::Parse,
+    import_ctx: &ImportContext,
+    helpers: &[(String, String, Ty)],
+) -> Result<TypeckResult, (String, String)> {
+    infer::infer_with_nominal_context_and_law_helpers(parse, import_ctx, helpers)
+}
+
 /// Collect what a type-checked module exports: its public functions (each
 /// arity of an overloaded one), structs, sum types, aliases and interfaces,
 /// its actors and services, and the impls it declares or derives, with the
@@ -694,6 +705,38 @@ pub fn collect_exports(parse: &mesh_parser::Parse, typeck: &TypeckResult) -> Exp
 #[cfg(test)]
 mod law_helper_binding_tests {
     use super::*;
+
+    #[test]
+    fn checked_nominal_context_and_helpers_share_one_collision_checked_environment() {
+        let source = mesh_parser::parse("pub type Reading do Sample(Int) end\nfn read(value :: Reading) -> Int do case value do Sample(n) -> n end end");
+        let types = check(&source);
+        assert!(types.errors.is_empty());
+        let mut imports = ImportContext::empty();
+        imports.module_exports.insert(
+            "Owner".into(),
+            ModuleExports::new("Owner".into(), &collect_exports(&source, &types)),
+        );
+        let expected = mesh_parser::parse("fn target(n :: Int) -> Int do read(Sample(n)) end");
+        use mesh_parser::AstNode;
+        let helper = source.tree().fn_defs().next().unwrap();
+        let signature = types
+            .types
+            .get(&helper.syntax().text_range())
+            .unwrap()
+            .clone();
+        let helpers = [("read".into(), "Owner__read".into(), signature.clone())];
+        let checked =
+            check_with_nominal_context_and_law_helpers(&expected, &imports, &helpers).unwrap();
+        assert!(checked.errors.is_empty(), "{:?}", checked.errors);
+        assert!(checked.function_references.values().any(|reference| matches!(reference, FunctionReference::LawHelper(symbol) if symbol == "Owner__read")));
+        for name in ["Reading", "Sample"] {
+            let collision = [(name.into(), "Owner__read".into(), signature.clone())];
+            assert!(
+                check_with_nominal_context_and_law_helpers(&expected, &imports, &collision)
+                    .is_err()
+            );
+        }
+    }
 
     #[test]
     fn checked_helper_binds_only_in_law_environment() {

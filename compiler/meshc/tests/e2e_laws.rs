@@ -1621,11 +1621,9 @@ fn contextual_actual_objectstore_requires_exact_cross_module_selections() {
     );
     let ambiguous = list(root);
     assert!(!ambiguous.status.success());
-    assert!(
-        diagnostics(&ambiguous)
-            .iter()
-            .all(|diagnostic| diagnostic["code"] != "V0003")
-    );
+    assert!(diagnostics(&ambiguous)
+        .iter()
+        .all(|diagnostic| diagnostic["code"] != "V0003"));
 }
 
 #[test]
@@ -1664,11 +1662,9 @@ fn contextual_actual_retry_cache_checks_queue_without_exposing_helpers() {
     write(root, path, CACHE_LAWS);
     let malformed = list(root);
     fails(&malformed, "Invalid law body");
-    assert!(
-        diagnostics(&malformed)
-            .iter()
-            .all(|diagnostic| diagnostic["code"] != "V0003")
-    );
+    assert!(diagnostics(&malformed)
+        .iter()
+        .all(|diagnostic| diagnostic["code"] != "V0003"));
 
     let remember = format!(
         "context from SdkRetryCache import Confirmation\ncontext from SdkRetryCache import SdkRetryCache\nfrom SdkRetryCache import remember_confirmation\nlaw remember_confirmation{}",
@@ -1680,15 +1676,13 @@ fn contextual_actual_retry_cache_checks_queue_without_exposing_helpers() {
     write(root, path, &remember);
     let malformed = list(root);
     fails(&malformed, "Invalid law body");
-    assert!(
-        diagnostics(&malformed)
-            .iter()
-            .all(|diagnostic| diagnostic["code"] != "V0003")
-    );
+    assert!(diagnostics(&malformed)
+        .iter()
+        .all(|diagnostic| diagnostic["code"] != "V0003"));
 }
 
 #[test]
-fn contextual_actual_parser_float_is_not_a_helper_or_dependency_context_fix() {
+fn contextual_actual_parser_requires_explicit_dependency_selection_even_with_private_helpers() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     for (path, source) in [
@@ -1749,13 +1743,10 @@ fn contextual_actual_parser_float_is_not_a_helper_or_dependency_context_fix() {
     }
     let parser = root.join("parser");
     let path = "laws/parser.law";
-    write(
-        &parser,
-        path,
-        include_str!("fixtures/context/actual_parser/pending/unix_integer.law"),
-    );
-    // The real FieldValue's Float field is now checked, but it also holds
-    // an explicitly unselected JsonValue from the record dependency.
+    let unix = include_str!("fixtures/context/actual_parser/pending/unix_integer.law");
+    write(&parser, path, unix);
+    // The real FieldValue's Float field is admitted, but JsonValue must
+    // also be explicitly selected. The original law remains unchanged.
     let unresolved = list(&parser);
     fails(
         &unresolved,
@@ -1763,14 +1754,30 @@ fn contextual_actual_parser_float_is_not_a_helper_or_dependency_context_fix() {
     );
     assert_eq!(diagnostics(&unresolved)[0]["code"], "V0101");
 
+    // Exact unchanged law body, additive selection only. This scoped stage
+    // has not acquired direct-path dependency owner authority yet.
+    write(
+        &parser,
+        path,
+        &format!("context from RecordJson import JsonValue\n{unix}"),
+    );
+    let unresolved = list(&parser);
+    fails(&unresolved, "importable same-package nominal declaration");
+    assert_eq!(diagnostics(&unresolved)[0]["code"], "V0101");
+
     write(
         &parser,
         path,
         include_str!("fixtures/context/actual_parser/pending/seconds_milliseconds.law"),
     );
-    let unresolved = list(&parser);
-    fails(&unresolved, "undefined variable `decimal_integer`");
-    assert_eq!(diagnostics(&unresolved)[0]["code"], "E0004");
+    let inventory = read_json(&list(&parser), true);
+    assert_eq!(
+        inventory["laws"][0]["target"]["function"],
+        "seconds_milliseconds"
+    );
+    let unsupported = on_cli("verify", &parser).arg("--json").output().unwrap();
+    assert!(!unsupported.status.success());
+    assert_eq!(diagnostics(&unsupported)[0]["code"], "V0003");
 }
 
 #[test]
@@ -4796,4 +4803,174 @@ fn private_helper_support_does_not_classify_incomplete_proof_as_unsupported() {
     let out = on_cli("verify", root).arg("--json").output().unwrap();
     fails(&out, "V0002");
     assert!(!String::from_utf8_lossy(&out.stderr).contains("V0003"));
+}
+
+#[test]
+fn mixed_context_private_helpers_require_every_selection_before_model_refusal() {
+    let dir = project();
+    let root = dir.path();
+    let source = r#"
+pub type FieldValue do
+  IntValue(Int)
+  FloatValue(Float)
+end
+
+fn int_value(value :: FieldValue) -> Int!String do
+  case value do
+    IntValue(n) -> Ok(n)
+    _ -> Err("type_mismatch")
+  end
+end
+fn fallback(value :: FieldValue) -> Int!String do
+  Err("invalid_time")
+end
+fn unix_integer(value :: FieldValue) -> Int!String do
+  case int_value(value) do
+    Ok(n) -> Ok(n)
+    Err(_) -> fallback(value)
+  end
+end
+pub fn eligible(value :: FieldValue) -> Bool = true
+pub fn other(n :: Int) -> Int = n
+"#;
+    let law = r#"context from MixedRule import FieldValue
+from MixedRule import private int_value
+from MixedRule import private fallback
+from MixedRule import private unix_integer
+law unix_integer(value :: FieldValue) -> Int!String do
+  case int_value(value) do
+    Ok(n) -> Ok(n)
+    Err(_) -> fallback(value)
+  end
+end
+"#;
+    write(root, "mixed_rule.mpl", source);
+    write(
+        root,
+        "other_owner.mpl",
+        "fn int_value(n :: Int) -> Int = n\n",
+    );
+    let path = "laws/mixed.law";
+    write(root, path, law);
+    let inventory = read_json(&list(root), true);
+    assert_eq!(inventory["laws"][0]["target"]["module"], "MixedRule");
+    assert_eq!(inventory["laws"][0]["access"], "private");
+    let identity = inventory["laws"][0]["requirement_digest"].clone();
+    let reordered = law.replace(
+        "from MixedRule import private int_value\nfrom MixedRule import private fallback",
+        "from MixedRule import private fallback\nfrom MixedRule import private int_value",
+    );
+    write(root, path, &reordered);
+    assert_eq!(
+        read_json(&list(root), true)["laws"][0]["requirement_digest"],
+        identity
+    );
+    write(root, path, law);
+    write(
+        root,
+        "mixed_rule.mpl",
+        &source.replace("invalid_time", "invalid_tima"),
+    );
+    assert_ne!(
+        read_json(&list(root), true)["laws"][0]["requirement_digest"],
+        identity
+    );
+    write(
+        root,
+        "mixed_rule.mpl",
+        &source.replace("FloatValue(Float)", "FloatValue(Int)"),
+    );
+    assert_ne!(
+        read_json(&list(root), true)["laws"][0]["requirement_digest"],
+        identity
+    );
+    write(root, "mixed_rule.mpl", source);
+    for backend in ["native", "reference"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_meshc"))
+            .arg("verify")
+            .arg(root)
+            .args(["--backend", backend, "--json", "--verdict", "--emit-proof"])
+            .arg(root.join("mixed-evidence"))
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert_eq!(diagnostics(&output)[0]["code"], "V0003");
+        assert!(!root.join("mixed-evidence").exists());
+    }
+    write(
+        root,
+        path,
+        &format!("{law}\nproof unix_integer do refl end\n"),
+    );
+    let authored = on_cli("verify", root).arg("--json").output().unwrap();
+    assert!(!authored.status.success());
+    assert_eq!(diagnostics(&authored)[0]["code"], "V0002");
+
+    for (bad, reason) in [
+        (
+            law.replace("context from MixedRule import FieldValue\n", ""),
+            "checked builtin value signature",
+        ),
+        (
+            law.replace("import FieldValue", "import MissingType"),
+            "expected a public struct or sum type",
+        ),
+        (
+            law.replace("from MixedRule import private int_value\n", ""),
+            "undefined variable `int_value`",
+        ),
+        (
+            law.replace("import private int_value", "import private absent"),
+            "missing ordinary private helper declaration",
+        ),
+        (
+            law.replace(
+                "from MixedRule import private int_value",
+                "from OtherOwner import private int_value",
+            ),
+            "target's own importable same-package module",
+        ),
+        (
+            law.replace("int_value(value)", "int_value(1)"),
+            "type mismatch",
+        ),
+        (
+            law.replace("fallback(value)", r#"Err("invalid_time")"#),
+            "directly used checked function",
+        ),
+        (
+            law.replace(
+                "law unix_integer",
+                "premise unix_integer from MixedRule import eligible\nlaw unix_integer",
+            ),
+            "single law without premises",
+        ),
+        (
+            format!("from MixedRule import other\n{law}\nlaw other(n :: Int) -> Int do n end\n"),
+            "single law without premises",
+        ),
+    ] {
+        write(root, path, &bad);
+        let output = list(root);
+        fails(&output, reason);
+        assert!(diagnostics(&output)
+            .iter()
+            .all(|diagnostic| diagnostic["code"] != "V0003"));
+    }
+}
+
+#[test]
+fn mixed_private_helper_with_modeled_signature_is_unverified_not_unsupported() {
+    let dir = project();
+    let root = dir.path();
+    write(root, "mixed_rule.mpl", "pub type Flag do Enabled(Bool) end\nfn local(value :: Flag) -> Bool do case value do Enabled(b) -> b end end\npub fn target(value :: Flag) -> Bool = local(value)\n");
+    write(root, "law.law", "context from MixedRule import Flag\nfrom MixedRule import private local\nfrom MixedRule import target\nlaw target(value :: Flag) -> Bool do local(value) end\n");
+    read_json(&list(root), true);
+    let output = on_cli("verify", root).arg("--json").output().unwrap();
+    assert!(!output.status.success());
+    assert_eq!(diagnostics(&output)[0]["code"], "V0002");
+    fails(
+        &output,
+        "proof of the selected helper law is not implemented",
+    );
 }

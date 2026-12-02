@@ -1302,19 +1302,16 @@ fn bind_file(
             .push(import);
     }
     // A private import without a law declaration is a law-local helper,
-    // never an ordinary Mesh import. Keep this initial slice isolated from
-    // multi-target files, nominal contexts, and conditional proof selection.
+    // never an ordinary Mesh import. Keep this slice isolated from
+    // multi-target files and conditional proof selection.
     let helpers: Vec<_> = imports
         .iter()
         .filter(|import| import.private && !names.contains(import.name.as_str()))
         .collect();
-    if !helpers.is_empty()
-        && (laws.len() != 1 || !context_imports.is_empty() || !premises_by_name.is_empty())
-    {
+    if !helpers.is_empty() && (laws.len() != 1 || !premises_by_name.is_empty()) {
         return Err(binding(
             helpers[0].span,
-            "Private helper imports require a single law without context imports or premises"
-                .into(),
+            "Private helper imports require a single law without premises".into(),
         ));
     }
     let mut used = BTreeSet::new();
@@ -1544,33 +1541,36 @@ fn bind_law(
                 "Missing checked signature for `{target_name}/{arity}`"
             ))
         })?;
-    let helpers = private_helpers::bind(
-        project,
-        checked,
-        module_id,
-        helper_imports,
-        actual_type,
-        &law,
-        source,
-    )?;
-    let (expected_types, context) = if !helpers.is_empty() {
-        (
-            private_helpers::check_expected(&law, &helpers, source)?,
-            None,
-        )
-    } else if contextual {
-        let (types, context) = check_law_context(
+    let (expected_types, context, helpers) = if contextual {
+        let (types, context, helpers) = check_law_context(
             project,
             checked,
             module_id,
             context_imports,
+            helper_imports,
             actual_type,
             &law,
             source,
         )?;
-        (types, Some(context))
+        (types, Some(context), helpers)
+    } else if !helper_imports.is_empty() {
+        let helpers = private_helpers::bind(
+            project,
+            checked,
+            module_id,
+            helper_imports,
+            actual_type,
+            None,
+            &law,
+            source,
+        )?;
+        (
+            private_helpers::check_expected(&law, &helpers, source)?,
+            None,
+            helpers,
+        )
     } else {
-        (mesh_typeck::check(&law.expected), None)
+        (mesh_typeck::check(&law.expected), None, Vec::new())
     };
     if let Some(error) = expected_types.errors.first() {
         let location = error.span().map_or(location.clone(), |range| {
@@ -1666,6 +1666,14 @@ fn bind_law(
                 expected_function.syntax(),
                 &context.digest_bindings,
                 premise,
+            )
+        } else if let (Some(context), false) = (&context, helpers.is_empty()) {
+            private_helpers::mixed_digest(
+                &target,
+                access,
+                expected_function.syntax(),
+                &context.digest_bindings,
+                &helpers,
             )
         } else if let Some(context) = &context {
             contextual_digest(
@@ -1990,10 +1998,18 @@ fn check_law_context(
     checked: &CheckedProject,
     target: ModuleId,
     imports: &[LawContextImport],
+    helper_imports: &[&LawImport],
     actual_type: &Ty,
     law: &LawDeclaration,
     source: &SourceFile,
-) -> Result<(mesh_typeck::TypeckResult, CheckedLawContext), Diagnostic> {
+) -> Result<
+    (
+        mesh_typeck::TypeckResult,
+        CheckedLawContext,
+        Vec<private_helpers::BoundHelper>,
+    ),
+    Diagnostic,
+> {
     use mesh_typeck::{ImportContext, ModuleExports, VariantFieldInfo};
 
     let binding = |span, message| {
@@ -2247,12 +2263,26 @@ fn check_law_context(
         .iter()
         .map(|module| module.name.clone())
         .collect();
-    let result = mesh_typeck::check_with_nominal_context(&law.expected, &context)
+    let helpers = private_helpers::bind(
+        project,
+        checked,
+        target,
+        helper_imports,
+        actual_type,
+        Some(&bindings),
+        law,
+        source,
+    )?;
+    let result = if helpers.is_empty() {
+        mesh_typeck::check_with_nominal_context(&law.expected, &context)
         .map_err(|(nominal, conflicting)| {
             let span = imports.iter().find(|import| import.name == nominal)
                 .map_or(law.span, |import| import.span);
             binding(span, format!("Context import `{nominal}` conflicts with type or constructor name `{conflicting}`"))
-        })?;
+        })?
+    } else {
+        private_helpers::check_expected_with_context(law, &context, &helpers, source)?
+    };
     Ok((
         result,
         CheckedLawContext {
@@ -2262,6 +2292,7 @@ fn check_law_context(
             nominal_owners,
             digest_bindings: bindings,
         },
+        helpers,
     ))
 }
 
@@ -2390,9 +2421,11 @@ fn contextual_model_limitation(law: &BoundLaw, context: &CheckedLawContext) -> O
         .nominal_owners
         .iter()
         .find(|(_, (owner, _))| *owner != context.owner)
-        .map(|(name, (_, module))| format!(
+        .map(|(name, (_, module))| {
+            format!(
             "contextual proof model does not support checked cross-module nominal `{module}.{name}`"
-        ))
+        )
+        })
 }
 
 fn parameter_count(function: &FnDef) -> usize {
@@ -3667,12 +3700,10 @@ end
             .unwrap()
             .fields[0]
             .1 = MirType::Bool;
-        assert!(
-            check(&wrong)
-                .unwrap_err()
-                .reason
-                .contains("native MIR layout disagree for `CacheState`")
-        );
+        assert!(check(&wrong)
+            .unwrap_err()
+            .reason
+            .contains("native MIR layout disagree for `CacheState`"));
         let mut wrong = original.clone();
         wrong
             .functions
@@ -3680,12 +3711,10 @@ end
             .find(|f| f.name == entry.symbol)
             .unwrap()
             .return_type = MirType::Ptr;
-        assert!(
-            check(&wrong)
-                .unwrap_err()
-                .reason
-                .contains("native MIR representation disagree")
-        );
+        assert!(check(&wrong)
+            .unwrap_err()
+            .reason
+            .contains("native MIR representation disagree"));
     }
 
     #[test]
@@ -3874,12 +3903,10 @@ end
             .unwrap()
             .variants[1]
             .fields[0] = MirType::Int;
-        assert!(
-            check(&expected_module)
-                .unwrap_err()
-                .reason
-                .contains("native MIR layout disagree for `FloatPayload`")
-        );
+        assert!(check(&expected_module)
+            .unwrap_err()
+            .reason
+            .contains("native MIR layout disagree for `FloatPayload`"));
 
         let selected = BTreeMap::new();
         assert!(contextual_value_type(&Ty::float(), &selected));
@@ -3911,6 +3938,119 @@ end
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn mixed_helper_context_checks_both_nominal_and_each_helper_representation() {
+        const SOURCE: &str = r#"
+pub type FieldValue do
+  IntValue(Int)
+  FloatValue(Float)
+end
+fn local(value :: FieldValue) -> Int!String do
+  case value do
+    IntValue(n) -> Ok(n)
+    _ -> Err("bad")
+  end
+end
+fn fallback(value :: FieldValue) -> Int!String = Err("bad")
+fn target(value :: FieldValue) -> Int!String do
+  case local(value) do
+    Ok(n) -> Ok(n)
+    Err(_) -> fallback(value)
+  end
+end
+"#;
+        const LAW: &str = r#"context from MixedRule import FieldValue
+from MixedRule import private local
+from MixedRule import private fallback
+from MixedRule import private target
+law target(value :: FieldValue) -> Int!String do
+  case local(value) do
+    Ok(n) -> Ok(n)
+    Err(_) -> fallback(value)
+  end
+end
+"#;
+        let mut fixture = fixture("mixed_rule.mpl", SOURCE, LAW);
+        assert_refused(&fixture, Code::LawUnsupported, "checked signature type");
+        let index = owner_index(&fixture);
+        let original = fixture.modules[index].clone();
+
+        // A genuine String/Result limitation cannot hide a malformed second
+        // helper's ABI or a corrupt selected nominal representation.
+        let helper = fixture.modules[index]
+            .functions
+            .iter_mut()
+            .find(|f| f.name == "MixedRule__fallback")
+            .unwrap();
+        helper.params[0].1 = MirType::Int;
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "native MIR representation disagree",
+        );
+        fixture.modules[index] = original.clone();
+
+        let layout = fixture.modules[index]
+            .sum_types
+            .iter_mut()
+            .find(|def| def.name == "FieldValue")
+            .unwrap();
+        layout.variants[1].fields[0] = MirType::Int;
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "native MIR layout disagree for `FieldValue`",
+        );
+        fixture.modules[index] = original;
+
+        // The expected registry must also retain the exact selected layout.
+        let selected = fixture
+            .law
+            .expected_types
+            .type_registry
+            .sum_type_defs
+            .get_mut("FieldValue")
+            .unwrap();
+        let original_field = selected.variants[1].fields[0].clone();
+        selected.variants[1].fields[0] = mesh_typeck::VariantFieldInfo::Positional(Ty::int());
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "checked contextual nominal layout disagree",
+        );
+        fixture
+            .law
+            .expected_types
+            .type_registry
+            .sum_type_defs
+            .get_mut("FieldValue")
+            .unwrap()
+            .variants[1]
+            .fields[0] = original_field;
+
+        let reference = fixture.law.expected_types.function_references.values_mut()
+            .find(|reference| matches!(reference, mesh_typeck::FunctionReference::LawHelper(symbol) if symbol == "MixedRule__local")).unwrap();
+        *reference = mesh_typeck::FunctionReference::LawHelper("MixedRule__fallback".into());
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "private helper must be used as a direct call",
+        );
+
+        let current = self::fixture("mixed_rule.mpl", SOURCE, LAW);
+        let mut changed = self::fixture(
+            "mixed_rule.mpl",
+            &SOURCE.replace("Err(\"bad\")", "Err(\"new\")"),
+            LAW,
+        );
+        changed.law = current.law;
+        assert_refused(
+            &changed,
+            Code::LawUnverified,
+            "source disagrees with its binding",
+        );
     }
 
     #[test]

@@ -1099,6 +1099,72 @@ impl<'a> ModelSession<'a> {
     where
         'a: 'b,
     {
+        self.check_contextual_result_impl(
+            owner_id,
+            module_name,
+            package,
+            selected,
+            nominal_owners,
+            actual,
+            expected,
+            premise,
+            &[],
+            expected_module,
+        )
+    }
+
+    /// Check the same concrete nominal/source/MIR gate for a mixed law.
+    /// Deliberately return no model-admission handle: helper calls cannot
+    /// enter an authored proof or replay path through this entry point.
+    pub(crate) fn check_contextual_helper_result<'b>(
+        &self,
+        owner_id: ModuleId,
+        module_name: &str,
+        package: &str,
+        selected: &'b TypeRegistry,
+        nominal_owners: &BTreeMap<String, ContextualNominalOwner<'_>>,
+        actual: CheckedCallee<'b>,
+        expected: CheckedCallee<'b>,
+        helpers: &[CheckedCallee<'b>],
+        expected_module: &'b MirModule,
+    ) -> Result<(), EncodingError>
+    where
+        'a: 'b,
+    {
+        if helpers.is_empty() {
+            return Err("missing checked contextual private helpers".into());
+        }
+        self.check_contextual_result_impl(
+            owner_id,
+            module_name,
+            package,
+            selected,
+            nominal_owners,
+            actual,
+            expected,
+            None,
+            helpers,
+            expected_module,
+        )
+        .map(|_| ())
+    }
+
+    fn check_contextual_result_impl<'b>(
+        &self,
+        owner_id: ModuleId,
+        module_name: &str,
+        package: &str,
+        selected: &'b TypeRegistry,
+        nominal_owners: &BTreeMap<String, ContextualNominalOwner<'_>>,
+        actual: CheckedCallee<'b>,
+        expected: CheckedCallee<'b>,
+        premise: Option<CheckedCallee<'b>>,
+        helpers: &[CheckedCallee<'b>],
+        expected_module: &'b MirModule,
+    ) -> Result<CheckedContextualResult<'b>, EncodingError>
+    where
+        'a: 'b,
+    {
         let owners = self
             .project_owners
             .as_ref()
@@ -1198,6 +1264,37 @@ impl<'a> ModelSession<'a> {
             defining_modules.insert(name, &modules[index]);
         }
 
+        if !helpers.is_empty() && premise.is_some() {
+            return Err("mixed private helper and premise admission is unsupported".into());
+        }
+        let mut helper_symbols = BTreeSet::new();
+        for helper in helpers {
+            let bound = self
+                .callees
+                .get(helper.function.name.as_str())
+                .ok_or("missing checked contextual private helper callee")?;
+            let entry = helper
+                .checked_lowering()?
+                .ok_or("missing contextual private helper lowering")?;
+            if !helper_symbols.insert(helper.function.name.as_str())
+                || std::ptr::eq(helper.function, actual.function)
+                || !std::ptr::eq(helper.registry, actual.registry)
+                || !std::ptr::eq(bound.function, helper.function)
+                || !std::ptr::eq(bound.registry, helper.registry)
+                || bound.signature != helper.signature
+                || bound.lowering != helper.lowering
+                || entry.source_file != Some(MirSourceId(owner_id.0 as usize))
+                || !owner_module
+                    .functions
+                    .iter()
+                    .any(|f| std::ptr::eq(f, helper.function))
+            {
+                return Err(
+                    "contextual private helper owner, identity or signature disagrees".into(),
+                );
+            }
+        }
+
         if let Some(predicate) = premise {
             let bound = self
                 .callees
@@ -1225,11 +1322,12 @@ impl<'a> ModelSession<'a> {
                 return Err("checked premise model owner, identity or signature disagrees".into());
             }
         }
-        check_contextual_representations(
+        check_contextual_representations_with_helpers(
             selected,
             actual,
             expected,
             premise,
+            helpers,
             modules,
             owner_module,
             &defining_modules,
@@ -2957,30 +3055,6 @@ fn check_contextual_function_representation(
     Ok(())
 }
 
-fn check_contextual_representations(
-    selected: &TypeRegistry,
-    actual: CheckedCallee<'_>,
-    expected: CheckedCallee<'_>,
-    premise: Option<CheckedCallee<'_>>,
-    modules: &[MirModule],
-    owner: &MirModule,
-    defining_modules: &BTreeMap<&str, &MirModule>,
-    expected_module: &MirModule,
-    declarations: &[NominalDeclaration<'_>],
-) -> Result<(), EncodingError> {
-    check_contextual_representations_with_helpers(
-        selected,
-        actual,
-        expected,
-        premise,
-        &[],
-        modules,
-        owner,
-        expected_module,
-        declarations,
-    )
-}
-
 /// Private helper admission shares the checked native representation gate,
 /// but does not create a contextual proof model or a synthetic predicate.
 pub(crate) fn check_private_helper_representations(
@@ -3000,6 +3074,7 @@ pub(crate) fn check_private_helper_representations(
         helpers,
         modules,
         owner,
+        &BTreeMap::new(),
         expected_module,
         declarations,
     )
@@ -3013,6 +3088,7 @@ fn check_contextual_representations_with_helpers(
     helpers: &[CheckedCallee<'_>],
     modules: &[MirModule],
     owner: &MirModule,
+    defining_modules: &BTreeMap<&str, &MirModule>,
     expected_module: &MirModule,
     declarations: &[NominalDeclaration<'_>],
 ) -> Result<(), EncodingError> {

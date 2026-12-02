@@ -89,6 +89,7 @@ pub(super) fn bind(
     owner: ModuleId,
     imports: &[&LawImport],
     target_signature: &Ty,
+    context: Option<&BTreeMap<String, serde_json::Value>>,
     law: &LawDeclaration,
     source: &SourceFile,
 ) -> Result<Vec<BoundHelper>, Diagnostic> {
@@ -98,11 +99,16 @@ pub(super) fn bind(
     let module = project.graph.get(owner);
     let idx = owner.0 as usize;
     let mut names = BTreeSet::new();
-    // Restrict this first slice to explicit builtin value signatures.
+    // The standalone helper-only domain stays unchanged. A mixed law
+    // may additionally use precisely the context's selected nominal types
+    // and its already-admitted concrete builtin value types.
     let allowed = |signature: &Ty| {
         matches!(signature, Ty::Fun(..))
             && !signature.has_type_vars()
-            && signature.parts().all(helper_value_type)
+            && signature.parts().all(|ty| match context {
+                Some(bindings) => contextual_value_type(ty, bindings),
+                None => helper_value_type(ty),
+            })
     };
     let mut helpers = Vec::new();
     let builtin_names = [
@@ -113,7 +119,10 @@ pub(super) fn bind(
         .iter()
         .flat_map(|parse| parse.syntax().descendants().filter_map(Item::cast))
         .filter_map(|item| nominal_name(&item))
-        .filter(|name| builtin_names.contains(&name.as_str()))
+        .filter(|name| {
+            builtin_names.contains(&name.as_str())
+                || (context.is_some() && matches!(name.as_str(), "Float" | "Queue"))
+        })
         .collect();
     for import in imports {
         let invalid = |reason: &str| {
@@ -159,9 +168,11 @@ pub(super) fn bind(
                 .iter()
                 .any(|name| mentions_type(signature, name) || mentions_type(target_signature, name))
         {
-            return Err(invalid(
-                "expected a concrete, unshadowed checked builtin value signature",
-            ));
+            return Err(invalid(if context.is_some() {
+                "expected a concrete, unshadowed checked signature closed over the selected context"
+            } else {
+                "expected a concrete, unshadowed checked builtin value signature"
+            }));
         }
         helpers.push(BoundHelper {
             owner,
@@ -203,23 +214,49 @@ pub(super) fn bind(
     Ok(helpers)
 }
 
+fn expected_bindings(helpers: &[BoundHelper]) -> Vec<(String, String, Ty)> {
+    helpers
+        .iter()
+        .map(|h| (h.name.clone(), h.symbol.clone(), h.signature.clone()))
+        .collect()
+}
+
+pub(super) fn check_expected_with_context(
+    law: &LawDeclaration,
+    context: &mesh_typeck::ImportContext,
+    helpers: &[BoundHelper],
+    source: &SourceFile,
+) -> Result<TypeckResult, Diagnostic> {
+    mesh_typeck::check_with_nominal_context_and_law_helpers(
+        &law.expected,
+        context,
+        &expected_bindings(helpers),
+    )
+    .map_err(|(name, conflicting)| {
+        Diagnostic::in_file(
+            Code::LawBindingUnresolved,
+            source,
+            format!("Mixed law context binding `{name}` conflicts with `{conflicting}`"),
+        )
+        .at(law.span, "")
+    })
+}
+
 pub(super) fn check_expected(
     law: &LawDeclaration,
     helpers: &[BoundHelper],
     source: &SourceFile,
 ) -> Result<TypeckResult, Diagnostic> {
-    let bindings = helpers
-        .iter()
-        .map(|h| (h.name.clone(), h.symbol.clone(), h.signature.clone()))
-        .collect::<Vec<_>>();
-    mesh_typeck::check_with_law_helpers(&law.expected, &bindings).map_err(|(name, _)| {
-        Diagnostic::in_file(
-            Code::LawBindingUnresolved,
-            source,
-            format!("Private helper `{name}` conflicts with an existing binding"),
-        )
-        .at(law.span, "")
-    })
+    mesh_typeck::check_with_law_helpers(&law.expected, &expected_bindings(helpers)).map_err(
+        |(name, _)| {
+            Diagnostic::in_file(
+                Code::LawBindingUnresolved,
+                source,
+                format!("Private helper `{name}` conflicts with an existing binding"),
+            )
+            .at(law.span, "")
+        },
+    )
 }
 
 // Verify that every explicitly selected helper is used as a direct call,
@@ -299,6 +336,26 @@ pub(super) fn digest(
             .expect("helper identities are serializable"),
     );
     hash_syntax(function, &mut hash);
+    format!("{:x}", hash.finalize())
+}
+
+/// New digest domain for mixed laws. Both component identities are
+/// preserved exactly; changing either selection changes the requirement.
+pub(super) fn mixed_digest(
+    target: &Target,
+    access: Access,
+    function: &SyntaxNode,
+    context: &BTreeMap<String, serde_json::Value>,
+    helpers: &[BoundHelper],
+) -> String {
+    let context_identity = contextual_digest(target, access, function, context);
+    let helper_identity = digest(target, access, function, helpers);
+    let mut hash = Sha256::new();
+    hash.update(b"mesh-law-context-private-helpers-v1\0");
+    hash.update(
+        serde_json::to_vec(&(context_identity, helper_identity))
+            .expect("mixed contextual helper identities are serializable"),
+    );
     format!("{:x}", hash.finalize())
 }
 
@@ -452,6 +509,13 @@ pub(super) fn prove(
     let validate = || -> Result<(), verify_solver::EncodingError> {
         let owner = law.module_id;
         let module = project.graph.get(owner);
+        if law.premise.is_some()
+            || law.context.as_ref().is_some_and(|context| {
+                context.owner != owner || context.module != law.entry.target.module
+            })
+        {
+            return Err("private helper law context owner or premise disagrees".into());
+        }
         if module.name != law.entry.target.module
             || module.dependency_root.is_some()
             || module.path.is_absolute()
@@ -531,7 +595,20 @@ pub(super) fn prove(
             )?);
         }
         let expected_source = MirSourceId(project.module_parses.len());
-        let (expected_module, entries) =
+        let (expected_module, entries) = if let Some(context) = &law.context {
+            verify_proof::model::check_contextual_semantic_layouts(
+                &context.selected,
+                actual.registry,
+                &law.expected_types.type_registry,
+                false,
+            )?;
+            mesh_codegen::mir::lower::lower_contextual_law_to_mir_with_signatures(
+                &law.expected,
+                &law.expected_types,
+                &context.selected,
+                expected_source,
+            )?
+        } else {
             mesh_codegen::mir::lower::lower_module_to_mir_with_signatures(
                 &law.expected,
                 &law.expected_types,
@@ -540,7 +617,8 @@ pub(super) fn prove(
                 &Default::default(),
                 &[],
                 |_| Some(expected_source),
-            )?;
+            )?
+        };
         let expected_symbol =
             mesh_codegen::verification_function_symbol("", &law.entry.target.function, false);
         let expected = lowered_function(&expected_module, &expected_symbol)?;
@@ -570,6 +648,34 @@ pub(super) fn prove(
             registry: &law.expected_types.type_registry,
             lowering: Some(entry),
         };
+        let declarations = verify_proof::nominal_declarations(project, checked);
+        if let Some(context) = &law.context {
+            let owners = contextual_nominal_owners(context, project, checked)?;
+            let session = verify_proof::ModelSession::new(modules, &declarations)
+                .with_callees(callees)
+                .with_project_owners(project, &law.entry.target.package);
+            session.check_contextual_helper_result(
+                context.owner,
+                &context.module,
+                &law.entry.target.package,
+                &context.selected,
+                &owners,
+                actual,
+                expected_callee,
+                &actual_helpers,
+                &expected_module,
+            )?;
+        } else {
+            verify_proof::model::check_private_helper_representations(
+                actual,
+                expected_callee,
+                &actual_helpers,
+                modules,
+                &modules[index],
+                &expected_module,
+                &declarations,
+            )?;
+        }
         let refs = check_references(&law.expected, &law.expected_types, &law.helpers)?;
         check_calls(
             &expected_module,
@@ -580,15 +686,6 @@ pub(super) fn prove(
             &actual_helpers,
             modules,
             expected_callee.registry,
-        )?;
-        verify_proof::model::check_private_helper_representations(
-            actual,
-            expected_callee,
-            &actual_helpers,
-            modules,
-            &modules[index],
-            &expected_module,
-            &verify_proof::nominal_declarations(project, checked),
         )
     };
     validate().map_err(|error| {
@@ -599,14 +696,27 @@ pub(super) fn prove(
         refusal.location = error.location;
         refusal
     })?;
-    let limitation = std::iter::once(&law.signature)
-        .chain(law.helpers.iter().map(|h| &h.signature))
-        .flat_map(Ty::parts)
-        .find(|ty| !contextual_model_field_type(ty));
+    // Only after both concrete admission gates and all call identities
+    // have been checked may we report a genuine proof-model limitation.
+    let limitation = if let Some(context) = &law.context {
+        contextual_model_limitation(law, context).or_else(|| law.helpers.iter()
+            .flat_map(|helper| helper.signature.parts())
+            .find(|ty| !contextual_model_signature_type(ty, &context.digest_bindings))
+            .map(|ty| format!("Private helper law proof model does not support checked signature type `{ty}`")))
+    } else {
+        std::iter::once(&law.signature)
+            .chain(law.helpers.iter().map(|h| &h.signature))
+            .flat_map(Ty::parts)
+            .find(|ty| !contextual_model_field_type(ty))
+            .map(|ty| {
+                format!(
+                    "Private helper law proof model does not support checked signature type `{ty}`"
+                )
+            })
+    };
     match limitation {
-        Some(ty) if law.proof.is_none() && matches!(mode, Mode::Verify(_)) =>
-            Err(verify_solver::EncodingError::new(Code::LawUnsupported,
-                format!("Private helper law proof model does not support checked signature type `{ty}`"))),
+        Some(reason) if law.proof.is_none() && matches!(mode, Mode::Verify(_)) =>
+            Err(verify_solver::EncodingError::new(Code::LawUnsupported, reason)),
         _ => Err(verify_solver::EncodingError::new(Code::LawUnverified,
             "Checked private helper admission succeeded; proof of the selected helper law is not implemented")),
     }
