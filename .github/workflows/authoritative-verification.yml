@@ -963,3 +963,83 @@ jobs:
 # 2026-09-18 -- including commits that touched nothing near it -- which made
 # this workflow useless as a signal for the checks that do work. The reasoning
 # and the evidence are recorded on the job in release.yml.
+
+  # TEMPORARY branch-only supplement. Never merge this job or its harness.
+  # All existing jobs still run on the same manual dispatch. This job fills
+  # the PR-only trusted-parent preservation gap, not the authoritative gate.
+  m17-return-supplemental:
+    name: Temporary M17 return qualification (exact parent and source)
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/qualification/m17-return-6a530dbb'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    env:
+      RUSTUP_TOOLCHAIN: '1.99.0'
+    steps:
+      - name: Require exact direct manual qualification ref
+        id: exact_branch
+        shell: bash
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS" = true
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test "$RUNNER_ARCH" = X64
+          test "$GITHUB_REPOSITORY" = snowdamiz/mesh-lang
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REF_TYPE" = branch
+          test "$GITHUB_REF" = refs/heads/qualification/m17-return-6a530dbb
+          test "$GITHUB_REF_NAME" = qualification/m17-return-6a530dbb
+          test "$GITHUB_WORKFLOW_REF" = snowdamiz/mesh-lang/.github/workflows/authoritative-verification.yml@refs/heads/qualification/m17-return-6a530dbb
+          test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+
+      - name: Checkout exact diagnostic commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 4
+          persist-credentials: false
+          submodules: false
+
+      - name: Generate parent evidence and qualify exact reviewed return source
+        id: qualification
+        shell: bash
+        timeout-minutes: 140
+        run: python3 -B scripts/qualification-m17-return-6a530dbb.py
+
+      - name: Guard bounded receipt upload on the exact direct manual ref
+        id: receipt_guard
+        if: ${{ always() && steps.exact_branch.outcome == 'success' && steps.qualification.outcome != 'skipped' }}
+        shell: bash
+        env:
+          QUALIFICATION_OUTCOME: ${{ steps.qualification.outcome }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS" = true
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test "$RUNNER_ARCH" = X64
+          test "$GITHUB_REPOSITORY" = snowdamiz/mesh-lang
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REF_TYPE" = branch
+          test "$GITHUB_REF" = refs/heads/qualification/m17-return-6a530dbb
+          test "$GITHUB_REF_NAME" = qualification/m17-return-6a530dbb
+          test "$GITHUB_WORKFLOW_REF" = snowdamiz/mesh-lang/.github/workflows/authoritative-verification.yml@refs/heads/qualification/m17-return-6a530dbb
+          test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = 6a530dbb9161ad08a8b14068e32e781cfa8b8989
+          python3 -B scripts/qualification-m17-return-6a530dbb.py --check-receipts
+
+      - name: Upload raw bounded supplemental receipts
+        if: ${{ always() && steps.receipt_guard.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: m17-return-6a530dbb-supplemental-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/m17-return-6a530dbb-receipts
+          if-no-files-found: error
+          retention-days: 7
