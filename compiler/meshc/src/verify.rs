@@ -7279,3 +7279,7 @@ end
         assert_ne!(admit(&signature.law, &signature).unwrap(), original);
     }
 }
+
+#[cfg(test)]
+#[path = "verify_list_any_observation.rs"]
+mod list_any_observation;
