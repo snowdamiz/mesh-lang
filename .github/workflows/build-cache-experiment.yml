@@ -1,120 +1,119 @@
-name: Build cache experiment
+# DISPOSABLE branch-only qualification. NEVER merge/cherry-pick into a PR/main.
+# Reuses the existing manual workflow slot; authoritative-verification.yml is untouched.
+name: M17 arithmetic temporary supplement
 
 on:
   workflow_dispatch:
-    inputs:
-      persist_trial_caches:
-        description: Allow this trial to save caches on main
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
+concurrency:
+  group: m17-arithmetic-supplement-8e4f4f05
+  cancel-in-progress: false
+
 jobs:
-  compare:
-    name: Compiler build (${{ matrix.cache }})
+  supplement:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        cache: [cargo, sccache]
+    timeout-minutes: 180
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: '0'
-      SCCACHE_GHA_ENABLED: 'false'
-      SCCACHE_CACHE_SIZE: 1G
+      RUSTUP_TOOLCHAIN: '1.100.0'
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v7
-
-      - name: Restore LLVM
-        uses: actions/cache/restore@v6
-        id: llvm
-        with:
-          path: ~/llvm
-          key: llvm-21.1.8-v4-x86_64-unknown-linux-gnu
-
-      - name: Install LLVM
-        if: steps.llvm.outputs.cache-hit != 'true'
-        shell: bash
+      - name: Exact manual branch and workflow guard (before checkout)
+        id: guard
         run: |
-          archive=LLVM-21.1.8-Linux-X64.tar.xz
-          curl -fsSL --retry 3 "https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/$archive" -o "$RUNNER_TEMP/$archive"
-          printf '%s  %s\n' 'b3b7f2801d15d50736acea3c73982994d025b01c2f035b91ae3b49d1b575732b' "$RUNNER_TEMP/$archive" | sha256sum --check
-          mkdir -p "$HOME/llvm"
-          tar -xJf "$RUNNER_TEMP/$archive" --strip-components=1 -C "$HOME/llvm"
+          set -euo pipefail
+          # GitHub expression equality ignores case. Do the authorization here.
+          shopt -u nocasematch
+          [[ "$GITHUB_EVENT_NAME" == 'workflow_dispatch' ]]
+          [[ "$GITHUB_REPOSITORY" == 'snowdamiz/mesh-lang' ]]
+          [[ "$GITHUB_REF_TYPE" == 'branch' ]]
+          [[ "$GITHUB_REF" == 'refs/heads/qualification/m17-arithmetic-supplement-8e4f4f05' ]]
+          [[ "$GITHUB_WORKFLOW_REF" == 'snowdamiz/mesh-lang/.github/workflows/build-cache-experiment.yml@refs/heads/qualification/m17-arithmetic-supplement-8e4f4f05' ]]
+          [[ "$GITHUB_WORKFLOW" == 'M17 arithmetic temporary supplement' ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" ]]
+          [[ "$RUNNER_OS" == 'Linux' && "$RUNNER_ARCH" == 'X64' ]]
+          mkdir "$RUNNER_TEMP/m17-supplement-receipt"
+          printf 'allowed=true\n' >> "$GITHUB_OUTPUT"
 
-      - name: Configure LLVM
-        shell: bash
+      - name: Checkout only the dispatched diagnostic commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 11
+          fetch-tags: false
+          persist-credentials: false
+          submodules: false
+
+      - name: Bind diagnostic, trusted base and exact reviewed source
+        id: source
         run: |
-          "$HOME/llvm/bin/llvm-config" --version
-          echo "LLVM_SYS_211_PREFIX=$HOME/llvm" >> "$GITHUB_ENV"
-          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=$GITHUB_WORKSPACE/scripts/ci-x86_64-linux-gnu-clang" >> "$GITHUB_ENV"
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-unknown-linux-gnu
-
-      - name: Restore Cargo cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: ci-build-cache-experiment-${{ matrix.cache }}
-          cache-targets: ${{ matrix.cache == 'cargo' }}
-          save-if: ${{ github.ref == 'refs/heads/main' && inputs.persist_trial_caches }}
-
-      - name: Configure bounded compiler cache
-        if: matrix.cache == 'sccache'
-        shell: bash
-        run: |
-          mkdir -p "$RUNNER_TEMP/mesh-ci-sccache"
-          echo "SCCACHE_DIR=$RUNNER_TEMP/mesh-ci-sccache" >> "$GITHUB_ENV"
-
-      - name: Restore trial compiler cache
-        if: matrix.cache == 'sccache'
-        id: sccache
-        uses: actions/cache/restore@v6
-        with:
-          path: ${{ runner.temp }}/mesh-ci-sccache
-          key: mesh-ci-sccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
-          restore-keys: |
-            mesh-ci-sccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}-
-
-      - name: Install sccache
-        if: matrix.cache == 'sccache'
-        id: sccache-install
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba
-        with:
-          version: v0.20.1
-          disable_annotations: true
-
-      - name: Build compiler
-        shell: bash
-        env:
-          RUSTC_WRAPPER: ${{ matrix.cache == 'sccache' && 'sccache' || '' }}
-        run: |
-          /usr/bin/time -o "$RUNNER_TEMP/compile-time.txt" -f 'wall_seconds=%e user_seconds=%U system_seconds=%S' \
-            cargo build --locked -p meshc --bin meshc
-          sh scripts/verify-meshc-source-version.sh target/debug/meshc
+          set -euo pipefail
+          shopt -u nocasematch
+          R="$RUNNER_TEMP/m17-supplement-receipt"
+          B=ebd49fece6a0d000604eb2c4c7e4b1b20c587469
+          Q=8e4f4f055904efd563dc79f6f57f992895781655
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$(git show -s --format=%P HEAD)" == "$Q" ]]
+          [[ "$(git rev-parse "$Q~9")" == "$B" ]]
+          [[ "$(git rev-parse "$B^{tree}")" == '4f4b122a4fd32193d7f2c0acefecb32e0a4e248a' ]]
+          [[ "$(git rev-parse "$Q^{tree}")" == '18830e49870cd4a68ecbfd710b95dadffc593335' ]]
+          [[ -z "$(git status --porcelain)" ]]
+          diff -u <(printf '%s\n' .github/diagnostics/m17-arithmetic-supplement.py .github/diagnostics/m17-round-up-original.toml .github/workflows/build-cache-experiment.yml) <(git diff --name-only "$Q" HEAD | LC_ALL=C sort)
           {
-            rustc --version
-            cat "$RUNNER_TEMP/compile-time.txt"
-            du -sh target
-          } | tee -a "$GITHUB_STEP_SUMMARY"
+            printf 'event=%s\nrepository=%s\nref=%s\nworkflow_ref=%s\nworkflow_sha=%s\nrun_id=%s\nrun_attempt=%s\n' "$GITHUB_EVENT_NAME" "$GITHUB_REPOSITORY" "$GITHUB_REF" "$GITHUB_WORKFLOW_REF" "$GITHUB_WORKFLOW_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            git show -s --format='diagnostic=%H tree=%T parent=%P' HEAD
+            git show -s --format='reviewed=%H tree=%T' "$Q"
+            git show -s --format='trusted=%H tree=%T' "$B"
+            printf 'reviewed_source_branch=%s\nreviewed_authoritative_run=%s\n' 'qualification/m17-arithmetic-source-8e4f4f05' '46926081447'
+            printf 'historical_source=%s\nhistorical_source_tree=%s\nhistorical_diagnostic=%s\nhistorical_supplement_run=%s\nhistorical_authoritative_run=%s\nhistorical_evidence_scope=%s\n' '13ab66b2d5b90e0fe033dcb8d07abf9bb80413d4' '5696e49caebd462c7d3f14835aeec4d36eead7de' 'c98c0692549ad8afc2ff5fdd4714c6cb928cfb5e' '46899214795' '46917503995' 'Q1 only; not current Q2 qualification'
+            sha256sum .github/workflows/build-cache-experiment.yml .github/diagnostics/m17-arithmetic-supplement.py .github/diagnostics/m17-round-up-original.toml
+          } > "$R/identity.txt"
+          cp .github/diagnostics/m17-arithmetic-supplement.py "$RUNNER_TEMP/m17-arithmetic-supplement.py"
+          cp .github/diagnostics/m17-round-up-original.toml "$R/round_up-original-mesh.toml"
+          # Do not build the diagnostic tip. Build the exact reviewed source Q.
+          git checkout --detach "$Q"
+          [[ "$(git rev-parse HEAD)" == "$Q" && -z "$(git status --porcelain)" ]]
+          printf 'ready=true\n' >> "$GITHUB_OUTPUT"
 
-      - name: Compiler cache statistics
-        if: ${{ !cancelled() && matrix.cache == 'sccache' && steps.sccache-install.outcome == 'success' }}
-        shell: bash
+      - name: Execute bounded arithmetic supplement (no live services or secrets)
+        if: steps.source.outputs.ready == 'true'
+        timeout-minutes: 170
         run: |
-          sccache --show-stats | tee -a "$GITHUB_STEP_SUMMARY"
-          du -sh "$SCCACHE_DIR" | tee -a "$GITHUB_STEP_SUMMARY"
-          sccache --stop-server
+          set -euo pipefail
+          python3 -B "$RUNNER_TEMP/m17-arithmetic-supplement.py"
 
-      - name: Save bounded trial compiler cache
-        if: matrix.cache == 'sccache' && github.ref == 'refs/heads/main' && inputs.persist_trial_caches && steps.sccache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        continue-on-error: true
+      - name: Hash retained receipts even after a failed qualification
+        id: receipt
+        if: ${{ !cancelled() && steps.guard.outputs.allowed == 'true' }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/m17-supplement-receipt"
+          # No symlinks, unbounded logs, builds or external trees in the upload.
+          python3 -B - <<'PY'
+          from pathlib import Path
+          root = Path(".")
+          files = list(root.rglob("*"))
+          assert all(not p.is_symlink() and (p.is_dir() or p.is_file()) for p in files)
+          assert sum(p.stat().st_size for p in files if p.is_file()) <= 384 * 1024 * 1024
+          PY
+          find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          sha256sum SHA256SUMS
+
+      - name: Retain raw supplement receipts
+        if: ${{ !cancelled() && steps.guard.outputs.allowed == 'true' && steps.receipt.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          path: ${{ runner.temp }}/mesh-ci-sccache
-          key: ${{ steps.sccache.outputs.cache-primary-key }}
+          name: m17-arithmetic-supplement-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/m17-supplement-receipt/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 3
