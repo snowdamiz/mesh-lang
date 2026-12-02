@@ -1,0 +1,11 @@
+from IngestQuota import round_up
+
+law round_up(value :: Int, unit :: Int) -> Int do
+  if value <= 0 || unit <= 0 do
+    0
+  else if value % unit == 0 do
+    value / unit
+  else
+    value / unit + 1
+  end
+end

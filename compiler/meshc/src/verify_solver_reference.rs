@@ -4,7 +4,7 @@
 use super::{EncodingError, Verdict};
 use crate::verify_process::{self, RunError};
 use mesh_diagnostics::Code;
-use mesh_verify_core::scalar::{BinaryOp, Model, Node, Sort, UnaryOp};
+use mesh_verify_core::scalar::{BinaryOp, DivisionOp, Model, Node, Sort, UnaryOp, Value};
 use serde_json::Value as Json;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -16,7 +16,50 @@ const Z3_VERSION: &str = "4.15.7";
 
 pub(super) fn check(model: &Model, names: &[String]) -> Result<Verdict, EncodingError> {
     let query = Query::render(model, names)?;
-    Solver::configured()?.solve(&query)
+    let verdict = Solver::configured()?.solve(&query)?;
+    if query.partial {
+        // A reference counterexample must be a real value pair, not an SMT
+        // totalization of a panic or a malformed definedness report.
+        if let Verdict::Falsified {
+            inputs,
+            actual,
+            expected,
+        } = &verdict
+        {
+            let invalid = || {
+                EncodingError::new(
+                    Code::LawUnverified,
+                    "invalid partial scalar reference witness",
+                )
+            };
+            let values = names
+                .iter()
+                .zip(&model.inputs)
+                .map(|(name, sort)| {
+                    let value = inputs.get(name).ok_or_else(invalid)?;
+                    match sort {
+                        Sort::Int => value.as_i64().map(Value::Int),
+                        Sort::Bool => value.as_bool().map(Value::Bool),
+                    }
+                    .ok_or_else(invalid)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let (a, e) = model.evaluate(&values).map_err(|error| {
+                EncodingError::new(
+                    Code::LawUnverified,
+                    format!("partial scalar reference witness: {error}"),
+                )
+            })?;
+            let json = |value| match value {
+                Value::Int(n) => Json::from(n),
+                Value::Bool(b) => Json::from(b),
+            };
+            if json(a) != *actual || json(e) != *expected {
+                return Err(invalid());
+            }
+        }
+    }
+    Ok(verdict)
 }
 
 fn smt_sort(sort: Sort) -> &'static str {
@@ -35,6 +78,7 @@ pub(super) struct Query {
     pub(super) assertions: String,
     inputs: Vec<Input>,
     result_sort: Sort,
+    partial: bool,
 }
 
 impl Query {
@@ -99,6 +143,13 @@ impl Query {
                     };
                     format!("({op} {} {})", terms[lhs as usize], terms[rhs as usize])
                 }
+                Node::Division { op, lhs, rhs } => {
+                    let op = match op {
+                        DivisionOp::Quotient => "bvsdiv",
+                        DivisionOp::Remainder => "bvsrem",
+                    };
+                    format!("({op} {} {})", terms[lhs as usize], terms[rhs as usize])
+                }
                 Node::Select { condition, yes, no } => format!(
                     "(ite {} {} {})",
                     terms[condition as usize], terms[yes as usize], terms[no as usize]
@@ -130,7 +181,43 @@ impl Query {
             terms[model.expected as usize]
         )
         .unwrap();
-        assertions.push_str("(assert (distinct actual expected))\n(check-sat)\n");
+        let partial = model.has_division();
+        if partial {
+            // SMT division by zero is totalized. Never use that value as a
+            // Mesh result: assert a violation whenever either root is not
+            // defined, even if those arbitrary values happen to agree.
+            for (id, node) in model.nodes.iter().enumerate() {
+                let defined = match *node {
+                    Node::Input { .. } | Node::Int(_) | Node::Bool(_) => "true".into(),
+                    Node::Unary { arg, .. } => format!("d{arg}"),
+                    Node::Binary { lhs, rhs, .. } => format!("(and d{lhs} d{rhs})"),
+                    Node::Division { lhs, rhs, .. } => format!(
+                        "(and d{lhs} d{rhs} (distinct {} #x0000000000000000))",
+                        terms[rhs as usize]
+                    ),
+                    Node::Select { condition, yes, no } => format!(
+                        "(and d{condition} (ite {} d{yes} d{no}))",
+                        terms[condition as usize]
+                    ),
+                };
+                writeln!(assertions, "(define-fun d{id} () Bool {defined})").unwrap();
+            }
+            writeln!(
+                assertions,
+                "(define-fun actual_defined () Bool d{})",
+                model.actual
+            )
+            .unwrap();
+            writeln!(
+                assertions,
+                "(define-fun expected_defined () Bool d{})",
+                model.expected
+            )
+            .unwrap();
+            assertions.push_str("(assert (or (not actual_defined) (not expected_defined) (distinct actual expected)))\n(check-sat)\n");
+        } else {
+            assertions.push_str("(assert (distinct actual expected))\n(check-sat)\n");
+        }
 
         Ok(Self {
             assertions,
@@ -141,11 +228,15 @@ impl Query {
                 .map(|(name, sort)| Input { name, sort })
                 .collect(),
             result_sort,
+            partial,
         })
     }
 
     pub(super) fn value_request(&self) -> String {
         let mut request = "(get-value (actual expected".to_string();
+        if self.partial {
+            request.push_str(" actual_defined expected_defined");
+        }
         for index in 0..self.inputs.len() {
             write!(request, " input{index}").unwrap();
         }
@@ -308,7 +399,9 @@ pub(super) fn parse_witness(query: &Query, model: &str) -> Result<Verdict, Strin
     };
     let mut pairs = BTreeMap::new();
     let chunks = entries.chunks_exact(4);
-    if !chunks.remainder().is_empty() || chunks.len() != query.inputs.len() + 2 {
+    if !chunks.remainder().is_empty()
+        || chunks.len() != query.inputs.len() + if query.partial { 4 } else { 2 }
+    {
         return Err(invalid());
     }
     for pair in chunks {
@@ -326,6 +419,13 @@ pub(super) fn parse_witness(query: &Query, model: &str) -> Result<Verdict, Strin
             .and_then(|value| parse_scalar(value, sort))
             .ok_or_else(invalid)
     };
+    if query.partial {
+        let actual_defined = get("actual_defined", Sort::Bool)?;
+        let expected_defined = get("expected_defined", Sort::Bool)?;
+        if actual_defined != Json::Bool(true) || expected_defined != Json::Bool(true) {
+            return Err("integer division or remainder may be undefined (zero divisor)".into());
+        }
+    }
     let actual = get("actual", query.result_sort)?;
     let expected = get("expected", query.result_sort)?;
     if actual == expected {

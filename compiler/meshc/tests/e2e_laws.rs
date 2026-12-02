@@ -4275,6 +4275,32 @@ fn proves_that_compiled_sort_returns_an_ordered_permutation() {
 }
 
 #[test]
+fn reference_bind_utc_day_and_guarded_undefinedness() {
+    let dir = project();
+    let root = dir.path();
+    let source = include_str!("fixtures/laws/bind-quota-arithmetic/utc_day.mpl");
+    write(root, "ingest_quota.mpl", source);
+    write(
+        root,
+        "laws/utc_day.law",
+        include_str!("fixtures/laws/bind-quota-arithmetic/utc_day.law"),
+    );
+    let valid = verify(root, true);
+    assert_eq!(valid["laws"][0]["status"], "verified");
+    write(root, "ingest_quota.mpl", &source.replace("86_400_000", "0"));
+    let invalid = verify(root, false);
+    assert_eq!(invalid["laws"][0]["status"], "unverified");
+    assert!(invalid["laws"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("undefined"));
+    assert_eq!(
+        valid["laws"][0]["requirement_digest"],
+        invalid["laws"][0]["requirement_digest"]
+    );
+}
+
+#[test]
 fn unverified_cases_report_unsupported_operations_and_solver_failures() {
     let dir = project();
     let root = dir.path();

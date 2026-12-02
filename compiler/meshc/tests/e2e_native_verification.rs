@@ -200,6 +200,115 @@ fn native_retry_and_inventory_without_reference_tools() {
 }
 
 #[test]
+fn native_bind_utc_day_exact_law_and_definedness_replay() {
+    let dir = project();
+    let root = dir.path();
+    let source = include_str!("fixtures/laws/bind-quota-arithmetic/utc_day.mpl");
+    let law = include_str!("fixtures/laws/bind-quota-arithmetic/utc_day.law");
+    write(root, "ingest_quota.mpl", source);
+    write(root, "laws/utc_day.law", law);
+    write(
+        root,
+        "tests/utc_day.test.mpl",
+        include_str!("fixtures/laws/bind-quota-arithmetic/utc_day.test.mpl"),
+    );
+    let inventory = report(&run(verify(root).arg("--list")), true);
+    let emit = root.join(".proof-artifacts");
+    let result = report(
+        &run(verify(root).args(["--verdict", "--emit-proof"]).arg(&emit)),
+        true,
+    );
+    let verified = only_law(&result);
+    assert_eq!(verified["status"], "verified");
+    assert_eq!(verified["assurance"], "native_second_checker");
+    assert_eq!(
+        verified["requirement_digest"],
+        only_law(&inventory)["requirement_digest"]
+    );
+    let paths = fs::read_dir(&emit)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect::<Vec<_>>();
+    assert_eq!(paths.len(), 1);
+    let path = &paths[0];
+    let matched = report(
+        &run(replay(root, path)
+            .args(["--verdict", "--project"])
+            .arg(root)),
+        true,
+    );
+    assert_eq!(matched["project_match"], "matched");
+    assert_eq!(matched["assurance"], "native_second_checker");
+    let compiled = run(cli(root).arg("test").arg(root));
+    assert!(
+        compiled.status.success(),
+        "{}",
+        artifacts::command_output_text(&compiled)
+    );
+
+    // Alter only the actual helper, not the law or imported target. A
+    // historical valid certificate is neither current nor a panic proof.
+    write(root, "ingest_quota.mpl", &source.replace("86_400_000", "0"));
+    let stale = run(replay(root, path)
+        .args(["--verdict", "--project"])
+        .arg(root));
+    assert!(!stale.status.success());
+    diagnostic(&stale, "V0302");
+    let invalid = run(verify(root).arg("--verdict"));
+    let result = report(&invalid, false);
+    unverified(only_law(&result), "division or remainder by zero");
+    diagnostic(&invalid, "V0002");
+    assert_eq!(
+        only_law(&result)["requirement_digest"],
+        verified["requirement_digest"]
+    );
+}
+
+#[test]
+fn native_bind_round_up_exact_law_admits_arithmetic_but_does_not_waive_budget() {
+    let dir = project();
+    let root = dir.path();
+    write(
+        root,
+        "ingest_quota.mpl",
+        include_str!("fixtures/laws/bind-quota-arithmetic/round_up.mpl"),
+    );
+    write(
+        root,
+        "laws/round_up.law",
+        include_str!("fixtures/laws/bind-quota-arithmetic/round_up.law"),
+    );
+    // Native source law must reach arithmetic decision, not return V0003
+    // merely because division/remainder appears. The current bounded
+    // decision cannot qualify the full variable-divisor identity.
+    let output = run(verify(root).arg("--verdict"));
+    let result = report(&output, false);
+    unverified(
+        only_law(&result),
+        "scalar decision BDD nodes limit exceeded",
+    );
+    diagnostic(&output, "V0002");
+    let behavior = project();
+    let behavior_root = behavior.path();
+    write(
+        behavior_root,
+        "ingest_quota.mpl",
+        include_str!("fixtures/laws/bind-quota-arithmetic/round_up.mpl"),
+    );
+    write(
+        behavior_root,
+        "tests/round_up.test.mpl",
+        include_str!("fixtures/laws/bind-quota-arithmetic/round_up.test.mpl"),
+    );
+    let compiled = run(cli(behavior_root).arg("test").arg(behavior_root));
+    assert!(
+        compiled.status.success(),
+        "{}",
+        artifacts::command_output_text(&compiled)
+    );
+}
+
+#[test]
 fn native_signed_overflow_is_not_mathematical_integer_arithmetic() {
     let dir = project();
     let root = dir.path();

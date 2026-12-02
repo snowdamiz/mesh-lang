@@ -46,6 +46,12 @@ pub enum BinaryOp {
     GtEq,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DivisionOp {
+    Quotient,
+    Remainder,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Node {
@@ -60,6 +66,11 @@ pub enum Node {
     },
     Binary {
         op: BinaryOp,
+        lhs: NodeId,
+        rhs: NodeId,
+    },
+    Division {
+        op: DivisionOp,
         lhs: NodeId,
         rhs: NodeId,
     },
@@ -115,6 +126,9 @@ pub enum ModelError {
         actual: Sort,
         expected: Sort,
     },
+    UndefinedDivision {
+        node: NodeId,
+    },
     InputCount {
         expected: usize,
         found: usize,
@@ -143,6 +157,9 @@ impl fmt::Display for ModelError {
                     f,
                     "result sort mismatch: actual {actual:?}, expected {expected:?}"
                 )
+            }
+            Self::UndefinedDivision { node } => {
+                write!(f, "node {node}: integer division or remainder by zero")
             }
             Self::InputCount { expected, found } => {
                 write!(f, "expected {expected} inputs, found {found}")
@@ -304,6 +321,12 @@ impl Model {
                         invalid_node(id, format!("invalid operands {lhs:?}, {rhs:?} for {op:?}"))
                     })?
                 }
+                Node::Division { lhs, rhs, .. } => {
+                    if previous(lhs)? != Sort::Int || previous(rhs)? != Sort::Int {
+                        return Err(invalid_node(id, "division operands must be Int"));
+                    }
+                    Sort::Int
+                }
                 Node::Select { condition, yes, no } => {
                     let condition = previous(condition)?;
                     let yes = previous(yes)?;
@@ -359,37 +382,63 @@ impl Model {
             }
         }
 
-        let mut values = Vec::with_capacity(self.nodes.len());
+        let mut values: Vec<Result<Value, NodeId>> = Vec::with_capacity(self.nodes.len());
         for (index, node) in self.nodes.iter().enumerate() {
-            // Validation and the input checks guarantee that these positional
-            // lookups exist. All admitted operations are total and effect-free,
-            // so evaluating every node (including unselected arms) is sound.
+            // Undefined terms are recorded, not raised eagerly: only a
+            // selected arm is evaluated. Ordinary unary/binary nodes are
+            // strict, even if the result would mask an undefined operand.
+            let id = index as NodeId;
+            let typed = |value: Option<Value>| {
+                value
+                    .filter(|v| Some(v.sort()) == validated.sort(id))
+                    .ok_or_else(|| invalid_node(id, "evaluation does not match validated sort"))
+            };
             let value = match *node {
-                Node::Input { index } => Some(inputs[index as usize]),
-                Node::Int(value) => Some(Value::Int(value)),
-                Node::Bool(value) => Some(Value::Bool(value)),
-                Node::Unary { op, arg } => match (op, values[arg as usize]) {
-                    (UnaryOp::Neg, Value::Int(x)) => Some(Value::Int(x.wrapping_neg())),
-                    (UnaryOp::Not, Value::Bool(x)) => Some(Value::Bool(!x)),
-                    _ => None,
+                Node::Input { index } => Ok(inputs[index as usize]),
+                Node::Int(value) => Ok(Value::Int(value)),
+                Node::Bool(value) => Ok(Value::Bool(value)),
+                Node::Unary { op, arg } => match values[arg as usize] {
+                    Err(origin) => Err(origin),
+                    Ok(value) => Ok(typed(match (op, value) {
+                        (UnaryOp::Neg, Value::Int(x)) => Some(Value::Int(x.wrapping_neg())),
+                        (UnaryOp::Not, Value::Bool(x)) => Some(Value::Bool(!x)),
+                        _ => None,
+                    })?),
                 },
-                Node::Binary { op, lhs, rhs } => {
-                    eval_binary(op, values[lhs as usize], values[rhs as usize])
+                Node::Binary { op, lhs, rhs } => match (values[lhs as usize], values[rhs as usize])
+                {
+                    (Ok(lhs), Ok(rhs)) => Ok(typed(eval_binary(op, lhs, rhs))?),
+                    (Err(origin), _) | (_, Err(origin)) => Err(origin),
+                },
+                Node::Division { op, lhs, rhs } => {
+                    match (values[lhs as usize], values[rhs as usize]) {
+                        (Ok(Value::Int(_)), Ok(Value::Int(0))) => Err(id),
+                        (Ok(Value::Int(x)), Ok(Value::Int(y))) => Ok(Value::Int(match op {
+                            DivisionOp::Quotient => x.wrapping_div(y),
+                            DivisionOp::Remainder => x.wrapping_rem(y),
+                        })),
+                        (Err(origin), _) | (_, Err(origin)) => Err(origin),
+                        _ => return Err(invalid_node(id, "invalid division operands")),
+                    }
                 }
                 Node::Select { condition, yes, no } => match values[condition as usize] {
-                    Value::Bool(true) => Some(values[yes as usize]),
-                    Value::Bool(false) => Some(values[no as usize]),
-                    _ => None,
+                    Ok(Value::Bool(true)) => values[yes as usize],
+                    Ok(Value::Bool(false)) => values[no as usize],
+                    Err(origin) => Err(origin),
+                    _ => return Err(invalid_node(id, "invalid select condition")),
                 },
             };
-            let id = index as NodeId;
-            // Reject any disagreement between the typing and evaluation rules.
-            let value = value
-                .filter(|v| Some(v.sort()) == validated.sort(id))
-                .ok_or_else(|| invalid_node(id, "evaluation does not match validated sort"))?;
             values.push(value);
         }
-        Ok((values[self.actual as usize], values[self.expected as usize]))
+        let output =
+            |id: NodeId| values[id as usize].map_err(|node| ModelError::UndefinedDivision { node });
+        Ok((output(self.actual)?, output(self.expected)?))
+    }
+
+    pub fn has_division(&self) -> bool {
+        self.nodes
+            .iter()
+            .any(|node| matches!(node, Node::Division { .. }))
     }
 
     /// Deterministic structural identity, not a quotient by semantic equality.
@@ -401,7 +450,8 @@ impl Model {
     /// Node/op tags below are explicit, not Rust or Serde enum discriminants.
     /// Serde is a transport representation only; digest identity is based on
     /// this encoding. An incompatible semantic or encoding change must use a
-    /// new version domain.
+    /// new version domain. Tag 6 extends v1 without changing the identity
+    /// or interpretation of any previously admitted model.
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, ModelError> {
         self.validate()?;
         let mut bytes = MODEL_DOMAIN.to_vec();
@@ -436,6 +486,17 @@ impl Model {
                 }
                 Node::Binary { op, lhs, rhs } => {
                     bytes.extend_from_slice(&[4, binary_tag(op)]);
+                    bytes.extend_from_slice(&lhs.to_le_bytes());
+                    bytes.extend_from_slice(&rhs.to_le_bytes());
+                }
+                Node::Division { op, lhs, rhs } => {
+                    bytes.extend_from_slice(&[
+                        6,
+                        match op {
+                            DivisionOp::Quotient => 0,
+                            DivisionOp::Remainder => 1,
+                        },
+                    ]);
                     bytes.extend_from_slice(&lhs.to_le_bytes());
                     bytes.extend_from_slice(&rhs.to_le_bytes());
                 }
@@ -1007,6 +1068,42 @@ mod tests {
             rhs: 1,
         };
         assert_ne!(changed.digest(), model.digest());
+    }
+
+    #[test]
+    fn division_tags_validation_and_digest_distinguish_operators() {
+        let mut model = input_model(
+            &[Sort::Int, Sort::Int],
+            Node::Division {
+                op: DivisionOp::Quotient,
+                lhs: 0,
+                rhs: 1,
+            },
+        );
+        let quotient = model.canonical_bytes().unwrap();
+        let quotient_digest = model.digest().unwrap();
+        model.nodes[2] = Node::Division {
+            op: DivisionOp::Remainder,
+            lhs: 0,
+            rhs: 1,
+        };
+        let remainder = model.canonical_bytes().unwrap();
+        let tag_offset = MODEL_DOMAIN.len() + 4 + 2 + 4 + 10;
+        assert_eq!(&quotient[tag_offset..tag_offset + 2], &[6, 0]);
+        assert_eq!(&remainder[tag_offset..tag_offset + 2], &[6, 1]);
+        assert_ne!(model.digest().unwrap(), quotient_digest);
+        assert_eq!(
+            serde_json::from_str::<Model>(&serde_json::to_string(&model).unwrap()).unwrap(),
+            model
+        );
+        model.nodes.push(Node::Bool(false));
+        // A wrong sort in an otherwise unreachable division is invalid.
+        model.nodes.push(Node::Division {
+            op: DivisionOp::Quotient,
+            lhs: 0,
+            rhs: 3,
+        });
+        assert!(model.validate().is_err());
     }
 
     #[test]

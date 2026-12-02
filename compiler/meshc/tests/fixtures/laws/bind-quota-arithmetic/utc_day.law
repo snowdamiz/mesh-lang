@@ -1,0 +1,5 @@
+from IngestQuota import utc_day
+
+law utc_day(unix_ms :: Int) -> Int do
+  unix_ms / 86400000
+end

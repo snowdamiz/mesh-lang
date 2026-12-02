@@ -9,7 +9,9 @@ use mesh_verify_core::replay::{
     BindingFrame, BindingRole, BindingSort, BindingTrace, MAX_ARTIFACT_BYTES,
     MAX_BINDING_FIELD_BYTES, MAX_BINDING_FRAMES, MAX_BINDING_PARAMETERS,
 };
-use mesh_verify_core::scalar::{BinaryOp, Model, Node, NodeId, Sort, UnaryOp, MAX_INPUTS};
+use mesh_verify_core::scalar::{
+    BinaryOp, DivisionOp, Model, Node, NodeId, Sort, UnaryOp, MAX_INPUTS,
+};
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -231,6 +233,15 @@ fn extract_internal(
         .function(expected, &arguments, 0, BindingRole::Expected)
         .map_err(|error| error.context("expected expression"))?
         .scalar()?;
+    // The original total model could erase eager evaluation at bindings,
+    // non-nullary calls, case scrutinees and discarded block statements.
+    // Do not admit partial arithmetic through any of those shapes yet.
+    if encoder.divisions != 0 && encoder.erases_evaluation {
+        return Err(EncodingError::new(
+            Code::LawUnsupported,
+            "unsupported integer division or remainder with eager bindings, arguments, case or discarded statements",
+        ).at(encoder.first_division_span));
+    }
     let model = Model {
         inputs,
         nodes: encoder.nodes,
@@ -362,6 +373,10 @@ struct Encoder<'a> {
     functions: HashMap<&'a str, Option<&'a MirFunction>>,
     active: Vec<&'a str>,
     remaining: usize,
+    divisions: usize,
+    first_division_span: Option<MirSourceSpan>,
+    lazy_depth: usize,
+    erases_evaluation: bool,
     nodes: Vec<Node>,
     bindings: Option<BindingRecorder<'a>>,
 }
@@ -389,6 +404,10 @@ impl<'a> Encoder<'a> {
             functions,
             active: Vec::new(),
             remaining: MAX_EXPRESSIONS,
+            divisions: 0,
+            first_division_span: None,
+            lazy_depth: 0,
+            erases_evaluation: false,
             nodes: Vec::new(),
             bindings: record_bindings.then(|| BindingRecorder::new(program)),
         }
@@ -470,6 +489,18 @@ impl<'a> Encoder<'a> {
             .map_err(|error| error.at(expr.source_span()))
     }
 
+    fn lazy_expression(
+        &mut self,
+        expr: &'a MirExpr,
+        locals: &mut Locals<'a>,
+        depth: usize,
+    ) -> Result<Value, EncodingError> {
+        self.lazy_depth += 1;
+        let value = self.expression(expr, locals, depth);
+        self.lazy_depth -= 1;
+        value
+    }
+
     fn encode_expression(
         &mut self,
         expr: &'a MirExpr,
@@ -484,7 +515,10 @@ impl<'a> Encoder<'a> {
         let value = match expr {
             MirExpr::IntLit(value, _) => Value::Scalar(self.emit(Sort::Int, Node::Int(*value))),
             MirExpr::BoolLit(value, _) => Value::Scalar(self.emit(Sort::Bool, Node::Bool(*value))),
-            MirExpr::Unit => Value::Unit,
+            MirExpr::Unit => {
+                self.erases_evaluation = true;
+                Value::Unit
+            }
             MirExpr::Var(name, _) => locals
                 .iter()
                 .rev()
@@ -492,13 +526,37 @@ impl<'a> Encoder<'a> {
                 .map(|(_, value)| value.clone())
                 .ok_or_else(|| format!("unsupported non-local value {name}"))?,
             MirExpr::BinOp { op, lhs, rhs, .. } => {
+                if matches!(op, BinOp::Div | BinOp::Mod) {
+                    self.first_division_span = self.first_division_span.or(expr.source_span());
+                }
+                let before = self.divisions;
                 let left = self.expression(lhs, locals, next)?;
-                let right = self.expression(rhs, locals, next)?;
+                let right = if matches!(op, BinOp::And | BinOp::Or) {
+                    self.lazy_expression(rhs, locals, next)?
+                } else {
+                    self.expression(rhs, locals, next)?
+                };
                 left.require(lhs.ty())?;
                 right.require(rhs.ty())?;
                 let lhs = left.scalar()?;
                 let rhs = right.scalar()?;
-                Value::Scalar(self.binary(*op, &lhs, &rhs)?)
+                if self.divisions != before && matches!(op, BinOp::And | BinOp::Or) {
+                    // Preserve native short circuit in partial expressions;
+                    // Binary And/Or remain strict (also used for Bool order).
+                    if lhs.sort != Sort::Bool || rhs.sort != Sort::Bool {
+                        return Err("invalid short-circuit operand type".into());
+                    }
+                    let is_or = *op == BinOp::Or;
+                    let constant = self.emit(Sort::Bool, Node::Bool(is_or));
+                    let (yes, no) = if is_or {
+                        (constant, rhs)
+                    } else {
+                        (rhs, constant)
+                    };
+                    self.select(&lhs, Value::Scalar(yes), Value::Scalar(no))?
+                } else {
+                    Value::Scalar(self.binary(*op, &lhs, &rhs)?)
+                }
             }
             MirExpr::UnaryOp { op, operand, .. } => {
                 let operand = self.expression(operand, locals, next)?.scalar()?;
@@ -522,8 +580,8 @@ impl<'a> Encoder<'a> {
                 ..
             } => {
                 let cond = self.expression(cond, locals, next)?.scalar()?;
-                let yes = self.expression(then_body, locals, next)?;
-                let no = self.expression(else_body, locals, next)?;
+                let yes = self.lazy_expression(then_body, locals, next)?;
+                let no = self.lazy_expression(else_body, locals, next)?;
                 self.select(&cond, yes, no)?
             }
             MirExpr::Let {
@@ -532,6 +590,7 @@ impl<'a> Encoder<'a> {
                 value,
                 body,
             } => {
+                self.erases_evaluation = true;
                 let value = self.expression(value, locals, next)?;
                 value.require(ty)?;
                 locals.push((name, value));
@@ -540,6 +599,7 @@ impl<'a> Encoder<'a> {
                 result?
             }
             MirExpr::Block(expressions, _) => {
+                self.erases_evaluation |= expressions.len() != 1;
                 let mut last = Value::Unit;
                 for expression in expressions {
                     last = self.expression(expression, locals, next)?;
@@ -552,11 +612,13 @@ impl<'a> Encoder<'a> {
                 ty,
                 ..
             } => {
+                self.erases_evaluation = true;
                 let value = self.expression(scrutinee, locals, next)?;
                 value.require(scrutinee.ty())?;
                 self.match_arms(&value.scalar()?, arms, ty, locals, next)?
             }
             MirExpr::Call { func, args, .. } => {
+                self.erases_evaluation |= !args.is_empty();
                 let MirExpr::Var(name, _) = func.as_ref() else {
                     return Err("unsupported indirect call".into());
                 };
@@ -586,11 +648,41 @@ impl<'a> Encoder<'a> {
     }
 
     fn binary(&mut self, op: BinOp, lhs: &Term, rhs: &Term) -> Result<Term, String> {
-        if matches!(op, BinOp::Div | BinOp::Mod) {
-            return Err("unsupported integer division or remainder".into());
-        }
         if lhs.sort != rhs.sort {
             return Err(format!("different MIR operand types for {op:?}"));
+        }
+        if matches!(op, BinOp::Div | BinOp::Mod) {
+            if lhs.sort != Sort::Int {
+                return Err("division operands must be Int".into());
+            }
+            // This stage admits literal denominators (including a nullary
+            // helper returning a literal) and division inside lazy branches.
+            // Syntactic containment is NOT proof of safety; the model must
+            // still establish definedness for every reachable operation.
+            let literal = match self.nodes[rhs.id as usize] {
+                Node::Int(_) => true,
+                Node::Unary {
+                    op: UnaryOp::Neg,
+                    arg,
+                } => matches!(self.nodes[arg as usize], Node::Int(_)),
+                _ => false,
+            };
+            if self.lazy_depth == 0 && !literal {
+                return Err("unsupported unguarded variable integer division or remainder".into());
+            }
+            self.divisions += 1;
+            return Ok(self.emit(
+                Sort::Int,
+                Node::Division {
+                    op: if op == BinOp::Div {
+                        DivisionOp::Quotient
+                    } else {
+                        DivisionOp::Remainder
+                    },
+                    lhs: lhs.id,
+                    rhs: rhs.id,
+                },
+            ));
         }
         // Bool orders false before true. Normalize ordering into the existing
         // logical DAG operations, rather than using the signed Int operators.
@@ -1183,6 +1275,66 @@ end
         };
         assert!(reason.contains("Policy__eligible"), "{reason}");
         assert!(reason.contains("mesh_datetime_utc_now"), "{reason}");
+    }
+
+    #[test]
+    fn partial_scalar_extraction_preserves_short_circuit_and_rejects_eager_erasure() {
+        use mesh_verify_core::scalar_decision::{decide, Decision, DecisionError};
+        let expected = lower("fn decision(n :: Int) -> Bool = true", "");
+        let extract_body = |body: &str| {
+            let program = [lower(&format!("fn ignore(x :: Int) -> Bool = true\nfn retry(n :: Int) -> Bool do\n  {body}\nend"), "Policy")];
+            extract_bound(
+                &program,
+                function(&program[0], "Policy__retry"),
+                function(&expected, "decision"),
+            )
+        };
+        for body in [
+            "n == 0 || n / n == 1",
+            "!(n != 0 && n % n != 0)",
+            "if n == 0 do true else n / n == 1 end",
+            "if false do 1 / 0 == 1 else true end",
+        ] {
+            let (model, _, bindings) = extract_body(body).unwrap();
+            assert!(model.has_division());
+            bindings.validate(&model).unwrap();
+            let Decision::Equivalent(cert) = decide(&model).unwrap() else {
+                panic!("{body} should verify");
+            };
+            mesh_verify_core::scalar_independent::check(&model, &cert).unwrap();
+        }
+        for body in [
+            "let unused = 1 / 0\n  true",
+            "ignore(1 / 0)",
+            "1 / 0\n  true",
+        ] {
+            let error = extract_body(body).unwrap_err();
+            assert_eq!(error.code, Code::LawUnsupported);
+            assert!(error.reason.contains("eager"), "{body}: {error}");
+        }
+
+        let (model, names, _) = extract_body("n == 0 || n / n == 2").unwrap();
+        assert!(matches!(decide(&model), Ok(Decision::Different { .. })));
+        let query = Query::render(&model, &names).unwrap();
+        let witness = "((actual false) (expected true) (actual_defined true) (expected_defined true) (input0 #x0000000000000001))";
+        assert!(matches!(
+            parse_witness(&query, witness),
+            Ok(Verdict::Falsified { .. })
+        ));
+
+        // The branch is syntactically lazy, but its guard does not establish
+        // nonzero. Equal values at zero must not become a positive verdict.
+        let (model, names, _) = extract_body("if n == 0 do n / n == 1 else true end").unwrap();
+        assert!(matches!(decide(&model), Err(DecisionError::Evaluation(_))));
+        let query = Query::render(&model, &names).unwrap();
+        assert!(query.assertions.contains("(not actual_defined)"));
+        assert!(query.assertions.contains("bvsdiv"));
+        let invalid = "((actual true) (expected true) (actual_defined false) (expected_defined true) (input0 #x0000000000000000))";
+        assert!(parse_witness(&query, invalid)
+            .unwrap_err()
+            .contains("undefined"));
+        let missing_flags = "((actual false) (expected true) (input0 #x0000000000000000))";
+        assert!(parse_witness(&query, missing_flags).is_err());
     }
 
     #[test]

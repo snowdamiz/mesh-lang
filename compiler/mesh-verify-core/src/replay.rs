@@ -329,7 +329,9 @@ impl OpenFrame<'_> {
                 scalar::Node::Input { .. } => false,
                 scalar::Node::Int(_) | scalar::Node::Bool(_) => true,
                 scalar::Node::Unary { arg, .. } => self.allows(arg),
-                scalar::Node::Binary { lhs, rhs, .. } => self.allows(lhs) && self.allows(rhs),
+                scalar::Node::Binary { lhs, rhs, .. } | scalar::Node::Division { lhs, rhs, .. } => {
+                    self.allows(lhs) && self.allows(rhs)
+                }
                 scalar::Node::Select { condition, yes, no } => {
                     self.allows(condition) && self.allows(yes) && self.allows(no)
                 }
@@ -738,6 +740,78 @@ mod tests {
         r#""model":{"inputs":["Bool"],"nodes":[{"Input":{"index":0}}],"actual":0,"expected":0},"#,
         r#""bindings":null,"obligation_digest":"e751cc0e702de2fcab5dcfc82c19bf332f4c46603ca2fe772691f229e0203ccd","certificate":{"nodes":[],"gate_roots":[0]}}"#,
     );
+
+    #[test]
+    fn guarded_division_replay_requires_definedness_and_current_model() {
+        use crate::scalar::{DivisionOp, Value};
+        use crate::scalar_decision::{decide, Decision, DecisionError};
+        let model = Model {
+            inputs: vec![Sort::Int],
+            nodes: vec![
+                Node::Input { index: 0 },
+                Node::Int(0),
+                Node::Int(1),
+                Node::Binary {
+                    op: BinaryOp::Eq,
+                    lhs: 0,
+                    rhs: 1,
+                },
+                Node::Division {
+                    op: DivisionOp::Quotient,
+                    lhs: 0,
+                    rhs: 0,
+                },
+                Node::Select {
+                    condition: 3,
+                    yes: 1,
+                    no: 4,
+                },
+                Node::Select {
+                    condition: 3,
+                    yes: 1,
+                    no: 2,
+                },
+            ],
+            actual: 5,
+            expected: 6,
+        };
+        let Decision::Equivalent(cert) = decide(&model).unwrap() else {
+            panic!("guarded self-division should verify");
+        };
+        crate::scalar_independent::check(&model, &cert).unwrap();
+        let mut requirement = fixture().requirement;
+        requirement.signature = "fn(Int) -> Int".into();
+        let artifact = Artifact::new(requirement.clone(), model.clone(), cert.clone()).unwrap();
+        let decoded = Artifact::decode(&artifact.encode().unwrap()).unwrap();
+        decoded.check_project(&requirement, &model).unwrap();
+
+        let mut unguarded = model.clone();
+        unguarded.actual = 4;
+        unguarded.expected = 4;
+        // Equal partial results (even literally the same node) do not prove
+        // a law. A zero divisor is not a result or a falsified value pair.
+        assert!(matches!(
+            decide(&unguarded),
+            Err(DecisionError::Evaluation(
+                ModelError::UndefinedDivision { .. }
+            ))
+        ));
+        assert!(unguarded.evaluate(&[Value::Int(0)]).is_err());
+        assert!(scalar_certificate::check(&unguarded, &cert).is_err());
+        assert!(crate::scalar_independent::check(&unguarded, &cert).is_err());
+        assert!(Artifact::new(requirement.clone(), unguarded.clone(), cert.clone()).is_err());
+        assert!(decoded.check_project(&requirement, &unguarded).is_err());
+
+        let mut malformed = model.clone();
+        malformed.nodes.push(Node::Division {
+            op: DivisionOp::Remainder,
+            lhs: 0,
+            rhs: 7,
+        });
+        assert!(malformed.validate().is_err());
+        assert!(decide(&malformed).is_err());
+        assert!(Artifact::new(requirement, malformed, cert).is_err());
+    }
 
     #[test]
     fn golden_scalar_replay() {

@@ -313,6 +313,11 @@ fn proof_term(
         Node::Int(value) => Term::Int(value),
         Node::Unary { op, arg } => Term::Unary(op, child(arg)?),
         Node::Binary { op, lhs, rhs } => Term::Binary(op, child(lhs)?, child(rhs)?),
+        Node::Division { .. } => {
+            return Err(unsupported(
+                "authored scalar proofs do not support partial division or remainder",
+            ));
+        }
         Node::Select { condition, yes, no } => Term::If(child(condition)?, child(yes)?, child(no)?),
     })
 }
@@ -957,6 +962,31 @@ mod tests {
         definitions[1].body = call(DefinitionId(0));
         assert_eq!(
             check(&definitions, &model, &expected, &ProofTerm::Refl)
+                .unwrap_err()
+                .code,
+            Code::LawUnsupported
+        );
+    }
+
+    #[test]
+    fn authored_scalar_proof_term_does_not_totalize_partial_division() {
+        let model = Model {
+            inputs: vec![],
+            nodes: vec![
+                Node::Int(1),
+                Node::Int(0),
+                Node::Division {
+                    op: mesh_verify_core::scalar::DivisionOp::Quotient,
+                    lhs: 0,
+                    rhs: 1,
+                },
+            ],
+            actual: 2,
+            expected: 2,
+        };
+        let checked = model.validate().unwrap();
+        assert_eq!(
+            proof_term(&checked, 2, &mut Budget(MAX_STEPS), 0)
                 .unwrap_err()
                 .code,
             Code::LawUnsupported

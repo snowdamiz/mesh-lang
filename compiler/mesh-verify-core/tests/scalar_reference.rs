@@ -1,6 +1,8 @@
 //! Experimental, fixed numerical equivalence cases. The optional reference
 //! lane uses Z3 only as a development-time oracle.
-use mesh_verify_core::scalar::{BinaryOp as B, Model, Node, NodeId, Sort, UnaryOp as U, Value};
+use mesh_verify_core::scalar::{
+    BinaryOp as B, DivisionOp as D, Model, Node, NodeId, Sort, UnaryOp as U, Value,
+};
 use mesh_verify_core::scalar_certificate;
 use mesh_verify_core::scalar_decision::{decide, Decision};
 use std::fmt::Write as _;
@@ -38,6 +40,9 @@ impl Builder {
     }
     fn bin(&mut self, op: B, lhs: NodeId, rhs: NodeId) -> NodeId {
         self.node(Node::Binary { op, lhs, rhs })
+    }
+    fn div(&mut self, op: D, lhs: NodeId, rhs: NodeId) -> NodeId {
+        self.node(Node::Division { op, lhs, rhs })
     }
     fn unary(&mut self, op: U, arg: NodeId) -> NodeId {
         self.node(Node::Unary { op, arg })
@@ -461,6 +466,105 @@ fn cases() -> Vec<Case> {
         ),
     );
 
+    // Actual Bind quota utc_day: unix_ms / millis_per_day(), and the
+    // unchanged law unix_ms / 86400000. The nullary helper is inlined.
+    let mut b = Builder::new(&[Int]);
+    let day = b.int(86_400_000);
+    let actual = b.div(D::Quotient, 0, day);
+    let law_day = b.int(86_400_000);
+    let expected = b.div(D::Quotient, 0, law_day);
+    cases.push(b.case(
+        "bind_utc_day",
+        actual,
+        expected,
+        true,
+        vec![
+            same(&[VInt(-86_400_001)], VInt(-1)),
+            same(&[VInt(-86_399_999)], VInt(0)),
+            same(&[VInt(86_400_001)], VInt(1)),
+            same(&[VInt(min)], VInt(-106751991167)),
+            same(&[VInt(max)], VInt(106751991167)),
+        ],
+    ));
+
+    let mut b = Builder::new(&[Int]);
+    let zero = b.int(0);
+    let is_zero = b.bin(B::Eq, 0, zero);
+    let div = b.div(D::Quotient, 0, 0);
+    let actual = b.select(is_zero, zero, div);
+    let one = b.int(1);
+    let expected = b.select(is_zero, zero, one);
+    cases.push(b.case(
+        "guarded_self_division",
+        actual,
+        expected,
+        true,
+        vec![
+            same(&[VInt(0)], VInt(0)),
+            same(&[VInt(min)], VInt(1)),
+            same(&[VInt(-1)], VInt(1)),
+            same(&[VInt(max)], VInt(1)),
+        ],
+    ));
+
+    for (name, op, results) in [
+        (
+            "guarded_variable_division",
+            D::Quotient,
+            [-2, -2, 2, min, 0, 0],
+        ),
+        (
+            "guarded_variable_remainder",
+            D::Remainder,
+            [-1, 1, -1, 0, 0, 0],
+        ),
+    ] {
+        let mut b = Builder::new(&[Int, Int]);
+        let zero = b.int(0);
+        let guard = b.bin(B::Eq, 1, zero);
+        let value = b.div(op, 0, 1);
+        let actual = b.select(guard, zero, value);
+        let ref_value = b.div(op, 0, 1);
+        let expected = b.select(guard, zero, ref_value);
+        let samples = [(-7, 3), (7, -3), (-7, -3), (min, -1), (7, 0), (0, min)]
+            .into_iter()
+            .zip(results)
+            .map(|((x, y), result)| same(&[VInt(x), VInt(y)], VInt(result)))
+            .collect();
+        cases.push(b.case(name, actual, expected, true, samples));
+    }
+
+    let mut b = Builder::new(&[Int]);
+    let minus_one = b.int(-1);
+    let actual = b.div(D::Quotient, 0, minus_one);
+    let expected = b.unary(U::Neg, 0);
+    cases.push(b.case(
+        "divide_minus_one_wraps",
+        actual,
+        expected,
+        true,
+        vec![
+            same(&[VInt(min)], VInt(min)),
+            same(&[VInt(max)], VInt(-max)),
+            same(&[VInt(-7)], VInt(7)),
+        ],
+    ));
+
+    let mut b = Builder::new(&[Int]);
+    let minus_one = b.int(-1);
+    let actual = b.div(D::Remainder, 0, minus_one);
+    let expected = b.int(1);
+    cases.push(b.case(
+        "false_remainder_law",
+        actual,
+        expected,
+        false,
+        vec![
+            sample(&[VInt(min)], VInt(0), VInt(1)),
+            sample(&[VInt(7)], VInt(0), VInt(1)),
+        ],
+    ));
+
     cases
 }
 
@@ -556,6 +660,13 @@ fn reference_query(case: &Case) -> String {
                 };
                 format!("({op} n{lhs} n{rhs})")
             }
+            Node::Division { op, lhs, rhs } => {
+                let op = match op {
+                    D::Quotient => "bvsdiv",
+                    D::Remainder => "bvsrem",
+                };
+                format!("({op} n{lhs} n{rhs})")
+            }
             Node::Select { condition, yes, no } => format!("(ite n{condition} n{yes} n{no})"),
         };
         writeln!(
@@ -564,10 +675,23 @@ fn reference_query(case: &Case) -> String {
             smt_sort(validated.sort(i as NodeId).unwrap())
         )
         .unwrap();
+        let valid = match *node {
+            Node::Input { .. } | Node::Int(_) | Node::Bool(_) => "true".into(),
+            Node::Unary { arg, .. } => format!("d{arg}"),
+            Node::Binary { lhs, rhs, .. } => format!("(and d{lhs} d{rhs})"),
+            Node::Division { lhs, rhs, .. } => {
+                format!("(and d{lhs} d{rhs} (not (= n{rhs} #x0000000000000000)))")
+            }
+            Node::Select { condition, yes, no } => {
+                format!("(and d{condition} (=> n{condition} d{yes}) (=> (not n{condition}) d{no}))")
+            }
+        };
+        writeln!(out, "(define-fun d{i} () Bool {valid})").unwrap();
     }
     let sort = smt_sort(validated.result_sort());
     writeln!(out, "(define-fun actual () {sort} n{})", model.actual).unwrap();
     writeln!(out, "(define-fun expected () {sort} n{})", model.expected).unwrap();
+    let undefined = format!("(or (not d{}) (not d{}))", model.actual, model.expected);
     // Each concrete result pair must match its hand-written numerical
     // expectation. An unsatisfiable disagreement under the fixed assignment
     // checks both values, not just that they happen to be equal.
@@ -578,14 +702,18 @@ fn reference_query(case: &Case) -> String {
         }
         writeln!(
             out,
-            "(assert (or (distinct actual {}) (distinct expected {})))",
+            "(assert (or {undefined} (distinct actual {}) (distinct expected {})))",
             literal(s.results.0),
             literal(s.results.1)
         )
         .unwrap();
         writeln!(out, "(check-sat)\n(pop)").unwrap();
     }
-    writeln!(out, "(assert (distinct actual expected))\n(check-sat)").unwrap();
+    writeln!(
+        out,
+        "(assert (or {undefined} (distinct actual expected)))\n(check-sat)"
+    )
+    .unwrap();
     if !case.equivalent {
         write!(out, "(get-value (").unwrap();
         for i in 0..model.inputs.len() {
@@ -688,6 +816,50 @@ fn check_reference(case: &Case, z3: &std::ffi::OsStr) {
         case.name,
         case.samples.len()
     );
+}
+
+#[test]
+#[ignore = "explicit reference lane requires Z3 4.15.7 (MESH_VERIFY_Z3 or PATH)"]
+fn pinned_z3_undefined_equal_roots_are_not_equivalent() {
+    let z3 = std::env::var_os("MESH_VERIFY_Z3").unwrap_or_else(|| "z3".into());
+    let version = Command::new(&z3).arg("--version").output().unwrap();
+    assert!(version.status.success());
+    assert_eq!(
+        String::from_utf8(version.stdout)
+            .unwrap()
+            .split_whitespace()
+            .nth(2),
+        Some("4.15.7")
+    );
+    for op in [D::Quotient, D::Remainder] {
+        let mut b = Builder::new(&[Int]);
+        let div = b.div(op, 0, 0);
+        let case = b.case("undefined_equal_roots", div, div, false, vec![]);
+        assert!(matches!(
+            decide(&case.model),
+            Err(mesh_verify_core::scalar_decision::DecisionError::Evaluation(_))
+        ));
+        let mut process = Command::new(&z3)
+            .args(["-in", "-smt2"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        process
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(reference_query(&case).as_bytes())
+            .unwrap();
+        let result = process.wait_with_output().unwrap();
+        assert!(result.status.success());
+        // Since actual and expected are syntactically identical, only the
+        // undefinedness disjunct can make this query satisfiable.
+        assert_eq!(
+            String::from_utf8(result.stdout).unwrap().lines().next(),
+            Some("sat")
+        );
+    }
 }
 
 #[test]

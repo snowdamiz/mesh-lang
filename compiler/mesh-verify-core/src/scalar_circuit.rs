@@ -1,10 +1,11 @@
 //! Deterministic, bounded bit-blasting of validated scalar models.
 //!
 //! Words are little-endian vectors of Boolean gates. The only assertion is
-//! that the two results differ; no constraint is placed on input variables.
+//! that either result is undefined or the two results differ; no constraint
+//! is placed on input variables.
 //! Gate IDs are topological positions, not hashes or BDD node IDs.
 
-use crate::scalar::{BinaryOp, Model, ModelError, Node, Sort, UnaryOp};
+use crate::scalar::{BinaryOp, DivisionOp, Model, ModelError, Node, Sort, UnaryOp};
 use std::collections::HashMap;
 use std::fmt;
 
@@ -150,7 +151,12 @@ impl Circuit {
         let mut values = reserved(model.nodes.len())?;
         // Model validation established all references and sorts before any
         // indexing here. Translation mismatches still return an error.
-        let mut normalizer = normalize
+        let partial = model.has_division();
+        let mut defined = reserved(if partial { model.nodes.len() } else { 0 })?;
+        // Polynomial identities may erase strict operands. Keep the existing
+        // normalizer unchanged for total models; partial models are translated
+        // directly, with validity in a separate circuit.
+        let mut normalizer = (normalize && !partial)
             .then(|| Normalizer::new(model.nodes.len()))
             .transpose()?;
         for (id, node) in model.nodes.iter().enumerate() {
@@ -180,6 +186,13 @@ impl Circuit {
                 Node::Binary { op, lhs, rhs } => {
                     builder.binary(op, values[lhs as usize], values[rhs as usize])?
                 }
+                Node::Division { op, lhs, rhs } => {
+                    let (Bits::Int(a), Bits::Int(b)) = (values[lhs as usize], values[rhs as usize])
+                    else {
+                        return Err(CircuitError::InvalidTranslation);
+                    };
+                    Bits::Int(builder.division(op, a, b)?)
+                }
                 Node::Select { condition, yes, no } => {
                     let Bits::Bool(c) = values[condition as usize] else {
                         return Err(CircuitError::InvalidTranslation);
@@ -187,15 +200,45 @@ impl Circuit {
                     builder.select(c, values[yes as usize], values[no as usize])?
                 }
             };
+            if partial {
+                let valid = match *node {
+                    Node::Input { .. } | Node::Int(_) | Node::Bool(_) => ONE,
+                    Node::Unary { arg, .. } => defined[arg as usize],
+                    Node::Binary { lhs, rhs, .. } => {
+                        builder.and(defined[lhs as usize], defined[rhs as usize])?
+                    }
+                    Node::Division { lhs, rhs, .. } => {
+                        let operands = builder.and(defined[lhs as usize], defined[rhs as usize])?;
+                        let nonzero =
+                            builder.different(values[rhs as usize], Bits::Int([ZERO; WIDTH]))?;
+                        builder.and(operands, nonzero)?
+                    }
+                    Node::Select { condition, yes, no } => {
+                        let Bits::Bool(c) = values[condition as usize] else {
+                            return Err(CircuitError::InvalidTranslation);
+                        };
+                        let arm = builder.mux(c, defined[yes as usize], defined[no as usize])?;
+                        builder.and(defined[condition as usize], arm)?
+                    }
+                };
+                defined.push(valid);
+            }
             values.push(bits);
         }
-        let disagreement = builder.different(
+        let mut disagreement = builder.different(
             values[model.actual as usize],
             values[model.expected as usize],
         )?;
-        // Discard unused gates before certificate generation. Admission and
-        // translation above still processed the entire model; all operations
-        // are total, so removing gates outside the disagreement cone is safe.
+        if partial {
+            let both_defined = builder.and(
+                defined[model.actual as usize],
+                defined[model.expected as usize],
+            )?;
+            let undefined = builder.not(both_defined)?;
+            disagreement = builder.or(undefined, disagreement)?;
+        }
+        // Slice only after including both roots' definedness in disagreement.
+        // In particular, equality or a constant result cannot hide a panic.
         let (gates, disagreement) = builder.finish(disagreement)?;
         Ok(Self {
             input_bits,
@@ -457,6 +500,74 @@ impl Builder {
         Ok(result)
     }
 
+    /// Signed div/rem using unsigned magnitudes and restoring division. The
+    /// magnitude of MIN is 2^63; the unsigned remainder before each shift is
+    /// less than the (nonzero) divisor, hence the next shift fits in 64 bits.
+    /// Negating the quotient in the low word implements MIN / -1 wrapping.
+    /// Values at zero divisors are immaterial: definedness rejects them.
+    fn division(&mut self, op: DivisionOp, a: Word, b: Word) -> Result<Word, CircuitError> {
+        if a == [ZERO; WIDTH] {
+            return Ok([ZERO; WIDTH]);
+        }
+        if a == b {
+            return Ok(match op {
+                DivisionOp::Quotient => {
+                    let mut one = [ZERO; WIDTH];
+                    one[0] = ONE;
+                    one
+                }
+                DivisionOp::Remainder => [ZERO; WIDTH],
+            });
+        }
+        if let Some(divisor) = constant(&b) {
+            match (op, divisor) {
+                (_, 0) | (DivisionOp::Remainder, 1 | -1) => return Ok([ZERO; WIDTH]),
+                (DivisionOp::Quotient, 1) => return Ok(a),
+                (DivisionOp::Quotient, -1) => return self.neg(a),
+                _ => {}
+            }
+        }
+        let a_sign = a[WIDTH - 1];
+        let b_sign = b[WIDTH - 1];
+        let a_neg = self.neg(a)?;
+        let b_neg = self.neg(b)?;
+        let Bits::Int(numerator) = self.select(a_sign, Bits::Int(a_neg), Bits::Int(a))? else {
+            return Err(CircuitError::InvalidTranslation);
+        };
+        let Bits::Int(divisor) = self.select(b_sign, Bits::Int(b_neg), Bits::Int(b))? else {
+            return Err(CircuitError::InvalidTranslation);
+        };
+        let mut remainder = [ZERO; WIDTH];
+        let mut quotient = [ZERO; WIDTH];
+        for i in (0..WIDTH).rev() {
+            remainder.copy_within(..WIDTH - 1, 1);
+            remainder[0] = numerator[i];
+            // Unsigned comparison via the signed comparator's sign transform.
+            let mut x = remainder;
+            let mut y = divisor;
+            x[WIDTH - 1] = self.not(x[WIDTH - 1])?;
+            y[WIDTH - 1] = self.not(y[WIDTH - 1])?;
+            let less = self.lt(x, y)?;
+            let fits = self.not(less)?;
+            quotient[i] = fits;
+            let difference = self.sub(remainder, divisor)?;
+            let Bits::Int(next) = self.select(fits, Bits::Int(difference), Bits::Int(remainder))?
+            else {
+                return Err(CircuitError::InvalidTranslation);
+            };
+            remainder = next;
+        }
+        let (magnitude, sign) = match op {
+            DivisionOp::Quotient => (quotient, self.xor(a_sign, b_sign)?),
+            DivisionOp::Remainder => (remainder, a_sign),
+        };
+        let negated = self.neg(magnitude)?;
+        let Bits::Int(result) = self.select(sign, Bits::Int(negated), Bits::Int(magnitude))? else {
+            return Err(CircuitError::InvalidTranslation);
+        };
+        Ok(result)
+    }
+
     /// Signed lexicographic comparison: flip just the sign bit, then compare
     /// the resulting unsigned words from least to most significant. At each
     /// bit an unequal pair overrides all less significant bits.
@@ -710,6 +821,194 @@ mod tests {
                     check(&model, &circuit, &[Value::Int(a), Value::Int(b), expected]);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn signed_division_and_remainder_match_widened_oracle() {
+        use crate::scalar::ModelError;
+        for op in [DivisionOp::Quotient, DivisionOp::Remainder] {
+            let model = Model {
+                inputs: vec![Sort::Int; 3],
+                nodes: vec![
+                    input(0),
+                    input(1),
+                    input(2),
+                    Node::Division { op, lhs: 0, rhs: 1 },
+                ],
+                actual: 3,
+                expected: 2,
+            };
+            let circuit = Circuit::build(&model).unwrap();
+            for (x, y) in integer_pairs() {
+                if y == 0 {
+                    let args = [Value::Int(x), Value::Int(y), Value::Int(0)];
+                    assert!(matches!(
+                        model.evaluate(&args),
+                        Err(ModelError::UndefinedDivision { node: 3 })
+                    ));
+                    assert!(evaluate(&circuit, &args));
+                    continue;
+                }
+                let result = match op {
+                    DivisionOp::Quotient => (x as i128 / y as i128) as i64,
+                    DivisionOp::Remainder => (x as i128 % y as i128) as i64,
+                };
+                let args = [Value::Int(x), Value::Int(y), Value::Int(result)];
+                assert_eq!(
+                    model.evaluate(&args).unwrap(),
+                    (Value::Int(result), Value::Int(result))
+                );
+                assert!(!evaluate(&circuit, &args), "{op:?} {x} {y}");
+                let wrong = [args[0], args[1], Value::Int(result.wrapping_add(1))];
+                assert!(evaluate(&circuit, &wrong), "{op:?} {x} {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn select_definedness_is_lazy_but_operands_are_strict() {
+        let mut model = Model {
+            inputs: vec![Sort::Bool, Sort::Int],
+            nodes: vec![
+                input(0),
+                input(1),
+                Node::Int(0),
+                Node::Division {
+                    op: DivisionOp::Quotient,
+                    lhs: 1,
+                    rhs: 2,
+                },
+                Node::Select {
+                    condition: 0,
+                    yes: 3,
+                    no: 2,
+                },
+                Node::Binary {
+                    op: BinaryOp::Sub,
+                    lhs: 3,
+                    rhs: 3,
+                },
+                Node::Binary {
+                    op: BinaryOp::Eq,
+                    lhs: 3,
+                    rhs: 3,
+                },
+                Node::Select {
+                    condition: 6,
+                    yes: 2,
+                    no: 2,
+                },
+            ],
+            actual: 4,
+            expected: 2,
+        };
+        let dead = [Value::Bool(false), Value::Int(i64::MIN)];
+        let live = [Value::Bool(true), Value::Int(i64::MIN)];
+        let circuit = Circuit::build(&model).unwrap();
+        assert_eq!(
+            model.evaluate(&dead).unwrap(),
+            (Value::Int(0), Value::Int(0))
+        );
+        assert!(!evaluate(&circuit, &dead));
+        assert!(model.evaluate(&live).is_err());
+        assert!(evaluate(&circuit, &live));
+
+        for root in [3, 5, 7] {
+            for (actual, expected) in [(root, 2), (2, root), (root, root)] {
+                model.actual = actual;
+                model.expected = expected;
+                let circuit = Circuit::build(&model).unwrap();
+                assert!(model.evaluate(&dead).is_err(), "{actual} {expected}");
+                assert!(evaluate(&circuit, &dead), "{actual} {expected}");
+            }
+        }
+    }
+
+    #[test]
+    fn bind_round_up_exact_scalar_model_and_bounded_decision() {
+        use crate::scalar_decision::{decide, Decision, DecisionError};
+        use BinaryOp::*;
+        use DivisionOp::*;
+        // Exact actual and expected expression trees from the Bind round_up
+        // law (including the original guard and quotient/remainder law).
+        let model = Model {
+            inputs: vec![Sort::Int, Sort::Int],
+            nodes: vec![
+                input(0),
+                input(1),
+                Node::Int(0),
+                Node::Int(1),
+                bin(LtEq, 0, 2),
+                bin(LtEq, 1, 2),
+                bin(Or, 4, 5),
+                bin(Sub, 0, 3),
+                Node::Division {
+                    op: Quotient,
+                    lhs: 7,
+                    rhs: 1,
+                },
+                bin(Add, 3, 8),
+                Node::Select {
+                    condition: 6,
+                    yes: 2,
+                    no: 9,
+                },
+                Node::Division {
+                    op: Remainder,
+                    lhs: 0,
+                    rhs: 1,
+                },
+                bin(Eq, 11, 2),
+                Node::Division {
+                    op: Quotient,
+                    lhs: 0,
+                    rhs: 1,
+                },
+                bin(Add, 13, 3),
+                Node::Select {
+                    condition: 12,
+                    yes: 13,
+                    no: 14,
+                },
+                Node::Select {
+                    condition: 6,
+                    yes: 2,
+                    no: 15,
+                },
+            ],
+            actual: 10,
+            expected: 16,
+        };
+        let circuit = Circuit::build(&model).unwrap();
+        for (value, unit) in
+            integer_pairs()
+                .into_iter()
+                .chain([(1, 1000), (1001, 1000), (1000, 1000)])
+        {
+            let result = if value <= 0 || unit <= 0 {
+                0
+            } else {
+                ((value as i128 + unit as i128 - 1) / unit as i128) as i64
+            };
+            let args = [Value::Int(value), Value::Int(unit)];
+            assert_eq!(
+                model.evaluate(&args).unwrap(),
+                (Value::Int(result), Value::Int(result))
+            );
+            assert!(!evaluate(&circuit, &args));
+        }
+        // This is not a qualification based on samples. A limit refusal is
+        // acceptable until a subsequent checker stage solves the real law.
+        match decide(&model) {
+            Ok(Decision::Equivalent(cert)) => {
+                crate::scalar_independent::check(&model, &cert).unwrap();
+                eprintln!("round_up: independently checked equivalence");
+            }
+            Err(error @ DecisionError::LimitExceeded { .. }) => {
+                eprintln!("round_up: {error}");
+            }
+            other => panic!("unexpected round_up decision: {other:?}"),
         }
     }
 
