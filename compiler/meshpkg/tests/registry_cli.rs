@@ -589,6 +589,60 @@ fn login_and_publish_upload_the_package_with_the_token() {
     }
 }
 
+#[test]
+fn install_status_preserves_stdout_color_controls() {
+    let project = tempfile::tempdir().unwrap();
+    let dir = project.path();
+    std::fs::write(
+        dir.join("mesh.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+
+    for (env, flag, expected) in [
+        (vec![], None, "✓ Updated mesh.lock\n"),
+        (vec![("CLICOLOR", "1")], None, "✓ Updated mesh.lock\n"),
+        (vec![("CLICOLOR_FORCE", "0")], None, "✓ Updated mesh.lock\n"),
+        (
+            vec![("CLICOLOR_FORCE", "1")],
+            None,
+            "\x1b[1m\x1b[32m✓\x1b[0m Updated mesh.lock\n",
+        ),
+        (
+            vec![("CLICOLOR_FORCE", "1"), ("NO_COLOR", "")],
+            None,
+            "\x1b[1m\x1b[32m✓\x1b[0m Updated mesh.lock\n",
+        ),
+        (
+            vec![("CLICOLOR_FORCE", "1")],
+            Some("--no-color"),
+            "✓ Updated mesh.lock\n",
+        ),
+        (
+            vec![("CLICOLOR_FORCE", "1")],
+            Some("--json"),
+            "{\"lockfile\":\"mesh.lock\",\"status\":\"ok\"}\n",
+        ),
+    ] {
+        let mut command = Command::new(meshpkg_bin());
+        command
+            .current_dir(dir)
+            .arg("install")
+            .env("HOME", dir)
+            .env_remove("CLICOLOR")
+            .env_remove("CLICOLOR_FORCE")
+            .env_remove("NO_COLOR")
+            .envs(env);
+        if let Some(flag) = flag {
+            command.arg(flag);
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{}", text(&output));
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+        std::fs::remove_file(dir.join("mesh.lock")).unwrap();
+    }
+}
+
 /// A project with no registry dependencies and a lockfile already has
 /// nothing to lock: install succeeds and leaves the lockfile as it is.
 #[test]

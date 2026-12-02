@@ -54,7 +54,6 @@ mimalloc = { version = "0.1", default-features = false }
 tar = "0.4"
 flate2 = "1"
 indicatif = "0.18"
-colored = "2"
-dirs = "5"
+anstyle = "1"
 ureq = { path = "third_party/ureq", version = "=3.5.2", features = ["gzip"] }
 sha2 = "0.10"
