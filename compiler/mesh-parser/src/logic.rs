@@ -982,6 +982,9 @@ impl<'src> Parser<'src> {
 }
 
 #[cfg(test)]
+mod string_literal_frontier;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
