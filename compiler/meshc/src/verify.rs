@@ -3646,6 +3646,10 @@ mod contextual_admission_tests {
             .unwrap()
     }
 
+    mod authentic_lexer {
+        include!("verify_authentic_lexer_tests.rs");
+    }
+
     const MATCHER_PENDING: &str =
         include_str!("../tests/fixtures/context/bind_simple_matcher/laws-pending/selection.law");
 

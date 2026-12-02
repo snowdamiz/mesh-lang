@@ -1,0 +1,41 @@
+context from ParserRuntime.Cursor import ScanInput
+from ParserRuntime.Scan import private hex_end
+
+# Draft, unclassified. scan_input source; 0 <= at <= limit <= src.size.
+# A present in-bound 0x/0X commits to prefixed hex, with >=1 digit.
+# Otherwise the lexeme is >=1 hex digit. Longest valid prefix, or at.
+law hex_end(src :: ScanInput, at :: Int, limit :: Int) -> Int do
+  let prefixed = limit - at >= 2 && List.get(src.bytes, at) == 48
+    && List.contains([88, 120], List.get(src.bytes, at + 1))
+  let hex_valid = fn(text :: String) do
+    if prefixed do
+      Regex.is_match(~r/\A0[xX][0-9A-Fa-f]+\z/, text)
+    else
+      Regex.is_match(~r/\A[0-9A-Fa-f]+\z/, text)
+    end
+  end
+  let valid = hex_valid
+  let candidates = for i in at..limit do
+    let stop = i + 1
+    let decoded = case Bytes.slice(src.raw, at, stop - at) do
+      Ok(part) -> Bytes.to_utf8(part)
+      Err(reason) -> Err(reason)
+    end
+    case decoded do
+      Ok(text) ->
+        if valid(text) do
+          stop
+        else
+          at
+        end
+      Err(_) -> at
+    end
+  end
+  List.reduce(candidates, at, fn(best, candidate) do
+    if candidate > best do
+      candidate
+    else
+      best
+    end
+  end)
+end

@@ -1,0 +1,43 @@
+context from ParserRuntime.Cursor import ScanInput
+from ParserRuntime.Cursor import number_end
+
+# For a scan_input source and valid byte bounds (0 <= at <= limit <= src.size),
+# the result is the greatest end of any grammar-valid prefix entirely inside
+# the bound, or at when no such prefix exists. The reference enumerates complete
+# prefixes rather than reproducing the scanner's decisions. In particular a
+# decimal point and an exponent each require at least one following digit.
+# Pending M17 (https://github.com/snowdamiz/bind/issues/41): ScanInput contains
+# Bytes and List<Int>; the reference also uses String/Regex and a reduction.
+law number_end(src :: ScanInput, at :: Int, limit :: Int, decimal :: Bool) -> Int do
+  if at >= limit do
+    return at
+  end
+  let candidates = for i in at..limit do
+    let stop = i + 1
+    let decoded = case Bytes.slice(src.raw, at, stop - at) do
+      Ok(part) -> Bytes.to_utf8(part)
+      Err(reason) -> Err(reason)
+    end
+    case decoded do
+      Ok(prefix) ->
+        let valid = if decimal do
+          Regex.is_match(~r/\A[+-]?(?:[0-9]+(?:[.][0-9]+)?|[.][0-9]+)(?:[eE][+-]?[0-9]+)?\z/, prefix)
+        else
+          Regex.is_match(~r/\A[+-]?[0-9]+\z/, prefix)
+        end
+        if valid do
+          stop
+        else
+          at
+        end
+      Err(_) -> at
+    end
+  end
+  List.reduce(candidates, at, fn(best, candidate) do
+    if candidate > best do
+      candidate
+    else
+      best
+    end
+  end)
+end
