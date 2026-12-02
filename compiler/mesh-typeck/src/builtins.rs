@@ -43,6 +43,69 @@ fn register_wide_integer(env: &mut TypeEnv, prefix: &str, ty: Ty) {
     );
 }
 
+/// Signatures shared by qualified, imported and bare protobuf functions.
+pub(crate) fn protobuf_functions() -> Vec<(&'static str, Scheme)> {
+    let mut functions = Vec::new();
+    let mut add = |names: &[&'static str], params: Vec<Ty>, result: Ty| {
+        for &name in names {
+            functions.push((
+                name,
+                Scheme::mono(Ty::fun(
+                    params.clone(),
+                    Ty::result(result.clone(), Ty::string()),
+                )),
+            ));
+        }
+    };
+    add(
+        &["next_field"],
+        vec![Ty::bytes(), Ty::int(), Ty::int(), Ty::int()],
+        Ty::Tuple(vec![Ty::int(); 4]),
+    );
+    add(
+        &["validate"],
+        vec![Ty::bytes(), Ty::int(), Ty::int(), Ty::int(), Ty::int()],
+        Ty::int(),
+    );
+    add(
+        &["varint_end", "read_int64", "read_sint64"],
+        vec![Ty::bytes(), Ty::int(), Ty::int()],
+        Ty::int(),
+    );
+    add(
+        &["read_varint", "read_fixed32", "read_fixed64"],
+        vec![Ty::bytes(), Ty::int(), Ty::int()],
+        Ty::u64(),
+    );
+    add(
+        &["read_float", "read_double"],
+        vec![Ty::bytes(), Ty::int(), Ty::int()],
+        Ty::float(),
+    );
+    add(&["encode_varint_value"], vec![Ty::u64()], Ty::bytes());
+    add(
+        &["encode_varint", "encode_fixed32", "encode_fixed64"],
+        vec![Ty::int(), Ty::u64(), Ty::int()],
+        Ty::bytes(),
+    );
+    add(
+        &["encode_int64", "encode_sint64"],
+        vec![Ty::int(), Ty::int(), Ty::int()],
+        Ty::bytes(),
+    );
+    add(
+        &["encode_float", "encode_double"],
+        vec![Ty::int(), Ty::float(), Ty::int()],
+        Ty::bytes(),
+    );
+    add(
+        &["encode_bytes"],
+        vec![Ty::int(), Ty::bytes(), Ty::int()],
+        Ty::bytes(),
+    );
+    functions
+}
+
 pub(crate) fn crypto_functions() -> Vec<(&'static str, Scheme)> {
     let crypto_result = |value| Ty::result(value, Ty::crypto_error());
 
@@ -962,6 +1025,11 @@ pub fn register_builtins(
             codec_result(Ty::Tuple(vec![])),
         )),
     );
+
+    // ── Standard library: bounded protobuf wire values ──────────────────
+    for (name, scheme) in protobuf_functions() {
+        env.insert(format!("protobuf_{name}"), scheme);
+    }
 
     let bytes_builder = Ty::bytes_builder();
     let builder_result = |value| Ty::result(value, Ty::binary_error());

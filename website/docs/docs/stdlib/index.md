@@ -388,6 +388,101 @@ fn streamed(first :: Bytes, second :: Bytes) -> Bytes ! String do
 end
 ```
 
+## Protobuf wire primitives
+
+`Protobuf` works on ordinary `Bytes`, independent of message schemas. It
+provides the four modern wire types: varint (0), fixed64 (1), length-delimited
+(2) and fixed32 (5). Deprecated groups (3 and 4) and invalid wire types (6
+and 7) are rejected. Field numbers are 1 through 536,870,911; schema-level
+constraints such as reserved declarations, expected wire type, duplicate
+field semantics and required fields are the caller's responsibility.
+
+All decode ranges are **absolute, half-open byte offsets** `[start, end)`
+within the original `Bytes`. The selected range may be at most 16 MiB.
+`next_field` reads exactly one complete field, returning
+`(number, wire_type, payload_start, next_offset)`. The payload range ends at
+`next_offset`; for type 2 it excludes both the key and length prefix.
+Advance to `next_offset` to skip even unknown fields without copying them.
+Stop when the cursor equals the enclosing end; calling at end returns an
+error. The per-field `max_payload` counts payload bytes (including the
+encoded scalar width), not the key or length prefix, and must be in
+0 through 16 MiB. `validate` additionally caps the number of fields in the
+selected range (0 through 8,388,608), and returns the actual count. An empty
+range is a valid empty message. These are inclusive limits; errors produce
+no partial result.
+
+| Function | Returns |
+|----------|---------|
+| `Protobuf.next_field(bytes, start, end, max_payload)` | `Result<(Int, Int, Int, Int), String>` |
+| `Protobuf.validate(bytes, start, end, max_fields, max_payload)` | `Result<Int, String>` |
+| `Protobuf.varint_end(bytes, start, end)` | `Result<Int, String>` |
+| `Protobuf.read_varint(bytes, start, end)` | `Result<U64, String>` |
+| `Protobuf.read_int64(bytes, start, end)` | `Result<Int, String>` |
+| `Protobuf.read_sint64(bytes, start, end)` | `Result<Int, String>` |
+| `Protobuf.read_fixed32(bytes, start, end)` | `Result<U64, String>` |
+| `Protobuf.read_fixed64(bytes, start, end)` | `Result<U64, String>` |
+| `Protobuf.read_float(bytes, start, end)` | `Result<Float, String>` |
+| `Protobuf.read_double(bytes, start, end)` | `Result<Float, String>` |
+
+Varints are checked for truncation and overflow at ten bytes. Non-minimal
+but in-range varints are accepted; encoders emit minimal varints.
+The scalar readers require an exact payload extent, never reading beyond
+it. Signed `int64` interprets the full bit pattern as two's complement;
+`sint64` uses ZigZag. Fixed integers are unsigned little-endian;
+`float` converts IEEE binary32 to Mesh's binary64 and `double` reads
+IEEE binary64. Use the fixed integer readers if exact bits are required.
+
+For length-delimited values, use the returned range directly for nested
+messages, `Bytes.slice` to copy a bounded value, and `Bytes.to_utf8` for
+strings. The runtime never infers a nested schema or recursively decodes
+a length-delimited value. When traversing embedded messages or packed
+repeated values, the caller must enforce its own cumulative field/item
+budget and depth budget across all selected ranges. `validate` is flat,
+not a recursive schema validator. To traverse packed varints, repeatedly
+call `varint_end` within the enclosing range, then read that exact extent.
+
+Example: a single `uint64` field with number 1 and value 150:
+
+```mesh
+fn read_id(raw :: Bytes) -> U64!String do
+  let (number, kind, start, stop) = Protobuf.next_field(raw, 0, Bytes.length(raw), 10)?
+  if number == 1 and kind == 0 and stop == Bytes.length(raw) do
+    Protobuf.read_varint(raw, start, stop)
+  else
+    Err("expected a single id field")
+  end
+end
+```
+
+The following encoders return a complete field (key plus payload, and
+length prefix for type 2). Pass the **remaining output budget** as
+`max_output` (0 through 16 MiB); the whole encoded field must fit.
+No output is allocated before the size check. There is no implicit
+message assembler or accumulated budget: subtract each returned field's
+length and use the remainder for the next field before concatenating
+or writing. For small messages the existing `BytesBuilder` can also
+enforce a total capacity.
+
+| Function | Returns |
+|----------|---------|
+| `Protobuf.encode_varint(number, value: U64, max_output)` | `Result<Bytes, String>` |
+| `Protobuf.encode_int64(number, value: Int, max_output)` | `Result<Bytes, String>` |
+| `Protobuf.encode_sint64(number, value: Int, max_output)` | `Result<Bytes, String>` |
+| `Protobuf.encode_fixed32(number, value: U64, max_output)` | `Result<Bytes, String>` |
+| `Protobuf.encode_fixed64(number, value: U64, max_output)` | `Result<Bytes, String>` |
+| `Protobuf.encode_float(number, value: Float, max_output)` | `Result<Bytes, String>` |
+| `Protobuf.encode_double(number, value: Float, max_output)` | `Result<Bytes, String>` |
+| `Protobuf.encode_bytes(number, payload: Bytes, max_output)` | `Result<Bytes, String>` |
+| `Protobuf.encode_varint_value(value: U64)` | `Result<Bytes, String>` |
+
+`encode_fixed32` rejects values wider than 32 bits. `encode_float`
+narrows to IEEE binary32 with the ordinary floating-point conversion;
+use `encode_fixed32` for an exact bit pattern. `encode_varint_value`
+emits only the canonical one-to-ten-byte value, for packed fields.
+Apply the enclosing field's length and output budgets before accumulating
+packed values. Use `encode_bytes` with UTF-8 text, a nested message, or
+packed bytes; schema interpretation stays outside the wire module.
+
 ## Wide integers
 
 `U64`, `U128`, and `I128` are opaque integers with checked construction,

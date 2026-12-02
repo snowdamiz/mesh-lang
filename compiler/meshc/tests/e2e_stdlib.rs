@@ -3276,3 +3276,153 @@ end
         String::from_utf8_lossy(&result.stderr)
     );
 }
+
+#[test]
+fn e2e_protobuf_schema_neutral_fields_and_limits() {
+    let output = compile_and_run(
+        r##"
+from Protobuf import varint_end
+
+fn decode(raw :: Bytes) -> Int!String do
+  let size = Bytes.length(raw)
+  let count = Protobuf.validate(raw, 0, size, 7, 8)?
+  let (tag1, kind1, start1, stop1) = Protobuf.next_field(raw, 0, size, 8)?
+  let id = Protobuf.read_varint(raw, start1, stop1)?
+  println("#{tag1} #{kind1} #{start1} #{stop1} #{U64.to_string(id)}")
+  let (tag2, kind2, start2, stop2) = Protobuf.next_field(raw, stop1, size, 8)?
+  let title_bytes = Bytes.slice(raw, start2, stop2 - start2)?
+  let title = Bytes.to_utf8(title_bytes)?
+  println("#{tag2} #{kind2} #{title}")
+  let (tag3, kind3, start3, stop3) = Protobuf.next_field(raw, stop2, size, 8)?
+  let n = Protobuf.read_fixed32(raw, start3, stop3)?
+  println("#{tag3} #{kind3} #{U64.to_string(n)}")
+  let (tag4, kind4, start4, stop4) = Protobuf.next_field(raw, stop3, size, 8)?
+  let ratio = Protobuf.read_double(raw, start4, stop4)?
+  println("#{tag4} #{kind4} #{ratio == 2.5}")
+  let (tag5, kind5, start5, stop5) = Protobuf.next_field(raw, stop4, size, 8)?
+  let children = Protobuf.validate(raw, start5, stop5, 1, 1)?
+  let (inner_tag, inner_kind, inner_start, inner_stop) = Protobuf.next_field(raw, start5, stop5, 1)?
+  let delta = Protobuf.read_sint64(raw, inner_start, inner_stop)?
+  println("#{tag5} #{kind5} #{children} #{inner_tag} #{inner_kind} #{delta} #{inner_stop == stop5}")
+  let (tag6, kind6, start6, stop6) = Protobuf.next_field(raw, stop5, size, 8)?
+  let first_stop = varint_end(raw, start6, stop6)?
+  let first = Protobuf.read_varint(raw, start6, first_stop)?
+  let second_stop = Protobuf.varint_end(raw, first_stop, stop6)?
+  let second = Protobuf.read_varint(raw, first_stop, second_stop)?
+  println("#{tag6} #{kind6} #{U64.to_string(first)} #{U64.to_string(second)} #{second_stop == stop6}")
+  let (unknown_tag, unknown_kind, _, last_stop) = Protobuf.next_field(raw, stop6, size, 8)?
+  println("#{unknown_tag} #{unknown_kind} #{last_stop == size}")
+  println("#{Result.is_err(Protobuf.validate(raw, 0, size, 6, 8))} #{Result.is_err(Protobuf.validate(raw, 0, size, 7, 7))}")
+  println("#{Result.is_err(Protobuf.next_field(raw, start5, start5 + 1, 8))} #{Result.is_err(Protobuf.next_field(raw, -1, size, 8))}")
+  println("#{Result.is_err(Protobuf.read_varint(raw, start1, stop1 + 1))} #{Result.is_err(Protobuf.next_field(raw, size, size, 8))}")
+  Ok(count)
+end
+
+fn encode() -> Bytes!String do
+  let id = U64.parse("150")?
+  let fixed = U64.parse("305419896")?
+  let one = U64.parse("1")?
+  let three_hundred = U64.parse("300")?
+  let first = Protobuf.encode_varint(1, id, 3)?
+  let second = Protobuf.encode_bytes(2, Bytes.from_utf8("café"), 7)?
+  let third = Protobuf.encode_fixed32(3, fixed, 5)?
+  let fourth = Protobuf.encode_double(4, 2.5, 9)?
+  let child = Protobuf.encode_sint64(1, -7, 2)?
+  let fifth = Protobuf.encode_bytes(5, child, 4)?
+  let raw_a = Protobuf.encode_varint_value(one)?
+  let raw_b = Protobuf.encode_varint_value(three_hundred)?
+  let packed = Bytes.concat(raw_a, raw_b)?
+  let sixth = Protobuf.encode_bytes(6, packed, 5)?
+  let seventh = Protobuf.encode_varint(7, one, 2)?
+  let a = Bytes.concat(first, second)?
+  let b = Bytes.concat(a, third)?
+  let c = Bytes.concat(b, fourth)?
+  let d = Bytes.concat(c, fifth)?
+  let e = Bytes.concat(d, sixth)?
+  Bytes.concat(e, seventh)
+end
+
+fn run() -> Bool!String do
+  let raw = Bytes.from_hex("0896011205636166c3a91d785634122100000000000004402a02080d320301ac023801")?
+  let count = decode(raw)?
+  let encoded = encode()?
+  println("#{count} #{Bytes.secure_equals(raw, encoded)}")
+  Ok(true)
+end
+
+fn main() do
+  case run() do
+    Ok(value) -> println("#{value}")
+    Err(error) -> println(error)
+  end
+end
+"##,
+    );
+    assert_eq!(
+        output,
+        concat!(
+            "1 0 1 3 150\n",
+            "2 2 café\n",
+            "3 5 305419896\n",
+            "4 1 true\n",
+            "5 2 1 1 0 -7 true\n",
+            "6 2 1 300 true\n",
+            "7 0 true\n",
+            "true true\n",
+            "true true\n",
+            "true true\n",
+            "7 true\n",
+            "true\n",
+        )
+    );
+}
+
+#[test]
+fn e2e_protobuf_scalar_boundaries_and_output_budgets() {
+    let output = compile_and_run(
+        r##"
+fn run() -> Bool!String do
+  let full = U64.parse("18446744073709551615")?
+  let fixed = Protobuf.encode_fixed64(1, full, 9)?
+  let (tag, kind, start, stop) = Protobuf.next_field(fixed, 0, 9, 8)?
+  let value = Protobuf.read_fixed64(fixed, start, stop)?
+  println("#{tag} #{kind} #{U64.to_string(value)}")
+  let signed = Protobuf.encode_int64(2, -1, 11)?
+  let (signed_tag, signed_kind, signed_start, signed_stop) = Protobuf.next_field(signed, 0, 11, 10)?
+  let signed_value = protobuf_read_int64(signed, signed_start, signed_stop)?
+  println("#{signed_tag} #{signed_kind} #{signed_value} #{signed_stop}")
+  let single = Protobuf.encode_float(3, 1.5, 5)?
+  let (single_tag, single_kind, single_start, single_stop) = Protobuf.next_field(single, 0, 5, 4)?
+  let single_value = Protobuf.read_float(single, single_start, single_stop)?
+  println("#{single_tag} #{single_kind} #{single_value == 1.5}")
+  let zero = Bytes.empty()
+  let empty_field = Protobuf.encode_bytes(4, zero, 2)?
+  let (empty_tag, empty_kind, empty_start, empty_stop) = Protobuf.next_field(empty_field, 0, 2, 0)?
+  let empty_count = Protobuf.validate(zero, 0, 0, 0, 0)?
+  println("#{empty_tag} #{empty_kind} #{empty_start == empty_stop} #{empty_count}")
+  println("#{Result.is_err(Protobuf.encode_bytes(4, zero, 1))} #{Result.is_err(Protobuf.encode_fixed64(1, full, 8))} #{Result.is_err(Protobuf.encode_fixed32(1, full, 5))}")
+  println("#{Result.is_err(Protobuf.encode_varint(0, full, 11))} #{Result.is_err(Protobuf.encode_int64(1, -1, 10))} #{Result.is_err(Protobuf.validate(empty_field, 0, 2, 0, 0))}")
+  Ok(true)
+end
+
+fn main() do
+  case run() do
+    Ok(value) -> println("#{value}")
+    Err(error) -> println(error)
+  end
+end
+"##,
+    );
+    assert_eq!(
+        output,
+        concat!(
+            "1 1 18446744073709551615\n",
+            "2 0 -1 11\n",
+            "3 5 true\n",
+            "4 2 true 0\n",
+            "true true true\n",
+            "true true true\n",
+            "true\n",
+        )
+    );
+}

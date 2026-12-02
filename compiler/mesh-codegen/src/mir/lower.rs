@@ -2597,6 +2597,81 @@ impl<'a> Lowerer<'a> {
             "mesh_hex_decode".to_string(),
             MirType::FnPtr(vec![MirType::String], Box::new(MirType::Ptr)),
         );
+        // Schema-independent protobuf wire functions.
+        self.known_functions.insert(
+            "mesh_protobuf_next_field".to_string(),
+            MirType::FnPtr(
+                vec![MirType::Ptr, MirType::Int, MirType::Int, MirType::Int],
+                Box::new(MirType::Ptr),
+            ),
+        );
+        self.known_functions.insert(
+            "mesh_protobuf_validate".to_string(),
+            MirType::FnPtr(
+                vec![
+                    MirType::Ptr,
+                    MirType::Int,
+                    MirType::Int,
+                    MirType::Int,
+                    MirType::Int,
+                ],
+                Box::new(MirType::Ptr),
+            ),
+        );
+        for name in [
+            "mesh_protobuf_varint_end",
+            "mesh_protobuf_read_varint",
+            "mesh_protobuf_read_int64",
+            "mesh_protobuf_read_sint64",
+            "mesh_protobuf_read_fixed32",
+            "mesh_protobuf_read_fixed64",
+            "mesh_protobuf_read_float",
+            "mesh_protobuf_read_double",
+        ] {
+            self.known_functions.insert(
+                name.to_string(),
+                MirType::FnPtr(
+                    vec![MirType::Ptr, MirType::Int, MirType::Int],
+                    Box::new(MirType::Ptr),
+                ),
+            );
+        }
+        self.known_functions.insert(
+            "mesh_protobuf_encode_varint_value".to_string(),
+            MirType::FnPtr(vec![MirType::Ptr], Box::new(MirType::Ptr)),
+        );
+        for name in [
+            "mesh_protobuf_encode_varint",
+            "mesh_protobuf_encode_fixed32",
+            "mesh_protobuf_encode_fixed64",
+            "mesh_protobuf_encode_bytes",
+        ] {
+            self.known_functions.insert(
+                name.to_string(),
+                MirType::FnPtr(
+                    vec![MirType::Int, MirType::Ptr, MirType::Int],
+                    Box::new(MirType::Ptr),
+                ),
+            );
+        }
+        for name in ["mesh_protobuf_encode_int64", "mesh_protobuf_encode_sint64"] {
+            self.known_functions.insert(
+                name.to_string(),
+                MirType::FnPtr(
+                    vec![MirType::Int, MirType::Int, MirType::Int],
+                    Box::new(MirType::Ptr),
+                ),
+            );
+        }
+        for name in ["mesh_protobuf_encode_float", "mesh_protobuf_encode_double"] {
+            self.known_functions.insert(
+                name.to_string(),
+                MirType::FnPtr(
+                    vec![MirType::Int, MirType::Float, MirType::Int],
+                    Box::new(MirType::Ptr),
+                ),
+            );
+        }
         self.known_functions.insert(
             "mesh_bytes_empty".to_string(),
             MirType::FnPtr(vec![], Box::new(MirType::Ptr)),
@@ -15045,6 +15120,7 @@ const STDLIB_MODULES: &[&str] = &[
     "Migration", // Phase 101
     "Regex",     // Phase 119
     "Bytes",
+    "Protobuf",
     "Host",
     "BytesBuilder",
     "Gzip",
@@ -15196,6 +15272,25 @@ fn map_builtin_name(name: &str) -> String {
         "hex_encode" => "mesh_hex_encode".to_string(),
         "hex_decode" => "mesh_hex_decode".to_string(),
         // Binary-safe Bytes functions
+        "protobuf_next_field" => "mesh_protobuf_next_field".to_string(),
+        "protobuf_validate" => "mesh_protobuf_validate".to_string(),
+        "protobuf_varint_end" => "mesh_protobuf_varint_end".to_string(),
+        "protobuf_read_varint" => "mesh_protobuf_read_varint".to_string(),
+        "protobuf_read_int64" => "mesh_protobuf_read_int64".to_string(),
+        "protobuf_read_sint64" => "mesh_protobuf_read_sint64".to_string(),
+        "protobuf_read_fixed32" => "mesh_protobuf_read_fixed32".to_string(),
+        "protobuf_read_fixed64" => "mesh_protobuf_read_fixed64".to_string(),
+        "protobuf_read_float" => "mesh_protobuf_read_float".to_string(),
+        "protobuf_read_double" => "mesh_protobuf_read_double".to_string(),
+        "protobuf_encode_varint_value" => "mesh_protobuf_encode_varint_value".to_string(),
+        "protobuf_encode_varint" => "mesh_protobuf_encode_varint".to_string(),
+        "protobuf_encode_int64" => "mesh_protobuf_encode_int64".to_string(),
+        "protobuf_encode_sint64" => "mesh_protobuf_encode_sint64".to_string(),
+        "protobuf_encode_fixed32" => "mesh_protobuf_encode_fixed32".to_string(),
+        "protobuf_encode_fixed64" => "mesh_protobuf_encode_fixed64".to_string(),
+        "protobuf_encode_float" => "mesh_protobuf_encode_float".to_string(),
+        "protobuf_encode_double" => "mesh_protobuf_encode_double".to_string(),
+        "protobuf_encode_bytes" => "mesh_protobuf_encode_bytes".to_string(),
         "bytes_empty" => "mesh_bytes_empty".to_string(),
         "bytes_from_list" => "mesh_bytes_from_list".to_string(),
         "bytes_to_list" => "mesh_bytes_to_list".to_string(),

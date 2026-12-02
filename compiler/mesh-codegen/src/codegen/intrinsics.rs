@@ -1038,6 +1038,81 @@ pub fn declare_intrinsics<'ctx>(module: &Module<'ctx>) {
         ptr_type.fn_type(&[i64_type.into(), i64_type.into()], false),
         Some(inkwell::module::Linkage::External),
     );
+    // Schema-independent protobuf wire functions.
+    module.add_function(
+        "mesh_protobuf_next_field",
+        ptr_type.fn_type(
+            &[
+                ptr_type.into(),
+                i64_type.into(),
+                i64_type.into(),
+                i64_type.into(),
+            ],
+            false,
+        ),
+        Some(inkwell::module::Linkage::External),
+    );
+    module.add_function(
+        "mesh_protobuf_validate",
+        ptr_type.fn_type(
+            &[
+                ptr_type.into(),
+                i64_type.into(),
+                i64_type.into(),
+                i64_type.into(),
+                i64_type.into(),
+            ],
+            false,
+        ),
+        Some(inkwell::module::Linkage::External),
+    );
+    for name in [
+        "mesh_protobuf_varint_end",
+        "mesh_protobuf_read_varint",
+        "mesh_protobuf_read_int64",
+        "mesh_protobuf_read_sint64",
+        "mesh_protobuf_read_fixed32",
+        "mesh_protobuf_read_fixed64",
+        "mesh_protobuf_read_float",
+        "mesh_protobuf_read_double",
+    ] {
+        module.add_function(
+            name,
+            ptr_type.fn_type(&[ptr_type.into(), i64_type.into(), i64_type.into()], false),
+            Some(inkwell::module::Linkage::External),
+        );
+    }
+    module.add_function(
+        "mesh_protobuf_encode_varint_value",
+        ptr_type.fn_type(&[ptr_type.into()], false),
+        Some(inkwell::module::Linkage::External),
+    );
+    for name in [
+        "mesh_protobuf_encode_varint",
+        "mesh_protobuf_encode_fixed32",
+        "mesh_protobuf_encode_fixed64",
+        "mesh_protobuf_encode_bytes",
+    ] {
+        module.add_function(
+            name,
+            ptr_type.fn_type(&[i64_type.into(), ptr_type.into(), i64_type.into()], false),
+            Some(inkwell::module::Linkage::External),
+        );
+    }
+    for name in ["mesh_protobuf_encode_int64", "mesh_protobuf_encode_sint64"] {
+        module.add_function(
+            name,
+            ptr_type.fn_type(&[i64_type.into(), i64_type.into(), i64_type.into()], false),
+            Some(inkwell::module::Linkage::External),
+        );
+    }
+    for name in ["mesh_protobuf_encode_float", "mesh_protobuf_encode_double"] {
+        module.add_function(
+            name,
+            ptr_type.fn_type(&[i64_type.into(), f64_type.into(), i64_type.into()], false),
+            Some(inkwell::module::Linkage::External),
+        );
+    }
     module.add_function(
         "mesh_bytes_length",
         i64_type.fn_type(&[ptr_type.into()], false),
