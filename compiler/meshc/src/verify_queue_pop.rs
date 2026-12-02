@@ -1,6 +1,7 @@
 //! Check-only admission of the compiler's concrete, direct Queue.pop specialization.
 use super::*;
 use mesh_codegen::mir::{lower::queue_pop_specialization_symbol, QueuePopOrigin, QueuePopUse};
+use mesh_parser::ast::expr::FieldAccess;
 
 // Neither flattened symbol names nor TyCon equality (which ignores display
 // prefixes) identifies a selected nominal. Resolve every occurrence against
@@ -140,11 +141,7 @@ fn specialization_symbol(ty: &Ty) -> Option<String> {
     Some(queue_pop_specialization_symbol(ty))
 }
 
-fn queue_element(
-    ty: &Ty,
-    registry: &TypeRegistry,
-    context: Option<&CheckedLawContext>,
-) -> Result<Element, Failure> {
+fn queue_item<'a>(ty: &'a Ty, registry: &TypeRegistry) -> Result<&'a Ty, Failure> {
     let Ty::App(head, args) = ty else {
         return Err("expected a concrete checked Queue application".into());
     };
@@ -159,7 +156,15 @@ fn queue_element(
     {
         return Err("checked Queue constructor or ABI disagrees".into());
     }
-    element(item, registry, context)
+    Ok(item)
+}
+
+fn queue_element(
+    ty: &Ty,
+    registry: &TypeRegistry,
+    context: Option<&CheckedLawContext>,
+) -> Result<Element, Failure> {
+    element(queue_item(ty, registry)?, registry, context)
 }
 
 fn checked_pair(
@@ -182,6 +187,73 @@ fn checked_pair(
     Ok(())
 }
 
+fn is_queue_pop(field: &FieldAccess) -> bool {
+    matches!(field.base(), Some(Expr::NameRef(base)) if base.text().as_deref() == Some("Queue"))
+        && field.field().is_some_and(|token| token.text() == "pop")
+}
+
+// The checked marker must identify exactly the source-shaped candidates in
+// both independently parsed bodies. A qualified spelling may be shadowed;
+// it is not itself authority to classify a use as the builtin.
+fn check_source_references(
+    parse: &mesh_parser::Parse,
+    types: &TypeckResult,
+) -> Result<(), Failure> {
+    let shadowed = types
+        .qualified_modules
+        .get("Queue")
+        .is_some_and(|names| names.iter().any(|name| name == "pop"));
+    let mut ranges = Vec::new();
+    for field in parse
+        .syntax()
+        .descendants()
+        .filter_map(FieldAccess::cast)
+        .filter(is_queue_pop)
+    {
+        let range = field.syntax().text_range();
+        if shadowed
+            || !types.queue_pop_references.contains(&range)
+            || types.function_references.contains_key(&range)
+            || ranges.contains(&range)
+        {
+            return Err("Queue.pop source lacks checked builtin identity".into());
+        }
+        ranges.push(range);
+    }
+    if ranges.len() != types.queue_pop_references.len() {
+        return Err("checked Queue.pop marker lacks exact source identity".into());
+    }
+    Ok(())
+}
+
+fn checked_direct_call(
+    parse: &mesh_parser::Parse,
+    types: &TypeckResult,
+    span: Span,
+) -> Result<CallExpr, Failure> {
+    let mut calls = parse
+        .syntax()
+        .descendants()
+        .filter_map(CallExpr::cast)
+        .filter(|call| {
+            let Some(Expr::FieldAccess(field)) = call.callee() else {
+                return false;
+            };
+            let range = field.syntax().text_range();
+            span == Span::new(range.start().into(), range.end().into())
+                && types.queue_pop_references.contains(&range)
+                && !types.function_references.contains_key(&range)
+                && is_queue_pop(&field)
+        });
+    let call = calls
+        .next()
+        .ok_or("Queue.pop requires an exact checked direct builtin call")?;
+    if calls.next().is_some() {
+        return Err("ambiguous Queue.pop checked call site".into());
+    }
+    Ok(call)
+}
+
 fn checked_use(
     request: &QueuePopUse,
     symbol: &str,
@@ -201,21 +273,7 @@ fn checked_use(
     {
         return Err("Queue.pop specialization reuse has a different checked element".into());
     }
-    let mut calls = parse.syntax().descendants().filter_map(CallExpr::cast).filter(|call| {
-        let Some(Expr::FieldAccess(field)) = call.callee() else { return false; };
-        let range = field.syntax().text_range();
-        site.span == Span::new(range.start().into(), range.end().into())
-            && types.queue_pop_references.contains(&range)
-            && !types.function_references.contains_key(&range)
-            && matches!(field.base(), Some(Expr::NameRef(base)) if base.text().as_deref() == Some("Queue"))
-            && field.field().is_some_and(|token| token.text() == "pop")
-    });
-    let call = calls
-        .next()
-        .ok_or("Queue.pop requires an exact checked direct builtin call")?;
-    if calls.next().is_some() {
-        return Err("ambiguous Queue.pop checked call site".into());
-    }
+    let call = checked_direct_call(parse, types, site.span)?;
     let callee = call.callee().ok_or("missing Queue.pop callee")?;
     let Some(Ty::Fun(params, result)) = types.types.get(&callee.syntax().text_range()) else {
         return Err("missing checked Queue.pop callable type".into());
@@ -385,17 +443,113 @@ fn contains_self_type(ty: &Ty) -> bool {
     matches!(ty, Ty::Con(con) if con.name == "Self") || ty.parts().any(contains_self_type)
 }
 
+// The closed admitted nominal slice already resolves declaration identity
+// (including the ordinary nullary struct representations). For wider types
+// used only to exclude a collision, require exact checked structural identity
+// and do not ignore contradictory constructor display owners.
+fn collision_types_agree(
+    left: &Ty,
+    right: &Ty,
+    registry: &TypeRegistry,
+    context: Option<&CheckedLawContext>,
+) -> bool {
+    match (
+        element(left, registry, context),
+        element(right, registry, context),
+    ) {
+        (Ok(left), Ok(right)) => left == right,
+        (Ok(_), Err(_)) | (Err(_), Ok(_)) => false,
+        (Err(_), Err(_)) => {
+            left == right
+                && match (left, right) {
+                    (Ty::Con(left), Ty::Con(right)) => left.display_prefix == right.display_prefix,
+                    _ => left
+                        .parts()
+                        .zip(right.parts())
+                        .all(|(left, right)| collision_types_agree(left, right, registry, context)),
+                }
+        }
+    }
+}
+
+// The lowerer can also synthesize Queue.pop through an unqualified stdlib
+// import or receiver-method dispatch, neither of which supplies a checked
+// qualified origin. Refuse these Queue-shaped candidates during collision
+// accounting rather than silently extending the admitted source forms.
+fn refuse_other_queue_forms(
+    parse: &mesh_parser::Parse,
+    types: &TypeckResult,
+) -> Result<(), Failure> {
+    if types
+        .stdlib_imports
+        .get("pop")
+        .is_some_and(|module| module == "Queue")
+        || parse.tree().items().any(|item| {
+            let Item::FromImportDecl(import) = item else {
+                return false;
+            };
+            import
+                .module_path()
+                .is_some_and(|path| path.segments() == ["Queue"])
+                && import.import_list().is_some_and(|list| {
+                    list.names()
+                        .any(|name| name.text().as_deref() == Some("pop"))
+                })
+        })
+    {
+        return Err("unsupported unqualified Queue.pop source form".into());
+    }
+    for call in parse.syntax().descendants().filter_map(CallExpr::cast) {
+        let Some(Expr::FieldAccess(field)) = call.callee() else {
+            continue;
+        };
+        if is_queue_pop(&field) || !field.field().is_some_and(|token| token.text() == "pop") {
+            continue;
+        }
+        let range = field.syntax().text_range();
+        let receiver = field
+            .base()
+            .and_then(|expr| types.types.get(&expr.syntax().text_range()));
+        // A checked ordinary namespace call does not need a receiver type.
+        // Otherwise, an absent or specialization-dependent receiver cannot
+        // establish that this syntax never lowers as Queue's pop method.
+        let possible_queue = match receiver {
+            Some(ty) => {
+                matches!(ty.con_name(), Some("Queue" | "Self"))
+                    || (ty.con_name().is_none() && ty.has_type_vars())
+            }
+            None => !types.function_references.contains_key(&range),
+        };
+        if possible_queue {
+            return Err("unsupported or ambiguous Queue.pop receiver source form".into());
+        }
+    }
+    Ok(())
+}
+
 // A checked use of the same possible specialization must not disappear
 // along with its MIR call/metadata. The emitted label is only a conservative
 // collision filter here; checked_use establishes the full identity.
 fn relevant_checked_uses(
+    parse: &mesh_parser::Parse,
     types: &TypeckResult,
     symbol: &str,
     source: MirSourceId,
+    context: Option<&CheckedLawContext>,
 ) -> Result<Vec<MirSourceSpan>, Failure> {
+    check_source_references(parse, types)?;
+    refuse_other_queue_forms(parse, types)?;
+    let registry = &types.type_registry;
+    let agrees = |left: &Ty, right: &Ty| collision_types_agree(left, right, registry, context);
     let mut uses = Vec::new();
     for range in &types.queue_pop_references {
-        let Some(callable @ Ty::Fun(_, result)) = types.types.get(range) else {
+        let span = Span::new(range.start().into(), range.end().into());
+        let call = checked_direct_call(parse, types, span)?;
+        let args = call.args();
+        let [arg] = args.as_slice() else {
+            return Err("invalid checked Queue.pop argument arity".into());
+        };
+        let Some(callable @ Ty::Fun(params, result)) = types.types.get(range) else {
             return Err("missing checked Queue.pop callable for collision scan".into());
         };
         // get_ty prefers spec_types: function and closure specialization
@@ -410,19 +564,47 @@ fn relevant_checked_uses(
                     .into(),
             );
         }
-        // Use the same element and full spelling as the lowerer, including
-        // concrete types outside the admitted fragment.
+        let [input] = params.as_slice() else {
+            return Err("invalid Queue.pop checked callable arity".into());
+        };
         let Ty::Tuple(parts) = result.as_ref() else {
             return Err("missing checked Queue.pop pair for collision scan".into());
         };
-        let [element, _] = parts.as_slice() else {
+        let [front, tail] = parts.as_slice() else {
             return Err("invalid checked Queue.pop pair for collision scan".into());
         };
-        if queue_pop_specialization_symbol(element) == symbol {
-            uses.push(MirSourceSpan {
-                file: source,
-                span: Span::new(range.start().into(), range.end().into()),
-            });
+        let argument = types
+            .types
+            .get(&arg.syntax().text_range())
+            .ok_or("missing checked Queue.pop argument")?;
+        let call_result = types
+            .types
+            .get(&call.syntax().text_range())
+            .ok_or("missing checked Queue.pop result")?;
+        let Ty::Tuple(call_parts) = call_result else {
+            return Err("missing checked Queue.pop call pair for collision scan".into());
+        };
+        let [call_front, call_tail] = call_parts.as_slice() else {
+            return Err("invalid checked Queue.pop call pair for collision scan".into());
+        };
+        if [argument, call_result]
+            .iter()
+            .any(|ty| ty.has_type_vars() || contains_self_type(ty))
+            || !agrees(queue_item(input, registry)?, front)
+            || !agrees(queue_item(tail, registry)?, front)
+            || !agrees(queue_item(argument, registry)?, front)
+            || !agrees(call_front, front)
+            || !agrees(queue_item(call_tail, registry)?, front)
+        {
+            return Err(
+                "checked Queue.pop callable and call element identity disagree for collision scan"
+                    .into(),
+            );
+        }
+        // Only now may the full lowering spelling exclude a collision,
+        // including concrete types outside the admitted fragment.
+        if queue_pop_specialization_symbol(front) == symbol {
+            uses.push(MirSourceSpan { file: source, span });
         }
     }
     Ok(uses)
@@ -537,7 +719,7 @@ fn validate_definition(
         }
         spans.push((span, operand));
     }
-    if relevant_checked_uses(types, &origin.symbol, source)?
+    if relevant_checked_uses(parse, types, &origin.symbol, source, context)?
         .iter()
         .any(|site| {
             origin
@@ -621,24 +803,9 @@ pub(in crate::verify) fn check(
 ) -> Result<CheckedQueueCalls, Failure> {
     let context = law.context.as_ref();
     let types = &law.expected_types;
-    // Surface syntax is only a negative coverage check, never evidence of
-    // the builtin identity. Losing both checker and lowering records must
-    // not make the original source operation invisible to admission.
-    for field in law
-        .expected
-        .syntax()
-        .descendants()
-        .filter_map(mesh_parser::ast::expr::FieldAccess::cast)
-    {
-        if matches!(field.base(), Some(Expr::NameRef(base)) if base.text().as_deref() == Some("Queue"))
-            && field.field().is_some_and(|token| token.text() == "pop")
-            && !types
-                .queue_pop_references
-                .contains(&field.syntax().text_range())
-        {
-            return Err("Queue.pop source lacks checked builtin identity".into());
-        }
-    }
+    // The independently parsed expected and actual source must account for
+    // the positive checker records, even if lowering has lost all uses.
+    check_source_references(&law.expected, types)?;
     let mut admitted = Vec::new();
     if expected_module.queue_pop_origins.is_empty() && types.queue_pop_references.is_empty() {
         return Ok(CheckedQueueCalls {
@@ -713,6 +880,7 @@ pub(in crate::verify) fn check(
                 return Err("Queue.pop checked module owner identity disagrees".into());
             }
             let actual_types = &checked.typeck[id.0 as usize];
+            let actual_parse = &project.module_parses[id.0 as usize];
             let actual_source = MirSourceId(id.0 as usize);
             let has_definition = module.functions.iter().any(|f| f.name == origin.symbol);
             let mut origins = module
@@ -728,13 +896,13 @@ pub(in crate::verify) fn check(
                     &signatures[index],
                     copy,
                     &item,
-                    &project.module_parses[id.0 as usize],
+                    actual_parse,
                     actual_types,
                     actual_source,
                     context,
                     None,
                 )?;
-            } else if has_definition || !relevant_checked_uses(actual_types, &origin.symbol, actual_source)?.is_empty() || module.functions.iter().any(|function| {
+            } else if has_definition || !relevant_checked_uses(actual_parse, actual_types, &origin.symbol, actual_source, context)?.is_empty() || module.functions.iter().any(|function| {
                 function.body.descendants().into_iter().any(|expr| {
                     matches!(expr, MirExpr::Var(name, _) if name == &origin.symbol)
                         || matches!(expr, MirExpr::MakeClosure { fn_name, .. } if fn_name == &origin.symbol)

@@ -5462,14 +5462,133 @@ law target(queue :: Queue<List_of_Int_end>, n :: Int) -> Queue<List_of_Int_end> 
 end
 "#;
         const WIDER: &str = "pub fn other(queue :: Queue<List<Int>>) -> Queue<List<Int>> do\n  let (_, tail) = Queue.pop(queue)\n  tail\nend\n";
+        let ordinary = fixture_with_sources(
+            "rule.mpl",
+            SOURCE,
+            LAW,
+            &[
+                ("ordinary.mpl", "pub fn pop(n :: Int) -> Int = n\n"),
+                (
+                    "copy.mpl",
+                    "import Ordinary\npub fn other(n :: Int) -> Int = Ordinary.pop(n)\n",
+                ),
+            ],
+        );
+        assert_refused(&ordinary, Code::LawUnsupported, "checked signature type");
+        let mut shadowed = fixture_with_sources(
+            "rule.mpl",
+            SOURCE,
+            LAW,
+            &[
+                ("queue.mpl", "pub fn pop(n :: Int) -> Int = n\n"),
+                (
+                    "copy.mpl",
+                    "import Queue\npub fn other(n :: Int) -> Int = Queue.pop(n)\n",
+                ),
+            ],
+        );
+        let shadowed_id = shadowed.project.graph.resolve("Copy").unwrap().0 as usize;
+        assert!(shadowed.checked.typeck[shadowed_id]
+            .queue_pop_references
+            .is_empty());
+        assert_refused(
+            &shadowed,
+            Code::LawUnverified,
+            "Queue.pop source lacks checked builtin identity",
+        );
+        let range = *shadowed.checked.typeck[shadowed_id]
+            .function_references
+            .iter()
+            .find(|(_, reference)| reference.name() == "pop")
+            .unwrap()
+            .0;
+        shadowed.checked.typeck[shadowed_id]
+            .function_references
+            .remove(&range);
+        shadowed.checked.typeck[shadowed_id]
+            .queue_pop_references
+            .insert(range);
+        // Even a substituted marker does not outrank the checked module
+        // namespace that the lowerer resolves before the stdlib.
+        assert_refused(
+            &shadowed,
+            Code::LawUnverified,
+            "Queue.pop source lacks checked builtin identity",
+        );
+        // Other source spellings that can generate the same kind of helper
+        // do not acquire a positive qualified Queue.pop identity.
+        for (source, reason) in [
+            (
+                format!(
+                    "from Queue import pop\n{}",
+                    WIDER
+                        .replace("Queue.pop(queue)", "pop(queue)")
+                        .replace("List<Int>", "List<Bool>")
+                ),
+                "unsupported unqualified Queue.pop source form",
+            ),
+            (
+                WIDER
+                    .replace("Queue.pop(queue)", "queue.pop()")
+                    .replace("List<Int>", "List<Bool>"),
+                "unsupported or ambiguous Queue.pop receiver source form",
+            ),
+        ] {
+            let unsupported =
+                fixture_with_sources("rule.mpl", SOURCE, LAW, &[("copy.mpl", &source)]);
+            let id = unsupported.project.graph.resolve("Copy").unwrap().0 as usize;
+            assert!(unsupported.checked.typeck[id]
+                .queue_pop_references
+                .is_empty());
+            assert_refused(&unsupported, Code::LawUnverified, reason);
+        }
         // An unrelated wider source use with a different actual emitted
         // label is not an authority for, nor an obstruction to, admission.
-        let different = fixture_with_sources(
+        let mut different = fixture_with_sources(
             "rule.mpl",
             SOURCE,
             LAW,
             &[("copy.mpl", &WIDER.replace("List<Int>", "List<Bool>"))],
         );
+        assert_refused(&different, Code::LawUnsupported, "checked signature type");
+        let different_id = different.project.graph.resolve("Copy").unwrap().0 as usize;
+        let callee = *different.checked.typeck[different_id]
+            .queue_pop_references
+            .iter()
+            .next()
+            .unwrap();
+        let call = different.project.module_parses[different_id]
+            .syntax()
+            .descendants()
+            .filter_map(mesh_parser::ast::expr::CallExpr::cast)
+            .find(|call| {
+                call.callee()
+                    .is_some_and(|expr| expr.syntax().text_range() == callee)
+            })
+            .unwrap();
+        let arg_range = call.args()[0].syntax().text_range();
+        let call_range = call.syntax().text_range();
+        let wrong_queue = Ty::queue(Ty::list(Ty::int()));
+        for (range, malformed) in [
+            (arg_range, wrong_queue.clone()),
+            (
+                call_range,
+                Ty::Tuple(vec![Ty::list(Ty::int()), wrong_queue]),
+            ),
+        ] {
+            let original = different.checked.typeck[different_id]
+                .types
+                .insert(range, malformed)
+                .unwrap();
+            assert_refused(
+                &different,
+                Code::LawUnverified,
+                "callable and call element identity disagree",
+            );
+            different.checked.typeck[different_id]
+                .types
+                .insert(range, original);
+        }
         assert_refused(&different, Code::LawUnsupported, "checked signature type");
 
         let mut fixture = fixture_with_sources("rule.mpl", SOURCE, LAW, &[("copy.mpl", WIDER)]);
@@ -5564,6 +5683,60 @@ end
         );
         fixture.checked.typeck[actual_id.0 as usize]
             .types
+            .insert(range, original_type.clone());
+
+        // Every corrupted record has a noncolliding front spelling. A
+        // function-shaped record is not an absence witness until the whole
+        // callable and the checked argument/result agree.
+        let front = Ty::list(Ty::bool());
+        let q = Ty::queue(front.clone());
+        let other_queue = Ty::queue(Ty::list(Ty::int()));
+        let pair = Ty::Tuple(vec![front.clone(), q.clone()]);
+        for (malformed, reason) in [
+            (
+                Ty::fun(vec![], pair.clone()),
+                "invalid Queue.pop checked callable arity",
+            ),
+            (
+                Ty::fun(vec![q.clone(), q.clone()], pair.clone()),
+                "invalid Queue.pop checked callable arity",
+            ),
+            (
+                Ty::fun(vec![q.clone()], Ty::Tuple(vec![front.clone(), Ty::bool()])),
+                "expected a concrete checked Queue application",
+            ),
+            (
+                Ty::fun(
+                    vec![q.clone()],
+                    Ty::Tuple(vec![front.clone(), other_queue.clone()]),
+                ),
+                "callable and call element identity disagree",
+            ),
+            (
+                Ty::fun(vec![other_queue.clone()], pair.clone()),
+                "callable and call element identity disagree",
+            ),
+            (
+                Ty::fun(vec![q.clone()], pair.clone()),
+                "callable and call element identity disagree",
+            ),
+        ] {
+            let Ty::Fun(_, result) = &malformed else {
+                unreachable!()
+            };
+            assert_ne!(
+                mesh_codegen::mir::lower::queue_pop_specialization_symbol(
+                    result.parts().next().unwrap()
+                ),
+                "__queue_pop_List_of_Int_end"
+            );
+            fixture.checked.typeck[actual_id.0 as usize]
+                .types
+                .insert(range, malformed);
+            assert_refused(&fixture, Code::LawUnverified, reason);
+        }
+        fixture.checked.typeck[actual_id.0 as usize]
+            .types
             .insert(range, original_type);
 
         // The original checker spelling of this generic Queue.pop is
@@ -5639,6 +5812,60 @@ pub fn other(queue :: Queue<List<Int>>) -> Queue<List<Int>> = generic_tail(queue
             &generic,
             Code::LawUnverified,
             "specialization-dependent checked Queue.pop callable cannot establish noncollision",
+        );
+
+        // No emission, MIR use, or positive checker marker remains; the
+        // independently parsed actual generic Queue.pop still exists.
+        let call = generic.project.module_parses[actual_id]
+            .syntax()
+            .descendants()
+            .filter_map(mesh_parser::ast::expr::CallExpr::cast)
+            .find(|call| {
+                call.callee()
+                    .is_some_and(|callee| callee.syntax().text_range() == range)
+            })
+            .unwrap();
+        let call_range = call.syntax().text_range();
+        assert!(generic.checked.typeck[actual_id]
+            .queue_pop_references
+            .remove(&range));
+        assert_refused(
+            &generic,
+            Code::LawUnverified,
+            "Queue.pop source lacks checked builtin identity",
+        );
+        // A marker at the enclosing call is not a marker for the field.
+        generic.checked.typeck[actual_id]
+            .queue_pop_references
+            .insert(call_range);
+        assert_refused(
+            &generic,
+            Code::LawUnverified,
+            "Queue.pop source lacks checked builtin identity",
+        );
+        generic.checked.typeck[actual_id]
+            .queue_pop_references
+            .insert(range);
+        assert_refused(
+            &generic,
+            Code::LawUnverified,
+            "checked Queue.pop marker lacks exact source identity",
+        );
+        generic.checked.typeck[actual_id]
+            .queue_pop_references
+            .remove(&call_range);
+        // An ordinary/shadowed function reference cannot also be the
+        // positively checked builtin, despite the qualified source shape.
+        generic.checked.typeck[actual_id]
+            .function_references
+            .insert(
+                range,
+                mesh_typeck::FunctionReference::Imported("pop".into()),
+            );
+        assert_refused(
+            &generic,
+            Code::LawUnverified,
+            "Queue.pop source lacks checked builtin identity",
         );
     }
 
