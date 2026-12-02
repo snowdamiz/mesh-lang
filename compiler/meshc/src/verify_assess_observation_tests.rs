@@ -596,3 +596,146 @@ fn authentic_assess_actual_premise_and_stale_checked_binding() {
         error.reason
     );
 }
+
+/// Local checked Return ownership and payload shape, without interpreting a
+/// return or constructing an executable/proof model. In particular Never is
+/// the exit expression's type, not the type of the value being returned.
+fn checked_return_payloads(
+    function: &MirFunction,
+    parse: &mesh_parser::Parse,
+    typeck: &mesh_typeck::TypeckResult,
+    owner: MirSourceId,
+    result: &Ty,
+) -> Vec<Span> {
+    use mesh_codegen::mir::MirType;
+    use mesh_parser::ast::expr::ReturnExpr;
+
+    assert_eq!(function.return_type, MirType::Ptr);
+    let tree = parse.tree();
+    let mut returns = Vec::new();
+    for expression in function.body.descendants() {
+        let MirExpr::Return(payload, _) = expression else {
+            continue;
+        };
+        let location = expression.source_span().expect("checked Return source");
+        assert_eq!(location.file, owner);
+        let mut source = tree
+            .syntax()
+            .descendants()
+            .filter_map(ReturnExpr::cast)
+            .filter(|ret| {
+                let range = ret.syntax().text_range();
+                u32::from(range.start()) == location.span.start
+                    && u32::from(range.end()) == location.span.end
+            });
+        let ret = source.next().expect("exact Return source expression");
+        assert!(source.next().is_none());
+        assert_eq!(
+            typeck.types.get(&ret.syntax().text_range()),
+            Some(&Ty::Never)
+        );
+        let value = ret.value().expect("explicit Return payload");
+        let range = value.syntax().text_range();
+        assert_eq!(typeck.types.get(&range), Some(result));
+        assert!(
+            payload
+                .descendants()
+                .iter()
+                .any(|expr| expr.source_span().is_some_and(|at| {
+                    at.file == owner
+                        && at.span.start == u32::from(range.start())
+                        && at.span.end == u32::from(range.end())
+                })),
+            "checked payload must retain the actual Return operand source"
+        );
+        // The checked contextual binding already enforces this exact native
+        // representation; inspect its payload without treating Never as data.
+        let mut value = payload.as_ref();
+        while let MirExpr::Let { body, .. } = value {
+            value = body;
+        }
+        assert!(matches!(value.ty(), MirType::Ptr | MirType::Tuple(_)));
+        returns.push(location.span);
+    }
+    returns.sort_by_key(|span| span.start);
+    returns
+}
+
+#[test]
+fn authentic_assess_checked_return_payload_and_law_continuation_boundary() {
+    let fixture = Fixture::new(None);
+    let law = fixture.assess();
+    assert_eq!(law.entry.requirement_digest, ASSESS);
+    assert!(law.proof.is_none());
+    let Ty::Fun(_, result) = &law.signature else {
+        panic!("checked assess signature");
+    };
+    let Ty::Tuple(parts) = result.as_ref() else {
+        panic!("checked assess tuple result");
+    };
+    assert!(
+        matches!(parts.as_slice(), [Ty::Con(state), Ty::Con(decision)]
+        if state.name == "ProjectState" && decision.name == "QuotaDecision")
+    );
+    let index = fixture
+        .project
+        .compilation_order
+        .iter()
+        .position(|id| *id == law.module_id)
+        .unwrap();
+    let actual = lowered_function(&fixture.modules[index], &law.symbol).unwrap();
+    let owner = law.module_id.0 as usize;
+    with_checked_contextual_law(
+        law,
+        law.context.as_ref().unwrap(),
+        &fixture.project,
+        &fixture.checked,
+        &fixture.modules,
+        &fixture.signatures,
+        |session, _, expected| {
+            assert!(session.definitions().is_empty());
+            let implementation = checked_return_payloads(
+                actual,
+                &fixture.project.module_parses[owner],
+                &fixture.checked.typeck[owner],
+                MirSourceId(owner),
+                result,
+            );
+            assert_eq!(implementation.len(), 2);
+            let source = &fixture.project.module_sources[owner];
+            assert!(
+                source[implementation[0].start as usize..implementation[0].end as usize]
+                    .starts_with("return (ProjectState")
+            );
+            assert!(
+                source[implementation[1].start as usize..implementation[1].end as usize]
+                    .starts_with("return (current,")
+            );
+            let reference = checked_return_payloads(
+                expected,
+                &law.expected,
+                &law.expected_types,
+                MirSourceId(fixture.project.module_parses.len()),
+                result,
+            );
+            assert_eq!(reference.len(), 1);
+            // In the original expected law, the taken Return exits before the
+            // later observed-state/denial continuation. It is not a tail
+            // value that can be substituted into an ordinary expression.
+            let tail = law
+                .expected
+                .tree()
+                .fn_defs()
+                .next()
+                .unwrap()
+                .body()
+                .unwrap()
+                .tail_expr()
+                .unwrap();
+            assert!(u32::from(tail.syntax().text_range().start()) > reference[0].end);
+            assert!(session.definitions().is_empty());
+            Ok(())
+        },
+    )
+    .unwrap();
+}
