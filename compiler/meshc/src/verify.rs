@@ -5038,6 +5038,98 @@ law target(value :: Payload) -> Payload do local(value) end
     const QUEUE_ORDER_SPACER: (&str, &str) = ("spacer.mpl", "fn spacer_value() -> Int = 0\n");
 
     #[test]
+    fn authentic_retry_cache_predicates_have_checked_lexical_provenance_only() {
+        use mesh_typeck::lexical_provenance::{checked_list_any_predicate, BindingKind};
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let requirement =
+            include_str!("../tests/fixtures/context/actual_retry_cache/record_write_result.law");
+        fs::write(
+            root.join("mesh.toml"),
+            include_str!("../tests/fixtures/context/actual_retry_cache/mesh.toml"),
+        )
+        .unwrap();
+        fs::write(
+            root.join("sdk_retry_cache.mpl"),
+            include_str!("../tests/fixtures/context/actual_retry_cache/sdk_retry_cache.mpl"),
+        )
+        .unwrap();
+        fs::create_dir(root.join("laws")).unwrap();
+        let path = "laws/record.law";
+        fs::write(root.join(path), requirement).unwrap();
+        let project = load_modules(root, None, &[], false, &read_file).unwrap();
+        let checked = check_project(&project, false);
+        for result in &checked.typeck {
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+        }
+        let source = SourceFile::new(PathBuf::from(path), requirement.to_owned());
+        let laws = bind_file(
+            "bind-gatewaybatch",
+            path,
+            &source,
+            mesh_parser::law::parse(requirement).unwrap(),
+            &project,
+            &checked,
+        )
+        .unwrap();
+        let [law] = laws.as_slice() else {
+            panic!("expected the full authentic record_write_result law");
+        };
+        let parse = &law.expected;
+        let types = &law.expected_types;
+        let receipts: Vec<_> = parse
+            .syntax()
+            .descendants()
+            .filter_map(mesh_parser::ast::expr::CallExpr::cast)
+            .filter(|call| {
+                matches!(call.callee(), Some(Expr::FieldAccess(field))
+                    if matches!(field.base(), Some(Expr::NameRef(name)) if name.text().as_deref() == Some("List"))
+                    && field.field().is_some_and(|token| token.text() == "any"))
+            })
+            .map(|call| checked_list_any_predicate(parse, types, call.syntax().text_range()).unwrap())
+            .collect();
+        let [first, second] = receipts.as_slice() else {
+            panic!("expected exactly the two authentic List.any predicates");
+        };
+        let [key, now] = first.captures() else {
+            panic!("expected key and now captures");
+        };
+        assert_eq!(key.name, "key");
+        assert_eq!(key.ty, Ty::string());
+        assert_eq!(key.site.kind, BindingKind::FunctionParameter(1));
+        assert_eq!(now.name, "now");
+        assert_eq!(now.ty, Ty::int());
+        assert_eq!(now.site.kind, BindingKind::FunctionParameter(3));
+        let [discarded] = second.captures() else {
+            panic!("expected one deduplicated nominal capture");
+        };
+        assert_eq!(discarded.name, "discarded");
+        assert_eq!(discarded.ty.con_name(), Some("Confirmation"));
+        assert_eq!(discarded.site.kind, BindingKind::TupleLet(0));
+        assert_eq!(
+            second.references()[2].declaration,
+            discarded.site.declaration
+        );
+        assert_eq!(
+            second.references()[4].declaration,
+            discarded.site.declaration
+        );
+        for receipt in receipts {
+            assert_eq!(
+                receipt.parameter().site.kind,
+                BindingKind::ClosureParameter(0)
+            );
+            assert_eq!(receipt.pattern()[0].site.kind, BindingKind::TupleLet(0));
+            assert_eq!(receipt.pattern()[1].site.kind, BindingKind::TupleLet(1));
+            assert_eq!(receipt.references().len(), 5);
+        }
+        assert_eq!(
+            law.entry.requirement_digest,
+            "bf66e1c4c749bfea547c073dae5c7168fba5439095b3811def213cd09dcfe9bc"
+        );
+    }
+
+    #[test]
     fn queue_pop_generated_origin_and_independent_use_are_checked_before_model_refusal() {
         use mesh_codegen::mir::{MirExpr, MirNativeFunction};
         const SOURCE: &str = r#"pub struct Entry do
