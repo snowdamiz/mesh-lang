@@ -200,16 +200,62 @@ fn native_retry_and_inventory_without_reference_tools() {
 }
 
 #[test]
+fn bind_quota_templates_are_outside_trusted_policy_discovery() {
+    use mesh_pkg::project::{discover_mesh_files, is_package_boundary, laws};
+
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    // These are the real policy files checked by authoritative verification.
+    let policy = fixtures.join("laws");
+    assert!(!is_package_boundary(&policy).unwrap());
+    let discovered = laws::discover(&policy, None).unwrap();
+    assert_eq!(discovered.roots, [PathBuf::from(".")]);
+    assert_eq!(discovered.paths, [PathBuf::from("retry.law")]);
+    assert_eq!(
+        discover_mesh_files(&policy).unwrap(),
+        [PathBuf::from("policy.mpl")]
+    );
+
+    // Recreate the previous layout only in a temporary directory. The raw
+    // templates have no mesh.toml; reserve_budget.toml is a harness input,
+    // not an isolated package boundary.
+    let nested_policy = tempfile::tempdir().unwrap();
+    let root = nested_policy.path();
+    for name in ["budget.test.mpl", "policy.mpl", "retry.law"] {
+        fs::copy(policy.join(name), root.join(name)).unwrap();
+    }
+    let relative = Path::new("bind-quota-arithmetic");
+    let nested = root.join(relative);
+    fs::create_dir(&nested).unwrap();
+    for entry in fs::read_dir(fixtures.join(relative)).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), nested.join(entry.file_name())).unwrap();
+    }
+    assert!(nested.join("reserve_budget.toml").is_file());
+    assert!(!is_package_boundary(&nested).unwrap());
+
+    let mut contaminated_laws = vec![PathBuf::from("retry.law")];
+    let mut contaminated_modules = vec![PathBuf::from("policy.mpl")];
+    for target in ["reserve_budget", "round_up", "utc_day"] {
+        contaminated_laws.push(relative.join(format!("{target}.law")));
+        contaminated_modules.push(relative.join(format!("{target}.mpl")));
+    }
+    contaminated_laws.sort();
+    contaminated_modules.sort();
+    assert_eq!(laws::discover(root, None).unwrap().paths, contaminated_laws);
+    assert_eq!(discover_mesh_files(root).unwrap(), contaminated_modules);
+}
+
+#[test]
 fn native_bind_reserve_budget_exact_factored_law_and_project_replay() {
     use mesh_verify_core::scalar_circuit::CircuitMode;
     let dir = project();
     let root = dir.path();
-    let source = include_str!("fixtures/laws/bind-quota-arithmetic/reserve_budget.mpl");
-    let law = include_str!("fixtures/laws/bind-quota-arithmetic/reserve_budget.law");
+    let source = include_str!("fixtures/bind-quota-arithmetic/reserve_budget.mpl");
+    let law = include_str!("fixtures/bind-quota-arithmetic/reserve_budget.law");
     write(
         root,
         "mesh.toml",
-        include_str!("fixtures/laws/bind-quota-arithmetic/reserve_budget.toml"),
+        include_str!("fixtures/bind-quota-arithmetic/reserve_budget.toml"),
     );
     write(root, "ingest_quota.mpl", source);
     write(root, "laws/actual.law", law);
@@ -264,7 +310,7 @@ fn native_bind_reserve_budget_exact_factored_law_and_project_replay() {
     write(
         root,
         "tests/actual.test.mpl",
-        include_str!("fixtures/laws/bind-quota-arithmetic/reserve_budget.test.mpl"),
+        include_str!("fixtures/bind-quota-arithmetic/reserve_budget.test.mpl"),
     );
     artifacts::ensure_mesh_rt_staticlib();
     let compiled = run(cli(root).arg("test").arg(root));
@@ -306,14 +352,14 @@ fn native_bind_reserve_budget_exact_factored_law_and_project_replay() {
 fn native_bind_utc_day_exact_law_and_definedness_replay() {
     let dir = project();
     let root = dir.path();
-    let source = include_str!("fixtures/laws/bind-quota-arithmetic/utc_day.mpl");
-    let law = include_str!("fixtures/laws/bind-quota-arithmetic/utc_day.law");
+    let source = include_str!("fixtures/bind-quota-arithmetic/utc_day.mpl");
+    let law = include_str!("fixtures/bind-quota-arithmetic/utc_day.law");
     write(root, "ingest_quota.mpl", source);
     write(root, "laws/utc_day.law", law);
     write(
         root,
         "tests/utc_day.test.mpl",
-        include_str!("fixtures/laws/bind-quota-arithmetic/utc_day.test.mpl"),
+        include_str!("fixtures/bind-quota-arithmetic/utc_day.test.mpl"),
     );
     let inventory = report(&run(verify(root).arg("--list")), true);
     let emit = root.join(".proof-artifacts");
@@ -375,12 +421,12 @@ fn native_bind_round_up_exact_law_admits_arithmetic_but_does_not_waive_budget() 
     write(
         root,
         "ingest_quota.mpl",
-        include_str!("fixtures/laws/bind-quota-arithmetic/round_up.mpl"),
+        include_str!("fixtures/bind-quota-arithmetic/round_up.mpl"),
     );
     write(
         root,
         "laws/round_up.law",
-        include_str!("fixtures/laws/bind-quota-arithmetic/round_up.law"),
+        include_str!("fixtures/bind-quota-arithmetic/round_up.law"),
     );
     // Native source law must reach arithmetic decision, not return V0003
     // merely because division/remainder appears. The current bounded
@@ -397,12 +443,12 @@ fn native_bind_round_up_exact_law_admits_arithmetic_but_does_not_waive_budget() 
     write(
         behavior_root,
         "ingest_quota.mpl",
-        include_str!("fixtures/laws/bind-quota-arithmetic/round_up.mpl"),
+        include_str!("fixtures/bind-quota-arithmetic/round_up.mpl"),
     );
     write(
         behavior_root,
         "tests/round_up.test.mpl",
-        include_str!("fixtures/laws/bind-quota-arithmetic/round_up.test.mpl"),
+        include_str!("fixtures/bind-quota-arithmetic/round_up.test.mpl"),
     );
     artifacts::ensure_mesh_rt_staticlib();
     let compiled = run(cli(behavior_root).arg("test").arg(behavior_root));

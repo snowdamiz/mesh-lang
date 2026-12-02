@@ -80,7 +80,7 @@ BDD-node, search, certificate, or replay ceilings.
 ## Exact Bind fixture identity
 
 The existing source, law and compiled regression fixture under
-`compiler/meshc/tests/fixtures/laws/bind-quota-arithmetic/` are unchanged
+`compiler/meshc/tests/fixtures/bind-quota-arithmetic/` are unchanged
 and match the retained exact-source handoff byte-for-byte:
 
 | Fixture | SHA-256 |

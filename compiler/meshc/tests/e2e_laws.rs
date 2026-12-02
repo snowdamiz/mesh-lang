@@ -4278,17 +4278,17 @@ fn proves_that_compiled_sort_returns_an_ordered_permutation() {
 fn reference_bind_reserve_budget_exact_and_false_boundary() {
     let dir = project();
     let root = dir.path();
-    let source = include_str!("fixtures/laws/bind-quota-arithmetic/reserve_budget.mpl");
+    let source = include_str!("fixtures/bind-quota-arithmetic/reserve_budget.mpl");
     write(
         root,
         "mesh.toml",
-        include_str!("fixtures/laws/bind-quota-arithmetic/reserve_budget.toml"),
+        include_str!("fixtures/bind-quota-arithmetic/reserve_budget.toml"),
     );
     write(root, "ingest_quota.mpl", source);
     write(
         root,
         "laws/actual.law",
-        include_str!("fixtures/laws/bind-quota-arithmetic/reserve_budget.law"),
+        include_str!("fixtures/bind-quota-arithmetic/reserve_budget.law"),
     );
     let valid = verify(root, true);
     assert_eq!(valid["laws"][0]["status"], "verified");
@@ -4313,12 +4313,12 @@ fn reference_bind_reserve_budget_exact_and_false_boundary() {
 fn reference_bind_utc_day_and_guarded_undefinedness() {
     let dir = project();
     let root = dir.path();
-    let source = include_str!("fixtures/laws/bind-quota-arithmetic/utc_day.mpl");
+    let source = include_str!("fixtures/bind-quota-arithmetic/utc_day.mpl");
     write(root, "ingest_quota.mpl", source);
     write(
         root,
         "laws/utc_day.law",
-        include_str!("fixtures/laws/bind-quota-arithmetic/utc_day.law"),
+        include_str!("fixtures/bind-quota-arithmetic/utc_day.law"),
     );
     let valid = verify(root, true);
     assert_eq!(valid["laws"][0]["status"], "verified");

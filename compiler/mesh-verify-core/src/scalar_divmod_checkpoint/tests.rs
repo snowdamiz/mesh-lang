@@ -74,20 +74,18 @@ fn exact_bind_round_up_model_checkpoint_and_independent_replay() {
     // fixture bytes. This is not a substitute for compiler extraction.
     for (bytes, expected_hash) in [
         (
-            include_bytes!("../../../meshc/tests/fixtures/laws/bind-quota-arithmetic/round_up.mpl")
+            include_bytes!("../../../meshc/tests/fixtures/bind-quota-arithmetic/round_up.mpl")
                 .as_slice(),
             "d653af6ba1de738f7bb4214a88371aa9f365e4f6268a78f4c6e20800598552f1",
         ),
         (
-            include_bytes!("../../../meshc/tests/fixtures/laws/bind-quota-arithmetic/round_up.law")
+            include_bytes!("../../../meshc/tests/fixtures/bind-quota-arithmetic/round_up.law")
                 .as_slice(),
             "382fab92444062c329da7bfb5bd8ce0320be5931f6c9e64858c041eaca0d3e98",
         ),
         (
-            include_bytes!(
-                "../../../meshc/tests/fixtures/laws/bind-quota-arithmetic/round_up.test.mpl"
-            )
-            .as_slice(),
+            include_bytes!("../../../meshc/tests/fixtures/bind-quota-arithmetic/round_up.test.mpl")
+                .as_slice(),
             "27a97326fb4009556aeebc88a5c5070bef7f9fe4d45f10fb1898b3cf4f6eeade",
         ),
     ] {

@@ -33,7 +33,7 @@ stage. No BDD, gate or replay resource limits have been raised.
 ## Bind regression targets
 
 The reduced fixtures in
-`compiler/meshc/tests/fixtures/laws/bind-quota-arithmetic/` retain the
+`compiler/meshc/tests/fixtures/bind-quota-arithmetic/` retain the
 actual `utc_day` and `round_up` implementation and law bodies from Bind
 commit `0a6ce1adac589dfdf3cbbb8e2575d8ebce5e0471`. The `round_up`
 source, law and behavior regression are copied byte-for-byte from the
