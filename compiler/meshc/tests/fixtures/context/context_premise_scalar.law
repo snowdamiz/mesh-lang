@@ -1,0 +1,13 @@
+from ContextPremise import select_scalar
+premise select_scalar from ContextPremise import eligible_scalar
+
+law select_scalar(enabled :: Bool, value :: Int) -> Int do
+  value
+end
+
+proof select_scalar do
+  cases enabled do
+    false -> premise_false
+    true -> refl
+  end
+end

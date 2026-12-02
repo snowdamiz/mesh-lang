@@ -325,6 +325,9 @@ fn evidence(
 ) -> Result<Evidence> {
     budget.visit(depth)?;
     match proof {
+        ProofTerm::PremiseFalse => Err(rejected(
+            "premise_false requires a checked contextual premise",
+        )),
         ProofTerm::Refl => Ok(Evidence::Refl),
         ProofTerm::Cases {
             variable,

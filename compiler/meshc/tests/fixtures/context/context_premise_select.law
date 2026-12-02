@@ -1,0 +1,19 @@
+context from ContextPremise import Reading
+context from ContextPremise import Choice
+from ContextPremise import select
+premise select from ContextPremise import eligible
+
+law select(first :: Bool, reading :: Reading, last :: Bool) -> (Reading, Choice) do
+  (reading, Count(reading.amount))
+end
+
+proof select do
+  cases first do
+    false -> premise_false
+    true ->
+      cases last do
+        false -> premise_false
+        true -> refl
+      end
+  end
+end

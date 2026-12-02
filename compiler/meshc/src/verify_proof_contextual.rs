@@ -4,8 +4,8 @@
 
 use super::dependent_model;
 use super::model::{
-    AdmittedContextualResult, ConstructorRef, DefinitionScope, FamilyDefinition, ModelSession,
-    ModelType, Pattern, PatternKind, Term, TermKind,
+    AdmittedContextualResult, ConstructorRef, DefinitionId, DefinitionScope, FamilyDefinition,
+    ModelSession, ModelType, Pattern, PatternKind, Term, TermKind,
 };
 use super::Settings;
 use crate::verify_solver::{EncodingError, Verdict};
@@ -137,22 +137,41 @@ impl Subset<'_> {
         tags.len() == count
     }
 
-    fn term(&self, term: &Term, current: usize) -> Result<()> {
+    fn term(&self, term: &Term, current: usize, predicate: bool) -> Result<()> {
         let valid = || -> Result<bool> {
             if !self.ty(&term.ty) {
                 return Ok(false);
             }
             let children = |terms: &[Term]| -> Result<()> {
                 for t in terms {
-                    self.term(t, current)?;
+                    self.term(t, current, predicate)?;
                 }
                 Ok(())
             };
             use TermKind::*;
+            // The premise digest binds only the closed source declaration;
+            // reject any admitted dependency, constructor or pattern match
+            // outside the initial scalar/projection/let/conditional fragment.
+            if predicate
+                && !matches!(
+                    &term.kind,
+                    Bool(_)
+                        | Int(_)
+                        | Local(_)
+                        | Unary(..)
+                        | Binary(..)
+                        | If(..)
+                        | Let(..)
+                        | Block(_)
+                        | Field { .. }
+                )
+            {
+                return Ok(false);
+            }
             Ok(match &term.kind {
                 Bool(_) | Int(_) | Local(_) => true,
                 Unary(_, t) | TupleSize(t, _) | TupleField(t, _) => {
-                    self.term(t, current)?;
+                    self.term(t, current, predicate)?;
                     true
                 }
                 // The existing checked BinaryOperator inventory has only
@@ -160,8 +179,8 @@ impl Subset<'_> {
                 // No division, remainder or other partial operation.
                 Binary(op, l, r) => {
                     use super::model::BinaryOperator::*;
-                    self.term(l, current)?;
-                    self.term(r, current)?;
+                    self.term(l, current, predicate)?;
+                    self.term(r, current, predicate)?;
                     match (op, &l.ty, &r.ty) {
                         (Eq | NotEq, ModelType::Bool, ModelType::Bool)
                         | (Eq | NotEq, ModelType::Int, ModelType::Int)
@@ -175,14 +194,14 @@ impl Subset<'_> {
                     }
                 }
                 If(c, y, n) => {
-                    self.term(c, current)?;
-                    self.term(y, current)?;
-                    self.term(n, current)?;
+                    self.term(c, current, predicate)?;
+                    self.term(y, current, predicate)?;
+                    self.term(n, current, predicate)?;
                     true
                 }
                 Let(_, v, body) => {
-                    self.term(v, current)?;
-                    self.term(body, current)?;
+                    self.term(v, current, predicate)?;
+                    self.term(body, current, predicate)?;
                     true
                 }
                 Block(ts) => {
@@ -203,7 +222,7 @@ impl Subset<'_> {
                     fields,
                 } => {
                     for (_, initializer) in bindings {
-                        self.term(initializer, current)?;
+                        self.term(initializer, current, predicate)?;
                     }
                     children(fields)?;
                     self.constructor(constructor, fields.len())
@@ -215,13 +234,13 @@ impl Subset<'_> {
                     arity,
                     ..
                 } => {
-                    self.term(object, current)?;
+                    self.term(object, current, predicate)?;
                     self.constructor(constructor, *arity) && *field < *arity
                 }
                 Match(subject, arms) => {
-                    self.term(subject, current)?;
+                    self.term(subject, current, predicate)?;
                     for (_, body) in arms {
-                        self.term(body, current)?;
+                        self.term(body, current, predicate)?;
                     }
                     self.total_match(subject, arms)
                 }
@@ -292,14 +311,44 @@ impl Subset<'_> {
                     "definition outside the concrete nonrecursive subset",
                 ));
             }
-            self.term(&d.body, i)?;
+            self.term(&d.body, i, false)?;
         }
         Ok(())
     }
 }
 
+/// Check the entire actual lowered predicate, including discarded values.
+/// This is admission only, not evidence of any theorem or premise truth.
+pub(super) fn check_predicate(
+    session: &ModelSession<'_>,
+    selected: &BTreeSet<String>,
+    id: DefinitionId,
+) -> Result<()> {
+    let definition = session
+        .definitions()
+        .get(id.0)
+        .ok_or_else(|| unsupported("missing admitted predicate"))?;
+    if definition.scope != DefinitionScope::Project
+        || definition.result != ModelType::Bool
+        || definition.decreasing_parameter.is_some()
+        || !definition.rigid_parameters.is_empty()
+        || !definition.rigid_kinds.is_empty()
+        || !definition.recursive_aliases.is_empty()
+    {
+        return Err(unsupported(
+            "predicate outside the concrete nonrecursive subset",
+        ));
+    }
+    Subset {
+        selected,
+        families: session.family_definitions(),
+    }
+    .term(&definition.body, id.0, true)
+}
+
 enum AuthoredProof {
     Refl,
+    PremiseFalse,
     Cases(usize, Box<AuthoredProof>, Box<AuthoredProof>),
 }
 
@@ -307,6 +356,7 @@ fn elaborate(
     proof: &ProofTerm,
     names: &[&str],
     available: &mut [bool],
+    has_premise: bool,
     remaining: &mut usize,
 ) -> Result<AuthoredProof> {
     *remaining = remaining
@@ -314,6 +364,9 @@ fn elaborate(
         .ok_or_else(|| unsupported("authored proof size limit"))?;
     match proof {
         ProofTerm::Refl => Ok(AuthoredProof::Refl),
+        ProofTerm::PremiseFalse if has_premise => Ok(AuthoredProof::PremiseFalse),
+        ProofTerm::PremiseFalse => Err(unsupported("premise_false requires a checked premise")),
+
         ProofTerm::Cases {
             variable,
             on_false,
@@ -325,8 +378,8 @@ fn elaborate(
                 .filter(|i| available[*i])
                 .ok_or_else(|| unsupported("cases requires an available Bool parameter"))?;
             available[index] = false;
-            let no = elaborate(on_false, names, available, remaining)?;
-            let yes = elaborate(on_true, names, available, remaining)?;
+            let no = elaborate(on_false, names, available, has_premise, remaining)?;
+            let yes = elaborate(on_true, names, available, has_premise, remaining)?;
             available[index] = true;
             Ok(AuthoredProof::Cases(index, Box::new(no), Box::new(yes)))
         }
@@ -366,6 +419,21 @@ fn prepare(
             "admitted root signatures, order or scopes disagree",
         ));
     }
+    if let Some(id) = admitted.premise {
+        let predicate = definitions
+            .get(id.0)
+            .ok_or_else(|| unsupported("missing premise root"))?;
+        if id.0 >= model.actual.0
+            || predicate.params != model.parameter_models
+            || predicate.result != ModelType::Bool
+            || predicate.checked_source.is_none()
+        {
+            return Err(unsupported(
+                "admitted predicate identity or signature disagrees",
+            ));
+        }
+        check_predicate(session, &admitted.selected, id)?;
+    }
     Subset {
         selected: &admitted.selected,
         families: session.family_definitions(),
@@ -384,7 +452,13 @@ fn prepare(
         .iter()
         .map(|ty| *ty == ModelType::Bool)
         .collect();
-    elaborate(proof, &names, &mut available, &mut 1024)
+    elaborate(
+        proof,
+        &names,
+        &mut available,
+        admitted.premise.is_some(),
+        &mut 1024,
+    )
 }
 
 pub(crate) fn check_reference(
@@ -395,7 +469,10 @@ pub(crate) fn check_reference(
     settings: Settings<'_>,
 ) -> Result<Verdict> {
     prepare(session, &admitted, expected, proof)?;
-    super::check_model(admitted.model, expected, proof, settings)
+    let predicate = admitted
+        .premise
+        .map(|id| session.definitions()[id.0].display_name.as_str());
+    super::check_model_with_premise(admitted.model, expected, proof, predicate, settings)
 }
 
 fn kernel_error(error: CheckError) -> EncodingError {
@@ -441,6 +518,7 @@ fn apply(id: GlobalId, args: &[Expr]) -> Result<Expr> {
 struct Goal {
     actual: GlobalId,
     expected: GlobalId,
+    premise: Option<GlobalId>,
     carrier: Expr,
     domains: Vec<Expr>,
 }
@@ -450,24 +528,29 @@ impl Goal {
     // the new Bool binder is innermost (index 0); the other original
     // parameters retain their order and shift by exactly one. Branches
     // substitute literals without changing the surrounding lambda scope.
-    fn arguments(&self, fixed: &[Option<bool>], split: Option<usize>) -> Result<Vec<Expr>> {
+    fn arguments(
+        &self,
+        fixed: &[Option<bool>],
+        split: Option<usize>,
+        depth: usize,
+    ) -> Result<Vec<Expr>> {
         fixed
             .iter()
             .enumerate()
             .map(|(i, value)| {
                 if split == Some(i) {
-                    local(0)
+                    local(depth)
                 } else if let Some(b) = value {
                     node(Node::BoolLit(*b))
                 } else {
-                    local(self.domains.len() - 1 - i + usize::from(split.is_some()))
+                    local(self.domains.len() - 1 - i + usize::from(split.is_some()) + depth)
                 }
             })
             .collect()
     }
 
-    fn equality(&self, fixed: &[Option<bool>], split: Option<usize>) -> Result<Expr> {
-        let args = self.arguments(fixed, split)?;
+    fn equality(&self, fixed: &[Option<bool>], split: Option<usize>, depth: usize) -> Result<Expr> {
+        let args = self.arguments(fixed, split, depth)?;
         node(Node::Eq(
             self.carrier.clone(),
             apply(self.actual, &args)?,
@@ -475,13 +558,78 @@ impl Goal {
         ))
     }
 
+    fn hypothesis(&self, fixed: &[Option<bool>], split: Option<usize>) -> Result<Expr> {
+        let predicate = self
+            .premise
+            .ok_or_else(|| unsupported("missing premise root"))?;
+        node(Node::Eq(
+            node(Node::Bool)?,
+            apply(predicate, &self.arguments(fixed, split, 0)?)?,
+            node(Node::BoolLit(true))?,
+        ))
+    }
+
+    fn obligation(&self, fixed: &[Option<bool>], split: Option<usize>) -> Result<Expr> {
+        if self.premise.is_some() {
+            node(Node::Pi(
+                self.hypothesis(fixed, split)?,
+                self.equality(fixed, split, 1)?,
+            ))
+        } else {
+            self.equality(fixed, split, 0)
+        }
+    }
+
+    fn leaf(&self, fixed: &[Option<bool>], evidence: Expr) -> Result<Expr> {
+        if self.premise.is_some() {
+            node(Node::Lam(self.hypothesis(fixed, None)?, evidence))
+        } else {
+            Ok(evidence)
+        }
+    }
+
     fn evidence(&self, proof: &AuthoredProof, fixed: &mut [Option<bool>]) -> Result<Expr> {
         match proof {
             AuthoredProof::Refl => {
-                let args = self.arguments(fixed, None)?;
+                let args = self.arguments(fixed, None, usize::from(self.premise.is_some()))?;
                 // The evidence is a reflexivity term. Its *required type* is
                 // always the equality of the distinct admitted root applications.
-                node(Node::Refl(self.carrier.clone(), apply(self.actual, &args)?))
+                self.leaf(
+                    fixed,
+                    node(Node::Refl(self.carrier.clone(), apply(self.actual, &args)?))?,
+                )
+            }
+            AuthoredProof::PremiseFalse => {
+                if self.premise.is_none() {
+                    return Err(unsupported("premise_false requires a checked premise"));
+                }
+                let boolean = node(Node::Bool)?;
+                let no = node(Node::BoolLit(false))?;
+                let yes = node(Node::BoolLit(true))?;
+                // In the premise lambda, h is local 0. The discriminator
+                // binds another Bool, so Q's live source arguments shift by
+                // two. Transport checks h against false = true itself.
+                let discriminator = node(Node::Lam(
+                    boolean.clone(),
+                    node(Node::BoolEliminate {
+                        motive_sort: 1,
+                        motive: node(Node::Lam(boolean.clone(), node(Node::Sort(0))?))?,
+                        subject: local(0)?,
+                        on_false: node(Node::Eq(boolean.clone(), no.clone(), no.clone()))?,
+                        on_true: self.equality(fixed, None, 2)?,
+                    })?,
+                ))?;
+                self.leaf(
+                    fixed,
+                    node(Node::Transport(
+                        boolean.clone(),
+                        no.clone(),
+                        yes,
+                        discriminator,
+                        local(0)?,
+                        node(Node::Refl(boolean, no))?,
+                    ))?,
+                )
             }
             AuthoredProof::Cases(index, no, yes) => {
                 if fixed[*index].is_some() {
@@ -490,7 +638,7 @@ impl Goal {
                 let subject = local(self.domains.len() - 1 - *index)?;
                 let motive = node(Node::Lam(
                     node(Node::Bool)?,
-                    self.equality(fixed, Some(*index))?,
+                    self.obligation(fixed, Some(*index))?,
                 ))?;
                 fixed[*index] = Some(false);
                 let on_false = self.evidence(no, fixed)?;
@@ -553,7 +701,11 @@ pub(crate) fn native_evidence(
     };
     let actual = root(admitted.model.actual.0)?;
     let expected = root(admitted.model.expected.0)?;
-    if actual == expected || actual.owner != expected.owner {
+    let premise = admitted.premise.map(|id| root(id.0)).transpose()?;
+    if actual == expected
+        || actual.owner != expected.owner
+        || premise.is_some_and(|p| p == actual || p == expected || p.owner != actual.owner)
+    {
         return Err(unsupported("translated root identities disagree"));
     }
     let domains = admitted
@@ -575,11 +727,12 @@ pub(crate) fn native_evidence(
     let goal = Goal {
         actual,
         expected,
+        premise,
         carrier,
         domains,
     };
     let mut fixed = vec![None; goal.domains.len()];
-    let proposition = goal.close(goal.equality(&fixed, None)?, false)?;
+    let proposition = goal.close(goal.obligation(&fixed, None)?, false)?;
     let evidence = goal.close(goal.evidence(&proof, &mut fixed)?, true)?;
     let theorem = GlobalId {
         owner: expected.owner,

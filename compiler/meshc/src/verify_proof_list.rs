@@ -635,6 +635,11 @@ fn evidence<'a>(
     budget.visit(depth)?;
     let next = depth + 1;
     Ok(match proof {
+        ProofTerm::PremiseFalse => {
+            return Err(rejected(
+                "premise_false requires a checked contextual premise",
+            ))
+        }
         ProofTerm::Refl => Evidence::Refl,
         ProofTerm::Exact(name) => Evidence::Assumption(scope.hypothesis(name)?),
         ProofTerm::Congruence { head, hypothesis } => Evidence::ConsCongruence {
