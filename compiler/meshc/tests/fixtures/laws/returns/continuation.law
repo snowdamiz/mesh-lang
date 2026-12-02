@@ -1,0 +1,15 @@
+from Continuation import choose
+
+law choose(x :: Int, a :: Bool, b :: Bool) -> Int do
+  if b do
+    if a do x + 12 else x end
+  else if x == 0 && a do
+    20
+  else if x == 0 do
+    30
+  else if x > 0 && !a do
+    x + 40
+  else
+    x + 100
+  end
+end

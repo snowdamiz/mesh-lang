@@ -142,6 +142,52 @@ impl Value {
 
 type Locals<'a> = Vec<(&'a str, Value)>;
 
+/// A continuation value is meaningful only on paths that reach the next
+/// expression; a returned value is meaningful only on paths that exit this
+/// function. In Mixed, on_return partitions those paths. No dummy scalar
+/// is needed for a path on which a payload does not exist.
+enum Flow {
+    Continue(Value),
+    Return(Value),
+    Mixed {
+        on_return: Term,
+        returned: Value,
+        continued: Value,
+    },
+}
+
+impl Flow {
+    fn require_continuation(&self, ty: &MirType) -> Result<(), String> {
+        match self {
+            Self::Continue(value)
+            | Self::Mixed {
+                continued: value, ..
+            } => value.require(ty),
+            Self::Return(_)
+                if matches!(
+                    ty,
+                    MirType::Int | MirType::Bool | MirType::Unit | MirType::Never
+                ) =>
+            {
+                Ok(())
+            }
+            Self::Return(_) => Err(format!("unsupported control-flow result type {ty}")),
+        }
+    }
+
+    fn parts(self) -> (Option<Value>, Option<Value>) {
+        match self {
+            Self::Continue(value) => (None, Some(value)),
+            Self::Return(value) => (Some(value), None),
+            Self::Mixed {
+                returned,
+                continued,
+                ..
+            } => (Some(returned), Some(continued)),
+        }
+    }
+}
+
 /// Extract the exact admitted scalar obligation. Names are diagnostic metadata,
 /// in parameter order; binding and evaluation use node identities and input positions.
 pub(crate) fn extract(
@@ -441,8 +487,21 @@ impl<'a> Encoder<'a> {
             .transpose()?;
         self.active.push(name);
         let result = self
-            .expression(&function.body, &mut locals, depth)
-            .and_then(|value| {
+            .flow(
+                &function.body,
+                &mut locals,
+                depth,
+                Some(&function.return_type),
+            )
+            .and_then(|flow| {
+                let value = match flow {
+                    Flow::Continue(value) | Flow::Return(value) => value,
+                    Flow::Mixed {
+                        on_return,
+                        returned,
+                        continued,
+                    } => self.select(&on_return, returned, continued)?,
+                };
                 value.require(&function.return_type)?;
                 Ok(value)
             });
@@ -466,7 +525,26 @@ impl<'a> Encoder<'a> {
         locals: &mut Locals<'a>,
         depth: usize,
     ) -> Result<Value, EncodingError> {
-        self.encode_expression(expr, locals, depth)
+        // Only statement/control-flow positions receive the enclosing
+        // return type. A return in a value position (operand, initializer,
+        // argument, guard, scrutinee or return operand) is not admitted.
+        match self.flow(expr, locals, depth, None)? {
+            Flow::Continue(value) => Ok(value),
+            _ => {
+                Err(EncodingError::from("unsupported return in value position")
+                    .at(expr.source_span()))
+            }
+        }
+    }
+
+    fn flow(
+        &mut self,
+        expr: &'a MirExpr,
+        locals: &mut Locals<'a>,
+        depth: usize,
+        return_type: Option<&MirType>,
+    ) -> Result<Flow, EncodingError> {
+        self.encode_expression(expr, locals, depth, return_type)
             .map_err(|error| error.at(expr.source_span()))
     }
 
@@ -475,22 +553,29 @@ impl<'a> Encoder<'a> {
         expr: &'a MirExpr,
         locals: &mut Locals<'a>,
         depth: usize,
-    ) -> Result<Value, EncodingError> {
+        return_type: Option<&MirType>,
+    ) -> Result<Flow, EncodingError> {
         if depth >= MAX_DEPTH || self.remaining == 0 {
             return Err("MIR encoding budget exhausted".into());
         }
         self.remaining -= 1;
         let next = depth + 1;
-        let value = match expr {
-            MirExpr::IntLit(value, _) => Value::Scalar(self.emit(Sort::Int, Node::Int(*value))),
-            MirExpr::BoolLit(value, _) => Value::Scalar(self.emit(Sort::Bool, Node::Bool(*value))),
-            MirExpr::Unit => Value::Unit,
-            MirExpr::Var(name, _) => locals
-                .iter()
-                .rev()
-                .find(|(local, _)| *local == name)
-                .map(|(_, value)| value.clone())
-                .ok_or_else(|| format!("unsupported non-local value {name}"))?,
+        let flow = match expr {
+            MirExpr::IntLit(value, _) => {
+                Flow::Continue(Value::Scalar(self.emit(Sort::Int, Node::Int(*value))))
+            }
+            MirExpr::BoolLit(value, _) => {
+                Flow::Continue(Value::Scalar(self.emit(Sort::Bool, Node::Bool(*value))))
+            }
+            MirExpr::Unit => Flow::Continue(Value::Unit),
+            MirExpr::Var(name, _) => Flow::Continue(
+                locals
+                    .iter()
+                    .rev()
+                    .find(|(local, _)| *local == name)
+                    .map(|(_, value)| value.clone())
+                    .ok_or_else(|| format!("unsupported non-local value {name}"))?,
+            ),
             MirExpr::BinOp { op, lhs, rhs, .. } => {
                 let left = self.expression(lhs, locals, next)?;
                 let right = self.expression(rhs, locals, next)?;
@@ -498,7 +583,7 @@ impl<'a> Encoder<'a> {
                 right.require(rhs.ty())?;
                 let lhs = left.scalar()?;
                 let rhs = right.scalar()?;
-                Value::Scalar(self.binary(*op, &lhs, &rhs)?)
+                Flow::Continue(Value::Scalar(self.binary(*op, &lhs, &rhs)?))
             }
             MirExpr::UnaryOp { op, operand, .. } => {
                 let operand = self.expression(operand, locals, next)?.scalar()?;
@@ -507,13 +592,13 @@ impl<'a> Encoder<'a> {
                     (MirUnaryOp::Not, Sort::Bool) => UnaryOp::Not,
                     _ => return Err(format!("unsupported unary operator {op:?}").into()),
                 };
-                Value::Scalar(self.emit(
+                Flow::Continue(Value::Scalar(self.emit(
                     operand.sort,
                     Node::Unary {
                         op: operator,
                         arg: operand.id,
                     },
-                ))
+                )))
             }
             MirExpr::If {
                 cond,
@@ -522,9 +607,9 @@ impl<'a> Encoder<'a> {
                 ..
             } => {
                 let cond = self.expression(cond, locals, next)?.scalar()?;
-                let yes = self.expression(then_body, locals, next)?;
-                let no = self.expression(else_body, locals, next)?;
-                self.select(&cond, yes, no)?
+                let yes = self.flow(then_body, locals, next, return_type)?;
+                let no = self.flow(else_body, locals, next, return_type)?;
+                self.select_flow(&cond, yes, no)?
             }
             MirExpr::Let {
                 name,
@@ -535,14 +620,29 @@ impl<'a> Encoder<'a> {
                 let value = self.expression(value, locals, next)?;
                 value.require(ty)?;
                 locals.push((name, value));
-                let result = self.expression(body, locals, next);
+                let result = self.flow(body, locals, next, return_type);
                 locals.pop();
                 result?
             }
-            MirExpr::Block(expressions, _) => {
-                let mut last = Value::Unit;
-                for expression in expressions {
-                    last = self.expression(expression, locals, next)?;
+            MirExpr::Block(expressions, ty) => {
+                let mut last = Flow::Continue(Value::Unit);
+                for (index, expression) in expressions.iter().enumerate() {
+                    // Encode even a statically unreachable successor. The
+                    // scalar DAG has no effects or partial computations;
+                    // refusal of these is not contingent on reachability.
+                    let successor = self.flow(expression, locals, next, return_type)?;
+                    if index + 1 == expressions.len() {
+                        successor.require_continuation(ty)?;
+                    }
+                    last = match last {
+                        Flow::Continue(_) => successor,
+                        returned @ Flow::Return(_) => returned,
+                        Flow::Mixed {
+                            on_return,
+                            returned,
+                            ..
+                        } => self.select_flow(&on_return, Flow::Return(returned), successor)?,
+                    };
                 }
                 last
             }
@@ -554,7 +654,7 @@ impl<'a> Encoder<'a> {
             } => {
                 let value = self.expression(scrutinee, locals, next)?;
                 value.require(scrutinee.ty())?;
-                self.match_arms(&value.scalar()?, arms, ty, locals, next)?
+                self.match_arms(&value.scalar()?, arms, ty, locals, next, return_type)?
             }
             MirExpr::Call { func, args, .. } => {
                 let MirExpr::Var(name, _) = func.as_ref() else {
@@ -568,11 +668,17 @@ impl<'a> Encoder<'a> {
                     .iter()
                     .map(|argument| self.expression(argument, locals, next))
                     .collect::<Result<Vec<_>, _>>()?;
-                self.function(callee, &arguments, next, BindingRole::Helper)?
+                Flow::Continue(self.function(callee, &arguments, next, BindingRole::Helper)?)
             }
             MirExpr::TailCall { .. } => return Err("unsupported recursion".into()),
             MirExpr::Panic { .. } => return Err("unsupported panic".into()),
-            MirExpr::Return(..) => return Err("unsupported explicit return".into()),
+            MirExpr::Return(value, _) => {
+                let return_type =
+                    return_type.ok_or("unsupported explicit return in value position")?;
+                let value = self.expression(value, locals, next)?;
+                value.require(return_type)?;
+                Flow::Return(value)
+            }
             MirExpr::ClosureCall { .. } => return Err("unsupported closure call".into()),
             MirExpr::MakeClosure { .. } => return Err("unsupported closure value".into()),
             _ => return Err(format!("unsupported MIR expression with type {}", expr.ty()).into()),
@@ -580,9 +686,74 @@ impl<'a> Encoder<'a> {
         // MirExpr::ty on a let is the binding's type, even when the
         // continuation has another type.
         if !matches!(expr, MirExpr::Let { .. }) {
-            value.require(expr.ty())?;
+            flow.require_continuation(expr.ty())?;
         }
-        Ok(value)
+        Ok(flow)
+    }
+
+    // Pointwise composition of a partitioned flow. Both branches have
+    // already been visited and checked; selecting payloads is valid because
+    // every scalar node is total, including nodes outside the selected path.
+    // The first two cases are exactly the legacy return-free select and
+    // the analogous all-return select.
+    fn select_flow(&mut self, condition: &Term, yes: Flow, no: Flow) -> Result<Flow, String> {
+        if condition.sort != Sort::Bool {
+            return Err("expected a Bool condition".into());
+        }
+        match (yes, no) {
+            (Flow::Continue(yes), Flow::Continue(no)) => {
+                Ok(Flow::Continue(self.select(condition, yes, no)?))
+            }
+            (Flow::Return(yes), Flow::Return(no)) => {
+                Ok(Flow::Return(self.select(condition, yes, no)?))
+            }
+            (Flow::Return(returned), Flow::Continue(continued)) => Ok(Flow::Mixed {
+                on_return: *condition,
+                returned,
+                continued,
+            }),
+            (yes, no) => {
+                let yes_returns = self.return_predicate(&yes);
+                let no_returns = self.return_predicate(&no);
+                let on_return = self
+                    .select(
+                        condition,
+                        Value::Scalar(yes_returns),
+                        Value::Scalar(no_returns),
+                    )?
+                    .scalar()?;
+                let (yes_returned, yes_continued) = yes.parts();
+                let (no_returned, no_continued) = no.parts();
+                let returned = self.select_payload(condition, yes_returned, no_returned)?;
+                let continued = self.select_payload(condition, yes_continued, no_continued)?;
+                Ok(Flow::Mixed {
+                    on_return,
+                    returned,
+                    continued,
+                })
+            }
+        }
+    }
+
+    fn return_predicate(&mut self, flow: &Flow) -> Term {
+        match flow {
+            Flow::Continue(_) => self.emit(Sort::Bool, Node::Bool(false)),
+            Flow::Return(_) => self.emit(Sort::Bool, Node::Bool(true)),
+            Flow::Mixed { on_return, .. } => *on_return,
+        }
+    }
+
+    fn select_payload(
+        &mut self,
+        condition: &Term,
+        yes: Option<Value>,
+        no: Option<Value>,
+    ) -> Result<Value, String> {
+        match (yes, no) {
+            (Some(yes), Some(no)) => self.select(condition, yes, no),
+            (Some(value), None) | (None, Some(value)) => Ok(value),
+            (None, None) => Err("missing control-flow payload".into()),
+        }
     }
 
     fn binary(&mut self, op: BinOp, lhs: &Term, rhs: &Term) -> Result<Term, String> {
@@ -669,7 +840,8 @@ impl<'a> Encoder<'a> {
         result_type: &MirType,
         locals: &mut Locals<'a>,
         depth: usize,
-    ) -> Result<Value, EncodingError> {
+        return_type: Option<&MirType>,
+    ) -> Result<Flow, EncodingError> {
         let mut encoded = Vec::new();
         let mut fallback = None;
         let mut bool_covered = [false; 2];
@@ -710,8 +882,8 @@ impl<'a> Encoder<'a> {
             }
             // Visit and type-check all bodies and guards, even after coverage.
             // The DAG may evaluate unused nodes, so they too must be total.
-            let value = self.expression(&arm.body, locals, depth)?;
-            value.require(result_type)?;
+            let value = self.flow(&arm.body, locals, depth, return_type)?;
+            value.require_continuation(result_type)?;
             locals.truncate(locals_before);
             if fallback.is_none() {
                 match condition {
@@ -723,7 +895,7 @@ impl<'a> Encoder<'a> {
 
         let mut result = fallback.ok_or("unsupported non-exhaustive case")?;
         for (condition, value) in encoded.into_iter().rev() {
-            result = self.select(&condition, value, result)?;
+            result = self.select_flow(&condition, value, result)?;
         }
         Ok(result)
     }
@@ -812,6 +984,216 @@ end
     }
 
     #[test]
+    fn explicit_return_paths_preserve_lexical_bindings_and_guard_priority() {
+        let program = [lower(
+            include_str!("../tests/fixtures/laws/returns/continuation.mpl"),
+            "Continuation",
+        )];
+        let law_source = include_str!("../tests/fixtures/laws/returns/continuation.law");
+        let law = lower(
+            &law_source[law_source.find("law choose").unwrap()..].replacen("law ", "fn ", 1),
+            "",
+        );
+        let actual = program[0]
+            .functions
+            .iter()
+            .find(|function| function.return_type == MirType::Int && function.params.len() == 3)
+            .unwrap();
+        let expected = function(&law, "choose");
+        let (model, names, trace) = extract_bound(&program, actual, expected).unwrap();
+        assert_eq!(
+            extract(&program, actual, expected).unwrap(),
+            (model.clone(), names)
+        );
+        assert_eq!(
+            trace
+                .frames
+                .iter()
+                .filter(|frame| frame.role == BindingRole::Helper)
+                .count(),
+            3
+        );
+        for x in [i64::MIN, -5, 0, 5, i64::MAX] {
+            for a in [false, true] {
+                for b in [false, true] {
+                    let expected = ScalarValue::Int(if b {
+                        if a {
+                            x.wrapping_add(12)
+                        } else {
+                            x
+                        }
+                    } else if x == 0 {
+                        if a {
+                            20
+                        } else {
+                            30
+                        }
+                    } else if x > 0 && !a {
+                        x.wrapping_add(40)
+                    } else {
+                        x.wrapping_add(100)
+                    });
+                    assert_eq!(
+                        model
+                            .evaluate(&[
+                                ScalarValue::Int(x),
+                                ScalarValue::Bool(a),
+                                ScalarValue::Bool(b)
+                            ])
+                            .unwrap(),
+                        (expected, expected),
+                        "{x} {a} {b}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_returns_in_raw_mir_refuse_invalid_types_value_positions_and_discarded_nodes() {
+        let law = lower("fn decision(x :: Int) -> Int do 1 end", "");
+        let int = |n| MirExpr::IntLit(n, MirType::Int);
+        let ret = |value| MirExpr::Return(Box::new(value), None);
+        let partial = |op| MirExpr::BinOp {
+            source_span: None,
+            op,
+            lhs: Box::new(int(1)),
+            rhs: Box::new(MirExpr::Var("x".into(), MirType::Int)),
+            ty: MirType::Int,
+        };
+        let effect = || MirExpr::Panic {
+            message: "discarded".into(),
+            file: "policy.mpl".into(),
+            source_span: None,
+        };
+        let mut program = [lower("fn retry(x :: Int) -> Int do 1 end", "Policy")];
+        for (body, reason) in [
+            (ret(MirExpr::BoolLit(true, MirType::Bool)), "declared type"),
+            (ret(ret(int(1))), "value position"),
+            (
+                MirExpr::If {
+                    source_span: None,
+                    cond: Box::new(ret(int(1))),
+                    then_body: Box::new(int(1)),
+                    else_body: Box::new(int(2)),
+                    ty: MirType::Int,
+                },
+                "value position",
+            ),
+            (
+                MirExpr::Let {
+                    name: "bad".into(),
+                    ty: MirType::Int,
+                    value: Box::new(ret(int(1))),
+                    body: Box::new(int(1)),
+                },
+                "value position",
+            ),
+            (
+                MirExpr::Block(vec![partial(BinOp::Div), ret(int(1))], MirType::Never),
+                "division",
+            ),
+            (
+                MirExpr::Block(vec![ret(int(1)), partial(BinOp::Mod)], MirType::Int),
+                "remainder",
+            ),
+            (
+                MirExpr::Block(vec![effect(), ret(int(1))], MirType::Never),
+                "panic",
+            ),
+            (
+                MirExpr::Block(vec![ret(int(1)), effect()], MirType::Never),
+                "panic",
+            ),
+            (
+                MirExpr::Match {
+                    source_span: None,
+                    scrutinee: Box::new(MirExpr::Var("x".into(), MirType::Int)),
+                    arms: vec![
+                        MirMatchArm {
+                            pattern: MirPattern::Wildcard,
+                            guard: None,
+                            body: ret(int(1)),
+                        },
+                        MirMatchArm {
+                            pattern: MirPattern::Wildcard,
+                            guard: None,
+                            body: partial(BinOp::Div),
+                        },
+                    ],
+                    ty: MirType::Int,
+                },
+                "division",
+            ),
+            (
+                MirExpr::Match {
+                    source_span: None,
+                    scrutinee: Box::new(MirExpr::Var("x".into(), MirType::Int)),
+                    arms: vec![
+                        MirMatchArm {
+                            pattern: MirPattern::Wildcard,
+                            guard: Some(ret(int(1))),
+                            body: int(1),
+                        },
+                        MirMatchArm {
+                            pattern: MirPattern::Wildcard,
+                            guard: None,
+                            body: ret(int(1)),
+                        },
+                    ],
+                    ty: MirType::Int,
+                },
+                "value position",
+            ),
+            (
+                MirExpr::If {
+                    source_span: None,
+                    cond: Box::new(MirExpr::BoolLit(true, MirType::Bool)),
+                    then_body: Box::new(ret(int(1))),
+                    else_body: Box::new(MirExpr::Unit),
+                    ty: MirType::Int,
+                },
+                "declared type",
+            ),
+        ] {
+            program[0]
+                .functions
+                .iter_mut()
+                .find(|fun| fun.name == "Policy__retry")
+                .unwrap()
+                .body = body;
+            let error = extract_bound(
+                &program,
+                function(&program[0], "Policy__retry"),
+                function(&law, "decision"),
+            )
+            .unwrap_err();
+            assert_eq!(error.code, Code::LawUnsupported);
+            assert!(error.reason.contains(reason), "{error}");
+        }
+    }
+
+    #[test]
+    fn all_return_branches_produce_the_function_result() {
+        let law = lower(
+            "fn decision(x :: Int) -> Int do if x > 0 do 1 else 2 end end",
+            "",
+        );
+        let program = [lower(
+            "fn retry(x :: Int) -> Int do if x > 0 do return 1 else return 2 end end",
+            "Policy",
+        )];
+        let (model, _, _) = bound_policy(&program, &law);
+        for x in [-1, 0, 1] {
+            let value = ScalarValue::Int(if x > 0 { 1 } else { 2 });
+            assert_eq!(
+                model.evaluate(&[ScalarValue::Int(x)]).unwrap(),
+                (value, value)
+            );
+        }
+    }
+
+    #[test]
     fn scalar_binding_distinguishes_helpers_erased_by_the_same_model() {
         let program = [lower(POLICY, "Policy")];
         let law = lower(LAW, "");
@@ -827,7 +1209,36 @@ end
         assert_eq!(names, same_names);
         assert_ne!(trace, changed_trace);
 
+        // The return-free encoder at 749fab8e emits these exact nodes and ranges.
+        assert_eq!(
+            model.digest().unwrap(),
+            "f2f0e8355208a520edb842e5b0f6699923cdfeb24f9724f60d94104803b67d94"
+        );
         assert_eq!(trace.frames.len(), 3);
+        assert_eq!(
+            (
+                trace.frames[0].start,
+                trace.frames[0].end,
+                trace.frames[0].result_node
+            ),
+            (2, 11, Some(10))
+        );
+        assert_eq!(
+            (
+                trace.frames[1].start,
+                trace.frames[1].end,
+                trace.frames[1].result_node
+            ),
+            (2, 7, Some(6))
+        );
+        assert_eq!(
+            (
+                trace.frames[2].start,
+                trace.frames[2].end,
+                trace.frames[2].result_node
+            ),
+            (11, 22, Some(21))
+        );
         assert_eq!(trace.frames[0].role, BindingRole::Actual);
         assert_eq!(trace.frames[0].symbol, "Policy__retry");
         assert_eq!(trace.frames[0].source_name, "Policy.retry");

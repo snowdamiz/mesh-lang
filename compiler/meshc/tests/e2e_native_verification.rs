@@ -2579,6 +2579,236 @@ fn verify_default_native_without_reference_tools() {
     assert_default_native_and_reference_requires_tools(root, "V0202");
 }
 
+const WHITESPACE_SOURCE: &str = include_str!("fixtures/laws/returns/miner_tokens.mpl");
+const WHITESPACE_LAW: &str = include_str!("fixtures/laws/returns/whitespace.law");
+const WHITESPACE_DIGEST: &str = "0f3e0fbe8ac98f2ea226e9086777bbaeab03335cafc8bd95bf25e171d897f735";
+const CONTINUATION_SOURCE: &str = include_str!("fixtures/laws/returns/continuation.mpl");
+const CONTINUATION_LAW: &str = include_str!("fixtures/laws/returns/continuation.law");
+
+fn run_compiled_scalar_fixture(root: &Path, name: &str) {
+    artifacts::ensure_mesh_rt_staticlib();
+    let tested = run(cli(root).arg("test").arg(root.join("tests").join(name)));
+    assert!(
+        tested.status.success(),
+        "{}",
+        artifacts::command_output_text(&tested)
+    );
+    assert!(
+        artifacts::command_output_text(&tested).contains("compiled"),
+        "{}",
+        artifacts::command_output_text(&tested)
+    );
+}
+
+#[test]
+fn native_actual_bind_whitespace_return_law_and_independent_replay() {
+    let dir = project();
+    let root = dir.path();
+    write(
+        root,
+        "mesh.toml",
+        "[package]\nname = \"bind-miner\"\nversion = \"0.1.0\"\n[verify]\nlaw_roots = [\"laws\"]\n",
+    );
+    write(root, "miner_tokens.mpl", WHITESPACE_SOURCE);
+    write(root, "laws/whitespace.law", WHITESPACE_LAW);
+    let listed = run(verify(root).arg("--list"));
+    assert_eq!(
+        only_law(&report(&listed, true))["requirement_digest"],
+        WHITESPACE_DIGEST
+    );
+    let baseline = root.join(".inventory.json");
+    fs::write(&baseline, &listed.stdout).unwrap();
+
+    let path = emit_scalar(root, &root.join(".proofs"));
+    let artifact = Artifact::decode(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(artifact.requirement.requirement_digest, WHITESPACE_DIGEST);
+    assert_native_replay_independent(root, &path);
+    let preserved = report(&run(verify(root).arg("--preserve").arg(&baseline)), true);
+    assert_eq!(preserved["preservation"]["preserved"], true);
+
+    write(
+        root,
+        "tests/whitespace.test.mpl",
+        include_str!("fixtures/laws/returns/whitespace.test.mpl"),
+    );
+    run_compiled_scalar_fixture(root, "whitespace.test.mpl");
+
+    // These are model mutations, not requirement changes.
+    for changed in [
+        WHITESPACE_SOURCE.replace("return 1", "return 2"),
+        WHITESPACE_SOURCE.replace("second == 133", "second == 134"),
+    ] {
+        write(root, "miner_tokens.mpl", &changed);
+        let stale = run(replay(root, &path)
+            .args(["--verdict", "--project"])
+            .arg(root));
+        assert_eq!(report(&stale, false)["project_match"], "not_matched");
+        diagnostic(&stale, "V0302");
+    }
+}
+
+#[test]
+fn native_continuations_replay_helpers_and_falsify_return_and_fallthrough() {
+    let dir = project();
+    let root = dir.path();
+    write(root, "continuation.mpl", CONTINUATION_SOURCE);
+    write(root, "laws/continuation.law", CONTINUATION_LAW);
+
+    let path = emit_scalar(root, &root.join(".proofs"));
+    let before = Artifact::decode(&fs::read(&path).unwrap()).unwrap();
+    assert_native_replay_independent(root, &path);
+    write(
+        root,
+        "tests/continuation.test.mpl",
+        include_str!("fixtures/laws/returns/continuation.test.mpl"),
+    );
+    run_compiled_scalar_fixture(root, "continuation.test.mpl");
+
+    // Identical scalar DAG, distinct resolved helper (including local returns).
+    write(
+        root,
+        "continuation.mpl",
+        &CONTINUATION_SOURCE.replace(
+            "return helper(saved, true)",
+            "return alternate(saved, true)",
+        ),
+    );
+    let changed = emit_scalar(root, &root.join(".changed"));
+    let after = Artifact::decode(&fs::read(&changed).unwrap()).unwrap();
+    assert_eq!(before.requirement, after.requirement);
+    assert_eq!(before.model, after.model);
+    assert_ne!(before.bindings, after.bindings);
+    let stale = run(replay(root, &path).arg("--project").arg(root));
+    replay_status(&report(&stale, false), "not_matched", "unverified");
+    diagnostic(&stale, "V0302");
+
+    // A stale lexical binding changes the fallthrough value even though
+    // the parameter names and requirement remain unchanged.
+    write(
+        root,
+        "continuation.mpl",
+        &CONTINUATION_SOURCE.replace("let saved = x + 1", "let saved = x + 3"),
+    );
+    let stale = run(replay(root, &path).arg("--project").arg(root));
+    replay_status(&report(&stale, false), "not_matched", "unverified");
+    diagnostic(&stale, "V0302");
+    write(root, "continuation.mpl", CONTINUATION_SOURCE);
+
+    for (requirement, early) in [
+        (CONTINUATION_LAW.replace("    20", "    21"), true),
+        (CONTINUATION_LAW.replace("x + 100", "x + 101"), false),
+    ] {
+        write(root, "laws/continuation.law", &requirement);
+        let output = run(verify(root).arg("--emit-proof").arg(root.join(".false")));
+        let result = report(&output, false);
+        let law = only_law(&result);
+        assert_eq!(law["status"], "falsified", "{law}");
+        diagnostic(&output, "V0001");
+        assert!(!root.join(".false").exists());
+        let x = law["inputs"]["x"].as_i64().unwrap();
+        let a = law["inputs"]["a"].as_bool().unwrap();
+        let b = law["inputs"]["b"].as_bool().unwrap();
+        if early {
+            assert_eq!((x, a, b), (0, true, false));
+            assert_eq!(law["actual"], 20);
+            assert_eq!(law["expected"], 21);
+        } else {
+            assert!(!b && x != 0 && (x <= 0 || a), "{law}");
+            assert_eq!(law["actual"], x.wrapping_add(100));
+            assert_eq!(law["expected"], x.wrapping_add(101));
+        }
+    }
+}
+
+#[test]
+fn scalar_return_normalization_refuses_discarded_effects_and_partial_arithmetic() {
+    let dir = project();
+    let root = dir.path();
+    write(
+        root,
+        "laws/choose.law",
+        "from Policy import choose\nlaw choose(x :: Int) -> Int do if x == 0 do 1 else 2 end end\n",
+    );
+    for (discarded, reason) in [
+        ("println(\"discarded\")", "mesh_"),
+        ("let ignored = 10 / x", "division"),
+        ("let ignored = 10 % x", "remainder"),
+    ] {
+        write(root, "policy.mpl", &format!("pub fn choose(x :: Int) -> Int do\n  if x == 0 do\n    {discarded}\n    return 1\n  end\n  2\nend\n"));
+        for backend in ["native", "reference"] {
+            let emit = root.join(".refused");
+            let output = run(cli(root)
+                .arg("verify")
+                .arg(root)
+                .args(["--backend", backend, "--json", "--verdict", "--emit-proof"])
+                .arg(&emit));
+            let result = report(&output, false);
+            let law = only_law(&result);
+            assert_eq!(law["status"], "unverified", "{law}");
+            assert!(law["reason"].as_str().unwrap().contains(reason), "{law}");
+            assert!(law.get("assurance").is_none(), "{law}");
+            diagnostic(&output, "V0003");
+            assert!(!emit.exists());
+        }
+    }
+}
+
+#[test]
+fn return_free_scalar_artifact_model_and_preservation_survive_new_return_law() {
+    let dir = retry_project();
+    let root = dir.path();
+    // Exact return-free node order from the 749fab8e encoder, not merely
+    // the same evaluation on selected samples.
+    let path = emit_scalar(root, &root.join(".legacy"));
+    let bytes = fs::read(&path).unwrap();
+    let artifact = Artifact::decode(&bytes).unwrap();
+    assert_eq!(
+        artifact.model.digest().unwrap(),
+        "0bc53d0817821aade2347f7a8df353ebc5d7a56f6521c465307406d86922f5fe"
+    );
+    let baseline = root.join(".baseline-inventory");
+    let listed = run(verify(root).arg("--list"));
+    assert_eq!(report(&listed, true)["laws"].as_array().unwrap().len(), 1);
+    fs::write(&baseline, &listed.stdout).unwrap();
+
+    write(
+        root,
+        "early.mpl",
+        "pub fn early(a :: Bool) -> Int do if a do return 1 end\n 2 end\n",
+    );
+    write(
+        root,
+        "laws/early.law",
+        "from Early import early\nlaw early(a :: Bool) -> Int do if a do 1 else 2 end end\n",
+    );
+    let emit = root.join(".with-return");
+    let result = report(
+        &run(verify(root)
+            .arg("--preserve")
+            .arg(&baseline)
+            .arg("--emit-proof")
+            .arg(&emit)),
+        true,
+    );
+    assert_eq!(result["laws"].as_array().unwrap().len(), 2);
+    assert_eq!(result["preservation"]["preserved"], true);
+    assert_eq!(
+        fs::read(emit.join(path.file_name().unwrap())).unwrap(),
+        bytes
+    );
+    assert_native_replay_independent(root, &path);
+    let preserved = report(
+        &run(replay(root, &path)
+            .arg("--project")
+            .arg(root)
+            .arg("--preserve")
+            .arg(&baseline)),
+        true,
+    );
+    replay_status(&preserved, "matched", "verified");
+    assert_eq!(preserved["preservation"]["preserved"], true);
+}
+
 #[test]
 fn native_scalar_artifact_is_canonical_and_replays_only_the_exact_project_obligation() {
     let dir = retry_project();

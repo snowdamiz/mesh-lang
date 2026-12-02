@@ -4733,6 +4733,72 @@ fn automatic_laws_order_false_before_true_in_all_comparisons() {
 }
 
 #[test]
+fn reference_checks_actual_bind_whitespace_and_nested_continuations() {
+    if !pinned_solver_available() {
+        return;
+    }
+    let dir = project();
+    let root = dir.path();
+    write(
+        root,
+        "mesh.toml",
+        "[package]\nname = \"bind-miner\"\nversion = \"0.1.0\"\n[verify]\nlaw_roots = [\"laws\"]\n",
+    );
+    write(
+        root,
+        "miner_tokens.mpl",
+        include_str!("fixtures/laws/returns/miner_tokens.mpl"),
+    );
+    write(
+        root,
+        "laws/whitespace.law",
+        include_str!("fixtures/laws/returns/whitespace.law"),
+    );
+    let output = on_cli("verify", root).arg("--json").output().unwrap();
+    let report = read_json(&output, true);
+    let law = &report["laws"][0];
+    assert_eq!(law["status"], "verified", "{law}");
+    assert_eq!(
+        law["requirement_digest"],
+        "0f3e0fbe8ac98f2ea226e9086777bbaeab03335cafc8bd95bf25e171d897f735"
+    );
+
+    let dir = project();
+    let root = dir.path();
+    write(
+        root,
+        "continuation.mpl",
+        include_str!("fixtures/laws/returns/continuation.mpl"),
+    );
+    let expected = include_str!("fixtures/laws/returns/continuation.law");
+    write(root, "laws/continuation.law", expected);
+    let verify = || on_cli("verify", root).arg("--json").output().unwrap();
+    assert_eq!(read_json(&verify(), true)["laws"][0]["status"], "verified");
+    for (changed, early) in [
+        (expected.replace("    20", "    21"), true),
+        (expected.replace("x + 100", "x + 101"), false),
+    ] {
+        write(root, "laws/continuation.law", &changed);
+        let output = verify();
+        let report = read_json(&output, false);
+        let law = &report["laws"][0];
+        assert_eq!(law["status"], "falsified", "{law}");
+        let x = law["inputs"]["x"].as_i64().unwrap();
+        let a = law["inputs"]["a"].as_bool().unwrap();
+        let b = law["inputs"]["b"].as_bool().unwrap();
+        if early {
+            assert_eq!((x, a, b), (0, true, false));
+            assert_eq!(law["actual"], 20);
+            assert_eq!(law["expected"], 21);
+        } else {
+            assert!(!b && x != 0 && (x <= 0 || a), "{law}");
+            assert_eq!(law["actual"], x.wrapping_add(100));
+            assert_eq!(law["expected"], x.wrapping_add(101));
+        }
+    }
+}
+
+#[test]
 fn automatic_laws_accept_exhaustive_boolean_cases_and_preserve_guard_priority() {
     if !pinned_solver_available() {
         return;

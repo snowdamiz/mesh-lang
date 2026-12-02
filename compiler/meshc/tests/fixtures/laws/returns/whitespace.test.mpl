@@ -1,0 +1,27 @@
+from MinerTokens import whitespace_width
+
+test("compiled Bind whitespace width distinguishes early return and ordered guarded arms") do
+  assert_eq(whitespace_width(32, 133, 128), 1)
+  assert_eq(whitespace_width(9, 0, 0), 1)
+  assert_eq(whitespace_width(13, 0, 0), 1)
+  assert_eq(whitespace_width(8, 0, 0), 0)
+  assert_eq(whitespace_width(14, 0, 0), 0)
+  assert_eq(whitespace_width(61, 0, 0), 0)
+  assert_eq(whitespace_width(44, 0, 0), 0)
+  assert_eq(whitespace_width(194, 133, 0), 2)
+  assert_eq(whitespace_width(194, 160, 0), 2)
+  assert_eq(whitespace_width(194, 129, 128), 0)
+  assert_eq(whitespace_width(225, 154, 128), 3)
+  assert_eq(whitespace_width(225, 154, 129), 0)
+  assert_eq(whitespace_width(226, 128, 127), 0)
+  assert_eq(whitespace_width(226, 128, 128), 3)
+  assert_eq(whitespace_width(226, 128, 138), 3)
+  assert_eq(whitespace_width(226, 128, 139), 0)
+  assert_eq(whitespace_width(226, 128, 168), 3)
+  assert_eq(whitespace_width(226, 128, 169), 3)
+  assert_eq(whitespace_width(226, 128, 175), 3)
+  assert_eq(whitespace_width(226, 129, 159), 3)
+  assert_eq(whitespace_width(226, 129, 158), 0)
+  assert_eq(whitespace_width(227, 128, 128), 3)
+  assert_eq(whitespace_width(227, 128, 129), 0)
+end
