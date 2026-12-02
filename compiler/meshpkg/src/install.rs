@@ -3,7 +3,6 @@ use mesh_diagnostics::{Code, Diagnostic};
 use std::io::Read as IoRead;
 use std::path::Path;
 
-use colored::Colorize;
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 use tar::Archive;
@@ -39,16 +38,22 @@ pub fn run(
     package_name: Option<&str>,
     registry: &str,
     json_mode: bool,
+    marker: &str,
 ) -> Result<(), Diagnostic> {
     match package_name {
-        Some(name) => install_named(project_dir, name, registry, json_mode),
-        None => install_all(project_dir, registry, json_mode),
+        Some(name) => install_named(project_dir, name, registry, json_mode, marker),
+        None => install_all(project_dir, registry, json_mode, marker),
     }
 }
 
 /// Install all registry dependencies declared in mesh.toml.
 /// Uses mesh.lock exact pins if it exists; otherwise resolves from registry.
-fn install_all(project_dir: &Path, registry: &str, json_mode: bool) -> Result<(), Diagnostic> {
+fn install_all(
+    project_dir: &Path,
+    registry: &str,
+    json_mode: bool,
+    marker: &str,
+) -> Result<(), Diagnostic> {
     let manifest_path = project_dir.join("mesh.toml");
     let manifest = Manifest::from_file(&manifest_path)?;
 
@@ -83,7 +88,7 @@ fn install_all(project_dir: &Path, registry: &str, json_mode: bool) -> Result<()
         locked_packages.push(locked);
 
         if !json_mode {
-            println!("{} Installed {}@{}", "✓".green().bold(), name, version);
+            println!("{} Installed {}@{}", marker, name, version);
         }
     }
 
@@ -108,7 +113,7 @@ fn install_all(project_dir: &Path, registry: &str, json_mode: bool) -> Result<()
                 serde_json::json!({"status": "ok", "lockfile": LOCKFILE_NAME})
             );
         } else {
-            println!("{} Updated {}", "✓".green().bold(), LOCKFILE_NAME);
+            println!("{} Updated {}", marker, LOCKFILE_NAME);
         }
     }
 
@@ -122,6 +127,7 @@ fn install_named(
     name: &str,
     registry: &str,
     json_mode: bool,
+    marker: &str,
 ) -> Result<(), Diagnostic> {
     let (version, sha256) = resolve_latest(name, registry)?;
     let locked = fetch_package(project_dir, name, &version, &sha256, registry, json_mode)?;
@@ -142,7 +148,7 @@ fn install_named(
     if json_mode {
         println!("{}", named_install_result_json(name, &version));
     } else {
-        println!("{} Installed {}@{}", "✓".green().bold(), name, version);
+        println!("{} Installed {}@{}", marker, name, version);
         println!("  Updated {}", LOCKFILE_NAME);
         println!("  {}", named_install_follow_up(name, &version));
     }

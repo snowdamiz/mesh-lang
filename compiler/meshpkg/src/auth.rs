@@ -4,10 +4,57 @@ const CREDENTIALS_FILE: &str = "credentials";
 const MESH_DIR: &str = ".mesh";
 
 pub fn credentials_path() -> PathBuf {
-    dirs::home_dir()
+    home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(MESH_DIR)
         .join(CREDENTIALS_FILE)
+}
+
+#[cfg(all(unix, not(target_os = "redox"), not(target_arch = "wasm32")))]
+fn home_dir() -> Option<PathBuf> {
+    // On Unix, home delegates to std's HOME/account-database lookup.
+    // Keep an empty account home distinct from a real home directory.
+    home::home_dir().filter(|home| !home.as_os_str().is_empty())
+}
+
+#[cfg(target_os = "redox")]
+fn home_dir() -> Option<PathBuf> {
+    use redox_users::{All, AllUsers, Config};
+
+    let users = AllUsers::basic(Config::default()).ok()?;
+    let user = users.get_by_id(redox_users::get_uid().ok()?)?;
+    Some(PathBuf::from(&user.home))
+}
+
+#[cfg(windows)]
+fn home_dir() -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::{ptr, slice};
+    use windows_sys::Win32::Globalization::lstrlenW;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_Profile, SHGetKnownFolderPath};
+
+    // Use the real profile folder, not HOME or USERPROFILE overrides.
+    let mut path = ptr::null_mut();
+    // SAFETY: on success, the API returns a NUL-terminated UTF-16 buffer valid until
+    // CoTaskMemFree. Copy its contents before releasing it on either outcome.
+    unsafe {
+        let status = SHGetKnownFolderPath(&FOLDERID_Profile, 0, ptr::null_mut(), &mut path);
+        let home = if status == 0 && !path.is_null() {
+            let wide = slice::from_raw_parts(path, lstrlenW(path) as usize);
+            Some(PathBuf::from(OsString::from_wide(wide)))
+        } else {
+            None
+        };
+        CoTaskMemFree(path.cast());
+        home
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", not(any(unix, windows))))]
+fn home_dir() -> Option<PathBuf> {
+    None
 }
 
 /// Read the auth token from ~/.mesh/credentials.
@@ -63,6 +110,86 @@ fn write_token_to(path: &std::path::Path, token: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn credentials_path_probe() {
+        if let Some(expected) = std::env::var_os("MESH_TEST_CREDENTIALS_HOME") {
+            assert_eq!(
+                super::credentials_path(),
+                std::path::PathBuf::from(expected).join(".mesh/credentials")
+            );
+        }
+        #[cfg(all(unix, not(target_os = "redox"), not(target_arch = "wasm32")))]
+        if std::env::var_os("MESH_TEST_ACCOUNT_HOME").is_some() {
+            let expected = std::env::home_dir()
+                .filter(|home| !home.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            assert_eq!(
+                super::credentials_path(),
+                expected.join(".mesh/credentials")
+            );
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "redox"), not(target_arch = "wasm32")))]
+    #[test]
+    fn credentials_path_uses_home_or_account_database() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::Path;
+        use std::process::Command;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let non_unicode = temporary
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"home-\xff"));
+        let current_exe = std::env::current_exe().unwrap();
+
+        for home in [
+            Some(temporary.path()),
+            Some(non_unicode.as_path()),
+            Some(Path::new("relative-home")),
+            None,
+            Some(Path::new("")),
+        ] {
+            let mut child = Command::new(&current_exe);
+            child.args(["--exact", "auth::tests::credentials_path_probe"]);
+            if let Some(home) = home {
+                child.env("HOME", home);
+            } else {
+                child.env_remove("HOME");
+            }
+            if let Some(home) = home.filter(|home| !home.as_os_str().is_empty()) {
+                child.env("MESH_TEST_CREDENTIALS_HOME", home);
+            } else {
+                child.env("MESH_TEST_ACCOUNT_HOME", "1");
+            }
+            let output = child.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn credentials_path_ignores_windows_environment_overrides() {
+        let profile = super::home_dir().expect("test requires a real profile");
+        let temporary = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "auth::tests::credentials_path_probe"])
+            .env("MESH_TEST_CREDENTIALS_HOME", profile)
+            .env("HOME", temporary.path())
+            .env("USERPROFILE", temporary.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
     #[test]
     fn credentials_are_owner_only_and_round_trip_any_token() {
         let dir = tempfile::tempdir().unwrap();
