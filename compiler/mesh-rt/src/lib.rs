@@ -57,6 +57,7 @@ pub mod actor;
 pub mod bytes;
 mod callback;
 pub mod channel;
+pub mod codec;
 pub mod collections;
 pub mod crypto;
 pub mod datetime; // Phase 136
@@ -79,6 +80,7 @@ pub mod monotonic;
 pub mod option;
 pub mod panic;
 pub mod process_signal;
+pub mod protobuf;
 pub mod random;
 pub mod regex;
 pub mod secret;

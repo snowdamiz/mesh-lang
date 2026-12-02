@@ -342,6 +342,147 @@ The `mesh-binary` package declares these variants. Use
 without the package. Its bounded, immutable `BinaryReader` uses canonical
 unsigned 32-bit big-endian vector lengths; `finish` rejects trailing bytes.
 
+## Compression
+
+`Gzip` and `Zstd` operate on binary `Bytes`, with fallible one-shot
+encoding and decoding and a shared move-only incremental decoder.
+
+| Function | Returns | Description |
+|----------|---------|-------------|
+| `Gzip.encode(bytes)` / `Zstd.encode(bytes)` | `Result<Bytes, String>` | Encode one member or frame |
+| `Gzip.decode(bytes, limit)` / `Zstd.decode(bytes, limit)` | `Result<Bytes, String>` | Decode and validate a complete stream |
+| `Gzip.decoder(limit)` / `Zstd.decoder(limit)` | `Result<CodecDecoder, String>` | Create an actor-local incremental decoder |
+| `CodecDecoder.push(decoder, chunk)` | `Result<Bytes, String>` | Borrow decoder, consume the entire compressed chunk, return newly decoded bytes (possibly empty) |
+| `CodecDecoder.finish(decoder)` | `Result<Unit, String>` | Consume decoder and check that it ended at a complete member/frame boundary |
+
+`limit` is a required cumulative decoded-byte ceiling, inclusive (zero
+through 16 MiB). Encoding accepts at most 16 MiB. Decoding additionally
+limits total compressed bytes to 32 MiB and zstd windows to 16 MiB;
+at most four incremental decoders may be open in one actor. Concatenated
+gzip members and zstd frames share one limit. An empty *encoded* stream
+(for example `Gzip.encode(Bytes.empty())`) is valid, but no compressed
+input at all is not a complete stream. Malformed input, trailing non-frame
+bytes, truncation, and an exceeded limit return `Err(String)`.
+
+An incremental decoder does not retain the whole compressed stream or
+previous output. Input chunks may split headers, bodies, and trailers
+at any byte. **Output from push is provisional**: a later push or finish
+can fail (for example if a trailer is incomplete). Do not commit effects
+based on decoded data until finish succeeds. On a push error the decoder
+is unusable; finish always consumes it, even on error. Unfinished
+decoders are also destroyed on scope cleanup and actor exit.
+
+```mesh
+fn unpack(packed :: Bytes) -> Bytes ! String do
+  Gzip.decode(packed, 65536)
+end
+
+fn streamed(first :: Bytes, second :: Bytes) -> Bytes ! String do
+  let decoder = Zstd.decoder(65536) ?
+  let a = CodecDecoder.push(decoder, first) ?
+  let b = CodecDecoder.push(decoder, second) ?
+  case CodecDecoder.finish(decoder) do
+    Err(error)
+    Ok(_) -> Bytes.concat(a, b)
+  end
+end
+```
+
+## Protobuf wire primitives
+
+`Protobuf` works on ordinary `Bytes`, independent of message schemas. It
+provides the four modern wire types: varint (0), fixed64 (1), length-delimited
+(2) and fixed32 (5). Deprecated groups (3 and 4) and invalid wire types (6
+and 7) are rejected. Field numbers are 1 through 536,870,911; schema-level
+constraints such as reserved declarations, expected wire type, duplicate
+field semantics and required fields are the caller's responsibility.
+
+All decode ranges are **absolute, half-open byte offsets** `[start, end)`
+within the original `Bytes`. The selected range may be at most 16 MiB.
+`next_field` reads exactly one complete field, returning
+`(number, wire_type, payload_start, next_offset)`. The payload range ends at
+`next_offset`; for type 2 it excludes both the key and length prefix.
+Advance to `next_offset` to skip even unknown fields without copying them.
+Stop when the cursor equals the enclosing end; calling at end returns an
+error. The per-field `max_payload` counts payload bytes (including the
+encoded scalar width), not the key or length prefix, and must be in
+0 through 16 MiB. `validate` additionally caps the number of fields in the
+selected range (0 through 8,388,608), and returns the actual count. An empty
+range is a valid empty message. These are inclusive limits; errors produce
+no partial result.
+
+| Function | Returns |
+|----------|---------|
+| `Protobuf.next_field(bytes, start, end, max_payload)` | `Result<(Int, Int, Int, Int), String>` |
+| `Protobuf.validate(bytes, start, end, max_fields, max_payload)` | `Result<Int, String>` |
+| `Protobuf.varint_end(bytes, start, end)` | `Result<Int, String>` |
+| `Protobuf.read_varint(bytes, start, end)` | `Result<U64, String>` |
+| `Protobuf.read_int64(bytes, start, end)` | `Result<Int, String>` |
+| `Protobuf.read_sint64(bytes, start, end)` | `Result<Int, String>` |
+| `Protobuf.read_fixed32(bytes, start, end)` | `Result<U64, String>` |
+| `Protobuf.read_fixed64(bytes, start, end)` | `Result<U64, String>` |
+| `Protobuf.read_float(bytes, start, end)` | `Result<Float, String>` |
+| `Protobuf.read_double(bytes, start, end)` | `Result<Float, String>` |
+
+Varints are checked for truncation and overflow at ten bytes. Non-minimal
+but in-range varints are accepted; encoders emit minimal varints.
+The scalar readers require an exact payload extent, never reading beyond
+it. Signed `int64` interprets the full bit pattern as two's complement;
+`sint64` uses ZigZag. Fixed integers are unsigned little-endian;
+`float` converts IEEE binary32 to Mesh's binary64 and `double` reads
+IEEE binary64. Use the fixed integer readers if exact bits are required.
+
+For length-delimited values, use the returned range directly for nested
+messages, `Bytes.slice` to copy a bounded value, and `Bytes.to_utf8` for
+strings. The runtime never infers a nested schema or recursively decodes
+a length-delimited value. When traversing embedded messages or packed
+repeated values, the caller must enforce its own cumulative field/item
+budget and depth budget across all selected ranges. `validate` is flat,
+not a recursive schema validator. To traverse packed varints, repeatedly
+call `varint_end` within the enclosing range, then read that exact extent.
+
+Example: a single `uint64` field with number 1 and value 150:
+
+```mesh
+fn read_id(raw :: Bytes) -> U64!String do
+  let (number, kind, start, stop) = Protobuf.next_field(raw, 0, Bytes.length(raw), 10)?
+  if number == 1 and kind == 0 and stop == Bytes.length(raw) do
+    Protobuf.read_varint(raw, start, stop)
+  else
+    Err("expected a single id field")
+  end
+end
+```
+
+The following encoders return a complete field (key plus payload, and
+length prefix for type 2). Pass the **remaining output budget** as
+`max_output` (0 through 16 MiB); the whole encoded field must fit.
+No output is allocated before the size check. There is no implicit
+message assembler or accumulated budget: subtract each returned field's
+length and use the remainder for the next field before concatenating
+or writing. For small messages the existing `BytesBuilder` can also
+enforce a total capacity.
+
+| Function | Returns |
+|----------|---------|
+| `Protobuf.encode_varint(number, value: U64, max_output)` | `Result<Bytes, String>` |
+| `Protobuf.encode_int64(number, value: Int, max_output)` | `Result<Bytes, String>` |
+| `Protobuf.encode_sint64(number, value: Int, max_output)` | `Result<Bytes, String>` |
+| `Protobuf.encode_fixed32(number, value: U64, max_output)` | `Result<Bytes, String>` |
+| `Protobuf.encode_fixed64(number, value: U64, max_output)` | `Result<Bytes, String>` |
+| `Protobuf.encode_float(number, value: Float, max_output)` | `Result<Bytes, String>` |
+| `Protobuf.encode_double(number, value: Float, max_output)` | `Result<Bytes, String>` |
+| `Protobuf.encode_bytes(number, payload: Bytes, max_output)` | `Result<Bytes, String>` |
+| `Protobuf.encode_varint_value(value: U64)` | `Result<Bytes, String>` |
+
+`encode_fixed32` rejects values wider than 32 bits. `encode_float`
+narrows to IEEE binary32 with the ordinary floating-point conversion;
+use `encode_fixed32` for an exact bit pattern. `encode_varint_value`
+emits only the canonical one-to-ten-byte value, for packed fields.
+Apply the enclosing field's length and output budgets before accumulating
+packed values. Use `encode_bytes` with UTF-8 text, a nested message, or
+packed bytes; schema interpretation stays outside the wire module.
+
 ## Wide integers
 
 `U64`, `U128`, and `I128` are opaque integers with checked construction,
@@ -591,6 +732,46 @@ implicit rejection means a modified ciphertext still decapsulates to `Ok`
 with a different secret. Authenticate the result before trusting it, for
 example with AEAD as above.
 
+### RSA PKCS#1 v1.5 (RS256)
+
+These operations implement RSASSA-PKCS1-v1_5 with SHA-256 (RFC 8017 and
+RFC 7518's RS256 algorithm) on ordinary binary messages. They do not handle
+JWTs or any application-level token format or validation.
+
+| Function | Returns | Targets |
+|----------|---------|---------|
+| `Crypto.rs256_sign(private_key, message)` | `Result<Bytes, CryptoError>` | Linux and macOS |
+| `Crypto.rs256_verify(public_key, message, signature)` | `Result<Bool, CryptoError>` | All |
+
+The signing key is a borrowed `SecretBytes` containing an unencrypted
+RFC 7468 PEM document: PKCS#8 (`PRIVATE KEY`, RSA) or PKCS#1
+(`RSA PRIVATE KEY`). It remains owned by the calling actor on success or
+failure, just like a borrowed HMAC key. Signing does not export private
+material. Signing requires a calling actor. It checks message length, then
+validates the borrowed resource, including its ownership and kind. After
+those checks, a target without the server RSA provider returns
+`UnsupportedTarget` before checking private PEM length or format, even for
+private PEM inputs over 8 KiB.
+
+Verification accepts public PEM bytes containing a PKCS#1 `RSA PUBLIC KEY`
+or `PUBLIC KEY` (rsaEncryption SubjectPublicKeyInfo). A well-formed key and
+correct-length signature return `Ok(true)` for a valid signature and
+`Ok(false)` otherwise. No public key or token is discovered or fetched by
+these functions.
+
+Both functions limit messages to 64 KiB on every target. Signing on Linux
+and macOS and verification on all targets limit PEM input to 8 KiB and the
+actual modulus size to 2,048–4,096 bits. Signing permits odd public exponents
+between 65,537 and 2^33−1; verification additionally permits legacy odd
+exponents starting at 3. Signatures are raw bytes of modulus length
+(256–512 bytes). Inputs beyond an applicable byte bound return
+`InvalidLength`, subject to the signing check order above;
+malformed or unsupported key encodings and parameters return
+`InvalidKey` or `InvalidPublicKey`. A signature within the overall
+size bound but not matching the modulus length returns `InvalidSignature`.
+The API does not accept caller-supplied digests, algorithm selectors or
+padding modes.
+
 ### Blind RSA
 
 Blind RSA (RFC 9474) lets an issuer sign a blinded message without seeing it.
@@ -679,7 +860,7 @@ the length. `BlindRsaSecretKey`, `BlindRsaBlindingState`, and
 | `ResourceLimitExceeded` | A resource quota, a `SecretMap` capacity, or a storage-key counter is exhausted |
 | `UnsupportedOperation` | A storage blob or context has an unknown version, algorithm, or purpose, or the purpose does not match the sealed value |
 | `InternalFailure` | An unexpected runtime failure, including a platform storage key without host callbacks |
-| `UnsupportedTarget` | A server-only operation (blind RSA key generation, import, signing and storage) on iOS, Android or Windows |
+| `UnsupportedTarget` | A server-only operation (RS256 signing, blind RSA key generation, import, signing and storage) on iOS, Android or Windows |
 
 ```mesh
 fn describe(error :: CryptoError) -> String do

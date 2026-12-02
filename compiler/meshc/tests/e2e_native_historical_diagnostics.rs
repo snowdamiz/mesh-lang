@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::fs;
 use std::process::Command;
 
-fn open_goal(path: &str, source: &str, expected_shape: &str) {
+fn open_goal(path: &str, source: &str, expected_target: &str, expected_shape: &str) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     fs::write(
@@ -53,11 +53,27 @@ fn open_goal(path: &str, source: &str, expected_shape: &str) {
             "{reason}"
         );
         let diagnostics = String::from_utf8_lossy(&output.stderr);
-        let diagnostic = diagnostics
+        let parsed: Vec<Value> = diagnostics
             .lines()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .find(|diagnostic| diagnostic["code"] == "V0003")
-            .unwrap_or_else(|| panic!("expected V0003: {diagnostics}"));
+            .collect();
+        // An encountered goal is unverified, not an unsupported model.
+        assert!(
+            parsed
+                .iter()
+                .all(|diagnostic| diagnostic["code"] != "V0003"),
+            "{diagnostics}"
+        );
+        let diagnostic = parsed
+            .iter()
+            .find(|diagnostic| diagnostic["code"] == "V0002")
+            .unwrap_or_else(|| panic!("expected V0002: {diagnostics}"));
+        assert_eq!(diagnostic["severity"], "error", "{diagnostic}");
+        assert_eq!(
+            diagnostic["message"].as_str().unwrap(),
+            format!("Law for `{expected_target}` did not verify: {reason}"),
+            "{diagnostic}"
+        );
         assert!(
             diagnostic["file"].as_str().unwrap().ends_with(path),
             "{diagnostic}"
@@ -70,6 +86,7 @@ fn native_first_order_open_goal_reports_the_historical_target() {
     open_goal(
         "laws/open.law",
         "logic\ntheorem pending(value :: Nat) do value == value end\nproof pending do goal end\n",
+        "native-goal-fixture::<logic>.pending/1 Prop",
         "Equal(Var(0), Var(0))",
     );
 }
@@ -79,6 +96,7 @@ fn native_dependent_open_goal_reports_the_actual_remaining_subgoal() {
     open_goal(
         "laws/dependent-open.law",
         "logic\ntheorem pending(T :: Type, value :: T) do (value == value) && (value == value) end\nproof pending do split do refl, goal end end\n",
+        "native-goal-fixture::<logic>.pending/2 Prop",
         "Eq(Local(1), Local(0), Local(0))",
     );
 }

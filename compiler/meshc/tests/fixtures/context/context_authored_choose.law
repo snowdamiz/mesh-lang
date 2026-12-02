@@ -1,0 +1,18 @@
+context from ContextAuthored import Choice
+from ContextAuthored import private choose
+
+law choose(enabled :: Bool, values :: (Int, Bool)) -> Choice do
+  let (n, active) = values
+  if !enabled do
+    Flag(active)
+  else
+    Count(n)
+  end
+end
+
+proof choose do
+  cases enabled do
+    false -> refl
+    true -> refl
+  end
+end

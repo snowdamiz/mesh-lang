@@ -482,6 +482,14 @@ fn runtime_symbols() -> Vec<(&'static str, *const ())> {
             mesh_rt::dist::cluster_api::mesh_cluster_telemetry as *const (),
         ),
         (
+            "mesh_codec_decoder_finish",
+            mesh_rt::codec::mesh_codec_decoder_finish as *const (),
+        ),
+        (
+            "mesh_codec_decoder_push",
+            mesh_rt::codec::mesh_codec_decoder_push as *const (),
+        ),
+        (
             "mesh_continuity_acknowledge_replica",
             mesh_rt::dist::continuity::mesh_continuity_acknowledge_replica as *const (),
         ),
@@ -632,6 +640,14 @@ fn runtime_symbols() -> Vec<(&'static str, *const ())> {
         (
             "mesh_crypto_random_bytes",
             mesh_rt::crypto::mesh_crypto_random_bytes as *const (),
+        ),
+        (
+            "mesh_crypto_rs256_sign",
+            mesh_rt::crypto::mesh_crypto_rs256_sign as *const (),
+        ),
+        (
+            "mesh_crypto_rs256_verify",
+            mesh_rt::crypto::mesh_crypto_rs256_verify as *const (),
         ),
         (
             "mesh_crypto_sha256",
@@ -855,6 +871,18 @@ fn runtime_symbols() -> Vec<(&'static str, *const ())> {
         (
             "mesh_global_whereis",
             mesh_rt::actor::mesh_global_whereis as *const (),
+        ),
+        (
+            "mesh_gzip_decode",
+            mesh_rt::codec::mesh_gzip_decode as *const (),
+        ),
+        (
+            "mesh_gzip_decoder",
+            mesh_rt::codec::mesh_gzip_decoder as *const (),
+        ),
+        (
+            "mesh_gzip_encode",
+            mesh_rt::codec::mesh_gzip_encode as *const (),
         ),
         ("mesh_hash_bool", mesh_rt::mesh_hash_bool as *const ()),
         ("mesh_hash_combine", mesh_rt::mesh_hash_combine as *const ()),
@@ -1810,6 +1838,82 @@ fn runtime_symbols() -> Vec<(&'static str, *const ())> {
             mesh_rt::actor::mesh_process_whereis as *const (),
         ),
         (
+            "mesh_protobuf_encode_bytes",
+            mesh_rt::protobuf::mesh_protobuf_encode_bytes as *const (),
+        ),
+        (
+            "mesh_protobuf_encode_double",
+            mesh_rt::protobuf::mesh_protobuf_encode_double as *const (),
+        ),
+        (
+            "mesh_protobuf_encode_fixed32",
+            mesh_rt::protobuf::mesh_protobuf_encode_fixed32 as *const (),
+        ),
+        (
+            "mesh_protobuf_encode_fixed64",
+            mesh_rt::protobuf::mesh_protobuf_encode_fixed64 as *const (),
+        ),
+        (
+            "mesh_protobuf_encode_float",
+            mesh_rt::protobuf::mesh_protobuf_encode_float as *const (),
+        ),
+        (
+            "mesh_protobuf_encode_int64",
+            mesh_rt::protobuf::mesh_protobuf_encode_int64 as *const (),
+        ),
+        (
+            "mesh_protobuf_encode_sint64",
+            mesh_rt::protobuf::mesh_protobuf_encode_sint64 as *const (),
+        ),
+        (
+            "mesh_protobuf_encode_varint",
+            mesh_rt::protobuf::mesh_protobuf_encode_varint as *const (),
+        ),
+        (
+            "mesh_protobuf_encode_varint_value",
+            mesh_rt::protobuf::mesh_protobuf_encode_varint_value as *const (),
+        ),
+        (
+            "mesh_protobuf_next_field",
+            mesh_rt::protobuf::mesh_protobuf_next_field as *const (),
+        ),
+        (
+            "mesh_protobuf_read_double",
+            mesh_rt::protobuf::mesh_protobuf_read_double as *const (),
+        ),
+        (
+            "mesh_protobuf_read_fixed32",
+            mesh_rt::protobuf::mesh_protobuf_read_fixed32 as *const (),
+        ),
+        (
+            "mesh_protobuf_read_fixed64",
+            mesh_rt::protobuf::mesh_protobuf_read_fixed64 as *const (),
+        ),
+        (
+            "mesh_protobuf_read_float",
+            mesh_rt::protobuf::mesh_protobuf_read_float as *const (),
+        ),
+        (
+            "mesh_protobuf_read_int64",
+            mesh_rt::protobuf::mesh_protobuf_read_int64 as *const (),
+        ),
+        (
+            "mesh_protobuf_read_sint64",
+            mesh_rt::protobuf::mesh_protobuf_read_sint64 as *const (),
+        ),
+        (
+            "mesh_protobuf_read_varint",
+            mesh_rt::protobuf::mesh_protobuf_read_varint as *const (),
+        ),
+        (
+            "mesh_protobuf_validate",
+            mesh_rt::protobuf::mesh_protobuf_validate as *const (),
+        ),
+        (
+            "mesh_protobuf_varint_end",
+            mesh_rt::protobuf::mesh_protobuf_varint_end as *const (),
+        ),
+        (
             "mesh_query_fragment",
             mesh_rt::mesh_query_fragment as *const (),
         ),
@@ -2625,6 +2729,18 @@ fn runtime_symbols() -> Vec<(&'static str, *const ())> {
         (
             "mesh_x25519_private_key_unseal_from_storage",
             mesh_rt::storage_wrapping::mesh_x25519_private_key_unseal_from_storage as *const (),
+        ),
+        (
+            "mesh_zstd_decode",
+            mesh_rt::codec::mesh_zstd_decode as *const (),
+        ),
+        (
+            "mesh_zstd_decoder",
+            mesh_rt::codec::mesh_zstd_decoder as *const (),
+        ),
+        (
+            "mesh_zstd_encode",
+            mesh_rt::codec::mesh_zstd_encode as *const (),
         ),
     ]
 }

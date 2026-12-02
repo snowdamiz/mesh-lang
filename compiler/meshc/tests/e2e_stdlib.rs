@@ -3143,3 +3143,286 @@ fn e2e_route_closure_handler() {
         body
     );
 }
+
+#[test]
+fn e2e_codec_roundtrips_and_stream_finalization() {
+    let output = compile_and_run(
+        r#"
+from CodecDecoder import push, finish
+
+fn stream(decoder :: consume CodecDecoder, packed :: Bytes, plain :: Bytes) -> Bool ! String do
+  let first = Bytes.slice(packed, 0, 1) ?
+  let rest = Bytes.slice(packed, 1, Bytes.length(packed) - 1) ?
+  let a = push(decoder, first) ?
+  let b = CodecDecoder.push(decoder, rest) ?
+  let combined = Bytes.concat(a, b) ?
+  case finish(decoder) do
+    Err(error) -> Err(error)
+    Ok(_) -> Ok(Bytes.secure_equals(combined, plain))
+  end
+end
+
+fn proof() -> Bool ! String do
+  let plain = Bytes.from_hex("000102ff4142") ?
+  let gzip = Gzip.encode(plain) ?
+  let zstd = Zstd.encode(plain) ?
+  let g = Gzip.decode(gzip, 6) ?
+  let z = Zstd.decode(zstd, 6) ?
+  let g_stream = stream(Gzip.decoder(6) ?, gzip, plain) ?
+  let z_stream = stream(Zstd.decoder(6) ?, zstd, plain) ?
+  let short = Bytes.slice(gzip, 0, Bytes.length(gzip) - 1) ?
+  let decoder = Gzip.decoder(6) ?
+  let _received = CodecDecoder.push(decoder, short) ?
+  let truncated = Result.is_err(CodecDecoder.finish(decoder))
+  Ok(Bytes.secure_equals(g, plain) and Bytes.secure_equals(z, plain) and
+    g_stream and z_stream and truncated and
+    Result.is_err(Gzip.decode(gzip, 5)) and Result.is_err(Zstd.decode(zstd, 5)))
+end
+
+fn main() do
+  case proof() do
+    Ok(true) -> println("codec-ok")
+    _ -> println("codec-error")
+  end
+end
+"#,
+    );
+    assert_eq!(output.trim(), "codec-ok");
+}
+
+#[test]
+fn e2e_codec_scope_cleanup_on_normal_and_early_error_returns() {
+    let output = compile_and_run(
+        r#"
+fn abandon(early :: Bool) -> Int ! String do
+  let gzip = Gzip.decoder(1) ?
+  let zstd = Zstd.decoder(1) ?
+  let bytes = if early do Bytes.empty() else Bytes.from_utf8("a") end
+  let value = Bytes.get(bytes, 0) ?
+  let g = CodecDecoder.push(gzip, Bytes.empty()) ?
+  let z = CodecDecoder.push(zstd, Bytes.empty()) ?
+  Ok(value + Bytes.length(g) + Bytes.length(z))
+end
+
+fn churn(count :: Int, early :: Bool) -> Bool do
+  if count == 0 do
+    true
+  else
+    let expected = case abandon(early) do
+      Ok(value) -> if early do false else value == 97 end
+      Err(error) -> early and error == "byte index out of bounds"
+    end
+    expected and churn(count - 1, early)
+  end
+end
+
+fn capacity_restored() -> Bool ! String do
+  let first = Gzip.decoder(1) ?
+  let second = Zstd.decoder(1) ?
+  let third = Gzip.decoder(1) ?
+  let fourth = Zstd.decoder(1) ?
+  let a = Result.is_err(CodecDecoder.finish(first))
+  let b = Result.is_err(CodecDecoder.finish(second))
+  let c = Result.is_err(CodecDecoder.finish(third))
+  let d = Result.is_err(CodecDecoder.finish(fourth))
+  Ok(a and b and c and d)
+end
+
+fn main() do
+  let normal = churn(5, false)
+  let early = churn(5, true)
+  if normal do println("normal-clean") else println("normal-leak") end
+  if early do println("early-clean") else println("early-leak") end
+  case capacity_restored() do
+    Ok(true) -> println("capacity-restored")
+    _ -> println("capacity-lost")
+  end
+end
+"#,
+    );
+    // Every abandon call leaves two live decoders to compiler scope cleanup.
+    // On the early path, an unrelated Bytes error must propagate unchanged.
+    // Five calls of each kind exceed the four-slot actor budget if any leak.
+    // The final allocation of all four slots detects even a single leftover.
+    assert_eq!(
+        output.trim(),
+        "normal-clean\nearly-clean\ncapacity-restored"
+    );
+}
+
+#[test]
+fn e2e_codec_decoder_cannot_be_used_after_finish() {
+    let result = compile_only(
+        r#"
+from CodecDecoder import finish
+
+fn misuse(d :: consume CodecDecoder) -> Bool do
+  let _finished = finish(d)
+  Result.is_ok(CodecDecoder.push(d, Bytes.empty()))
+end
+
+fn main() do
+  nil
+end
+"#,
+    );
+    assert!(
+        !result.status.success(),
+        "decoder was reusable after finish"
+    );
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("was used after it moved"),
+        "expected ownership diagnostic: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
+fn e2e_protobuf_schema_neutral_fields_and_limits() {
+    let output = compile_and_run(
+        r##"
+from Protobuf import varint_end
+
+fn decode(raw :: Bytes) -> Int!String do
+  let size = Bytes.length(raw)
+  let count = Protobuf.validate(raw, 0, size, 7, 8)?
+  let (tag1, kind1, start1, stop1) = Protobuf.next_field(raw, 0, size, 8)?
+  let id = Protobuf.read_varint(raw, start1, stop1)?
+  println("#{tag1} #{kind1} #{start1} #{stop1} #{U64.to_string(id)}")
+  let (tag2, kind2, start2, stop2) = Protobuf.next_field(raw, stop1, size, 8)?
+  let title_bytes = Bytes.slice(raw, start2, stop2 - start2)?
+  let title = Bytes.to_utf8(title_bytes)?
+  println("#{tag2} #{kind2} #{title}")
+  let (tag3, kind3, start3, stop3) = Protobuf.next_field(raw, stop2, size, 8)?
+  let n = Protobuf.read_fixed32(raw, start3, stop3)?
+  println("#{tag3} #{kind3} #{U64.to_string(n)}")
+  let (tag4, kind4, start4, stop4) = Protobuf.next_field(raw, stop3, size, 8)?
+  let ratio = Protobuf.read_double(raw, start4, stop4)?
+  println("#{tag4} #{kind4} #{ratio == 2.5}")
+  let (tag5, kind5, start5, stop5) = Protobuf.next_field(raw, stop4, size, 8)?
+  let children = Protobuf.validate(raw, start5, stop5, 1, 1)?
+  let (inner_tag, inner_kind, inner_start, inner_stop) = Protobuf.next_field(raw, start5, stop5, 1)?
+  let delta = Protobuf.read_sint64(raw, inner_start, inner_stop)?
+  println("#{tag5} #{kind5} #{children} #{inner_tag} #{inner_kind} #{delta} #{inner_stop == stop5}")
+  let (tag6, kind6, start6, stop6) = Protobuf.next_field(raw, stop5, size, 8)?
+  let first_stop = varint_end(raw, start6, stop6)?
+  let first = Protobuf.read_varint(raw, start6, first_stop)?
+  let second_stop = Protobuf.varint_end(raw, first_stop, stop6)?
+  let second = Protobuf.read_varint(raw, first_stop, second_stop)?
+  println("#{tag6} #{kind6} #{U64.to_string(first)} #{U64.to_string(second)} #{second_stop == stop6}")
+  let (unknown_tag, unknown_kind, _, last_stop) = Protobuf.next_field(raw, stop6, size, 8)?
+  println("#{unknown_tag} #{unknown_kind} #{last_stop == size}")
+  println("#{Result.is_err(Protobuf.validate(raw, 0, size, 6, 8))} #{Result.is_err(Protobuf.validate(raw, 0, size, 7, 7))}")
+  println("#{Result.is_err(Protobuf.next_field(raw, start5, start5 + 1, 8))} #{Result.is_err(Protobuf.next_field(raw, -1, size, 8))}")
+  println("#{Result.is_err(Protobuf.read_varint(raw, start1, stop1 + 1))} #{Result.is_err(Protobuf.next_field(raw, size, size, 8))}")
+  Ok(count)
+end
+
+fn encode() -> Bytes!String do
+  let id = U64.parse("150")?
+  let fixed = U64.parse("305419896")?
+  let one = U64.parse("1")?
+  let three_hundred = U64.parse("300")?
+  let first = Protobuf.encode_varint(1, id, 3)?
+  let second = Protobuf.encode_bytes(2, Bytes.from_utf8("café"), 7)?
+  let third = Protobuf.encode_fixed32(3, fixed, 5)?
+  let fourth = Protobuf.encode_double(4, 2.5, 9)?
+  let child = Protobuf.encode_sint64(1, -7, 2)?
+  let fifth = Protobuf.encode_bytes(5, child, 4)?
+  let raw_a = Protobuf.encode_varint_value(one)?
+  let raw_b = Protobuf.encode_varint_value(three_hundred)?
+  let packed = Bytes.concat(raw_a, raw_b)?
+  let sixth = Protobuf.encode_bytes(6, packed, 5)?
+  let seventh = Protobuf.encode_varint(7, one, 2)?
+  let a = Bytes.concat(first, second)?
+  let b = Bytes.concat(a, third)?
+  let c = Bytes.concat(b, fourth)?
+  let d = Bytes.concat(c, fifth)?
+  let e = Bytes.concat(d, sixth)?
+  Bytes.concat(e, seventh)
+end
+
+fn run() -> Bool!String do
+  let raw = Bytes.from_hex("0896011205636166c3a91d785634122100000000000004402a02080d320301ac023801")?
+  let count = decode(raw)?
+  let encoded = encode()?
+  println("#{count} #{Bytes.secure_equals(raw, encoded)}")
+  Ok(true)
+end
+
+fn main() do
+  case run() do
+    Ok(value) -> println("#{value}")
+    Err(error) -> println(error)
+  end
+end
+"##,
+    );
+    assert_eq!(
+        output,
+        concat!(
+            "1 0 1 3 150\n",
+            "2 2 café\n",
+            "3 5 305419896\n",
+            "4 1 true\n",
+            "5 2 1 1 0 -7 true\n",
+            "6 2 1 300 true\n",
+            "7 0 true\n",
+            "true true\n",
+            "true true\n",
+            "true true\n",
+            "7 true\n",
+            "true\n",
+        )
+    );
+}
+
+#[test]
+fn e2e_protobuf_scalar_boundaries_and_output_budgets() {
+    let output = compile_and_run(
+        r##"
+fn run() -> Bool!String do
+  let full = U64.parse("18446744073709551615")?
+  let fixed = Protobuf.encode_fixed64(1, full, 9)?
+  let (tag, kind, start, stop) = Protobuf.next_field(fixed, 0, 9, 8)?
+  let value = Protobuf.read_fixed64(fixed, start, stop)?
+  println("#{tag} #{kind} #{U64.to_string(value)}")
+  let signed = Protobuf.encode_int64(2, -1, 11)?
+  let (signed_tag, signed_kind, signed_start, signed_stop) = Protobuf.next_field(signed, 0, 11, 10)?
+  let signed_value = protobuf_read_int64(signed, signed_start, signed_stop)?
+  println("#{signed_tag} #{signed_kind} #{signed_value} #{signed_stop}")
+  let single = Protobuf.encode_float(3, 1.5, 5)?
+  let (single_tag, single_kind, single_start, single_stop) = Protobuf.next_field(single, 0, 5, 4)?
+  let single_value = Protobuf.read_float(single, single_start, single_stop)?
+  println("#{single_tag} #{single_kind} #{single_value == 1.5}")
+  let zero = Bytes.empty()
+  let empty_field = Protobuf.encode_bytes(4, zero, 2)?
+  let (empty_tag, empty_kind, empty_start, empty_stop) = Protobuf.next_field(empty_field, 0, 2, 0)?
+  let empty_count = Protobuf.validate(zero, 0, 0, 0, 0)?
+  println("#{empty_tag} #{empty_kind} #{empty_start == empty_stop} #{empty_count}")
+  println("#{Result.is_err(Protobuf.encode_bytes(4, zero, 1))} #{Result.is_err(Protobuf.encode_fixed64(1, full, 8))} #{Result.is_err(Protobuf.encode_fixed32(1, full, 5))}")
+  println("#{Result.is_err(Protobuf.encode_varint(0, full, 11))} #{Result.is_err(Protobuf.encode_int64(1, -1, 10))} #{Result.is_err(Protobuf.validate(empty_field, 0, 2, 0, 0))}")
+  Ok(true)
+end
+
+fn main() do
+  case run() do
+    Ok(value) -> println("#{value}")
+    Err(error) -> println(error)
+  end
+end
+"##,
+    );
+    assert_eq!(
+        output,
+        concat!(
+            "1 1 18446744073709551615\n",
+            "2 0 -1 11\n",
+            "3 5 true\n",
+            "4 2 true 0\n",
+            "true true true\n",
+            "true true true\n",
+            "true\n",
+        )
+    );
+}

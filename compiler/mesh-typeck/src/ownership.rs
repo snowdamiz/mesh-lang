@@ -270,6 +270,32 @@ pub(crate) fn check(
         signatures.insert(format!("StorageKey.{name}"), signature.clone());
         signatures.insert(format!("storage_key_{name}"), signature);
     }
+    for (operation, modes, formal_types) in [
+        (
+            "push",
+            vec![ParamOwnership::Borrow, ParamOwnership::Move],
+            vec![Some(Ty::codec_decoder()), Some(Ty::bytes())],
+        ),
+        (
+            "finish",
+            vec![ParamOwnership::Consume],
+            vec![Some(Ty::codec_decoder())],
+        ),
+    ] {
+        let signature = FunctionSignature {
+            modes,
+            formal_types,
+        };
+        signatures.insert(format!("CodecDecoder.{operation}"), signature.clone());
+        signatures.insert(format!("codec_decoder_{operation}"), signature.clone());
+        if stdlib_imports
+            .get(operation)
+            .is_some_and(|module| module == "CodecDecoder")
+        {
+            signatures.insert(format!("codecdecoder_{operation}"), signature.clone());
+            signatures.entry(operation.to_string()).or_insert(signature);
+        }
+    }
     let bytes_builder = Ty::bytes_builder();
     for name in [
         "bytes_builder_write_u8",
@@ -329,6 +355,18 @@ pub(crate) fn check(
         "hmac_sha256_tag",
         vec![ParamOwnership::Borrow, ParamOwnership::Move],
         vec![Ty::secret_bytes(), Ty::bytes()],
+    );
+    register_crypto_signature(
+        &mut signatures,
+        "rs256_sign",
+        vec![ParamOwnership::Borrow, ParamOwnership::Move],
+        vec![Ty::secret_bytes(), Ty::bytes()],
+    );
+    register_crypto_signature(
+        &mut signatures,
+        "rs256_verify",
+        vec![ParamOwnership::Move; 3],
+        vec![Ty::bytes(), Ty::bytes(), Ty::bytes()],
     );
     register_crypto_signature(
         &mut signatures,

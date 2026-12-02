@@ -48,6 +48,7 @@ enum ErrorKind {
     Unsupported,
     FailedJudgment,
     ProofRejected,
+    OpenGoal,
 }
 
 impl ElaborationError {
@@ -73,6 +74,7 @@ impl ElaborationError {
     fn code(&self) -> Code {
         match self.kind {
             ErrorKind::ProofRejected => Code::ProofRejected,
+            ErrorKind::OpenGoal => Code::LawUnverified,
             _ => Code::LawUnsupported,
         }
     }
@@ -2540,9 +2542,10 @@ impl Elaborator<'_> {
                 })?
             }
             Proof::Goal => {
-                return Err(
-                    format!("open Mesh proof goal: ⊢ {} (core syntax)", goal_shape(goal)).into(),
-                )
+                return Err(ElaborationError {
+                    reason: format!("open Mesh proof goal: ⊢ {} (core syntax)", goal_shape(goal)),
+                    kind: ErrorKind::OpenGoal,
+                })
             }
         };
         self.check(ctx, &evidence, goal)?;
@@ -4373,12 +4376,9 @@ end
         }
         for source in [
             "theorem t() do true == 1 end\nproof t do refl end",
-            "theorem t() do 1 == 1 end\nproof t do goal end",
             "fn malformed() -> Nat do true end\ntheorem t() do 1 == 1 end\nproof t do refl end",
         ] {
-            let error = run(source)
-                .err()
-                .expect("unsupported declaration or open goal");
+            let error = run(source).err().expect("unsupported declaration");
             assert_eq!(error.code(), Code::LawUnsupported, "{source}: {error}");
         }
         for error in [
@@ -4387,6 +4387,20 @@ end
             CheckError::SizeLimit,
         ] {
             assert_eq!(kernel_error(error).in_proof().code(), Code::LawUnsupported);
+        }
+    }
+
+    #[test]
+    fn open_goals_are_unverified_not_unsupported() {
+        let checked = "theorem t(T :: Type) do forall x :: T do x == x end end\nproof t do intro x do refl end end";
+        accepts(checked);
+        for source in [
+            "theorem t() do 1 == 1 end\nproof t do goal end",
+            &checked.replace("refl", "goal"),
+        ] {
+            let error = run(source).err().expect("open proof must not check");
+            assert_eq!(error.code(), Code::LawUnverified, "{source}: {error}");
+            assert!(error.reason.contains("open Mesh proof goal: ⊢"));
         }
     }
 

@@ -9,6 +9,8 @@ use crate::{Parse, ParseError, SyntaxKind};
 
 pub struct LawFile {
     pub imports: Vec<LawImport>,
+    pub context_imports: Vec<LawContextImport>,
+    pub premises: Vec<LawPremise>,
     pub laws: Vec<LawDeclaration>,
     pub proofs: Vec<LawProof>,
 }
@@ -17,6 +19,20 @@ pub struct LawImport {
     pub module: String,
     pub name: String,
     pub private: bool,
+    pub span: Span,
+}
+
+/// An explicit public type import for the expected expression, not a law target.
+pub struct LawContextImport {
+    pub module: String,
+    pub name: String,
+    pub span: Span,
+}
+
+/// Select one actual compiled predicate for the named result law.
+pub struct LawPremise {
+    pub law: String,
+    pub predicate: LawImport,
     pub span: Span,
 }
 
@@ -36,6 +52,7 @@ pub struct LawProof {
 #[derive(Debug, PartialEq, Eq)]
 pub enum ProofTerm {
     Refl,
+    PremiseFalse,
     Exact(String),
     Congruence {
         head: String,
@@ -56,7 +73,7 @@ pub enum ProofTerm {
     },
 }
 
-/// Parse target imports, result laws, and separately declared proofs. The
+/// Parse target and context imports, result laws, and separately declared proofs. The
 /// first syntax error is `P0201`, or `P0202` past a nesting limit.
 pub fn parse(source: &str) -> Result<LawFile, ParseError> {
     parse_law_file(source).map_err(law_error)
@@ -93,18 +110,32 @@ fn parse_law_file(source: &str) -> Result<LawFile, ParseError> {
     let mut parser = Parser::new(source);
     let root = parser.open();
     let mut imports = Vec::new();
+    let mut context_imports = Vec::new();
+    let mut premises = Vec::new();
     let mut laws = Vec::new();
     let mut proofs = Vec::new();
     parser.eat_separators();
     while !parser.at(SyntaxKind::EOF) && !parser.has_error() {
         match parser.current_text() {
             "from" if laws.is_empty() => imports.push(parse_import(&mut parser)),
+            "context" if laws.is_empty() => {
+                if let Some(import) = parse_context_import(&mut parser) {
+                    context_imports.push(import);
+                }
+            }
+            "premise" if laws.is_empty() => {
+                if let Some(premise) = parse_premise(&mut parser) {
+                    premises.push(premise);
+                }
+            }
+            "premise" => parser.error("premise selections must precede laws"),
             "law" => laws.push(parse_declaration(&mut parser)),
             "proof" if !laws.is_empty() => {
                 if let Some(proof) = parse_proof(&mut parser) {
                     proofs.push(proof);
                 }
             }
+            "context" => parser.error("context imports must precede laws"),
             _ => parser.error("expected a target import or a `law` declaration"),
         }
         if !parser.has_error() {
@@ -151,8 +182,62 @@ fn parse_law_file(source: &str) -> Result<LawFile, ParseError> {
         .collect::<Result<_, _>>()?;
     Ok(LawFile {
         imports,
+        context_imports,
+        premises,
         laws,
         proofs,
+    })
+}
+
+fn parse_context_import(parser: &mut Parser<'_>) -> Option<LawContextImport> {
+    let start = parser.current_span().start;
+    parser.advance(); // context
+    if parser.current_text() != "from" {
+        parser.error("expected `from` after `context`");
+        return None;
+    }
+    let import = parse_import(parser);
+    let span = Span::new(start, import.span.end);
+    if import.private {
+        parser.report_here(ParseError::new(
+            Code::LawSyntax,
+            "context imports must name public types",
+            span,
+        ));
+        return None;
+    }
+    Some(LawContextImport {
+        module: import.module,
+        name: import.name,
+        span,
+    })
+}
+
+fn parse_premise(parser: &mut Parser<'_>) -> Option<LawPremise> {
+    let start = parser.current_span().start;
+    parser.advance();
+    let law = parser.current_text().to_owned();
+    if !parser.expect(SyntaxKind::IDENT) {
+        return None;
+    }
+    if parser.current_text() != "from" {
+        parser.error("expected `from` after the premise's law name");
+        return None;
+    }
+    let predicate = parse_import(parser);
+    let span = Span::new(start, predicate.span.end);
+    if predicate.private {
+        parser.report_here(ParseError::new(
+            Code::LawSyntax,
+            "premises must select public predicates",
+            span,
+        ));
+        return None;
+    }
+    Some(LawPremise {
+        law,
+        predicate,
+        span,
     })
 }
 
@@ -236,6 +321,10 @@ fn parse_proof_term(parser: &mut Parser<'_>, depth: usize) -> Option<ProofTerm> 
             parser.advance();
             Some(ProofTerm::Refl)
         }
+        "premise_false" => {
+            parser.advance();
+            Some(ProofTerm::PremiseFalse)
+        }
         "exact" => {
             parser.advance();
             parse_proof_ident(parser).map(ProofTerm::Exact)
@@ -261,7 +350,9 @@ fn parse_proof_term(parser: &mut Parser<'_>, depth: usize) -> Option<ProofTerm> 
         "induction" => parse_induction(parser, depth + 1),
         "cases" => parse_cases(parser, depth + 1),
         _ => {
-            parser.error("expected `refl`, `exact`, `congr`, `induction`, or `cases`");
+            parser.error(
+                "expected `refl`, `premise_false`, `exact`, `congr`, `induction`, or `cases`",
+            );
             None
         }
     }
@@ -345,12 +436,68 @@ mod tests {
         let source = format!("from Stats.List import private count\n{LAW}");
         let file = parse(&source).unwrap();
         assert_eq!(file.imports.len(), 1);
+        assert!(file.context_imports.is_empty());
         assert_eq!(file.imports[0].module, "Stats.List");
         assert_eq!(file.imports[0].name, "count");
         assert!(file.imports[0].private);
         assert_eq!(file.laws.len(), 1);
         assert_eq!(file.laws[0].name, "count");
         assert!(file.proofs.is_empty());
+    }
+
+    #[test]
+    fn context_imports_are_distinct_from_targets_and_preserve_offsets() {
+        let context = "context from Stats.List import Entry";
+        let source = format!("{context}\nfrom Stats.List import count\n{LAW}");
+        let file = parse(&source).unwrap();
+        assert_eq!(file.imports.len(), 1);
+        assert_eq!(file.imports[0].name, "count");
+        assert_eq!(file.context_imports.len(), 1);
+        let import = &file.context_imports[0];
+        assert_eq!(import.module, "Stats.List");
+        assert_eq!(import.name, "Entry");
+        assert_eq!(import.span, Span::new(0, context.len() as u32));
+        assert_eq!(
+            file.laws[0].span.start,
+            source.find("law count").unwrap() as u32
+        );
+        for bad in [
+            format!("context from Stats.List import private Entry\n{LAW}"),
+            format!("context from Stats.List import Entry, Other\n{LAW}"),
+            format!("{LAW}{context}\n"),
+            format!("context Stats.List import Entry\n{LAW}"),
+        ] {
+            assert!(parse(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn premise_selection_and_leaf_are_explicit_and_separate() {
+        let selection = "premise count from Stats.List import eligible";
+        let source = format!(
+            "from Stats.List import count\n{selection}\n{LAW}proof count do premise_false end\n"
+        );
+        let file = parse(&source).unwrap();
+        assert_eq!(file.imports.len(), 1);
+        assert_eq!(file.premises.len(), 1);
+        let premise = &file.premises[0];
+        assert_eq!(premise.law, "count");
+        assert_eq!(premise.predicate.module, "Stats.List");
+        assert_eq!(premise.predicate.name, "eligible");
+        let start = source.find(selection).unwrap() as u32;
+        assert_eq!(
+            premise.span,
+            Span::new(start, start + selection.len() as u32)
+        );
+        assert_eq!(file.proofs[0].term, ProofTerm::PremiseFalse);
+        for invalid in [
+            format!("{LAW}{selection}\n"),
+            format!("premise count from Stats import private eligible\n{LAW}"),
+            format!("premise count Stats import eligible\n{LAW}"),
+            format!("premise count from Stats import eligible(true)\n{LAW}"),
+        ] {
+            assert!(parse(&invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]

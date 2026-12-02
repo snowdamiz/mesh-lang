@@ -1167,6 +1167,14 @@ fn build_stdlib_modules(test_builtins: bool) -> StdlibModules {
     }
     modules.insert("Bytes".to_string(), bytes_mod);
 
+    modules.insert(
+        "Protobuf".to_string(),
+        builtins::protobuf_functions()
+            .into_iter()
+            .map(|(name, signature)| (name.to_string(), signature))
+            .collect(),
+    );
+
     let mut host_mod = HashMap::new();
     for name in [
         "secure_store_put",
@@ -1185,6 +1193,43 @@ fn build_stdlib_modules(test_builtins: bool) -> StdlibModules {
         );
     }
     modules.insert("Host".to_string(), host_mod);
+
+    let codec_result = |value| Ty::result(value, Ty::string());
+    for name in ["Gzip", "Zstd"] {
+        let mut module = HashMap::new();
+        module.insert(
+            "encode".to_string(),
+            Scheme::mono(Ty::fun(vec![Ty::bytes()], codec_result(Ty::bytes()))),
+        );
+        module.insert(
+            "decode".to_string(),
+            Scheme::mono(Ty::fun(
+                vec![Ty::bytes(), Ty::int()],
+                codec_result(Ty::bytes()),
+            )),
+        );
+        module.insert(
+            "decoder".to_string(),
+            Scheme::mono(Ty::fun(vec![Ty::int()], codec_result(Ty::codec_decoder()))),
+        );
+        modules.insert(name.to_string(), module);
+    }
+    let mut codec_decoder_mod = HashMap::new();
+    codec_decoder_mod.insert(
+        "push".to_string(),
+        Scheme::mono(Ty::fun(
+            vec![Ty::codec_decoder(), Ty::bytes()],
+            codec_result(Ty::bytes()),
+        )),
+    );
+    codec_decoder_mod.insert(
+        "finish".to_string(),
+        Scheme::mono(Ty::fun(
+            vec![Ty::codec_decoder()],
+            codec_result(Ty::Tuple(vec![])),
+        )),
+    );
+    modules.insert("CodecDecoder".to_string(), codec_decoder_mod);
 
     let bytes_builder = Ty::bytes_builder();
     let builder_result = |value| Ty::result(value, Ty::binary_error());
@@ -4727,6 +4772,22 @@ pub fn infer(parse: &Parse) -> TypeckResult {
 /// symbols from already-type-checked dependency modules, which are
 /// pre-seeded into the type environments before inference begins.
 pub fn infer_with_imports(parse: &Parse, import_ctx: &ImportContext) -> TypeckResult {
+    infer_with_imports_impl(parse, import_ctx, false)
+        .expect("ordinary imports do not use strict nominal context validation")
+}
+
+pub(crate) fn infer_with_nominal_context(
+    parse: &Parse,
+    import_ctx: &ImportContext,
+) -> Result<TypeckResult, (String, String)> {
+    infer_with_imports_impl(parse, import_ctx, true)
+}
+
+fn infer_with_imports_impl(
+    parse: &Parse,
+    import_ctx: &ImportContext,
+    strict_nominal_context: bool,
+) -> Result<TypeckResult, (String, String)> {
     let mut ctx = InferCtx::new();
     ctx.project_modules = import_ctx.project_modules.clone();
     ctx.current_module = import_ctx.current_module.clone();
@@ -4845,6 +4906,33 @@ pub fn infer_with_imports(parse: &Parse, import_ctx: &ImportContext) -> TypeckRe
     });
 
     let builtin_types = builtin_type_names(&env, &type_registry, &trait_registry);
+    if strict_nominal_context {
+        let mut names = Vec::new();
+        for exports in import_ctx.module_exports.values() {
+            for name in exports.struct_defs.keys() {
+                names.push((name, name));
+            }
+            for (name, def) in &exports.sum_type_defs {
+                names.push((name, name));
+                names.extend(def.variants.iter().map(|variant| (name, &variant.name)));
+            }
+        }
+        names.sort_unstable();
+        let mut seen = FxHashSet::default();
+        for (nominal, name) in names {
+            if builtin_types.contains(name)
+                || is_known_type(name, &type_registry)
+                || env.lookup(name).is_some()
+                || matches!(
+                    name.as_str(),
+                    "Self" | "Fun" | "Succ" | crate::proof_values::PROOF_TYPE
+                )
+                || !seen.insert(name)
+            {
+                return Err((nominal.clone(), name.clone()));
+            }
+        }
+    }
     ctx.builtin_types = builtin_types.clone();
 
     // Pre-seed with imported trait defs (XMOD-05: globally visible)
@@ -5541,7 +5629,7 @@ pub fn infer_with_imports(parse: &Parse, import_ctx: &ImportContext) -> TypeckRe
         .map(|(mod_name, functions)| (mod_name.clone(), functions.keys().cloned().collect()))
         .collect();
 
-    TypeckResult {
+    Ok(TypeckResult {
         proof_values: local_proof_values,
         types: resolved_types,
         errors: ctx.errors,
@@ -5566,12 +5654,13 @@ pub fn infer_with_imports(parse: &Parse, import_ctx: &ImportContext) -> TypeckRe
         fn_constraints,
         assoc_projections,
         plaintext: plaintext.facts,
-    }
+    })
 }
 
 fn register_crypto_v2_types(type_registry: &mut TypeRegistry) {
     for resource in [
         "BytesBuilder",
+        "CodecDecoder",
         "SecretMap",
         "StorageKey",
         "X25519PrivateKey",

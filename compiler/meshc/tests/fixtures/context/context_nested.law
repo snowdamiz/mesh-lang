@@ -1,0 +1,31 @@
+context from ContextNested import Selection
+from ContextNested import choose_reading
+
+law choose_reading(left :: Bool, n :: Int, right :: Bool) -> Selection do
+  if !right do
+    if !left do
+      Neither(n)
+    else
+      FirstOnly(n)
+    end
+  else
+    if !left do
+      LastOnly(n)
+    else
+      Both(n)
+    end
+  end
+end
+
+proof choose_reading do
+  cases right do
+    false -> cases left do
+      false -> refl
+      true -> refl
+    end
+    true -> cases left do
+      false -> refl
+      true -> refl
+    end
+  end
+end

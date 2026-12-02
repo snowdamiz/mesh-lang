@@ -24,7 +24,9 @@ use mesh_parser::syntax_kind::SyntaxKind;
 use mesh_parser::Parse;
 use mesh_typeck::error::TypeError;
 use mesh_typeck::ty::{NatIndex, Ty, TyVar};
-use mesh_typeck::{ClusteredRouteWrapperMetadata, TraitRegistry, TypeckResult};
+use mesh_typeck::{
+    ClusteredRouteWrapperMetadata, StructDefInfo, TraitRegistry, TypeRegistry, TypeckResult,
+};
 use rowan::TextRange;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -657,7 +659,10 @@ impl<'a> Lowerer<'a> {
             .map(|(name, modes)| (name.clone(), modes.clone()))
             .collect();
         for (name, modes) in typeck.function_ownership.iter() {
-            if name.starts_with("crypto_") || name.starts_with("bytes_builder_") {
+            if name.starts_with("crypto_")
+                || name.starts_with("bytes_builder_")
+                || name.starts_with("codec_decoder_")
+            {
                 ownership_signatures
                     .entry(format!("mesh_{name}"))
                     .or_insert_with(|| modes.clone());
@@ -2339,6 +2344,14 @@ impl<'a> Lowerer<'a> {
             MirType::FnPtr(vec![MirType::Ptr, MirType::Ptr], Box::new(MirType::Ptr)),
         );
         self.known_functions.insert(
+            "mesh_crypto_rs256_sign".to_string(),
+            MirType::FnPtr(vec![MirType::Ptr, MirType::Ptr], Box::new(MirType::Ptr)),
+        );
+        self.known_functions.insert(
+            "mesh_crypto_rs256_verify".to_string(),
+            MirType::FnPtr(vec![MirType::Ptr; 3], Box::new(MirType::Ptr)),
+        );
+        self.known_functions.insert(
             "mesh_crypto_hkdf_sha256".to_string(),
             MirType::FnPtr(
                 vec![MirType::Ptr, MirType::Ptr, MirType::Ptr, MirType::Int],
@@ -2594,6 +2607,81 @@ impl<'a> Lowerer<'a> {
             "mesh_hex_decode".to_string(),
             MirType::FnPtr(vec![MirType::String], Box::new(MirType::Ptr)),
         );
+        // Schema-independent protobuf wire functions.
+        self.known_functions.insert(
+            "mesh_protobuf_next_field".to_string(),
+            MirType::FnPtr(
+                vec![MirType::Ptr, MirType::Int, MirType::Int, MirType::Int],
+                Box::new(MirType::Ptr),
+            ),
+        );
+        self.known_functions.insert(
+            "mesh_protobuf_validate".to_string(),
+            MirType::FnPtr(
+                vec![
+                    MirType::Ptr,
+                    MirType::Int,
+                    MirType::Int,
+                    MirType::Int,
+                    MirType::Int,
+                ],
+                Box::new(MirType::Ptr),
+            ),
+        );
+        for name in [
+            "mesh_protobuf_varint_end",
+            "mesh_protobuf_read_varint",
+            "mesh_protobuf_read_int64",
+            "mesh_protobuf_read_sint64",
+            "mesh_protobuf_read_fixed32",
+            "mesh_protobuf_read_fixed64",
+            "mesh_protobuf_read_float",
+            "mesh_protobuf_read_double",
+        ] {
+            self.known_functions.insert(
+                name.to_string(),
+                MirType::FnPtr(
+                    vec![MirType::Ptr, MirType::Int, MirType::Int],
+                    Box::new(MirType::Ptr),
+                ),
+            );
+        }
+        self.known_functions.insert(
+            "mesh_protobuf_encode_varint_value".to_string(),
+            MirType::FnPtr(vec![MirType::Ptr], Box::new(MirType::Ptr)),
+        );
+        for name in [
+            "mesh_protobuf_encode_varint",
+            "mesh_protobuf_encode_fixed32",
+            "mesh_protobuf_encode_fixed64",
+            "mesh_protobuf_encode_bytes",
+        ] {
+            self.known_functions.insert(
+                name.to_string(),
+                MirType::FnPtr(
+                    vec![MirType::Int, MirType::Ptr, MirType::Int],
+                    Box::new(MirType::Ptr),
+                ),
+            );
+        }
+        for name in ["mesh_protobuf_encode_int64", "mesh_protobuf_encode_sint64"] {
+            self.known_functions.insert(
+                name.to_string(),
+                MirType::FnPtr(
+                    vec![MirType::Int, MirType::Int, MirType::Int],
+                    Box::new(MirType::Ptr),
+                ),
+            );
+        }
+        for name in ["mesh_protobuf_encode_float", "mesh_protobuf_encode_double"] {
+            self.known_functions.insert(
+                name.to_string(),
+                MirType::FnPtr(
+                    vec![MirType::Int, MirType::Float, MirType::Int],
+                    Box::new(MirType::Ptr),
+                ),
+            );
+        }
         self.known_functions.insert(
             "mesh_bytes_empty".to_string(),
             MirType::FnPtr(vec![], Box::new(MirType::Ptr)),
@@ -2701,6 +2789,33 @@ impl<'a> Lowerer<'a> {
                 MirType::FnPtr(vec![MirType::Ptr], Box::new(MirType::Ptr)),
             );
         }
+        for name in [
+            "mesh_gzip_encode",
+            "mesh_zstd_encode",
+            "mesh_codec_decoder_finish",
+        ] {
+            self.known_functions.insert(
+                name.to_string(),
+                MirType::FnPtr(vec![MirType::Ptr], Box::new(MirType::Ptr)),
+            );
+        }
+        for name in ["mesh_gzip_decode", "mesh_zstd_decode"] {
+            self.known_functions.insert(
+                name.to_string(),
+                MirType::FnPtr(vec![MirType::Ptr, MirType::Int], Box::new(MirType::Ptr)),
+            );
+        }
+        for name in ["mesh_gzip_decoder", "mesh_zstd_decoder"] {
+            self.known_functions.insert(
+                name.to_string(),
+                MirType::FnPtr(vec![MirType::Int], Box::new(MirType::Ptr)),
+            );
+        }
+        self.known_functions.insert(
+            "mesh_codec_decoder_push".to_string(),
+            MirType::FnPtr(vec![MirType::Ptr, MirType::Ptr], Box::new(MirType::Ptr)),
+        );
+
         self.known_functions.insert(
             "mesh_bytes_builder_new".to_string(),
             MirType::FnPtr(vec![MirType::Int], Box::new(MirType::Ptr)),
@@ -5731,17 +5846,7 @@ impl<'a> Lowerer<'a> {
             .get(&name)
             .expect("the type checker registers every struct");
 
-        let fields: Vec<(String, MirType)> = info
-            .fields
-            .iter()
-            // A tuple field holds the pointer to its heap block.
-            .map(|(fname, fty)| {
-                (
-                    fname.clone(),
-                    runtime_value_type(resolve_type(fty, registry)),
-                )
-            })
-            .collect();
+        let fields = checked_struct_fields(info, registry);
 
         // Check if this is a generic struct (trait functions generated lazily at instantiation).
         let has_generic_params = !info.generic_params.is_empty();
@@ -9859,6 +9964,7 @@ impl<'a> Lowerer<'a> {
         let prefix = match base_name {
             "WsClient" => "ws_client".to_string(),
             "BytesBuilder" => "bytes_builder".to_string(),
+            "CodecDecoder" => "codec_decoder".to_string(),
             "SecretMap" => "secret_map".to_string(),
             "StorageKey" => "storage_key".to_string(),
             "X25519PrivateKey" => "x25519_private_key".to_string(),
@@ -15014,8 +15120,12 @@ const STDLIB_MODULES: &[&str] = &[
     "Migration", // Phase 101
     "Regex",     // Phase 119
     "Bytes",
+    "Protobuf",
     "Host",
     "BytesBuilder",
+    "Gzip",
+    "Zstd",
+    "CodecDecoder",
     "Secret",
     "SecretMap",
     "StorageKey",
@@ -15108,6 +15218,8 @@ fn map_builtin_name(name: &str) -> String {
         "crypto_random_bytes" => "mesh_crypto_random_bytes".to_string(),
         "crypto_hmac_sha256" => "mesh_crypto_hmac_sha256".to_string(),
         "crypto_hmac_sha256_tag" => "mesh_crypto_hmac_sha256_tag".to_string(),
+        "crypto_rs256_sign" => "mesh_crypto_rs256_sign".to_string(),
+        "crypto_rs256_verify" => "mesh_crypto_rs256_verify".to_string(),
         "crypto_hkdf_sha256" => "mesh_crypto_hkdf_sha256".to_string(),
         "crypto_argon2id" => "mesh_crypto_argon2id".to_string(),
         "crypto_x25519_generate" => "mesh_crypto_x25519_generate".to_string(),
@@ -15162,6 +15274,25 @@ fn map_builtin_name(name: &str) -> String {
         "hex_encode" => "mesh_hex_encode".to_string(),
         "hex_decode" => "mesh_hex_decode".to_string(),
         // Binary-safe Bytes functions
+        "protobuf_next_field" => "mesh_protobuf_next_field".to_string(),
+        "protobuf_validate" => "mesh_protobuf_validate".to_string(),
+        "protobuf_varint_end" => "mesh_protobuf_varint_end".to_string(),
+        "protobuf_read_varint" => "mesh_protobuf_read_varint".to_string(),
+        "protobuf_read_int64" => "mesh_protobuf_read_int64".to_string(),
+        "protobuf_read_sint64" => "mesh_protobuf_read_sint64".to_string(),
+        "protobuf_read_fixed32" => "mesh_protobuf_read_fixed32".to_string(),
+        "protobuf_read_fixed64" => "mesh_protobuf_read_fixed64".to_string(),
+        "protobuf_read_float" => "mesh_protobuf_read_float".to_string(),
+        "protobuf_read_double" => "mesh_protobuf_read_double".to_string(),
+        "protobuf_encode_varint_value" => "mesh_protobuf_encode_varint_value".to_string(),
+        "protobuf_encode_varint" => "mesh_protobuf_encode_varint".to_string(),
+        "protobuf_encode_int64" => "mesh_protobuf_encode_int64".to_string(),
+        "protobuf_encode_sint64" => "mesh_protobuf_encode_sint64".to_string(),
+        "protobuf_encode_fixed32" => "mesh_protobuf_encode_fixed32".to_string(),
+        "protobuf_encode_fixed64" => "mesh_protobuf_encode_fixed64".to_string(),
+        "protobuf_encode_float" => "mesh_protobuf_encode_float".to_string(),
+        "protobuf_encode_double" => "mesh_protobuf_encode_double".to_string(),
+        "protobuf_encode_bytes" => "mesh_protobuf_encode_bytes".to_string(),
         "bytes_empty" => "mesh_bytes_empty".to_string(),
         "bytes_from_list" => "mesh_bytes_from_list".to_string(),
         "bytes_to_list" => "mesh_bytes_to_list".to_string(),
@@ -15190,6 +15321,16 @@ fn map_builtin_name(name: &str) -> String {
         "bytes_write_u16_be" => "mesh_bytes_write_u16_be".to_string(),
         "bytes_write_u32_be" => "mesh_bytes_write_u32_be".to_string(),
         "bytes_write_u64_be" => "mesh_bytes_write_u64_be".to_string(),
+        "codecdecoder_push" => "mesh_codec_decoder_push".to_string(),
+        "codecdecoder_finish" => "mesh_codec_decoder_finish".to_string(),
+        "gzip_encode"
+        | "gzip_decode"
+        | "gzip_decoder"
+        | "zstd_encode"
+        | "zstd_decode"
+        | "zstd_decoder"
+        | "codec_decoder_push"
+        | "codec_decoder_finish" => format!("mesh_{name}"),
         "bytes_builder_new" => "mesh_bytes_builder_new".to_string(),
         "bytes_builder_write_u8" => "mesh_bytes_builder_write_u8".to_string(),
         "bytes_builder_write_u16_be" => "mesh_bytes_builder_write_u16_be".to_string(),
@@ -16611,6 +16752,15 @@ fn collect_bound_names(expr: &MirExpr, bound: &mut HashSet<String>) {
 
 // ── Public API ───────────────────────────────────────────────────────
 
+/// Layout of an ordinary checked struct, also used for selected contextual
+/// law imports. A tuple field holds the pointer to its heap block.
+fn checked_struct_fields(info: &StructDefInfo, registry: &TypeRegistry) -> Vec<(String, MirType)> {
+    info.fields
+        .iter()
+        .map(|(name, ty)| (name.clone(), runtime_value_type(resolve_type(ty, registry))))
+        .collect()
+}
+
 /// Lower a parsed and type-checked Mesh program to MIR.
 ///
 /// This is the main entry point for AST-to-MIR conversion. It walks the
@@ -16775,6 +16925,34 @@ pub fn lower_module_to_mir_with_signatures<'a>(
     .map(|lowered| (lowered.module, lowered.signatures))
 }
 
+/// Lower a checked standalone law, with only its selected nominal layout
+/// imports. No project code, default methods, specializations or exports are
+/// supplied to this lowering. The checked law registry already contains the
+/// selected sums (registered by ordinary sum lowering) and builtin types.
+/// The caller must compare these layouts and the lowered signature with the
+/// real checked project before interpreting the result.
+pub fn lower_contextual_law_to_mir_with_signatures(
+    parse: &Parse,
+    typeck: &TypeckResult,
+    selected: &TypeRegistry,
+    source_id: MirSourceId,
+) -> Result<(MirModule, Vec<LoweredSignature>), Diagnostic> {
+    lower_module_with_layout_context(
+        parse,
+        typeck,
+        "",
+        &HashSet::new(),
+        &HashMap::new(),
+        &[],
+        |_| Some(source_id),
+        &[],
+        true,
+        Some(selected),
+    )
+    .and_then(LoweredModule::without_errors)
+    .map(|lowered| (lowered.module, lowered.signatures))
+}
+
 pub struct LoweredModule {
     pub module: MirModule,
     pub signatures: Vec<LoweredSignature>,
@@ -16871,6 +17049,32 @@ pub fn lower_module_with_diagnostics<'a>(
     source_id: impl Fn(&Parse) -> Option<MirSourceId>,
     files: &'a [mesh_diagnostics::SourceFile],
     collect_signatures: bool,
+) -> Result<LoweredModule, Diagnostic> {
+    lower_module_with_layout_context(
+        parse,
+        typeck,
+        module_name,
+        pub_fns,
+        inferred_fn_usage_types,
+        other_modules,
+        source_id,
+        files,
+        collect_signatures,
+        None,
+    )
+}
+
+fn lower_module_with_layout_context<'a>(
+    parse: &'a Parse,
+    typeck: &'a TypeckResult,
+    module_name: &str,
+    pub_fns: &HashSet<String>,
+    inferred_fn_usage_types: &HashMap<String, Vec<Ty>>,
+    other_modules: &[(&'a Parse, &'a TypeckResult)],
+    source_id: impl Fn(&Parse) -> Option<MirSourceId>,
+    files: &'a [mesh_diagnostics::SourceFile],
+    collect_signatures: bool,
+    selected: Option<&TypeRegistry>,
 ) -> Result<LoweredModule, Diagnostic> {
     if !collect_signatures
         && (!typeck.proof_values.is_empty() || typeck.types.values().any(Ty::contains_proof))
@@ -17162,6 +17366,31 @@ pub fn lower_module_with_diagnostics<'a>(
                     );
                 }
             }
+        }
+    }
+
+    // Imported ordinary concrete structs normally get their native layout
+    // from the defining module at merge. A standalone law has no such merge.
+    // Seed only the retained selected layouts, without deriving methods or
+    // bringing the defining module into its namespace.
+    if let Some(selected) = selected {
+        let mut names: Vec<_> = selected.struct_defs.keys().collect();
+        names.sort_unstable();
+        for name in names {
+            let info = &selected.struct_defs[name];
+            if !info.generic_params.is_empty()
+                || info.schema.is_some()
+                || lowerer.structs.iter().any(|def| def.name == *name)
+                || lowerer.sum_types.iter().any(|def| def.name == *name)
+            {
+                return Err(Diagnostic::internal(format!(
+                    "invalid selected contextual struct layout for `{name}`"
+                )));
+            }
+            lowerer.structs.push(MirStructDef {
+                name: name.clone(),
+                fields: checked_struct_fields(info, &typeck.type_registry),
+            });
         }
     }
 
@@ -18273,6 +18502,12 @@ end
             "fn hmac(key :: borrow SecretBytes, message :: Bytes) -> Result<SecretBytes, CryptoError> do\n\
                Crypto.hmac_sha256(key, message)\n\
              end\n\
+             fn rs_sign(key :: borrow SecretBytes, message :: Bytes) -> Result<Bytes, CryptoError> do\n\
+               Crypto.rs256_sign(key, message)\n\
+             end\n\
+             fn rs_verify(key :: Bytes, message :: Bytes, signature :: Bytes) -> Result<Bool, CryptoError> do\n\
+               crypto_rs256_verify(key, message, signature)\n\
+             end\n\
              fn derive(password :: borrow SecretBytes, salt :: Bytes) -> Result<SecretBytes, CryptoError> do\n\
                Crypto.argon2id(password, salt, 32, 3, 1, 32)\n\
              end\n\
@@ -18319,6 +18554,36 @@ end
             MirExpr::Call { args, ty: MirType::SumType(name), .. }
                 if name == "Result_SecretBytes_CryptoError"
                     && matches!(args.first(), Some(MirExpr::ResourceBorrow { .. }))
+        ));
+
+        let rs_sign = find_call(
+            &mir.functions
+                .iter()
+                .find(|function| function.name == "rs_sign")
+                .unwrap()
+                .body,
+            "mesh_crypto_rs256_sign",
+        )
+        .expect("RS256 sign runtime call");
+        assert!(matches!(
+            rs_sign,
+            MirExpr::Call { args, ty: MirType::SumType(name), .. }
+                if name == "Result_Ptr_CryptoError"
+                    && args.len() == 2
+                    && matches!(args.first(), Some(MirExpr::ResourceBorrow { .. }))
+        ));
+        let rs_verify = find_call(
+            &mir.functions
+                .iter()
+                .find(|function| function.name == "rs_verify")
+                .unwrap()
+                .body,
+            "mesh_crypto_rs256_verify",
+        )
+        .expect("RS256 verify runtime call");
+        assert!(matches!(
+            rs_verify,
+            MirExpr::Call { args, ty: MirType::SumType(_), .. } if args.len() == 3
         ));
 
         let argon2id = find_call(

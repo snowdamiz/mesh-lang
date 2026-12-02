@@ -318,6 +318,10 @@ impl Ty {
         Ty::Con(TyCon::new("BinaryError"))
     }
 
+    pub fn codec_decoder() -> Ty {
+        Ty::Con(TyCon::new("CodecDecoder"))
+    }
+
     pub fn bytes_builder() -> Ty {
         Ty::Con(TyCon::new("BytesBuilder"))
     }

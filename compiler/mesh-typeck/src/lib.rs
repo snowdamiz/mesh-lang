@@ -465,6 +465,21 @@ pub fn check_with_imports(parse: &mesh_parser::Parse, import_ctx: &ImportContext
     infer::infer_with_imports(parse, import_ctx)
 }
 
+/// Type-check an expected law body with explicitly selected checked nominal
+/// exports. Ordinary nominal constructors use unqualified registry keys;
+/// unlike normal imports, this entry point refuses any builtin or imported
+/// constructor/type name collision before seeding that registry.
+///
+/// The caller must supply only public, already-resolved nominal exports with
+/// established declaration identity. An error names the nominal and conflicting
+/// symbol so the law binder can diagnose the import rather than the body.
+pub fn check_with_nominal_context(
+    parse: &mesh_parser::Parse,
+    import_ctx: &ImportContext,
+) -> Result<TypeckResult, (String, String)> {
+    infer::infer_with_nominal_context(parse, import_ctx)
+}
+
 /// Collect what a type-checked module exports: its public functions (each
 /// arity of an overloaded one), structs, sum types, aliases and interfaces,
 /// its actors and services, and the impls it declares or derives, with the
