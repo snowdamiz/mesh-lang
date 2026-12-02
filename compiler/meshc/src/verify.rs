@@ -2845,6 +2845,16 @@ fn with_contextual_law<T>(
         session.check_contextual_premise(&checked)?;
         return Ok(ContextualAdmission::UnsupportedModel(reason));
     }
+    if !law
+        .expected_types
+        .layout_only_nominal_constructors()
+        .is_empty()
+    {
+        return Err(
+            "Contextual law with layout-only constructors is not eligible for proof admission"
+                .into(),
+        );
+    }
     let admitted = session.admit_contextual_result(checked)?;
     Ok(ContextualAdmission::Admitted(consume(
         &session,
@@ -2928,6 +2938,17 @@ fn prove(
     proof_settings: verify_proof::Settings<'_>,
     mode: Mode<'_>,
 ) -> Result<Verdict, verify_solver::EncodingError> {
+    if law.context.is_none()
+        && !law
+            .expected_types
+            .layout_only_nominal_constructors()
+            .is_empty()
+    {
+        return Err(verify_solver::EncodingError::new(
+            Code::LawUnverified,
+            "Layout-only constructors require a checked nominal context",
+        ));
+    }
     if !law.helpers.is_empty() {
         return private_helpers::prove(law, project, checked, modules, signatures, mode);
     }
@@ -3623,6 +3644,400 @@ mod contextual_admission_tests {
             .iter()
             .position(|id| *id == fixture.law.module_id)
             .unwrap()
+    }
+
+    const MATCHER_PENDING: &str =
+        include_str!("../tests/fixtures/context/bind_simple_matcher/laws-pending/selection.law");
+
+    fn bind_matcher_pending(
+        requirement: &str,
+        project: &ProjectData,
+        checked: &CheckedProject,
+    ) -> Result<Vec<BoundLaw>, Diagnostic> {
+        let path = "laws-pending/selection.law";
+        let source = SourceFile::new(PathBuf::from(path), requirement.to_owned());
+        bind_file(
+            "bind-loader-gate",
+            path,
+            &source,
+            mesh_parser::law::parse(requirement).unwrap(),
+            project,
+            checked,
+        )
+    }
+
+    fn authentic_matcher_fixture() -> Fixture {
+        let directory = tempfile::tempdir().unwrap();
+        for (path, source) in [
+            (
+                "mesh.toml",
+                include_str!("../tests/fixtures/context/bind_simple_matcher/mesh.toml"),
+            ),
+            (
+                "main.mpl",
+                include_str!("../tests/fixtures/context/bind_simple_matcher/main.mpl"),
+            ),
+            (
+                "matcher.mpl",
+                include_str!("../tests/fixtures/context/bind_simple_matcher/matcher.mpl"),
+            ),
+            (
+                "laws/selection.law",
+                include_str!("../tests/fixtures/context/bind_simple_matcher/laws/selection.law"),
+            ),
+            ("laws-pending/selection.law", MATCHER_PENDING),
+            (
+                "laws-pending/README.md",
+                include_str!(
+                    "../tests/fixtures/context/bind_simple_matcher/laws-pending/README.md"
+                ),
+            ),
+            (
+                "tests/matcher.test.mpl",
+                include_str!(
+                    "../tests/fixtures/context/bind_simple_matcher/tests/matcher.test.mpl"
+                ),
+            ),
+        ] {
+            let path = directory.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, source).unwrap();
+        }
+        let project = load_modules(directory.path(), None, &[], false, &read_file).unwrap();
+        let mut checked = check_project(&project, false);
+        for result in &checked.typeck {
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+        }
+        let mut laws = bind_matcher_pending(MATCHER_PENDING, &project, &checked).unwrap();
+        assert_eq!(laws.len(), 1);
+        let law = laws.pop().unwrap();
+        let ids = source_ids(&project);
+        let mut lowering = crate::VerificationLowering::default();
+        let modules = crate::lower_checked_modules(
+            &project,
+            &mut checked,
+            |parse| ids.get(&std::ptr::from_ref(parse)).copied(),
+            &[],
+            Some(&mut lowering),
+            &mut Reporter::stderr(mesh_diagnostics::Format::Json),
+        )
+        .unwrap();
+        Fixture {
+            _directory: directory,
+            project,
+            checked,
+            modules,
+            signatures: lowering.signatures,
+            law,
+        }
+    }
+
+    #[test]
+    fn authentic_matcher_binds_unused_conflicting_constructor_before_model_refusal() {
+        let mut fixture = authentic_matcher_fixture();
+        let law = &fixture.law;
+        let context = law.context.as_ref().unwrap();
+        assert_eq!(
+            law.expected_types.layout_only_nominal_constructors(),
+            &[("Value".to_owned(), "Text".to_owned())]
+        );
+        assert_eq!(
+            context
+                .nominal_owners
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["Fields", "Match", "Value", "Winner"]
+        );
+        assert!(context
+            .nominal_owners
+            .values()
+            .all(|owner| owner.module == "Matcher" && owner.id == law.module_id));
+        let owner = owner_index(&fixture);
+        for registry in [
+            &context.selected,
+            &law.expected_types.type_registry,
+            &fixture.checked.typeck[law.module_id.0 as usize].type_registry,
+        ] {
+            let variants = &registry.sum_type_defs["Value"].variants;
+            assert_eq!(variants.len(), 3);
+            for (variant, (name, ty)) in variants.iter().zip([
+                ("Whole", Ty::int()),
+                ("Decimal", Ty::float()),
+                ("Text", Ty::string()),
+            ]) {
+                assert_eq!(variant.name, name);
+                assert!(
+                    matches!(variant.fields.as_slice(), [mesh_typeck::VariantFieldInfo::Positional(field)] if *field == ty)
+                );
+            }
+        }
+
+        // The original unsupported signature still controls the outcome; the
+        // withheld name is not a new model-limitation classification.
+        let reason = "checked signature type `Option<Match>`";
+        assert_refused(&fixture, Code::LawUnsupported, reason);
+
+        for expression in [
+            "let _ = Text(\"sample\")",
+            "let _ = Value.Text(\"sample\")",
+            "let _ = DbValue.Text(\"sample\")",
+            "let _ = case Value.Whole(1) do\n    Text(_) -> 1\n    _ -> 0\n  end",
+            "let _ = case Value.Whole(1) do\n    Value.Text(_) -> 1\n    _ -> 0\n  end",
+            "let _ = case Value.Whole(1) do\n    Text -> 1\n    _ -> 0\n  end",
+        ] {
+            let bad = MATCHER_PENDING.replace(
+                "  case (first, candidate) do",
+                &format!("  {expression}\n  case (first, candidate) do"),
+            );
+            let error = bind_matcher_pending(&bad, &fixture.project, &fixture.checked)
+                .err()
+                .expect("conflicting spelling must not bind");
+            assert_eq!(error.code(), Code::LawBindingUnresolved);
+            assert!(
+                error.message().contains(
+                    "Context import `Value` conflicts with type or constructor name `Text`"
+                ),
+                "{error:?}"
+            );
+        }
+
+        let missing = MATCHER_PENDING.replace("context from Matcher import Value\n", "");
+        let error = bind_matcher_pending(&missing, &fixture.project, &fixture.checked)
+            .err()
+            .expect("incomplete nominal closure must not bind");
+        assert_eq!(error.code(), Code::LawBindingUnresolved);
+        assert!(error.message().contains("unbound or inadmissible type"));
+
+        let original = fixture.modules[owner].clone();
+        let value = original
+            .sum_types
+            .iter()
+            .find(|def| def.name == "Value")
+            .unwrap();
+        assert_eq!(
+            value
+                .variants
+                .iter()
+                .map(|variant| (
+                    variant.name.as_str(),
+                    variant.tag,
+                    variant.fields.as_slice()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("Whole", 0, [MirType::Int].as_slice()),
+                ("Decimal", 1, [MirType::Float].as_slice()),
+                ("Text", 2, [MirType::String].as_slice()),
+            ]
+        );
+        for mutation in 0..4 {
+            let mut wrong = original.clone();
+            let variants = &mut wrong
+                .sum_types
+                .iter_mut()
+                .find(|def| def.name == "Value")
+                .unwrap()
+                .variants;
+            match mutation {
+                0 => variants[2].tag = 0,
+                1 => variants[2].fields[0] = MirType::Int,
+                2 => {
+                    variants.pop();
+                }
+                _ => variants.swap(0, 2),
+            }
+            fixture.modules[owner] = wrong;
+            assert_refused(
+                &fixture,
+                Code::LawUnverified,
+                "native MIR layout disagree for `Value`",
+            );
+        }
+        fixture.modules[owner] = original;
+        assert_refused(&fixture, Code::LawUnsupported, reason);
+
+        // A layout-only variant is not optional in the checked registry either.
+        let value = fixture.law.expected_types.type_registry.sum_type_defs["Value"].clone();
+        fixture
+            .law
+            .expected_types
+            .type_registry
+            .sum_type_defs
+            .get_mut("Value")
+            .unwrap()
+            .variants
+            .pop();
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "checked contextual nominal layout disagrees for `Value`",
+        );
+        fixture
+            .law
+            .expected_types
+            .type_registry
+            .sum_type_defs
+            .insert("Value".into(), value);
+        assert_refused(&fixture, Code::LawUnsupported, reason);
+
+        // Independently lower the expected expression and corrupt its hidden
+        // variant's concrete layout. The same admission gate must refuse it.
+        let law = &fixture.law;
+        let context = law.context.as_ref().unwrap();
+        let (expected_module, entries) =
+            mesh_codegen::mir::lower::lower_contextual_law_to_mir_with_signatures(
+                &law.expected,
+                &law.expected_types,
+                &context.selected,
+                MirSourceId(fixture.project.module_parses.len()),
+            )
+            .unwrap();
+        let declarations = verify_proof::nominal_declarations(&fixture.project, &fixture.checked);
+        let callees = verify_proof::checked_callees(
+            &fixture.project,
+            &fixture.checked,
+            &fixture.modules,
+            &fixture.signatures,
+        );
+        let actual = callees[law.symbol.as_str()];
+        let session = verify_proof::ModelSession::new(&fixture.modules, &declarations)
+            .with_callees(callees)
+            .with_project_owners(&fixture.project, &law.entry.target.package);
+        let entry = &entries[0];
+        let check = |module: &MirModule| {
+            session
+                .check_contextual_result(
+                    context.owner,
+                    &context.module,
+                    &law.entry.target.package,
+                    &context.selected,
+                    &contextual_nominal_owners(context, &fixture.project, &fixture.checked)
+                        .unwrap(),
+                    actual,
+                    verify_proof::CheckedCallee {
+                        function: lowered_function(module, &entry.symbol).unwrap(),
+                        signature: &entry.signature,
+                        registry: &law.expected_types.type_registry,
+                        lowering: Some(entry),
+                    },
+                    None,
+                    module,
+                )
+                .map(|_| ())
+        };
+        check(&expected_module).unwrap();
+        for mutation in 0..3 {
+            let mut wrong = expected_module.clone();
+            let variants = &mut wrong
+                .sum_types
+                .iter_mut()
+                .find(|def| def.name == "Value")
+                .unwrap()
+                .variants;
+            match mutation {
+                0 => variants[2].tag = 0,
+                1 => variants[2].fields[0] = MirType::Int,
+                _ => {
+                    variants.pop();
+                }
+            }
+            assert!(check(&wrong)
+                .unwrap_err()
+                .reason
+                .contains("native MIR layout disagree for `Value`"));
+        }
+    }
+
+    #[test]
+    fn layout_only_constructor_binding_remains_ineligible_for_proof_and_replay() {
+        let implementation = "pub type Payload do\n  Text(Int)\nend\npub fn keep(value :: Payload) -> Payload = value\n";
+        let requirement = "context from Collision import Payload\nfrom Collision import keep\nlaw keep(value :: Payload) -> Payload do value end\n";
+        let reason = "layout-only constructors is not eligible for proof admission";
+        let mut no_proof = fixture("collision.mpl", implementation, requirement);
+        assert!(
+            contextual_model_limitation(&no_proof.law, no_proof.law.context.as_ref().unwrap())
+                .is_none()
+        );
+        assert_refused(&no_proof, Code::LawUnverified, reason);
+        let context = no_proof.law.context.take();
+        assert_refused(
+            &no_proof,
+            Code::LawUnverified,
+            "Layout-only constructors require a checked nominal context",
+        );
+        no_proof.law.context = context;
+        let authored = fixture(
+            "collision.mpl",
+            implementation,
+            &format!("{requirement}proof keep do refl end\n"),
+        );
+        assert!(authored.law.proof.is_some());
+        assert_refused(&authored, Code::LawUnverified, reason);
+
+        // A previously supported scalar verification route must still emit
+        // and replay its genuine evidence. Passing that artifact to the
+        // context-only prove route must not bypass the new refusal.
+        let scalar = fixture(
+            "scalar_keep.mpl",
+            "pub fn keep(n :: Int) -> Int = n\n",
+            "from ScalarKeep import keep\nlaw keep(n :: Int) -> Int do n end\n",
+        );
+        let evidence = tempfile::tempdir().unwrap();
+        let settings = verify_proof::Settings {
+            emit: Some(evidence.path()),
+            verdict: true,
+        };
+        assert!(matches!(
+            prove(
+                &scalar.law,
+                &scalar.project,
+                &scalar.checked,
+                &scalar.modules,
+                &scalar.signatures,
+                settings,
+                Mode::Verify(Backend::Native)
+            ),
+            Ok(Verdict::Verified)
+        ));
+        let files = fs::read_dir(evidence.path())
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        let artifact = verify_native::load_artifact(&files[0].path()).unwrap();
+        let replay_settings = verify_proof::Settings {
+            emit: None,
+            verdict: true,
+        };
+        assert!(matches!(
+            prove(
+                &scalar.law,
+                &scalar.project,
+                &scalar.checked,
+                &scalar.modules,
+                &scalar.signatures,
+                replay_settings,
+                Mode::Replay(&artifact)
+            ),
+            Ok(Verdict::Verified)
+        ));
+        let error = prove(
+            &authored.law,
+            &authored.project,
+            &authored.checked,
+            &authored.modules,
+            &authored.signatures,
+            verify_proof::Settings {
+                emit: None,
+                verdict: true,
+            },
+            Mode::Replay(&artifact),
+        )
+        .err()
+        .expect("layout-only context must refuse replay");
+        assert_eq!(error.code, Code::LawUnverified);
+        assert!(error.reason.contains(reason), "{}", error.reason);
     }
 
     const CROSS_TYPES: &str = "pub struct QueueEntry do

@@ -4798,6 +4798,33 @@ pub(crate) fn infer_with_nominal_context_and_law_helpers(
     infer_with_imports_impl(parse, import_ctx, true, helpers)
 }
 
+/// Only a uniquely registered, monomorphic builtin variant can supply the
+/// collision exemption. The caller must use the initial builtin registry,
+/// before any project declarations have been seeded.
+fn is_unique_builtin_value_constructor(
+    registry: &TypeRegistry,
+    env: &TypeEnv,
+    name: &str,
+    existing: &Scheme,
+) -> bool {
+    let mut owners = registry
+        .sum_type_defs
+        .values()
+        .filter(|def| def.variants.iter().any(|variant| variant.name == name));
+    let Some(owner) = owners.next() else {
+        return false;
+    };
+    // Generic/indexed builtins can be involved in implicit constructor
+    // operations (e.g. Option/Result); leave those collisions unsupported.
+    owners.next().is_none()
+        && owner.generic_params.is_empty()
+        && owner.indexed.is_none()
+        && existing.vars.is_empty()
+        && env
+            .lookup(&format!("{}.{name}", owner.name))
+            .is_some_and(|qualified| qualified.vars.is_empty() && qualified.ty == existing.ty)
+}
+
 fn infer_with_imports_impl(
     parse: &Parse,
     import_ctx: &ImportContext,
@@ -4812,6 +4839,13 @@ fn infer_with_imports_impl(
     let mut trait_registry = TraitRegistry::new();
     let mut type_registry = TypeRegistry::new();
     builtins::register_builtins(&mut ctx, &mut env, &mut trait_registry);
+    // A value already present before sum registration is not an exclusively
+    // builtin constructor binding, even if registration overwrites it.
+    let preexisting_values: FxHashSet<String> = if strict_nominal_context {
+        env.names().cloned().collect()
+    } else {
+        FxHashSet::default()
+    };
     register_builtin_sum_types(&mut ctx, &mut env, &mut type_registry);
     register_crypto_v2_types(&mut type_registry);
     // A connection is a unique raw runtime capability. Treating it as a value
@@ -4922,30 +4956,60 @@ fn infer_with_imports_impl(
     });
 
     let builtin_types = builtin_type_names(&env, &type_registry, &trait_registry);
+    let mut layout_only_nominal_constructors = Vec::new();
     if strict_nominal_context {
         let mut names = Vec::new();
         for exports in import_ctx.module_exports.values() {
             for name in exports.struct_defs.keys() {
-                names.push((name, name));
+                names.push((name, name, false));
             }
             for (name, def) in &exports.sum_type_defs {
-                names.push((name, name));
-                names.extend(def.variants.iter().map(|variant| (name, &variant.name)));
+                names.push((name, name, false));
+                names.extend(def.variants.iter().map(|variant| {
+                    (
+                        name,
+                        &variant.name,
+                        def.name.as_str() == name.as_str()
+                            && def.generic_params.is_empty()
+                            && def.indexed.is_none()
+                            && variant.indexed.is_none(),
+                    )
+                }));
             }
         }
         names.sort_unstable();
         let mut seen = FxHashSet::default();
-        for (nominal, name) in names {
+        for (nominal, name, ordinary_variant) in names {
+            let conflict = || (nominal.clone(), name.clone());
             if builtin_types.contains(name)
                 || is_known_type(name, &type_registry)
-                || env.lookup(name).is_some()
                 || matches!(
                     name.as_str(),
                     "Self" | "Fun" | "Succ" | crate::proof_values::PROOF_TYPE
                 )
                 || !seen.insert(name)
             {
-                return Err((nominal.clone(), name.clone()));
+                return Err(conflict());
+            }
+            if let Some(existing) = env.lookup(name) {
+                if !ordinary_variant
+                    || preexisting_values.contains(name)
+                    || is_stdlib_module(name)
+                    || !is_unique_builtin_value_constructor(&type_registry, &env, name, existing)
+                    || parse.syntax().descendants_with_tokens().any(|element| {
+                        element.into_token().is_some_and(|token| {
+                            token.kind() == SyntaxKind::IDENT && token.text() == name.as_str()
+                        })
+                    })
+                    || law_helpers.iter().any(|(helper, _, _)| helper == name)
+                {
+                    return Err(conflict());
+                }
+                // Keep the complete layout, but introduce neither a bare nor
+                // qualified binding for this variant. The token guard also
+                // excludes references to the builtin spelling (including
+                // qualified patterns, nested references and interpolation).
+                layout_only_nominal_constructors.push((nominal.clone(), name.clone()));
             }
         }
     }
@@ -5028,12 +5092,33 @@ fn infer_with_imports_impl(
                 &mod_exports.module_name,
                 qualifiers.chain([path.clone()]),
             );
+            let visible_variants;
+            let variants = if layout_only_nominal_constructors
+                .iter()
+                .any(|(owner, _)| owner == &sum_type_def.name)
+            {
+                visible_variants = sum_type_def
+                    .variants
+                    .iter()
+                    .filter(|variant| {
+                        !layout_only_nominal_constructors
+                            .iter()
+                            .any(|(owner, name)| {
+                                owner == &sum_type_def.name && name == &variant.name
+                            })
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                visible_variants.as_slice()
+            } else {
+                &sum_type_def.variants
+            };
             register_variant_constructors(
                 &mut ctx,
                 &mut env,
                 &sum_type_def.name,
                 &sum_type_def.generic_params,
-                &sum_type_def.variants,
+                variants,
             );
         }
     }
@@ -5665,6 +5750,7 @@ fn infer_with_imports_impl(
         .collect();
 
     Ok(TypeckResult {
+        layout_only_nominal_constructors,
         proof_values: local_proof_values,
         types: resolved_types,
         errors: ctx.errors,
