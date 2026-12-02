@@ -1,0 +1,10 @@
+context from ContextText import EmailContent
+from ContextText import email_content
+
+law email_content(subject :: String) -> Result<EmailContent, String> do
+  if subject != "" do
+    Ok(EmailContent { subject: subject, body: "body" })
+  else
+    Err("empty subject")
+  end
+end

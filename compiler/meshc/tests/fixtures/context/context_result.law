@@ -1,0 +1,10 @@
+context from ContextText import Marker
+from ContextText import status
+
+law status(ready :: Bool) -> Result<Marker, Bool> do
+  if !ready do
+    Err(false)
+  else
+    Ok(Marker { value: 1 })
+  end
+end

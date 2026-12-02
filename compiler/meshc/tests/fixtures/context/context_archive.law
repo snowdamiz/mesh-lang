@@ -1,0 +1,13 @@
+context from ContextText import Archive
+context from ContextText import EmailContent
+from ContextText import archive
+
+law archive(value :: Archive) -> Archive do
+  Archive {
+    messages: value.messages,
+    labels: value.labels,
+    metadata: value.metadata,
+    latest: value.latest,
+    bytes: value.bytes
+  }
+end

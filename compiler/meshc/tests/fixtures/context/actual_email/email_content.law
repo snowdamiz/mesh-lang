@@ -1,0 +1,26 @@
+context from EmailTemplate import EmailContent
+from EmailTemplate import email_content
+
+# Independently split into lines: the first line is the header, the second
+# must be empty, and every remaining byte belongs to the untrimmed body.
+law email_content(rendered :: String) -> Result<EmailContent, String> do
+  let lines = String.split(rendered, "\n")
+  if List.length(lines) == 0 do
+    return Err("empty email template")
+  end
+  if List.length(lines) < 3 || List.get(lines, 1) != "" do
+    return Err("invalid email template")
+  end
+  let header = List.head(lines)
+  if !String.starts_with(header, "Subject: ") do
+    return Err("invalid email template")
+  end
+  let subject = String.slice(header, 9, String.length(header))
+  let body = String.join(List.drop(lines, 2), "\n")
+  if String.trim(subject) == "" || String.trim(body) == ""
+    || String.contains(subject, "\r") || String.contains(subject, "\0") do
+    Err("invalid email template")
+  else
+    Ok(EmailContent { subject: subject, body: body })
+  end
+end

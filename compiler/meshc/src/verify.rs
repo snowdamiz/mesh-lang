@@ -1523,8 +1523,15 @@ fn bind_law(
             ))
         })?;
     let (expected_types, context) = if contextual {
-        let (types, context) =
-            check_law_context(project, checked, module_id, context_imports, &law, source)?;
+        let (types, context) = check_law_context(
+            project,
+            checked,
+            module_id,
+            context_imports,
+            actual_type,
+            &law,
+            source,
+        )?;
         (types, Some(context))
     } else {
         (mesh_typeck::check(&law.expected), None)
@@ -1569,12 +1576,19 @@ fn bind_law(
         }
         if !actual_type
             .parts()
-            .all(|ty| contextual_signature_type(ty, &context.digest_bindings))
+            .all(|ty| contextual_value_type(ty, &context.digest_bindings))
         {
             return Err(signature(format!(
-                "Contextual law signatures require Int, Bool, tuples or explicitly imported local nominal types; found {actual_type}"
+                "Contextual law signature contains an unbound or inadmissible type: {actual_type}"
             )));
         }
+        verify_proof::model::check_contextual_semantic_layouts(
+            &context.selected,
+            &checked.typeck[idx].type_registry,
+            &expected_types.type_registry,
+            premise.is_some(),
+        )
+        .map_err(|error| binding(law.span, error.reason))?;
     }
 
     let premise = match (premise, &context) {
@@ -1923,12 +1937,15 @@ fn check_premise_source(
 /// slice permits only the target module's own public, globally unambiguous,
 /// non-generic declarations. Its checked exports, not reconstructed source
 /// declarations or the target's entire private environment, seed inference.
-/// Checked field types are restricted to closed scalar/tuple layouts.
+/// Selected fields and target signatures must be closed over these exact
+/// declarations and the admitted ordinary builtin value-type constructors.
+/// This is source binding, not proof-model admission.
 fn check_law_context(
     project: &ProjectData,
     checked: &CheckedProject,
     target: ModuleId,
     imports: &[LawContextImport],
+    actual_type: &Ty,
     law: &LawDeclaration,
     source: &SourceFile,
 ) -> Result<(mesh_typeck::TypeckResult, CheckedLawContext), Diagnostic> {
@@ -2028,14 +2045,9 @@ fn check_law_context(
                     .struct_defs
                     .get(&import.name)
                     .ok_or_else(|| invalid("missing checked struct export"))?;
-                if def.name != import.name
-                    || !def.generic_params.is_empty()
-                    || def.schema.is_some()
-                    || !def.fields.iter().all(|(_, ty)| context_field_type(ty))
+                if def.name != import.name || !def.generic_params.is_empty() || def.schema.is_some()
                 {
-                    return Err(invalid(
-                        "expected a non-generic data struct with Int, Bool or tuple fields",
-                    ));
+                    return Err(invalid("expected a non-generic data struct"));
                 }
                 selected
                     .struct_defs
@@ -2069,9 +2081,6 @@ fn check_law_context(
                             VariantFieldInfo::Positional(ty) => (None, ty),
                             VariantFieldInfo::Named(name, ty) => (Some(name), ty),
                         };
-                        if !context_field_type(ty) {
-                            return Err(invalid("expected Int, Bool or tuple constructor fields"));
-                        }
                         fields.push((name, ty.to_string()));
                     }
                     variants.push((&variant.name, fields));
@@ -2091,6 +2100,39 @@ fn check_law_context(
                 "layout": layout,
             }),
         );
+    }
+    // Check the transitive field-type closure only after every explicit
+    // import is resolved. Import order cannot affect name binding. A field
+    // mentioning a private, dependency-owned, ambiguous or unselected type
+    // must not be smuggled into the standalone environment via layout data.
+    let fields = contextual_fields(&selected.struct_defs, &selected.sum_type_defs);
+    // Only newly admitted builtins that actually occur in the bound types
+    // require a new shadow check. Unrelated declarations must not invalidate
+    // the established scalar/tuple proof route.
+    if let Some(name) = ["String", "Bytes", "Result", "Option", "List", "Set", "Map"]
+        .into_iter()
+        .find(|name| {
+            declared_names.contains_key(*name)
+                && (mentions_type(actual_type, name)
+                    || fields.iter().any(|(_, _, ty)| mentions_type(ty, name)))
+        })
+    {
+        return Err(binding(
+            law.span,
+            format!("Contextual law cannot resolve shadowed builtin type `{name}`"),
+        ));
+    }
+    for (name, field, ty) in fields {
+        if !contextual_value_type(ty, &bindings) {
+            let span = imports
+                .iter()
+                .find(|import| import.name == name)
+                .map_or(law.span, |import| import.span);
+            return Err(binding(span, format!(
+                "Invalid context import `{}.{name}`: field `{field}` has unbound or inadmissible type {ty}",
+                module.name
+            )));
+        }
     }
     // Do not expose the ordinary module's unselected exports, trait impls,
     // helpers or private names, nor let the expected body add declarations
@@ -2154,18 +2196,105 @@ fn nominal_name(item: &Item) -> Option<String> {
     .text()
 }
 
-fn context_field_type(ty: &Ty) -> bool {
-    *ty == Ty::int()
-        || *ty == Ty::bool()
-        || matches!(ty, Ty::Tuple(parts) if parts.iter().all(context_field_type))
+fn mentions_type(ty: &Ty, name: &str) -> bool {
+    ty.con_name() == Some(name) || ty.parts().any(|part| mentions_type(part, name))
 }
 
-fn contextual_signature_type(ty: &Ty, bindings: &BTreeMap<String, serde_json::Value>) -> bool {
+/// The closed ordinary type-binding fragment. Builtin applications have
+/// exact arity; short nominal names refer only to explicitly selected unique
+/// non-generic declarations. The narrow proof model is checked separately.
+fn contextual_value_type(ty: &Ty, bindings: &BTreeMap<String, serde_json::Value>) -> bool {
     let nominal = |ty: &Ty| matches!(ty, Ty::Con(con) if con.indexed_origin.is_none() && bindings.contains_key(&con.name));
-    context_field_type(ty)
+    match ty {
+        Ty::Con(con) if con.indexed_origin.is_none() => {
+            matches!(con.name.as_str(), "Int" | "Bool" | "String" | "Bytes") || nominal(ty)
+        }
+        Ty::App(head, args) => {
+            if args.is_empty() && nominal(head) {
+                return true;
+            }
+            let Ty::Con(con) = head.as_ref() else {
+                return false;
+            };
+            con.indexed_origin.is_none()
+                && match con.name.as_str() {
+                    "Option" | "List" | "Set" => args.len() == 1,
+                    "Result" | "Map" => args.len() == 2,
+                    _ => false,
+                }
+                && args.iter().all(|arg| contextual_value_type(arg, bindings))
+        }
+        Ty::Tuple(parts) => parts
+            .iter()
+            .all(|part| contextual_value_type(part, bindings)),
+        _ => false,
+    }
+}
+
+fn contextual_fields<'a>(
+    structs: impl IntoIterator<Item = (&'a String, &'a mesh_typeck::StructDefInfo)>,
+    sums: impl IntoIterator<Item = (&'a String, &'a mesh_typeck::SumTypeDefInfo)>,
+) -> Vec<(&'a str, String, &'a Ty)> {
+    use mesh_typeck::VariantFieldInfo;
+    let mut fields = Vec::new();
+    for (name, def) in structs {
+        fields.extend(
+            def.fields
+                .iter()
+                .map(|(field, ty)| (name.as_str(), field.clone(), ty)),
+        );
+    }
+    for (name, def) in sums {
+        for variant in &def.variants {
+            for (index, field) in variant.fields.iter().enumerate() {
+                let (field, ty) = match field {
+                    VariantFieldInfo::Positional(ty) => (index.to_string(), ty),
+                    VariantFieldInfo::Named(name, ty) => (name.clone(), ty),
+                };
+                fields.push((name.as_str(), format!("{}.{field}", variant.name), ty));
+            }
+        }
+    }
+    fields.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    fields
+}
+
+fn contextual_model_field_type(ty: &Ty) -> bool {
+    *ty == Ty::int()
+        || *ty == Ty::bool()
+        || matches!(ty, Ty::Tuple(parts) if parts.iter().all(contextual_model_field_type))
+}
+
+fn contextual_model_signature_type(
+    ty: &Ty,
+    bindings: &BTreeMap<String, serde_json::Value>,
+) -> bool {
+    let nominal = |ty: &Ty| matches!(ty, Ty::Con(con) if con.indexed_origin.is_none() && bindings.contains_key(&con.name));
+    contextual_model_field_type(ty)
         || nominal(ty)
-        || matches!(ty, Ty::Tuple(parts) if parts.iter().all(|part| contextual_signature_type(part, bindings)))
+        || matches!(ty, Ty::Tuple(parts) if parts.iter().all(|part| contextual_model_signature_type(part, bindings)))
         || matches!(ty, Ty::App(con, args) if args.is_empty() && nominal(con))
+}
+
+/// Only known, newly bound type forms have a typed model limitation. An
+/// arbitrary lowering, model extraction or proof error is not this case.
+fn contextual_model_limitation(law: &BoundLaw, context: &CheckedLawContext) -> Option<String> {
+    if let Some(ty) = law
+        .signature
+        .parts()
+        .find(|ty| !contextual_model_signature_type(ty, &context.digest_bindings))
+    {
+        return Some(format!(
+            "contextual proof model does not support checked signature type `{ty}`"
+        ));
+    }
+    contextual_fields(&context.selected.struct_defs, &context.selected.sum_type_defs)
+        .into_iter()
+        .find(|(_, _, ty)| !contextual_model_field_type(ty))
+        .map(|(name, field, ty)| format!(
+            "contextual proof model does not support checked field `{}.{name}.{field}` of type `{ty}`",
+            context.module
+        ))
 }
 
 fn parameter_count(function: &FnDef) -> usize {
@@ -2266,6 +2395,11 @@ fn hash_syntax(node: &SyntaxNode, hash: &mut Sha256) {
     hash.update([2]);
 }
 
+enum ContextualAdmission<T> {
+    Admitted(T),
+    UnsupportedModel(String),
+}
+
 /// Pair the original checked owner body and signature with an independently
 /// lowered standalone expected body. Consume the result while that exact
 /// session and isolated expected MIR are alive. Admission is extraction only.
@@ -2281,7 +2415,7 @@ fn with_contextual_law<T>(
         verify_proof::model::AdmittedContextualResult,
         &MirFunction,
     ) -> T,
-) -> Result<T, verify_solver::EncodingError> {
+) -> Result<ContextualAdmission<T>, verify_solver::EncodingError> {
     if context.owner != law.module_id
         || context.module != law.entry.target.module
         || project.compilation_order.len() != modules.len()
@@ -2312,6 +2446,15 @@ fn with_contextual_law<T>(
             &checked.typeck[context.owner.0 as usize].type_registry,
         )
         || actual.signature != &law.signature
+        || checked.typeck[context.owner.0 as usize]
+            .types
+            .get(&actual_entry.declaration)
+            != Some(&law.signature)
+        || (matches!(law.entry.access, Access::Public)
+            && !checked.exports[context.owner.0 as usize]
+                .as_ref()
+                .and_then(|exports| exports.functions.get(&law.source_symbol))
+                .is_some_and(|scheme| scheme.vars.is_empty() && scheme.ty == law.signature))
         || actual_entry.source_name != law.source_symbol
         || actual_entry.source_file != Some(MirSourceId(context.owner.0 as usize))
         || u32::from(actual_entry.declaration.start()) != law.entry.declaration.start
@@ -2378,7 +2521,7 @@ fn with_contextual_law<T>(
         .types
         .get(&range)
         .ok_or("missing checked contextual law signature")?;
-    verify_proof::model::check_contextual_nominal_layouts(
+    verify_proof::model::check_contextual_semantic_layouts(
         &context.selected,
         actual.registry,
         &law.expected_types.type_registry,
@@ -2418,7 +2561,7 @@ fn with_contextual_law<T>(
     let mut session = verify_proof::ModelSession::new(modules, &declared)
         .with_callees(callees)
         .with_project_owners(project, &law.entry.target.package);
-    let admitted = session.admit_contextual_result(
+    let checked = session.check_contextual_result(
         context.owner,
         &context.module,
         &law.entry.target.package,
@@ -2428,7 +2571,18 @@ fn with_contextual_law<T>(
         premise,
         &expected_module,
     )?;
-    Ok(consume(&session, admitted, expected.function))
+    // A model limitation is not a substitute for checking the actual
+    // predicate. If its own executable model cannot be checked, fail closed.
+    if let Some(reason) = contextual_model_limitation(law, context) {
+        session.check_contextual_premise(&checked)?;
+        return Ok(ContextualAdmission::UnsupportedModel(reason));
+    }
+    let admitted = session.admit_contextual_result(checked)?;
+    Ok(ContextualAdmission::Admitted(consume(
+        &session,
+        admitted,
+        expected.function,
+    )))
 }
 
 fn prove_admitted_contextual(
@@ -2508,7 +2662,9 @@ fn prove(
 ) -> Result<Verdict, verify_solver::EncodingError> {
     if let Some(context) = &law.context {
         // Admission remains ahead of every contextual proof/replay route.
-        // Unsupported models and scripts retain V0002 and cannot fall back.
+        // Only the explicit type-domain boundary can produce V0003.
+        // Lowering failures, other model errors, proof failures and replay
+        // refusals remain V0002 and cannot fall back.
         let admission = with_contextual_law(
             law,
             context,
@@ -2521,8 +2677,16 @@ fn prove(
             },
         );
         let mut error = match admission {
-            Ok(Ok(verdict)) => return Ok(verdict),
-            Ok(Err(error)) => error,
+            Ok(ContextualAdmission::Admitted(Ok(verdict))) => return Ok(verdict),
+            Ok(ContextualAdmission::Admitted(Err(error))) => error,
+            Ok(ContextualAdmission::UnsupportedModel(reason)) => {
+                let code = if law.proof.is_none() && matches!(mode, Mode::Verify(_)) {
+                    Code::LawUnsupported
+                } else {
+                    Code::LawUnverified
+                };
+                verify_solver::EncodingError::new(code, reason)
+            }
             Err(error) => {
                 let mut refusal = verify_solver::EncodingError::new(
                     Code::LawUnverified,
@@ -2535,7 +2699,7 @@ fn prove(
                 refusal
             }
         };
-        if error.code == Code::LawUnverified {
+        if matches!(error.code, Code::LawUnverified | Code::LawUnsupported) {
             let range = law.expected.syntax().text_range();
             error.location = error.location.or(Some(MirSourceSpan {
                 file: MirSourceId(project.module_parses.len()),
@@ -3097,6 +3261,356 @@ mod contextual_admission_tests {
             &project.signatures,
             |_, admitted, _| admitted.digest,
         )
+        .and_then(|admission| match admission {
+            ContextualAdmission::Admitted(digest) => Ok(digest),
+            ContextualAdmission::UnsupportedModel(reason) => Err(reason.into()),
+        })
+    }
+
+    const TEXT: &str = include_str!("../tests/fixtures/context/context_text.mpl");
+    const TEXT_LAW: &str = include_str!("../tests/fixtures/context/context_text.law");
+    const STATUS_LAW: &str = include_str!("../tests/fixtures/context/context_result.law");
+
+    fn assert_refused(fixture: &Fixture, code: Code, reason: &str) {
+        for backend in [Backend::Native, Backend::Reference] {
+            for verdict in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let evidence = dir.path().join("evidence");
+                let error = match prove(
+                    &fixture.law,
+                    &fixture.project,
+                    &fixture.checked,
+                    &fixture.modules,
+                    &fixture.signatures,
+                    verify_proof::Settings {
+                        emit: Some(&evidence),
+                        verdict,
+                    },
+                    Mode::Verify(backend),
+                ) {
+                    Err(error) => error,
+                    Ok(_) => panic!("unexpected verification success"),
+                };
+                assert_eq!(error.code, code, "{}", error.reason);
+                assert!(error.reason.contains(reason), "{}", error.reason);
+                assert!(!evidence.exists());
+            }
+        }
+    }
+
+    fn owner_index(fixture: &Fixture) -> usize {
+        fixture
+            .project
+            .compilation_order
+            .iter()
+            .position(|id| *id == fixture.law.module_id)
+            .unwrap()
+    }
+
+    #[test]
+    fn contextual_unsupported_requires_concrete_actual_representations() {
+        let mut fixture = fixture("context_text.mpl", TEXT, TEXT_LAW);
+        assert_refused(
+            &fixture,
+            Code::LawUnsupported,
+            "checked signature type `String`",
+        );
+        let index = owner_index(&fixture);
+        let original = fixture.modules[index].clone();
+        let law_symbol = fixture.law.symbol.clone();
+        let actual_index = original
+            .functions
+            .iter()
+            .position(|f| f.name == law_symbol)
+            .unwrap();
+
+        let mut wrong = original.clone();
+        wrong.functions[actual_index].params[0].1 = MirType::Int;
+        fixture.modules[index] = wrong;
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "native MIR representation disagree",
+        );
+
+        let mut wrong = original.clone();
+        wrong.functions[actual_index].body =
+            mesh_codegen::mir::MirExpr::BoolLit(true, MirType::Bool);
+        fixture.modules[index] = wrong;
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "native MIR representation disagree",
+        );
+
+        let mut wrong = original.clone();
+        wrong.functions[actual_index].return_type = MirType::Bool;
+        fixture.modules[index] = wrong;
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "native MIR representation disagree",
+        );
+
+        let mut wrong = original.clone();
+        wrong
+            .structs
+            .iter_mut()
+            .find(|def| def.name == "EmailContent")
+            .unwrap()
+            .fields[0]
+            .1 = MirType::Int;
+        fixture.modules[index] = wrong;
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "native MIR layout disagree for `EmailContent`",
+        );
+
+        let mut wrong = original.clone();
+        wrong
+            .sum_types
+            .iter_mut()
+            .find(|def| def.name == "Result")
+            .unwrap()
+            .variants[1]
+            .tag = 0;
+        fixture.modules[index] = wrong;
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "native MIR layout disagree for `Result`",
+        );
+
+        let mut wrong = original.clone();
+        wrong.structs.retain(|def| def.name != "EmailContent");
+        fixture.modules[index] = wrong;
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "native MIR layout disagree for `EmailContent`",
+        );
+
+        let mut wrong = original.clone();
+        let mut override_layout = wrong
+            .sum_types
+            .iter()
+            .find(|def| def.name == "Result")
+            .unwrap()
+            .clone();
+        let MirType::SumType(name) = &wrong.functions[actual_index].return_type else {
+            panic!("expected concrete Result slot")
+        };
+        override_layout.name = name.clone();
+        wrong.sum_types.push(override_layout);
+        fixture.modules[index] = wrong;
+        assert_refused(&fixture, Code::LawUnverified, "does not uniquely fall back");
+
+        fixture.modules[index] = original;
+        assert_refused(
+            &fixture,
+            Code::LawUnsupported,
+            "checked signature type `String`",
+        );
+    }
+
+    #[test]
+    fn contextual_unsupported_requires_concrete_expected_representations() {
+        let fixture = fixture("context_text.mpl", TEXT, TEXT_LAW);
+        let law = &fixture.law;
+        let context = law.context.as_ref().unwrap();
+        let source = MirSourceId(fixture.project.module_parses.len());
+        let (original, entries) =
+            mesh_codegen::mir::lower::lower_contextual_law_to_mir_with_signatures(
+                &law.expected,
+                &law.expected_types,
+                &context.selected,
+                source,
+            )
+            .unwrap();
+        let declarations = verify_proof::nominal_declarations(&fixture.project, &fixture.checked);
+        let callees = verify_proof::checked_callees(
+            &fixture.project,
+            &fixture.checked,
+            &fixture.modules,
+            &fixture.signatures,
+        );
+        let actual = callees[law.symbol.as_str()];
+        let session = verify_proof::ModelSession::new(&fixture.modules, &declarations)
+            .with_callees(callees)
+            .with_project_owners(&fixture.project, &law.entry.target.package);
+        let entry = &entries[0];
+        let check = |module: &MirModule| {
+            let expected = verify_proof::CheckedCallee {
+                function: lowered_function(module, &entry.symbol).unwrap(),
+                signature: &entry.signature,
+                registry: &law.expected_types.type_registry,
+                lowering: Some(entry),
+            };
+            session
+                .check_contextual_result(
+                    context.owner,
+                    &context.module,
+                    &law.entry.target.package,
+                    &context.selected,
+                    actual,
+                    expected,
+                    None,
+                    module,
+                )
+                .map(|_| ())
+        };
+        check(&original).unwrap();
+        let expected_index = original
+            .functions
+            .iter()
+            .position(|f| f.name == entry.symbol)
+            .unwrap();
+        let mut wrong = original.clone();
+        wrong.functions[expected_index].params[0].1 = MirType::Bool;
+        assert!(check(&wrong)
+            .unwrap_err()
+            .reason
+            .contains("native MIR representation disagree"));
+        let mut wrong = original.clone();
+        wrong.functions[expected_index].return_type = MirType::Int;
+        assert!(check(&wrong)
+            .unwrap_err()
+            .reason
+            .contains("native MIR representation disagree"));
+        let mut wrong = original.clone();
+        wrong
+            .structs
+            .iter_mut()
+            .find(|def| def.name == "EmailContent")
+            .unwrap()
+            .fields
+            .swap(0, 1);
+        assert!(check(&wrong)
+            .unwrap_err()
+            .reason
+            .contains("native MIR layout disagree"));
+        let mut wrong = original.clone();
+        wrong
+            .sum_types
+            .iter_mut()
+            .find(|def| def.name == "Result")
+            .unwrap()
+            .variants[0]
+            .fields[0] = MirType::String;
+        assert!(check(&wrong)
+            .unwrap_err()
+            .reason
+            .contains("native MIR layout disagree"));
+    }
+
+    #[test]
+    fn contextual_unsupported_checks_the_actual_predicate_first() {
+        let source = format!("{TEXT}\npub fn eligible(ready :: Bool) -> Bool = ready\n");
+        let law = format!("premise status from ContextText import eligible\n{STATUS_LAW}");
+        let mut fixture = fixture("context_text.mpl", &source, &law);
+        assert_refused(
+            &fixture,
+            Code::LawUnsupported,
+            "checked signature type `Result<Marker, Bool>`",
+        );
+        let index = owner_index(&fixture);
+        let predicate = fixture.law.premise.as_ref().unwrap();
+        // The preserved checked declaration is still total and call-free;
+        // only the actual lowered predicate's body representation disagrees.
+        let body = fixture.modules[index]
+            .functions
+            .iter_mut()
+            .find(|f| f.name == predicate.symbol)
+            .unwrap();
+        body.body = mesh_codegen::mir::MirExpr::IntLit(1, MirType::Int);
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "contextual nominal proof-model admission refused",
+        );
+        use mesh_codegen::mir::{BinOp, MirExpr};
+        let body = fixture.modules[index]
+            .functions
+            .iter_mut()
+            .find(|f| f.name == predicate.symbol)
+            .unwrap();
+        // A Bool at the root is not enough: the actual MIR's predicate
+        // operation must also be admitted by the existing total subset.
+        body.body = MirExpr::BinOp {
+            source_span: None,
+            op: BinOp::Eq,
+            lhs: Box::new(MirExpr::BinOp {
+                source_span: None,
+                op: BinOp::Div,
+                lhs: Box::new(MirExpr::IntLit(1, MirType::Int)),
+                rhs: Box::new(MirExpr::IntLit(1, MirType::Int)),
+                ty: MirType::Int,
+            }),
+            rhs: Box::new(MirExpr::IntLit(1, MirType::Int)),
+            ty: MirType::Bool,
+        };
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "unsupported kernel model binary operator Div",
+        );
+    }
+
+    #[test]
+    fn contextual_unsupported_does_not_admit_an_unmodeled_predicate_parameter() {
+        let source = "pub fn eligible(values :: List<Int>) -> Bool = true\npub fn keep(values :: List<Int>) -> Bool = true\n";
+        let law = "premise keep from ContextList import eligible\nfrom ContextList import keep\nlaw keep(values :: List<Int>) -> Bool do\n  true\nend\n";
+        let fixture = fixture("context_list.mpl", source, law);
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "predicate parameter outside the concrete model subset",
+        );
+    }
+
+    #[test]
+    fn contextual_unsupported_rejects_unsized_selected_record() {
+        let source = "pub struct Record do\n  text :: String\n  next :: Record\nend\npub fn keep(value :: Record) -> Record = value\n";
+        let law = "context from ContextRecord import Record\nfrom ContextRecord import keep\nlaw keep(value :: Record) -> Record do\n  value\nend\n";
+        let fixture = fixture("context_record.mpl", source, law);
+        assert_refused(&fixture, Code::LawUnverified, "holds itself by value");
+    }
+
+    #[test]
+    fn contextual_unsupported_rejects_invalid_native_constructor_count_and_tags() {
+        let variants = (0..257)
+            .map(|index| format!("  Tag{index}(String)\n"))
+            .collect::<String>();
+        let source = format!(
+            "pub type Label do\n{variants}end\npub fn keep(value :: Label) -> Label = value\n"
+        );
+        let law = "context from ContextTags import Label\nfrom ContextTags import keep\nlaw keep(value :: Label) -> Label do\n  value\nend\n";
+        let max_source = source.replace("  Tag256(String)\n", "");
+        let max = fixture("context_tags.mpl", &max_source, law);
+        assert_refused(&max, Code::LawUnsupported, "checked field");
+        let oversized = fixture("context_tags.mpl", &source, law);
+        assert_refused(
+            &oversized,
+            Code::LawUnverified,
+            "invalid number of native constructors",
+        );
+
+        let source = "pub type Label do\n  First(String)\n  Second\nend\npub fn keep(value :: Label) -> Label = value\n";
+        let mut fixture = fixture("context_tags.mpl", source, law);
+        assert_refused(&fixture, Code::LawUnsupported, "checked field");
+        let index = owner_index(&fixture);
+        let layout = fixture.modules[index]
+            .sum_types
+            .iter_mut()
+            .find(|def| def.name == "Label")
+            .unwrap();
+        layout.variants[1].tag = 0;
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "native MIR layout disagree for `Label`",
+        );
     }
 
     #[test]

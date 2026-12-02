@@ -135,12 +135,15 @@ precede laws, use one type per line, and apply to every result law in that
 file. They are not law targets. They do not expose the rest of the module's
 exports, private declarations or functions.
 
-The contextual authored-result candidate first performs **binding, ordinary
-type checking and restricted typed MIR admission**. It accepts unambiguous
-non-generic structs and ordinary sum types
-declared publicly in the target's own same-package, importable module,
-with closed `Int`, `Bool`, or tuple fields. The law signature must exactly
-match the checked target; it can use those types, scalar types and tuples.
+Contextual result laws first bind the exact checked source declarations
+and type-check the expected body. They accept unambiguous public,
+non-generic structs and ordinary sum types in the target's own same-package,
+importable module. Fields and signatures may use `Int`, `Bool`, `String`,
+`Bytes`, tuples, explicitly selected nominal types, and the concrete
+builtin applications `Option<T>`, `Result<T, E>`, `List<T>`, `Set<T>`,
+and `Map<K, V>`. Explicitly import every nominal type in these layouts;
+import order does not matter. The law signature must exactly match the
+checked target.
 Use ordinary unqualified type and constructor spellings in the expected
 expression. Duplicate/ambiguous type or constructor names, aliases as
 context imports, resource types, plaintext types, schemas, indexed/generic
@@ -205,10 +208,27 @@ computations.
 
 **A listed or admitted contextual law is not verified.** During verification,
 the compiler attempts to lower the expected body in a standalone namespace
-and compare the checked owner, selected layouts (including sum tags), and
-typed model signatures against the real project. This is restricted to the
-existing model's supported expressions and explicitly selected concrete
-nominal families. Admission alone still never satisfies the requirement.
+and validate the checked owner and selected declarations against both
+checked registries and concrete MIR. Every selected layout must agree in
+the defining module, all emitted copies and the isolated law, including
+constructor counts, tags, payload storage and concrete builtin sum
+fallbacks. The independently checked actual and expected signatures
+must agree with their native parameter and result representations.
+The proof model remains
+restricted to `Int`, `Bool`, tuples and selected concrete nominal families
+with scalar/tuple fields. Only after successful source binding and concrete
+representation validation can a law without an authored proof receive
+V0003 for a newly bound signature or field type outside that model.
+A selected premise must also pass actual lowered predicate admission in
+the existing total subset, including its parameter types and needed
+families, before that refusal is possible. A malformed native layout,
+representation mismatch or unadmitted predicate is V0002, never V0003.
+Invalid source declarations, body type errors, generic nominal imports,
+and unbound references are binding/type errors, not V0003.
+An authored proof that cannot be checked, failed model extraction, and
+failed project-bound replay remain unverified (V0002 or the specific
+proof/replay diagnostic). No evidence is emitted for these refusals.
+Admission alone still never satisfies the requirement.
 
 The restricted authored-result route requires a proof:
 

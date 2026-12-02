@@ -269,12 +269,10 @@ impl Subset<'_> {
         }
     }
 
-    fn check(&self, session: &ModelSession<'_>) -> Result<()> {
-        if self.families.len() != self.selected.len() {
-            return Err(unsupported(
-                "selected family inventory disagrees with admitted model",
-            ));
-        }
+    // Predicate admission can precede target model admission. In that
+    // case only the families actually needed by the predicate are loaded,
+    // but each must satisfy the same concrete public subset.
+    fn check_families(&self) -> Result<()> {
         for f in self.families {
             if !self.selected.contains(&f.name)
                 || f.origin.is_some()
@@ -292,6 +290,16 @@ impl Subset<'_> {
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn check(&self, session: &ModelSession<'_>) -> Result<()> {
+        if self.families.len() != self.selected.len() {
+            return Err(unsupported(
+                "selected family inventory disagrees with admitted model",
+            ));
+        }
+        self.check_families()?;
         // The earlier project-model digest checks scope, order and identity
         // bounds. Check every retained body, not only root signatures or the
         // parts of expressions that survive evaluation.
@@ -339,11 +347,17 @@ pub(super) fn check_predicate(
             "predicate outside the concrete nonrecursive subset",
         ));
     }
-    Subset {
+    let subset = Subset {
         selected,
         families: session.family_definitions(),
+    };
+    subset.check_families()?;
+    if !definition.params.iter().all(|ty| subset.ty(ty)) {
+        return Err(unsupported(
+            "predicate parameter outside the concrete model subset",
+        ));
     }
-    .term(&definition.body, id.0, true)
+    subset.term(&definition.body, id.0, true)
 }
 
 enum AuthoredProof {
