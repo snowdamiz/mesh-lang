@@ -894,36 +894,77 @@ fn contextual_premise_binding_and_totality_refusals() {
     let dir = premise_project(PREMISE_AGGREGATE);
     let root = dir.path();
     read_json(&list(root), true);
+    let refused = |output: &Output, code: &str, message: &str, line: u64| {
+        assert!(
+            !output.status.success(),
+            "{}",
+            artifacts::command_output_text(output)
+        );
+        let [diagnostic] = &diagnostics(output)[..] else {
+            panic!("{}", artifacts::command_output_text(output));
+        };
+        assert_eq!(diagnostic["code"], code, "{diagnostic}");
+        assert_eq!(diagnostic["severity"], "error", "{diagnostic}");
+        assert_eq!(diagnostic["message"], message, "{diagnostic}");
+        assert!(
+            Path::new(diagnostic["file"].as_str().unwrap()).ends_with(PREMISE_LAW),
+            "{diagnostic}"
+        );
+        assert_eq!(diagnostic["line"], line, "{diagnostic}");
+        assert_eq!(diagnostic["col"], 1, "{diagnostic}");
+    };
     let selection = "premise select from ContextPremise import eligible";
-    for law in [
-        PREMISE_AGGREGATE.replace(
-            selection,
-            "premise other from ContextPremise import eligible",
+    for (law, message, line) in [
+        (
+            PREMISE_AGGREGATE.replace(
+                selection,
+                "premise other from ContextPremise import eligible",
+            ),
+            "Premise must select a unique law in this file: `other`",
+            4,
         ),
-        PREMISE_AGGREGATE.replace(selection, &format!("{selection}\n{selection}")),
-        PREMISE_AGGREGATE.replace(selection, "premise select from Policy import eligible"),
-        PREMISE_AGGREGATE.replace(
-            selection,
-            "premise select from ContextPremise import missing",
+        (
+            PREMISE_AGGREGATE.replace(selection, &format!("{selection}\n{selection}")),
+            "Duplicate premise for `select`",
+            5,
         ),
-        PREMISE_AGGREGATE.replace(
-            selection,
-            "premise select from ContextPremise import eligible_scalar",
+        (
+            PREMISE_AGGREGATE.replace(selection, "premise select from Policy import eligible"),
+            "Invalid premise `Policy.eligible`: expected the target's own importable package module",
+            4,
         ),
-        PREMISE_AGGREGATE.replace(
-            selection,
-            "premise select from ContextPremise import select",
+        (
+            PREMISE_AGGREGATE.replace(
+                selection,
+                "premise select from ContextPremise import missing",
+            ),
+            "Invalid premise `ContextPremise.missing`: missing ordinary declaration",
+            4,
         ),
-        PREMISE_AGGREGATE.replace("from ContextPremise import select\n", ""),
+        (
+            PREMISE_AGGREGATE.replace(
+                selection,
+                "premise select from ContextPremise import eligible_scalar",
+            ),
+            "Invalid premise `ContextPremise.eligible_scalar`: expected the exact target parameter vector and public Bool result",
+            4,
+        ),
+        (
+            PREMISE_AGGREGATE.replace(
+                selection,
+                "premise select from ContextPremise import select",
+            ),
+            "Invalid premise `ContextPremise.select`: expected a distinct, public, concrete ordinary function",
+            4,
+        ),
+        (
+            PREMISE_AGGREGATE.replace("from ContextPremise import select\n", ""),
+            "Missing target import for `select`",
+            5,
+        ),
     ] {
         write(root, PREMISE_LAW, &law);
-        let output = list(root);
-        fails(&output, "V");
-        assert!(
-            diagnostics(&output).iter().any(|d| d["code"] == "V0003"),
-            "{}",
-            artifacts::command_output_text(&output)
-        );
+        refused(&list(root), "V0101", message, line);
     }
     write(root, PREMISE_LAW, PREMISE_AGGREGATE);
     write(
@@ -931,9 +972,12 @@ fn contextual_premise_binding_and_totality_refusals() {
         "context_premise.mpl",
         &PREMISE_IMPL.replace("pub fn eligible(", "fn eligible("),
     );
-    let private = list(root);
-    assert!(!private.status.success());
-    assert!(String::from_utf8_lossy(&private.stderr).contains("public"));
+    refused(
+        &list(root),
+        "V0101",
+        "Invalid premise `ContextPremise.eligible`: expected a distinct, public, concrete ordinary function",
+        4,
+    );
     write(root, "context_premise.mpl", PREMISE_IMPL);
 
     // Same arity is not enough: checked positional types and Bool result
@@ -947,17 +991,40 @@ pub fn overloaded(enabled :: Bool) -> Bool = enabled
 "
     );
     write(root, "context_premise.mpl", &candidates);
-    for predicate in ["wrong_order", "wrong_result", "overloaded"] {
+    for (predicate, reason) in [
+        (
+            "wrong_order",
+            "expected the exact target parameter vector and public Bool result",
+        ),
+        (
+            "wrong_result",
+            "expected the exact target parameter vector and public Bool result",
+        ),
+        (
+            "overloaded",
+            "expected a distinct, public, concrete ordinary function",
+        ),
+    ] {
         write(
             root,
             PREMISE_LAW,
             &PREMISE_AGGREGATE.replace("import eligible", &format!("import {predicate}")),
         );
-        fails(&list(root), "Invalid premise");
+        refused(
+            &list(root),
+            "V0101",
+            &format!("Invalid premise `ContextPremise.{predicate}`: {reason}"),
+            4,
+        );
     }
     let ambiguous = format!("{PREMISE_AGGREGATE}\nlaw select() -> Int do 0 end\n");
     write(root, PREMISE_LAW, &ambiguous);
-    fails(&list(root), "Premise must select a unique law");
+    refused(
+        &list(root),
+        "V0101",
+        "Premise must select a unique law in this file: `select`",
+        4,
+    );
     write(root, PREMISE_LAW, PREMISE_AGGREGATE);
     write(root, "context_premise.mpl", PREMISE_IMPL);
 
@@ -981,16 +1048,15 @@ pub fn overloaded(enabled :: Bool) -> Bool = enabled
     .enumerate()
     {
         write(root, "context_premise.mpl", &implementation);
-        let output = list(root);
-        fails(&output, "Checked premise source refused");
-        assert_eq!(diagnostics(&output)[0]["code"], "V0002");
+        let message = "Checked premise source refused: predicate must be a total call-free expression over its own parameters and lexical locals";
+        refused(&list(root), "V0002", message, 4);
         let evidence = root.join(format!(".nonlocal-{i}"));
         let output = on_cli("verify", root)
             .args(["--json", "--verdict", "--emit-proof"])
             .arg(&evidence)
             .output()
             .unwrap();
-        fails(&output, "Checked premise source refused");
+        refused(&output, "V0002", message, 4);
         assert!(!evidence.exists());
     }
 }
