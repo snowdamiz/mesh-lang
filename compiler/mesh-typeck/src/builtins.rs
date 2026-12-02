@@ -453,6 +453,7 @@ pub fn register_builtins(
     env.insert("String".into(), Scheme::mono(Ty::string()));
     env.insert("Bytes".into(), Scheme::mono(Ty::bytes()));
     env.insert("BytesBuilder".into(), Scheme::mono(Ty::bytes_builder()));
+    env.insert("CodecDecoder".into(), Scheme::mono(Ty::codec_decoder()));
     env.insert("DbValue".into(), Scheme::mono(Ty::db_value()));
     env.insert("U64".into(), Scheme::mono(Ty::u64()));
     env.insert("U128".into(), Scheme::mono(Ty::u128()));
@@ -929,6 +930,39 @@ pub fn register_builtins(
             Scheme::mono(Ty::fun(vec![Ty::u64()], checked_bytes_result())),
         );
     }
+    let codec_result = |value| Ty::result(value, Ty::string());
+    for prefix in ["gzip", "zstd"] {
+        env.insert(
+            format!("{prefix}_encode"),
+            Scheme::mono(Ty::fun(vec![Ty::bytes()], codec_result(Ty::bytes()))),
+        );
+        env.insert(
+            format!("{prefix}_decode"),
+            Scheme::mono(Ty::fun(
+                vec![Ty::bytes(), Ty::int()],
+                codec_result(Ty::bytes()),
+            )),
+        );
+        env.insert(
+            format!("{prefix}_decoder"),
+            Scheme::mono(Ty::fun(vec![Ty::int()], codec_result(Ty::codec_decoder()))),
+        );
+    }
+    env.insert(
+        "codec_decoder_push".into(),
+        Scheme::mono(Ty::fun(
+            vec![Ty::codec_decoder(), Ty::bytes()],
+            codec_result(Ty::bytes()),
+        )),
+    );
+    env.insert(
+        "codec_decoder_finish".into(),
+        Scheme::mono(Ty::fun(
+            vec![Ty::codec_decoder()],
+            codec_result(Ty::Tuple(vec![])),
+        )),
+    );
+
     let bytes_builder = Ty::bytes_builder();
     let builder_result = |value| Ty::result(value, Ty::binary_error());
     env.insert(

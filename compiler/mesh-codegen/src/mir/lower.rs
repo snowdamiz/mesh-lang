@@ -657,7 +657,10 @@ impl<'a> Lowerer<'a> {
             .map(|(name, modes)| (name.clone(), modes.clone()))
             .collect();
         for (name, modes) in typeck.function_ownership.iter() {
-            if name.starts_with("crypto_") || name.starts_with("bytes_builder_") {
+            if name.starts_with("crypto_")
+                || name.starts_with("bytes_builder_")
+                || name.starts_with("codec_decoder_")
+            {
                 ownership_signatures
                     .entry(format!("mesh_{name}"))
                     .or_insert_with(|| modes.clone());
@@ -2701,6 +2704,33 @@ impl<'a> Lowerer<'a> {
                 MirType::FnPtr(vec![MirType::Ptr], Box::new(MirType::Ptr)),
             );
         }
+        for name in [
+            "mesh_gzip_encode",
+            "mesh_zstd_encode",
+            "mesh_codec_decoder_finish",
+        ] {
+            self.known_functions.insert(
+                name.to_string(),
+                MirType::FnPtr(vec![MirType::Ptr], Box::new(MirType::Ptr)),
+            );
+        }
+        for name in ["mesh_gzip_decode", "mesh_zstd_decode"] {
+            self.known_functions.insert(
+                name.to_string(),
+                MirType::FnPtr(vec![MirType::Ptr, MirType::Int], Box::new(MirType::Ptr)),
+            );
+        }
+        for name in ["mesh_gzip_decoder", "mesh_zstd_decoder"] {
+            self.known_functions.insert(
+                name.to_string(),
+                MirType::FnPtr(vec![MirType::Int], Box::new(MirType::Ptr)),
+            );
+        }
+        self.known_functions.insert(
+            "mesh_codec_decoder_push".to_string(),
+            MirType::FnPtr(vec![MirType::Ptr, MirType::Ptr], Box::new(MirType::Ptr)),
+        );
+
         self.known_functions.insert(
             "mesh_bytes_builder_new".to_string(),
             MirType::FnPtr(vec![MirType::Int], Box::new(MirType::Ptr)),
@@ -9859,6 +9889,7 @@ impl<'a> Lowerer<'a> {
         let prefix = match base_name {
             "WsClient" => "ws_client".to_string(),
             "BytesBuilder" => "bytes_builder".to_string(),
+            "CodecDecoder" => "codec_decoder".to_string(),
             "SecretMap" => "secret_map".to_string(),
             "StorageKey" => "storage_key".to_string(),
             "X25519PrivateKey" => "x25519_private_key".to_string(),
@@ -15016,6 +15047,9 @@ const STDLIB_MODULES: &[&str] = &[
     "Bytes",
     "Host",
     "BytesBuilder",
+    "Gzip",
+    "Zstd",
+    "CodecDecoder",
     "Secret",
     "SecretMap",
     "StorageKey",
@@ -15190,6 +15224,16 @@ fn map_builtin_name(name: &str) -> String {
         "bytes_write_u16_be" => "mesh_bytes_write_u16_be".to_string(),
         "bytes_write_u32_be" => "mesh_bytes_write_u32_be".to_string(),
         "bytes_write_u64_be" => "mesh_bytes_write_u64_be".to_string(),
+        "codecdecoder_push" => "mesh_codec_decoder_push".to_string(),
+        "codecdecoder_finish" => "mesh_codec_decoder_finish".to_string(),
+        "gzip_encode"
+        | "gzip_decode"
+        | "gzip_decoder"
+        | "zstd_encode"
+        | "zstd_decode"
+        | "zstd_decoder"
+        | "codec_decoder_push"
+        | "codec_decoder_finish" => format!("mesh_{name}"),
         "bytes_builder_new" => "mesh_bytes_builder_new".to_string(),
         "bytes_builder_write_u8" => "mesh_bytes_builder_write_u8".to_string(),
         "bytes_builder_write_u16_be" => "mesh_bytes_builder_write_u16_be".to_string(),

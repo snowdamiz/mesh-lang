@@ -3143,3 +3143,136 @@ fn e2e_route_closure_handler() {
         body
     );
 }
+
+#[test]
+fn e2e_codec_roundtrips_and_stream_finalization() {
+    let output = compile_and_run(
+        r#"
+from CodecDecoder import push, finish
+
+fn stream(decoder :: consume CodecDecoder, packed :: Bytes, plain :: Bytes) -> Bool ! String do
+  let first = Bytes.slice(packed, 0, 1) ?
+  let rest = Bytes.slice(packed, 1, Bytes.length(packed) - 1) ?
+  let a = push(decoder, first) ?
+  let b = CodecDecoder.push(decoder, rest) ?
+  let combined = Bytes.concat(a, b) ?
+  case finish(decoder) do
+    Err(error) -> Err(error)
+    Ok(_) -> Ok(Bytes.secure_equals(combined, plain))
+  end
+end
+
+fn proof() -> Bool ! String do
+  let plain = Bytes.from_hex("000102ff4142") ?
+  let gzip = Gzip.encode(plain) ?
+  let zstd = Zstd.encode(plain) ?
+  let g = Gzip.decode(gzip, 6) ?
+  let z = Zstd.decode(zstd, 6) ?
+  let g_stream = stream(Gzip.decoder(6) ?, gzip, plain) ?
+  let z_stream = stream(Zstd.decoder(6) ?, zstd, plain) ?
+  let short = Bytes.slice(gzip, 0, Bytes.length(gzip) - 1) ?
+  let decoder = Gzip.decoder(6) ?
+  let _received = CodecDecoder.push(decoder, short) ?
+  let truncated = Result.is_err(CodecDecoder.finish(decoder))
+  Ok(Bytes.secure_equals(g, plain) and Bytes.secure_equals(z, plain) and
+    g_stream and z_stream and truncated and
+    Result.is_err(Gzip.decode(gzip, 5)) and Result.is_err(Zstd.decode(zstd, 5)))
+end
+
+fn main() do
+  case proof() do
+    Ok(true) -> println("codec-ok")
+    _ -> println("codec-error")
+  end
+end
+"#,
+    );
+    assert_eq!(output.trim(), "codec-ok");
+}
+
+#[test]
+fn e2e_codec_scope_cleanup_on_normal_and_early_error_returns() {
+    let output = compile_and_run(
+        r#"
+fn abandon(early :: Bool) -> Int ! String do
+  let gzip = Gzip.decoder(1) ?
+  let zstd = Zstd.decoder(1) ?
+  let bytes = if early do Bytes.empty() else Bytes.from_utf8("a") end
+  let value = Bytes.get(bytes, 0) ?
+  let g = CodecDecoder.push(gzip, Bytes.empty()) ?
+  let z = CodecDecoder.push(zstd, Bytes.empty()) ?
+  Ok(value + Bytes.length(g) + Bytes.length(z))
+end
+
+fn churn(count :: Int, early :: Bool) -> Bool do
+  if count == 0 do
+    true
+  else
+    let expected = case abandon(early) do
+      Ok(value) -> if early do false else value == 97 end
+      Err(error) -> early and error == "byte index out of bounds"
+    end
+    expected and churn(count - 1, early)
+  end
+end
+
+fn capacity_restored() -> Bool ! String do
+  let first = Gzip.decoder(1) ?
+  let second = Zstd.decoder(1) ?
+  let third = Gzip.decoder(1) ?
+  let fourth = Zstd.decoder(1) ?
+  let a = Result.is_err(CodecDecoder.finish(first))
+  let b = Result.is_err(CodecDecoder.finish(second))
+  let c = Result.is_err(CodecDecoder.finish(third))
+  let d = Result.is_err(CodecDecoder.finish(fourth))
+  Ok(a and b and c and d)
+end
+
+fn main() do
+  let normal = churn(5, false)
+  let early = churn(5, true)
+  if normal do println("normal-clean") else println("normal-leak") end
+  if early do println("early-clean") else println("early-leak") end
+  case capacity_restored() do
+    Ok(true) -> println("capacity-restored")
+    _ -> println("capacity-lost")
+  end
+end
+"#,
+    );
+    // Every abandon call leaves two live decoders to compiler scope cleanup.
+    // On the early path, an unrelated Bytes error must propagate unchanged.
+    // Five calls of each kind exceed the four-slot actor budget if any leak.
+    // The final allocation of all four slots detects even a single leftover.
+    assert_eq!(
+        output.trim(),
+        "normal-clean\nearly-clean\ncapacity-restored"
+    );
+}
+
+#[test]
+fn e2e_codec_decoder_cannot_be_used_after_finish() {
+    let result = compile_only(
+        r#"
+from CodecDecoder import finish
+
+fn misuse(d :: consume CodecDecoder) -> Bool do
+  let _finished = finish(d)
+  Result.is_ok(CodecDecoder.push(d, Bytes.empty()))
+end
+
+fn main() do
+  nil
+end
+"#,
+    );
+    assert!(
+        !result.status.success(),
+        "decoder was reusable after finish"
+    );
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("was used after it moved"),
+        "expected ownership diagnostic: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}

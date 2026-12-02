@@ -350,7 +350,7 @@ pub extern "C" fn mesh_secret_destroy(handle: *mut MeshSecretHandle) {
     destroy_resource_for_current_actor(handle, Some(ResourceKind::SecretBytes));
 }
 
-/// Destroy any registered actor-owned private resource.
+/// Destroy any registered actor-owned opaque resource.
 ///
 /// This is the compiler drop target for affine resource values. The handle's
 /// kind is decoded and then checked against the table entry; invalid, stale,
@@ -367,7 +367,10 @@ fn destroy_resource_for_current_actor(
     let Some(process) = crate::actor::current_process() else {
         return;
     };
-    let process = process.lock();
+    let mut process = process.lock();
+    if expected_kind.is_none() && crate::codec::destroy_for_process(&mut process, handle.cast()) {
+        return;
+    }
     destroy_resource_for_process(&process, handle, expected_kind);
 }
 
