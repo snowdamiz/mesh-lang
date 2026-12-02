@@ -838,7 +838,64 @@ fn contextual_laws_refuse_wrong_imports_and_wrong_typed_expected_bodies() {
         "other.mpl",
         "pub struct ProjectState do\n  used_bytes :: Int\nend\n",
     );
-    fails(&list(root), "ambiguous nominal declaration name");
+    let duplicate = list(root);
+    fails(&duplicate, "E0102");
+    let [diagnostic] = &diagnostics(&duplicate)[..] else {
+        panic!("{}", artifacts::command_output_text(&duplicate));
+    };
+    assert_eq!(diagnostic["code"], "E0102");
+    assert_eq!(diagnostic["severity"], "error");
+    assert_eq!(
+        diagnostic["message"],
+        "`ProjectState` is defined in more than one module"
+    );
+    let locations = diagnostic["spans"].as_array().unwrap();
+    assert_eq!(locations.len(), 2);
+    for (file, line, label) in [
+        ("ingest_quota.mpl", 7, "struct in `IngestQuota`"),
+        ("other.mpl", 1, "struct in `Other`"),
+    ] {
+        assert!(
+            locations.iter().any(|span| {
+                span["file"].as_str().unwrap().ends_with(file)
+                    && span["line"] == line
+                    && span["col"] == 12
+                    && span["label"] == label
+            }),
+            "{diagnostic}"
+        );
+    }
+
+    // Identical non-indexed definitions can share a checked layout, but
+    // context imports still require a unique nominal declaration owner.
+    write(
+        root,
+        "other.mpl",
+        r#"pub struct ProjectState do
+  credit :: Int
+  monotonic_ns :: Int
+  utc_day :: Int
+  used_bytes :: Int
+end
+"#,
+    );
+    let ambiguity = list(root);
+    fails(&ambiguity, "ambiguous nominal declaration name");
+    let [diagnostic] = &diagnostics(&ambiguity)[..] else {
+        panic!("{}", artifacts::command_output_text(&ambiguity));
+    };
+    assert_eq!(diagnostic["code"], "V0101");
+    assert_eq!(diagnostic["severity"], "error");
+    assert_eq!(
+        diagnostic["message"],
+        "Invalid context import `IngestQuota.ProjectState`: ambiguous nominal declaration name in the checked project"
+    );
+    assert!(diagnostic["file"]
+        .as_str()
+        .unwrap()
+        .ends_with("laws/transition.law"));
+    assert_eq!(diagnostic["line"], 2);
+    assert_eq!(diagnostic["col"], 1);
 }
 
 #[test]
