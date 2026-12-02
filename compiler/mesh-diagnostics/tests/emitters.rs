@@ -265,19 +265,26 @@ impl Constructs {
         }
     }
 
-    // A literal item sequence inside a macro has concrete grammar too.
-    // Do not guess the meaning of a partial macro template: if the entire
-    // group is not an item sequence, look only for nested complete groups.
-    fn literal_items(&mut self, tokens: TokenStream) {
+    // A complete literal Rust item, expression or statement sequence in
+    // a macro group has concrete grammar too. Each parse must consume
+    // the whole group, never a prefix guessed at a comma. Partial macro
+    // templates can supply context only in their nested complete groups.
+    fn literal_syntax(&mut self, tokens: TokenStream) {
         if !has_test_attribute(tokens.clone()) {
             return;
         }
         if let Ok(file) = syn::parse2::<syn::File>(tokens.clone()) {
             self.visit_file(&file);
+        } else if let Ok(expr) = syn::parse2::<syn::Expr>(tokens.clone()) {
+            self.visit_expr(&expr);
+        } else if let Ok(stmts) = syn::Block::parse_within.parse2(tokens.clone()) {
+            for stmt in &stmts {
+                self.visit_stmt(stmt);
+            }
         } else {
             for token in tokens {
                 if let TokenTree::Group(group) = token {
-                    self.literal_items(group.stream());
+                    self.literal_syntax(group.stream());
                 }
             }
         }
@@ -394,7 +401,7 @@ impl<'ast> Visit<'ast> for Constructs {
     }
 
     fn visit_macro(&mut self, node: &'ast syn::Macro) {
-        self.literal_items(node.tokens.clone());
+        self.literal_syntax(node.tokens.clone());
         visit::visit_macro(self, node);
     }
 }
@@ -1019,4 +1026,58 @@ fn cfg_test_untyped_closure_parameters_preserve_adjacent_patterns() {
         &["Live", "LiveBody", "LiveTyped"],
         &["TestPattern", "TestTyped"],
     );
+}
+
+#[test]
+fn cfg_test_literal_macro_expressions_preserve_adjacent_entries() {
+    assert_cfg_scope(
+        r#"
+        macro_rules! array {
+            () => { [#[cfg(test)] Code::TestArray, Code::LiveArray] };
+        }
+        macro_rules! tuple {
+            () => { (#[cfg(test)] Code::TestTuple, Code::LiveTuple) };
+        }
+        macro_rules! call {
+            () => { callee(#[cfg(test)] Code::TestCall, Code::LiveCall) };
+        }
+        macro_rules! block {
+            () => {{ callee(#[cfg(test)] Code::TestBlock, Code::LiveBlock); }};
+        }
+        macro_rules! statements {
+            () => {
+                let x = [#[cfg(test)] Code::TestStmt, Code::LiveStmt];
+                Code::LiveAfter;
+            };
+        }
+        fn f() { let _ = array!(); }
+        "#,
+        &[
+            "LiveArray",
+            "LiveTuple",
+            "LiveCall",
+            "LiveBlock",
+            "LiveStmt",
+            "LiveAfter",
+        ],
+        &[
+            "TestArray",
+            "TestTuple",
+            "TestCall",
+            "TestBlock",
+            "TestStmt",
+        ],
+    );
+}
+
+#[test]
+fn cfg_test_partial_macro_field_template_is_not_guessed() {
+    let source = r#"
+        macro_rules! incomplete {
+            ($ty:ty) => { #[cfg(test)] only: $ty, after: Code::Live };
+        }
+    "#;
+    syn::parse_file(source).expect("valid macro declaration");
+    let error = walk(source.parse().unwrap(), false, &mut |_, _| {}).unwrap_err();
+    assert!(error.to_string().contains("expected cfg(test) construct"));
 }
