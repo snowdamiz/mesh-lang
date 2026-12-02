@@ -107,6 +107,98 @@ def refi_packaged_notice(package, directory, lock, target):
     return provenance
 
 
+def verified_release_bytes(root, relative, record):
+    try:
+        path = (root / relative).resolve(strict=True)
+        path.relative_to(root)
+        data = path.read_bytes()
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"libfuzzer-sys provenance file unavailable: {relative}") from error
+    blob = hashlib.sha1(b"blob " + str(len(data)).encode("ascii") + b"\0" + data).hexdigest()
+    if blob != record["git_blob_sha1"] or hashlib.sha256(data).hexdigest() != record["sha256"]:
+        raise SystemExit(f"libfuzzer-sys provenance bytes mismatch: {relative}")
+    return data
+
+
+def libfuzzer_source_notice(package, directory, lock, target):
+    """Require the exact vendored LLVM evidence even when wrapper notices exist."""
+    if package["name"] != "libfuzzer-sys":
+        return None
+    supplement = Path(__file__).resolve().parents[1] / "notices" / "libfuzzer-sys-0.4.13"
+    manifest = (supplement / "provenance.json").read_bytes()
+    if hashlib.sha256(manifest).hexdigest() != (
+        "ae0ad3dea04f9d97d20b83715bb46e42388c71221e98e9b020d07a0e4479b497"
+    ):
+        raise SystemExit("libfuzzer-sys supplemental provenance manifest mismatch")
+    provenance = json.loads(manifest)
+    release = [p for p in lock["package"] if p["name"] == package["name"]]
+    vcs = json.loads((directory / ".cargo_vcs_info.json").read_text(encoding="utf-8"))
+    cargo = tomllib.loads((directory / "Cargo.toml").read_text(encoding="utf-8"))["package"]
+    if (package["version"] != provenance["version"]
+            or package.get("source") != provenance["registry_source"]
+            or package.get("license") != provenance["declared_license"]
+            or package.get("repository") != provenance["rust_fuzz_repository"]
+            or len(release) != 1 or release[0].get("version") != provenance["version"]
+            or release[0].get("source") != provenance["registry_source"]
+            or release[0].get("checksum") != provenance["crate_sha256"]
+            or vcs.get("git", {}).get("sha1") != provenance["rust_fuzz_commit"]
+            or vcs.get("path_in_vcs") != ""
+            or cargo.get("name") != package["name"]
+            or cargo.get("version") != package["version"]
+            or cargo.get("license") != provenance["declared_license"]
+            or cargo.get("repository") != provenance["rust_fuzz_repository"]):
+        raise SystemExit("libfuzzer-sys locked release provenance mismatch")
+
+    # Compare the complete bundled directory, including the two .def files.
+    # Hash every file and preserve its exact opening license declaration.
+    bundled = provenance["bundled_files"]
+    actual = {
+        p.relative_to(directory).as_posix() for p in (directory / "libfuzzer").rglob("*")
+        if p.is_file()
+    }
+    if actual != set(bundled):
+        raise SystemExit("libfuzzer-sys bundled source inventory mismatch")
+    for relative, record in bundled.items():
+        data = verified_release_bytes(directory, relative, record)
+        if "license_header" in record and not data.startswith(record["license_header"].encode("utf-8")):
+            raise SystemExit(f"libfuzzer-sys source header mismatch: {relative}")
+
+    copied = []
+    for root, records, prefix in (
+        (directory, provenance["packaged_declarations"], ""),
+        (supplement, provenance["upstream_material"], "upstream/"),
+        (directory, {"libfuzzer/README.txt": bundled["libfuzzer/README.txt"]}, ""),
+    ):
+        for relative, record in records.items():
+            data = verified_release_bytes(root, relative, record)
+            destination = prefix + relative
+            path = target / destination
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            copied.append(destination)
+    (target / "upstream-provenance.json").write_bytes(manifest)
+    return {
+        "provenance_file": "upstream-provenance.json",
+        "llvm_commit": provenance["llvm_commit"],
+        "rust_fuzz_commit": provenance["rust_fuzz_commit"],
+        "bundled_files_verified": len(bundled),
+        "observed_source_spdx_header": "Apache-2.0 WITH LLVM-exception",
+        "upstream_declaration": provenance["declared_license"],
+        "notice_files": copied,
+    }
+
+
+def resolved_registry_packages(metadata, lock):
+    resolved = {node["id"] for node in metadata["resolve"]["nodes"]}
+    packages = [p for p in metadata["packages"] if p["id"] in resolved and p["source"] is not None]
+    # Do not treat a filtered or incomplete metadata graph as a complete notice inventory.
+    identities = [(p["name"], p["version"], p["source"]) for p in packages]
+    locked = [(p["name"], p["version"], p["source"]) for p in lock["package"] if p.get("source")]
+    if sorted(identities) != sorted(locked) or len({(n, v) for n, v, _ in identities}) != len(identities):
+        raise SystemExit("Cargo metadata does not cover the complete locked dependency graph")
+    return sorted(packages, key=lambda p: (p["name"], p["version"]))
+
+
 def main():
     if len(sys.argv) != 3:
         raise SystemExit("usage: collect-notices.py CARGO_METADATA_JSON NEW_OUTPUT_DIR")
@@ -114,12 +206,7 @@ def main():
     lock = tomllib.loads((Path(metadata["workspace_root"]) / "Cargo.lock").read_text(encoding="utf-8"))
     out = Path(sys.argv[2])
     out.mkdir(parents=True, exist_ok=False)
-    resolved = {node["id"] for node in metadata["resolve"]["nodes"]}
-    packages = [
-        p for p in metadata["packages"]
-        if p["id"] in resolved and p["source"] is not None
-    ]
-    packages.sort(key=lambda p: (p["name"], p["version"]))
+    packages = resolved_registry_packages(metadata, lock)
     rows = []
     missing = []
     for package in packages:
@@ -152,6 +239,9 @@ def main():
             packaged_notice = refi_packaged_notice(package, directory, lock, out / key)
             if packaged_notice is not None:
                 copied.extend(["AUTHORS", "README.md"])
+        libfuzzer_notice = libfuzzer_source_notice(package, directory, lock, out / key)
+        if libfuzzer_notice is not None:
+            copied = sorted(set(copied) | set(libfuzzer_notice["notice_files"]))
         if not copied or not (declared or package.get("license_file")):
             missing.append(key)
         row = {
@@ -162,6 +252,8 @@ def main():
             row["supplemental_notice"] = supplemental
         if packaged_notice is not None:
             row["packaged_notice_provenance"] = packaged_notice
+        if libfuzzer_notice is not None:
+            row["bundled_source_provenance"] = libfuzzer_notice
         rows.append(row)
     (out / "inventory.json").write_text(
         json.dumps(rows, indent=2, ensure_ascii=False) + "\n", encoding="utf-8",

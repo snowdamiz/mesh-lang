@@ -19,7 +19,7 @@ branches.
 | tree-sitter-swift | 0.7.3 | MIT | https://github.com/alex-pinkus/tree-sitter-swift |
 | serde | 1.0.228 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |
 | serde_json | 1.0.149 | MIT OR Apache-2.0 | https://github.com/serde-rs/json |
-| libfuzzer-sys (fuzz tests only) | 0.4.13 | (MIT OR Apache-2.0) AND NCSA (review bundled libFuzzer notices as well) | https://github.com/rust-fuzz/libfuzzer |
+| libfuzzer-sys (fuzz tests only) | 0.4.13 | (MIT OR Apache-2.0) AND NCSA (crate declaration; see bundled source below) | https://github.com/rust-fuzz/libfuzzer |
 
 Before publishing a built native archive, generate a complete license
 inventory from the locked production dependency graph, review the grammar
@@ -60,3 +60,77 @@ file hashes, and copies the verbatim bytes and provenance into the
 evidence. Arbitrary AUTHORS files do not qualify as licenses. This
 retains the published license expression without selecting a license
 or waiving manual review.
+
+
+### Exact libFuzzer source and license evidence
+
+The separate fuzz workspace resolves `libfuzzer-sys 0.4.13`. The
+production package lock does not contain this crate. The fuzz lock's
+crate checksum is
+`a9fd2f41a1cba099f79a0b6b6c35656cf7c03351a7bae8ff0f28f25270f929d2`,
+which matches the [published crate archive](https://static.crates.io/crates/libfuzzer-sys/libfuzzer-sys-0.4.13.crate).
+
+The archive's `.cargo_vcs_info.json` identifies rust-fuzz commit
+[`719e4efb9b8857ebaa782ae59376c8cbb78fed0f`](https://github.com/rust-fuzz/libfuzzer/tree/719e4efb9b8857ebaa782ae59376c8cbb78fed0f).
+Its [Cargo manifest](https://github.com/rust-fuzz/libfuzzer/blob/719e4efb9b8857ebaa782ae59376c8cbb78fed0f/Cargo.toml)
+declares `(MIT OR Apache-2.0) AND NCSA`. The exact
+[README](https://github.com/rust-fuzz/libfuzzer/blob/719e4efb9b8857ebaa782ae59376c8cbb78fed0f/README.md)
+describes NCSA for the bundled directory and MIT or Apache-2.0 for
+the wrapper. The crate includes the wrapper's `LICENSE-MIT` and
+`LICENSE-APACHE`, but no license file in `libfuzzer/`.
+
+The exact rust-fuzz
+[vendoring script](https://github.com/rust-fuzz/libfuzzer/blob/719e4efb9b8857ebaa782ae59376c8cbb78fed0f/update-libfuzzer.sh)
+identifies LLVM commit
+[`a47b42eb9f9b302167b4fc413e6c92798d65dd0b`](https://github.com/llvm/llvm-project/tree/a47b42eb9f9b302167b4fc413e6c92798d65dd0b/compiler-rt/lib/fuzzer).
+All 56 packaged files under `libfuzzer/` match the corresponding Git
+blobs at both commits. Of those, 53 C/C++ files and two `.def` files
+carry the SPDX header `Apache-2.0 WITH LLVM-exception`. The remaining
+file is `README.txt`. These headers and the wrapper declarations are
+recorded separately, without resolving their difference.
+
+The checked-in supplement in `notices/libfuzzer-sys-0.4.13/` preserves
+the verbatim upstream files:
+
+- LLVM [LICENSE.TXT](https://github.com/llvm/llvm-project/blob/a47b42eb9f9b302167b4fc413e6c92798d65dd0b/LICENSE.TXT).
+- Compiler-rt [LICENSE.TXT](https://github.com/llvm/llvm-project/blob/a47b42eb9f9b302167b4fc413e6c92798d65dd0b/compiler-rt/LICENSE.TXT).
+- Compiler-rt [CREDITS.TXT](https://github.com/llvm/llvm-project/blob/a47b42eb9f9b302167b4fc413e6c92798d65dd0b/compiler-rt/CREDITS.TXT),
+  referenced by the compiler-rt legacy copyright notices.
+- The exact rust-fuzz vendoring script, retained as text, not executed.
+
+Both LLVM license files contain the Apache 2.0 terms with the LLVM
+exceptions and the respective legacy NCSA terms. Compiler-rt's license
+also includes its legacy MIT terms. Preserve the complete files, not
+an extracted or substituted SPDX text.
+
+`provenance.json` records the SHA-256 and Git blob SHA-1 of each
+supplemental file, the original packaged declarations, and all 56
+bundled files. It includes each of the 55 verbatim source license
+headers. The collector verifies the locked release identity, the
+complete bundled file set, the file hashes, and the supplemental
+manifest and license bytes. It copies the wrapper notices, README,
+original Cargo manifest, LLVM files, and provenance into the fuzz
+notice evidence. The collector fails even if the wrapper's two
+license files are present but any required bundled material is absent
+or changed. The notice regression check uses both locked Cargo graphs
+and verifies deterministic collection and rejection of incomplete
+evidence.
+
+### License acceptance remains open
+
+Mesh's existing [dependency policy](../../docs/security/dependency-policy.md)
+governs cryptography and secret handling. It requires license review
+for that scope, but its reviewed provider table is not a general license
+allowlist for optional native packages or test tools. The existing
+workspace fuzz lock also contains libfuzzer-sys 0.4.13. That is evidence
+of prior use, not an explicit acceptance of NCSA or the LLVM exception
+for this package's separate fuzz graph.
+
+The candidate remains held pending explicit maintainer acceptance of
+the exact development-only graph and applicable terms, including the
+crate's NCSA declaration, the LLVM-exception headers, and the upstream
+legacy terms retained above. Neither collecting the notices nor a
+clean dependency audit grants that acceptance. The production notice
+graph must still pass its own review. No license selection, policy
+change, or waiver is made here. Any downstream acceptance requirements
+and approval to distribute remain separate.

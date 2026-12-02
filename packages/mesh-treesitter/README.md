@@ -158,6 +158,7 @@ request by the collection script:
 ```sh
 python3 scripts/collect-notices.py /path/to/package-metadata.json /path/to/package-notices
 python3 scripts/collect-notices.py /path/to/fuzz-metadata.json /path/to/fuzz-notices
+python3 scripts/test-collect-notices.py /path/to/package-metadata.json /path/to/fuzz-metadata.json
 ```
 
 Review the complete resolution, grammar versions/checksums, crate
@@ -166,10 +167,13 @@ license evidence as described in THIRD_PARTY_NOTICES.md. All production
 builds and tests use the committed locks. The permanent
 `treesitter-package-qualification.yml` runs actual native package tests
 on the four advertised hosts, requires byte-identical fixture receipts,
-collects notices, audits both lockfiles without exceptions and runs the
-existing bounded invariant target. Run it
-again after a relevant native ABI/toolchain change. Manual review of
-license evidence and release approval remain separate requirements.
+collects and tests notices, audits both lockfiles without exceptions,
+and runs the existing bounded invariant target. Run it again after a
+relevant native ABI or toolchain change. Passing the notice checks
+establishes the recorded provenance, not license acceptance. The
+development-only libFuzzer terms remain subject to the maintainer
+decision in THIRD_PARTY_NOTICES.md before merge. Release approval is
+separate.
 
 ```sh
 # On the machine that will run the Mesh program:

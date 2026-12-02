@@ -185,9 +185,10 @@ jobs:
           package=packages/mesh-treesitter
           cargo metadata --locked --manifest-path "$package/Cargo.toml" --format-version 1 > "$receipt/package-metadata.json"
           cargo metadata --locked --manifest-path "$package/fuzz/Cargo.toml" --format-version 1 > "$receipt/fuzz-metadata.json"
-          cargo check --locked --manifest-path "$package/fuzz/Cargo.toml"
           python3 "$package/scripts/collect-notices.py" "$receipt/package-metadata.json" "$receipt/package-notices"
           python3 "$package/scripts/collect-notices.py" "$receipt/fuzz-metadata.json" "$receipt/fuzz-notices"
+          python3 "$package/scripts/test-collect-notices.py" "$receipt/package-metadata.json" "$receipt/fuzz-metadata.json" | tee "$receipt/notice-tests.txt"
+          cargo check --locked --manifest-path "$package/fuzz/Cargo.toml"
           git diff --exit-code -- "$package/Cargo.lock" "$package/fuzz/Cargo.lock"
       - name: Audit both committed lockfiles without exceptions
         if: ${{ !cancelled() }}
