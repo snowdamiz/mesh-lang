@@ -473,6 +473,7 @@ pub fn merge_mir_modules(
         service_dispatch: std::collections::HashMap::new(),
         actors: Vec::new(),
         symbols: Default::default(),
+        queue_pop_origins: Vec::new(),
     };
 
     let mut seen_functions: HashSet<String> = HashSet::new();
@@ -1509,6 +1510,7 @@ end
             service_dispatch: Default::default(),
             actors: vec![],
             symbols: Default::default(),
+            queue_pop_origins: Vec::new(),
         };
         let expected = MirType::SumType("Shade".into());
         let merged = merge_mir_modules(
@@ -1552,6 +1554,7 @@ end
                     actors: Vec::new(),
                     native_functions: Vec::new(),
                     symbols: Default::default(),
+                    queue_pop_origins: Vec::new(),
                 },
                 MirModule {
                     functions: vec![MirFunction {
@@ -1570,6 +1573,7 @@ end
                     actors: Vec::new(),
                     native_functions: Vec::new(),
                     symbols: Default::default(),
+                    queue_pop_origins: Vec::new(),
                 },
             ],
             1,

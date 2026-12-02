@@ -268,6 +268,7 @@ mod tests {
             actors: Vec::new(),
             native_functions: Vec::new(),
             symbols: Default::default(),
+            queue_pop_origins: Vec::new(),
         }
     }
 

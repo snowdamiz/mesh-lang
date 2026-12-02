@@ -5,6 +5,10 @@ use mesh_codegen::mir::{lower::LoweredSignature, types::resolve_type, MirExpr, M
 use mesh_parser::ast::expr::CallExpr;
 use mesh_typeck::{FunctionReference, TypeRegistry, TypeckResult};
 
+#[path = "verify_queue_pop.rs"]
+mod queue_pop;
+pub(super) use queue_pop::{check as check_queue_calls, CheckedQueueCalls};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HelperAccess {
     Private,
@@ -620,6 +624,7 @@ pub(super) fn check_calls(
     function: &MirFunction,
     expected_source: MirSourceId,
     refs: &[(Span, usize)],
+    queue_calls: &CheckedQueueCalls,
     helpers: &[BoundHelper],
     actual: &[verify_proof::CheckedCallee<'_>],
     modules: &[MirModule],
@@ -670,6 +675,10 @@ pub(super) fn check_calls(
             continue;
         };
         if !symbols.contains(name) {
+            continue;
+        }
+        if queue_calls.contains(*source_span, name) {
+            allowed_vars.push(func.as_ref());
             continue;
         }
         let Some((span, index)) = refs.iter().find(|(span, i)| {
@@ -925,11 +934,23 @@ pub(super) fn prove(
             &law.helpers,
             law.context.as_ref().map(|context| &context.selected),
         )?;
+        let queue_calls = check_queue_calls(
+            law,
+            project,
+            checked,
+            modules,
+            signatures,
+            &expected_module,
+            expected,
+            &entries,
+            expected_source,
+        )?;
         check_calls(
             &expected_module,
             expected,
             expected_source,
             &refs,
+            &queue_calls,
             &law.helpers,
             &actual_helpers,
             modules,

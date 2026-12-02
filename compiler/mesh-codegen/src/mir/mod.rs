@@ -61,6 +61,25 @@ pub struct MirModule {
     /// The source names and definitions of the functions, actors, and
     /// structs the program defines, by MIR name.
     pub symbols: FxHashMap<String, MirSymbol>,
+    /// Pre-merge verification-only provenance, minted at Queue.pop specialization emission.
+    pub queue_pop_origins: Vec<QueuePopOrigin>,
+}
+
+/// A specialization emitted by the Queue.pop lowerer, not a source declaration.
+/// Each reuse records its own checked callee site and element type; absence of a
+/// checked source site is retained, not treated as a successful binding.
+#[derive(Debug, Clone)]
+pub struct QueuePopOrigin {
+    pub symbol: String,
+    pub definition_index: usize,
+    pub element: mesh_typeck::Ty,
+    pub uses: Vec<QueuePopUse>,
+}
+
+#[derive(Debug, Clone)]
+pub struct QueuePopUse {
+    pub callee: Option<MirSourceSpan>,
+    pub element: mesh_typeck::Ty,
 }
 
 /// How a message names a definition the program wrote, and where it is.

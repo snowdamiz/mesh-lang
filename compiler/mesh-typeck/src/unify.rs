@@ -112,6 +112,7 @@ pub struct DeriveNeed {
 #[derive(Default)]
 pub struct InferCtx {
     pub function_references: FxHashMap<TextRange, crate::FunctionReference>,
+    pub queue_pop_references: FxHashSet<TextRange>,
     pub let_references: FxHashMap<TextRange, TextRange>,
     /// The union-find unification table (ena).
     table: InPlaceUnificationTable<TyVar>,

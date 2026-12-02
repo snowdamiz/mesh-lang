@@ -37,8 +37,8 @@ use super::{
     diagnostic_at, runtime_location, sum_type_base, BinOp, MirChildSpec, MirExpr, MirFunction,
     MirLiteral, MirMatchArm, MirModule, MirNativeFunction, MirPattern, MirResourceDestructor,
     MirResourceField, MirResourceMoveSource, MirResourceVariant, MirSourceId, MirSourceSpan,
-    MirStructDef, MirSumTypeDef, MirSymbol, MirType, MirVariantDef, MsgShape, ServiceDispatch,
-    SpawnPlacement, UnaryOp,
+    MirStructDef, MirSumTypeDef, MirSymbol, MirType, MirVariantDef, MsgShape, QueuePopOrigin,
+    QueuePopUse, ServiceDispatch, SpawnPlacement, UnaryOp,
 };
 
 // ── Helpers ──────────────────────────────────────────────────────────
@@ -300,6 +300,7 @@ struct Lowerer<'a> {
     /// Functions being built.
     functions: Vec<MirFunction>,
     lowered_signatures: Option<Vec<LoweredSignature>>,
+    queue_pop_origins: Vec<QueuePopOrigin>,
     /// Bodyless native archive functions.
     native_functions: Vec<MirNativeFunction>,
     /// Struct definitions.
@@ -398,6 +399,7 @@ struct Lowerer<'a> {
     /// arity is its own function, named `name__N` (see `fn_def_name`).
     overloaded_fn_names: &'a FxHashSet<String>,
     function_references: &'a FxHashMap<TextRange, mesh_typeck::FunctionReference>,
+    queue_pop_references: &'a FxHashSet<TextRange>,
     let_references: &'a FxHashMap<TextRange, TextRange>,
     /// Metadata for `HTTP.clustered(...)` wrappers keyed by wrapper call range.
     clustered_route_wrappers: &'a FxHashMap<TextRange, ClusteredRouteWrapperMetadata>,
@@ -792,6 +794,7 @@ impl<'a> Lowerer<'a> {
             symbols: FxHashMap::default(),
             functions: Vec::new(),
             lowered_signatures: None,
+            queue_pop_origins: Vec::new(),
             native_functions: Vec::new(),
             structs: Vec::new(),
             sum_types: Vec::new(),
@@ -835,6 +838,7 @@ impl<'a> Lowerer<'a> {
                 .collect(),
             overloaded_fn_names: &typeck.overloaded_fn_names,
             function_references: &typeck.function_references,
+            queue_pop_references: &typeck.queue_pop_references,
             let_references: &typeck.let_references,
             clustered_route_wrappers: &typeck.clustered_route_wrappers,
             consumed_clustered_route_wrappers: HashSet::new(),
@@ -8371,7 +8375,7 @@ impl<'a> Lowerer<'a> {
 
         if let Some(module) = self.stdlib_imports.get(&name) {
             let fn_ty = self.get_ty(range).cloned();
-            return self.lower_stdlib_function(module, &name, fn_ty, resolved_ty);
+            return self.lower_stdlib_function(module, &name, fn_ty, resolved_ty, None);
         }
 
         // Map builtin function names to their runtime equivalents.
@@ -9355,7 +9359,7 @@ impl<'a> Lowerer<'a> {
                 .as_ref()
                 .map(|ty| resolve_type(ty, self.registry))
                 .unwrap_or(MirType::Unit);
-            self.lower_stdlib_function(module, &method, fn_ty, fallback)
+            self.lower_stdlib_function(module, &method, fn_ty, fallback, None)
         } else {
             let callee = call.callee().expect("the parser gives a call its callee");
             self.lower_call_target(call.syntax().text_range(), &callee)
@@ -9962,6 +9966,7 @@ impl<'a> Lowerer<'a> {
         field: &str,
         fn_ty: Option<Ty>,
         fallback: MirType,
+        qualified_site: Option<TextRange>,
     ) -> MirExpr {
         if (base_name, field) == ("Math", "pi") {
             return MirExpr::FloatLit(std::f64::consts::PI, MirType::Float, None);
@@ -10052,7 +10057,9 @@ impl<'a> Lowerer<'a> {
                 .next()
                 .expect("Queue.pop returns a pair")
                 .clone();
-            let helper = self.resolve_queue_pop(&value);
+            let checked_site =
+                qualified_site.filter(|range| self.queue_pop_references.contains(range));
+            let helper = self.resolve_queue_pop(&value, checked_site);
             let ty = self.known_functions[&helper].clone();
             return MirExpr::Var(helper, ty);
         }
@@ -10245,7 +10252,13 @@ impl<'a> Lowerer<'a> {
             if STDLIB_MODULES.contains(&base_name.as_str()) {
                 let fn_ty = self.get_ty(range).cloned();
                 let fallback = self.resolve_range(range);
-                return self.lower_stdlib_function(&base_name, &field, fn_ty, fallback);
+                return self.lower_stdlib_function(
+                    &base_name,
+                    &field,
+                    fn_ty,
+                    fallback,
+                    Some(range),
+                );
             }
 
             // `Type.name` of a struct or sum type: a function of the type.
@@ -12984,9 +12997,25 @@ impl<'a> Lowerer<'a> {
     /// `Queue.pop` for elements of type `elem_ty`: `(front, rest)`, built
     /// here so the element takes a tuple field's form (an aggregate of one
     /// word inline), not the queue slot's (always boxed).
-    fn resolve_queue_pop(&mut self, elem_ty: &Ty) -> String {
+    fn resolve_queue_pop(&mut self, elem_ty: &Ty, checked_site: Option<TextRange>) -> String {
         let name = format!("__queue_pop_{}", Self::ty_specialization_component(elem_ty));
+        let request = self.lowered_signatures.is_some().then(|| QueuePopUse {
+            callee: checked_site.and_then(|range| self.source_location(range)),
+            element: elem_ty.clone(),
+        });
         if self.known_functions.contains_key(&name) {
+            // Only a real emission owns an origin. A pre-existing source or
+            // native symbol must not acquire one merely through cache reuse.
+            if let (Some(request), Some(origin)) = (
+                request,
+                self.queue_pop_origins
+                    .iter_mut()
+                    .find(|origin| origin.symbol == name),
+            ) {
+                // Keep even a conflicting request for verification to reject;
+                // the cache's flattened key is not a checked type identity.
+                origin.uses.push(request);
+            }
             return name;
         }
         let elem_mir = self.binding_type(elem_ty);
@@ -13020,12 +13049,21 @@ impl<'a> Lowerer<'a> {
             value: Box::new(rest),
             body: Box::new(tuple),
         };
+        let definition_index = self.functions.len();
         self.push_helper_fn(
             &name,
             vec![("__queue".to_string(), MirType::Ptr)],
             MirType::Ptr,
             body,
         );
+        if let Some(request) = request {
+            self.queue_pop_origins.push(QueuePopOrigin {
+                symbol: name.clone(),
+                definition_index,
+                element: elem_ty.clone(),
+                uses: vec![request],
+            });
+        }
         name
     }
 
@@ -17445,6 +17483,7 @@ fn lower_module_with_layout_context<'a>(
         service_dispatch: lowerer.service_dispatch,
         actors: lowerer.actors,
         symbols: lowerer.symbols,
+        queue_pop_origins: lowerer.queue_pop_origins,
     };
     Ok(LoweredModule {
         module: mir,
@@ -17613,6 +17652,68 @@ mod tests {
 
         // Body should be a BinOp
         assert!(matches!(func.body, MirExpr::BinOp { op: BinOp::Add, .. }));
+    }
+
+    #[test]
+    fn queue_pop_emission_origin_is_not_a_known_function_cache_hit() {
+        let source = "pub fn tail(queue :: Queue<Int>) -> Queue<Int> do\n  let (_, rest) = Queue.pop(queue)\n  rest\nend\n";
+        let lower = |source: &str| {
+            let parse = mesh_parser::parse(source);
+            let checked = mesh_typeck::check(&parse);
+            assert!(checked.errors.is_empty(), "{:?}", checked.errors);
+            assert_eq!(checked.queue_pop_references.len(), 1);
+            let exports = mesh_typeck::collect_exports(&parse, &checked)
+                .functions
+                .into_keys()
+                .collect();
+            lower_module_to_mir_with_signatures(
+                &parse,
+                &checked,
+                "Rule",
+                &exports,
+                &HashMap::new(),
+                &[],
+                |_| Some(MirSourceId(0)),
+            )
+            .unwrap()
+        };
+        // The same surface spelling and callable type resolved through a
+        // user module is not a positive stdlib checker record.
+        let parse = mesh_parser::parse(&format!("import Queue\n{source}"));
+        let mut imports = mesh_typeck::ImportContext::default();
+        let q = Ty::queue(Ty::int());
+        let mut exports = mesh_typeck::ModuleExports {
+            module_name: "Queue".into(),
+            ..Default::default()
+        };
+        exports.functions.insert(
+            "pop".into(),
+            Scheme::mono(Ty::fun(vec![q.clone()], Ty::Tuple(vec![Ty::int(), q]))),
+        );
+        imports.module_exports.insert("Queue".into(), exports);
+        let shadowed = mesh_typeck::check_with_imports(&parse, &imports);
+        assert!(shadowed.errors.is_empty(), "{:?}", shadowed.errors);
+        assert!(shadowed.queue_pop_references.is_empty());
+
+        let (ordinary, _) = lower(source);
+        assert_eq!(ordinary.queue_pop_origins.len(), 1);
+        let origin = &ordinary.queue_pop_origins[0];
+        assert_eq!(origin.symbol, "__queue_pop_Int");
+        assert_eq!(
+            ordinary.functions[origin.definition_index].name,
+            origin.symbol
+        );
+        assert!(origin.uses[0].callee.is_some());
+
+        // A source-declared function at the generated spelling can occupy
+        // known_functions, but must not obtain a compiler-emission origin.
+        let (colliding, signatures) = lower(&format!(
+            "pub fn __queue_pop_Int(queue :: Queue<Int>) -> Queue<Int> = queue\n{source}"
+        ));
+        assert!(colliding.queue_pop_origins.is_empty());
+        assert!(signatures
+            .iter()
+            .any(|entry| entry.symbol == "__queue_pop_Int"));
     }
 
     #[test]

@@ -5765,6 +5765,7 @@ fn infer_with_imports_impl(
         imported_service_methods: ctx.imported_service_methods,
         local_service_exports: ctx.local_service_exports,
         function_references: ctx.function_references,
+        queue_pop_references: ctx.queue_pop_references,
         let_references: ctx.let_references,
         overloaded_call_targets: ctx.overloaded_call_targets,
         overloaded_fn_names: ctx.overloaded_fn_names,
@@ -14065,6 +14066,9 @@ fn infer_field_access(
             .get(&base_name)
             .and_then(|functions| functions.get(&field_name))
         {
+            if base_name == "Queue" && field_name == "pop" {
+                ctx.queue_pop_references.insert(fa.syntax().text_range());
+            }
             if base_name == "Jobs"
                 && matches!(field_name.as_str(), "start" | "start_effects" | "drain")
             {

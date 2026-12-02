@@ -5708,6 +5708,94 @@ fn explicit_public_helper_binds_actual_retry_cache_delegation_without_proving_it
 }
 
 #[test]
+fn checked_queue_pop_only_does_not_admit_actual_retry_cache_closures() {
+    let directory = project();
+    let root = directory.path();
+    write(
+        root,
+        "mesh.toml",
+        include_str!("fixtures/context/actual_retry_cache/mesh.toml"),
+    );
+    write(
+        root,
+        "sdk_retry_cache.mpl",
+        include_str!("fixtures/context/actual_retry_cache/sdk_retry_cache.mpl"),
+    );
+    write(
+        root,
+        "laws/record.law",
+        include_str!("fixtures/context/actual_retry_cache/record_write_result.law"),
+    );
+    let inventory = read_json(&list(root), true);
+    assert_eq!(
+        inventory["laws"][0]["target"]["function"],
+        "record_write_result"
+    );
+    for backend in ["native", "reference"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_meshc"))
+            .arg("verify")
+            .arg(root)
+            .args(["--json", "--backend", backend])
+            .output()
+            .unwrap();
+        fails(
+            &output,
+            "unbound project function reference in expected helper MIR",
+        );
+        let errors = diagnostics(&output);
+        assert_eq!(errors[0]["code"], "V0002");
+        assert!(errors.iter().all(|d| d["code"] != "V0003"));
+        let report = read_json(&output, false);
+        assert_eq!(
+            report["laws"][0]["requirement_digest"],
+            inventory["laws"][0]["requirement_digest"]
+        );
+    }
+}
+
+#[test]
+fn checked_direct_queue_pop_helper_law_reaches_model_boundary() {
+    let directory = project();
+    let root = directory.path();
+    write(
+        root,
+        "rule.mpl",
+        r#"pub struct Entry do
+  key :: String
+end
+fn allowed(key :: String) -> Bool = String.length(key) > 0
+pub fn target(queue :: Queue<Entry>, key :: String) -> Queue<Entry> do
+  if allowed(key) do
+    let (_, tail) = Queue.pop(queue)
+    tail
+  else
+    queue
+  end
+end
+"#,
+    );
+    let law = "context from Rule import Entry\nfrom Rule import target\nfrom Rule import private allowed\nlaw target(queue :: Queue<Entry>, key :: String) -> Queue<Entry> do\n  if allowed(key) do\n    let (_, tail) = Queue.pop(queue)\n    tail\n  else\n    queue\n  end\nend\n";
+    assert_semantic_model_boundary_with_reason(
+        root,
+        "laws/queue.law",
+        law,
+        "target",
+        "checked signature type",
+    );
+    let alias = law.replace(
+        "let (_, tail) = Queue.pop(queue)",
+        "let pop = Queue.pop\n    let (_, tail) = pop(queue)",
+    );
+    write(root, "laws/queue.law", &alias);
+    let output = on_cli("verify", root).arg("--json").output().unwrap();
+    fails(
+        &output,
+        "Queue.pop requires an exact checked direct builtin call",
+    );
+    assert_eq!(diagnostics(&output)[0]["code"], "V0002");
+}
+
+#[test]
 fn public_helper_selection_requires_module_visibility_outside_file() {
     let directory = project();
     let root = directory.path();

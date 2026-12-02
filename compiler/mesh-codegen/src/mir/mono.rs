@@ -141,6 +141,7 @@ mod library_tests {
             service_dispatch: std::collections::HashMap::new(),
             actors: Vec::new(),
             symbols: Default::default(),
+            queue_pop_origins: Vec::new(),
         };
         monomorphize_with_roots(&mut module, &["exported".to_string()]);
         assert_eq!(
@@ -168,6 +169,7 @@ mod library_tests {
                 terminate: None,
             }],
             symbols: Default::default(),
+            queue_pop_origins: Vec::new(),
         };
         monomorphize(&mut module);
         let kept: Vec<_> = module.functions.iter().map(|f| f.name.as_str()).collect();
@@ -262,6 +264,7 @@ mod tests {
             actors: Vec::new(),
             native_functions: vec![],
             symbols: Default::default(),
+            queue_pop_origins: Vec::new(),
         };
 
         monomorphize(&mut module);
@@ -310,6 +313,7 @@ mod tests {
                 return_type: MirType::Unit,
             }],
             symbols: Default::default(),
+            queue_pop_origins: Vec::new(),
         };
 
         monomorphize(&mut module);

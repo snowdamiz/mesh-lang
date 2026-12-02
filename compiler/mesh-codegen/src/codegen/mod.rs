@@ -1539,6 +1539,7 @@ mod tests {
             actors: Vec::new(),
             native_functions: vec![],
             symbols: Default::default(),
+            queue_pop_origins: Vec::new(),
         }
     }
 
@@ -1599,6 +1600,7 @@ mod tests {
             actors: Vec::new(),
             native_functions: vec![],
             symbols: Default::default(),
+            queue_pop_origins: Vec::new(),
         }
     }
 
@@ -1975,6 +1977,7 @@ mod tests {
             actors: Vec::new(),
             native_functions: vec![],
             symbols: Default::default(),
+            queue_pop_origins: Vec::new(),
         };
 
         let context = Context::create();
@@ -2002,6 +2005,7 @@ mod tests {
             actors: Vec::new(),
             native_functions: vec![],
             symbols: Default::default(),
+            queue_pop_origins: Vec::new(),
         };
 
         let context = Context::create();
@@ -2094,6 +2098,7 @@ mod tests {
             actors: Vec::new(),
             native_functions: vec![],
             symbols: Default::default(),
+            queue_pop_origins: Vec::new(),
         };
 
         let context = Context::create();
@@ -2161,6 +2166,7 @@ mod tests {
             actors: Vec::new(),
             native_functions: vec![],
             symbols: Default::default(),
+            queue_pop_origins: Vec::new(),
         };
 
         let context = Context::create();
@@ -2256,6 +2262,7 @@ mod tests {
             actors: Vec::new(),
             native_functions: vec![],
             symbols: Default::default(),
+            queue_pop_origins: Vec::new(),
         };
 
         let context = Context::create();
@@ -2327,6 +2334,7 @@ mod tests {
             actors: Vec::new(),
             native_functions: vec![],
             symbols: Default::default(),
+            queue_pop_origins: Vec::new(),
         };
 
         let context = Context::create();
@@ -2411,6 +2419,7 @@ mod tests {
             actors: Vec::new(),
             native_functions: vec![],
             symbols: Default::default(),
+            queue_pop_origins: Vec::new(),
         };
 
         let ir = compile_with_declared_handlers_to_ir(
@@ -2473,6 +2482,7 @@ mod tests {
             actors: Vec::new(),
             native_functions: vec![],
             symbols: Default::default(),
+            queue_pop_origins: Vec::new(),
         };
 
         let ir = compile_with_declared_handlers_to_ir(
@@ -2705,6 +2715,7 @@ mod tests {
             actors: Vec::new(),
             native_functions: vec![],
             symbols: Default::default(),
+            queue_pop_origins: Vec::new(),
         };
 
         let context = Context::create();
@@ -2753,6 +2764,7 @@ mod tests {
             actors: Vec::new(),
             native_functions: vec![],
             symbols: Default::default(),
+            queue_pop_origins: Vec::new(),
         };
 
         let context = Context::create();
@@ -2810,6 +2822,7 @@ mod tests {
             actors: Vec::new(),
             native_functions: vec![],
             symbols: Default::default(),
+            queue_pop_origins: Vec::new(),
         };
 
         let context = Context::create();
@@ -2885,6 +2898,7 @@ mod tests {
             actors: Vec::new(),
             native_functions: vec![],
             symbols: Default::default(),
+            queue_pop_origins: Vec::new(),
         };
 
         let context = Context::create();
@@ -2968,6 +2982,7 @@ mod tests {
             actors: Vec::new(),
             native_functions: vec![],
             symbols: Default::default(),
+            queue_pop_origins: Vec::new(),
         };
 
         let context = Context::create();
@@ -3035,6 +3050,7 @@ mod tests {
             actors: Vec::new(),
             native_functions: vec![],
             symbols: Default::default(),
+            queue_pop_origins: Vec::new(),
         };
 
         let context = Context::create();
@@ -3152,6 +3168,7 @@ mod tests {
             actors: Vec::new(),
             native_functions: vec![],
             symbols: Default::default(),
+            queue_pop_origins: Vec::new(),
         };
 
         let context = Context::create();
@@ -3296,6 +3313,7 @@ mod tests {
             actors: Vec::new(),
             native_functions: vec![],
             symbols: Default::default(),
+            queue_pop_origins: Vec::new(),
         };
         let context = Context::create();
         let mut codegen = CodeGen::new(&context, "test", 0, None).unwrap();
@@ -3444,6 +3462,7 @@ mod tests {
             actors: Vec::new(),
             native_functions: vec![],
             symbols: Default::default(),
+            queue_pop_origins: Vec::new(),
         };
 
         let context = Context::create();
@@ -3536,6 +3555,7 @@ mod tests {
             actors: Vec::new(),
             native_functions: vec![],
             symbols: Default::default(),
+            queue_pop_origins: Vec::new(),
         };
 
         let context = Context::create();
@@ -3892,6 +3912,7 @@ mod tests {
             actors: Vec::new(),
             native_functions: vec![],
             symbols: Default::default(),
+            queue_pop_origins: Vec::new(),
         };
 
         let context = Context::create();
@@ -3969,6 +3990,7 @@ mod tests {
             actors: Vec::new(),
             native_functions: vec![],
             symbols: Default::default(),
+            queue_pop_origins: Vec::new(),
         };
 
         let context = Context::create();
@@ -4107,6 +4129,7 @@ mod tests {
             actors: Vec::new(),
             native_functions: vec![],
             symbols: Default::default(),
+            queue_pop_origins: Vec::new(),
         };
 
         let context = Context::create();

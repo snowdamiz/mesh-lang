@@ -363,6 +363,8 @@ pub struct TypeckResult {
     pub(crate) layout_only_nominal_constructors: Vec<(String, String)>,
     /// References resolved to a top-level function and its selected arity.
     pub function_references: FxHashMap<TextRange, FunctionReference>,
+    /// Qualified Queue.pop references resolved through the builtin module, not aliases.
+    pub queue_pop_references: FxHashSet<TextRange>,
     /// Each name reference bound by a named let, mapped to that declaration.
     pub let_references: FxHashMap<TextRange, TextRange>,
     /// Local proof-value bindings with types checked against their embedded theorem statements.

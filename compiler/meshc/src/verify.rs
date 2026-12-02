@@ -5033,6 +5033,308 @@ law target(value :: Payload) -> Payload do local(value) end
     }
 
     #[test]
+    fn queue_pop_generated_origin_and_independent_use_are_checked_before_model_refusal() {
+        use mesh_codegen::mir::{MirExpr, MirNativeFunction};
+        const SOURCE: &str = r#"pub struct Entry do
+  key :: String
+end
+fn allowed(key :: String) -> Bool = String.length(key) > 0
+pub fn target(queue :: Queue<Entry>, key :: String) -> Queue<Entry> do
+  if allowed(key) do
+    let (_, tail) = Queue.pop(queue)
+    tail
+  else
+    queue
+  end
+end
+pub fn another(queue :: Queue<Entry>) -> Queue<Entry> do
+  let (_, tail) = Queue.pop(queue)
+  tail
+end
+"#;
+        const LAW: &str = r#"context from Rule import Entry
+from Rule import target
+from Rule import private allowed
+law target(queue :: Queue<Entry>, key :: String) -> Queue<Entry> do
+  if allowed(key) do
+    let (_, tail) = Queue.pop(queue)
+    tail
+  else
+    queue
+  end
+end
+"#;
+        const COPY: &str = "from Rule import Entry\npub fn other(queue :: Queue<Entry>) -> Queue<Entry> do\n  let (_, tail) = Queue.pop(queue)\n  tail\nend\n";
+        let mut fixture = fixture_with_sources("rule.mpl", SOURCE, LAW, &[("copy.mpl", COPY)]);
+        let owner = owner_index(&fixture);
+        let copy = fixture
+            .project
+            .compilation_order
+            .iter()
+            .position(|id| fixture.project.graph.get(*id).name == "Copy")
+            .unwrap();
+        // Legitimate same-specialization copies must both be validated
+        // before the executable's first-wins merge.
+        for index in [owner, copy] {
+            assert_eq!(fixture.modules[index].queue_pop_origins.len(), 1);
+        }
+        assert_eq!(fixture.modules[owner].queue_pop_origins[0].uses.len(), 2);
+        assert_eq!(fixture.modules[copy].queue_pop_origins[0].uses.len(), 1);
+        assert_refused(&fixture, Code::LawUnsupported, "checked signature type");
+        let source = MirSourceId(fixture.project.module_parses.len());
+        let (expected, entries) =
+            mesh_codegen::mir::lower::lower_contextual_law_to_mir_with_signatures(
+                &fixture.law.expected,
+                &fixture.law.expected_types,
+                &fixture.law.context.as_ref().unwrap().selected,
+                source,
+            )
+            .unwrap();
+        let check = |fixture: &Fixture, module: &MirModule| {
+            let function = lowered_function(module, "target").unwrap();
+            private_helpers::check_queue_calls(
+                &fixture.law,
+                &fixture.project,
+                &fixture.checked,
+                &fixture.modules,
+                &fixture.signatures,
+                module,
+                function,
+                &entries,
+                source,
+            )
+        };
+        assert_eq!(check(&fixture, &expected).unwrap().len(), 1);
+        let reject = |fixture: &Fixture, module: &MirModule, reason: &str| {
+            let error = match check(fixture, module) {
+                Err(error) => error,
+                Ok(_) => panic!("unexpected Queue.pop admission"),
+            };
+            assert!(error.reason.contains(reason), "{}", error.reason);
+        };
+        let saved = fixture.law.expected_types.queue_pop_references.clone();
+        fixture.law.expected_types.queue_pop_references.clear();
+        reject(&fixture, &expected, "source lacks checked builtin identity");
+        fixture.law.expected_types.queue_pop_references = saved;
+        let callee_range = *fixture
+            .law
+            .expected_types
+            .queue_pop_references
+            .iter()
+            .next()
+            .unwrap();
+        let checked_type = fixture
+            .law
+            .expected_types
+            .types
+            .get(&callee_range)
+            .unwrap()
+            .clone();
+        // Both queues have the native Ptr ABI; changing their semantic
+        // element relationship still invalidates the independent use.
+        let q = Ty::queue(Ty::bool());
+        fixture.law.expected_types.types.insert(
+            callee_range,
+            Ty::fun(vec![q.clone()], Ty::Tuple(vec![Ty::bool(), q])),
+        );
+        reject(&fixture, &expected, "input element identity");
+        fixture
+            .law
+            .expected_types
+            .types
+            .insert(callee_range, checked_type);
+        let mut wrong = expected.clone();
+        wrong.queue_pop_origins.clear();
+        reject(
+            &fixture,
+            &wrong,
+            "missing exact checked Queue.pop specialization use",
+        );
+        let mut wrong = expected.clone();
+        wrong
+            .queue_pop_origins
+            .push(wrong.queue_pop_origins[0].clone());
+        reject(&fixture, &wrong, "ambiguous or counterfeit");
+        let mut wrong = expected.clone();
+        wrong.queue_pop_origins[0].definition_index = usize::MAX;
+        reject(&fixture, &wrong, "unique lowered definition");
+        let mut wrong = expected.clone();
+        wrong.queue_pop_origins[0].uses[0].callee = Some(MirSourceSpan {
+            file: MirSourceId(usize::MAX),
+            span: Span::new(0, 0),
+        });
+        reject(&fixture, &wrong, "checked local source use");
+        let mut wrong = expected.clone();
+        wrong.queue_pop_origins[0].uses[0]
+            .callee
+            .as_mut()
+            .unwrap()
+            .span = Span::new(0, 0);
+        reject(&fixture, &wrong, "exact checked direct builtin call");
+        let mut wrong = expected.clone();
+        wrong.queue_pop_origins[0].uses[0].element =
+            Ty::Con(mesh_typeck::ty::TyCon::with_module("Entry", "WrongOwner"));
+        reject(&fixture, &wrong, "nominal element owner or kind");
+        let mut wrong = expected.clone();
+        wrong.queue_pop_origins[0].uses[0].element = Ty::int();
+        reject(&fixture, &wrong, "different checked element");
+        let mut wrong = expected.clone();
+        let request = wrong.queue_pop_origins[0].uses[0].clone();
+        wrong.queue_pop_origins[0].uses.push(request);
+        reject(&fixture, &wrong, "duplicate checked Queue.pop use");
+        let mut wrong = expected.clone();
+        let generated = wrong.queue_pop_origins[0].definition_index;
+        let duplicate = wrong.functions[generated].clone();
+        wrong.functions.push(duplicate);
+        reject(&fixture, &wrong, "ambiguous or counterfeit");
+        let mut wrong = expected.clone();
+        wrong.functions[generated].return_type = MirType::Int;
+        reject(&fixture, &wrong, "wrapper ABI");
+        let mut wrong = expected.clone();
+        let MirExpr::Let { value, body, .. } = &mut wrong.functions[generated].body else {
+            panic!("expected wrapper let")
+        };
+        std::mem::swap(value, body);
+        reject(&fixture, &wrong, "wrapper operation");
+        let mut wrong = expected.clone();
+        let MirExpr::Let { body, .. } = &mut wrong.functions[generated].body else {
+            panic!("expected wrapper let")
+        };
+        let MirExpr::Call { args, .. } = body.as_mut() else {
+            panic!("expected pair")
+        };
+        args.swap(0, 1);
+        reject(&fixture, &wrong, "wrapper operation");
+        let mut wrong = expected.clone();
+        let MirExpr::Let { body, .. } = &mut wrong.functions[generated].body else {
+            panic!("expected wrapper let")
+        };
+        let MirExpr::Call { args, .. } = body.as_mut() else {
+            panic!("expected pair")
+        };
+        let MirExpr::Call { func, ty, .. } = &mut args[0] else {
+            panic!("expected peek")
+        };
+        // Raw peek returns u64 at LLVM ABI, but its MIR call must preserve
+        // the selected typed element conversion, not merely a word/Ptr.
+        *ty = MirType::Ptr;
+        *func = Box::new(MirExpr::Var(
+            "mesh_queue_peek".into(),
+            MirType::FnPtr(vec![MirType::Ptr], Box::new(MirType::Ptr)),
+        ));
+        reject(&fixture, &wrong, "wrapper operation");
+        fn selected_call(expr: &mut MirExpr) -> Option<&mut MirExpr> {
+            if matches!(expr, MirExpr::Call { func, .. } if func.var_name() == Some("__queue_pop_Entry"))
+            {
+                return Some(expr);
+            }
+            for child in expr.children_mut() {
+                if let Some(call) = selected_call(child) {
+                    return Some(call);
+                }
+            }
+            None
+        }
+        let mut wrong = expected.clone();
+        let target = wrong
+            .functions
+            .iter_mut()
+            .find(|f| f.name == "target")
+            .unwrap();
+        let MirExpr::Call { source_span, .. } = selected_call(&mut target.body).unwrap() else {
+            unreachable!()
+        };
+        *source_span = Some(MirSourceSpan {
+            file: source,
+            span: Span::new(0, 0),
+        });
+        reject(&fixture, &wrong, "call identity or ABI");
+        let mut wrong = expected.clone();
+        let target = wrong
+            .functions
+            .iter_mut()
+            .find(|f| f.name == "target")
+            .unwrap();
+        let MirExpr::Call { args, .. } = selected_call(&mut target.body).unwrap() else {
+            unreachable!()
+        };
+        args[0] = MirExpr::Var("not_the_checked_queue".into(), MirType::Ptr);
+        reject(&fixture, &wrong, "call identity or ABI");
+        let mut wrong = expected.clone();
+        let target = wrong
+            .functions
+            .iter_mut()
+            .find(|f| f.name == "target")
+            .unwrap();
+        let MirExpr::Call { func, .. } = selected_call(&mut target.body).unwrap() else {
+            unreachable!()
+        };
+        *func = Box::new(MirExpr::Var(
+            "counterfeit".into(),
+            MirType::FnPtr(vec![MirType::Ptr], Box::new(MirType::Ptr)),
+        ));
+        reject(&fixture, &wrong, "missing checked Queue.pop MIR call");
+        let source_entry = fixture.signatures[copy]
+            .iter_mut()
+            .find(|entry| entry.source_name == "other")
+            .unwrap();
+        let original_source = source_entry.source_file;
+        source_entry.source_file = Some(MirSourceId(usize::MAX));
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "use checked source function owner disagrees",
+        );
+        fixture.signatures[copy]
+            .iter_mut()
+            .find(|entry| entry.source_name == "other")
+            .unwrap()
+            .source_file = original_source;
+        let original = fixture.modules[copy].clone();
+        fixture.modules[copy].queue_pop_origins.clear();
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "actual Queue.pop specialization lacks checked emission origin",
+        );
+        fixture.modules[copy] = original.clone();
+        let index = original.queue_pop_origins[0].definition_index;
+        fixture.modules[copy].functions[index].return_type = MirType::Int;
+        assert_refused(&fixture, Code::LawUnverified, "wrapper ABI");
+        fixture.modules[copy] = original.clone();
+        fixture.modules[copy].queue_pop_origins[0].uses[0]
+            .callee
+            .as_mut()
+            .unwrap()
+            .file = MirSourceId(fixture.law.module_id.0 as usize);
+        assert_refused(&fixture, Code::LawUnverified, "checked local source use");
+        fixture.modules[copy] = original.clone();
+        fixture.modules[copy]
+            .native_functions
+            .push(MirNativeFunction {
+                name: "shadow".into(),
+                symbol: "__queue_pop_Entry".into(),
+                params: vec![("q".into(), MirType::Ptr)],
+                return_type: MirType::Ptr,
+            });
+        assert_refused(&fixture, Code::LawUnverified, "source or native collision");
+        fixture.modules[copy] = original;
+        fixture.modules[copy]
+            .native_functions
+            .push(MirNativeFunction {
+                name: "shadow".into(),
+                symbol: "mesh_queue_peek".into(),
+                params: vec![("q".into(), MirType::Ptr)],
+                return_type: MirType::Int,
+            });
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "shadowed Queue.pop runtime symbol",
+        );
+    }
+
+    #[test]
     fn public_helper_requires_exact_independent_expected_mir_call_span_and_abi() {
         use mesh_codegen::mir::MirExpr;
         let fixture = fixture(
@@ -5073,6 +5375,7 @@ law target(value :: Payload) -> Payload do local(value) end
                 function,
                 source,
                 &refs,
+                &private_helpers::CheckedQueueCalls::empty(source),
                 &law.helpers,
                 &actual_helpers,
                 &fixture.modules,
