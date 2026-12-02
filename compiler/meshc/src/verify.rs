@@ -2683,6 +2683,48 @@ fn with_contextual_law<T>(
         &MirFunction,
     ) -> T,
 ) -> Result<ContextualAdmission<T>, verify_solver::EncodingError> {
+    with_checked_contextual_law(
+        law,
+        context,
+        project,
+        checked,
+        modules,
+        signatures,
+        |session, checked, expected| {
+            // A model limitation is not a substitute for checking the actual
+            // predicate. If its own executable model cannot be checked, fail closed.
+            if let Some(reason) = contextual_model_limitation(law, context) {
+                session.check_contextual_premise(&checked)?;
+                return Ok(ContextualAdmission::UnsupportedModel(reason));
+            }
+            if !law
+                .expected_types
+                .layout_only_nominal_constructors()
+                .is_empty()
+            {
+                return Err("Contextual law with layout-only constructors is not eligible for proof admission".into());
+            }
+            let admitted = session.admit_contextual_result(checked)?;
+            Ok(ContextualAdmission::Admitted(consume(
+                session, admitted, expected,
+            )))
+        },
+    )
+}
+
+fn with_checked_contextual_law<T>(
+    law: &BoundLaw,
+    context: &CheckedLawContext,
+    project: &ProjectData,
+    checked: &CheckedProject,
+    modules: &[MirModule],
+    signatures: &[Vec<mesh_codegen::mir::lower::LoweredSignature>],
+    consume: impl FnOnce(
+        &mut verify_proof::ModelSession<'_>,
+        verify_proof::model::CheckedContextualResult<'_>,
+        &MirFunction,
+    ) -> Result<T, verify_solver::EncodingError>,
+) -> Result<T, verify_solver::EncodingError> {
     if context.owner != law.module_id
         || context.module != law.entry.target.module
         || project.compilation_order.len() != modules.len()
@@ -2839,28 +2881,7 @@ fn with_contextual_law<T>(
         premise,
         &expected_module,
     )?;
-    // A model limitation is not a substitute for checking the actual
-    // predicate. If its own executable model cannot be checked, fail closed.
-    if let Some(reason) = contextual_model_limitation(law, context) {
-        session.check_contextual_premise(&checked)?;
-        return Ok(ContextualAdmission::UnsupportedModel(reason));
-    }
-    if !law
-        .expected_types
-        .layout_only_nominal_constructors()
-        .is_empty()
-    {
-        return Err(
-            "Contextual law with layout-only constructors is not eligible for proof admission"
-                .into(),
-        );
-    }
-    let admitted = session.admit_contextual_result(checked)?;
-    Ok(ContextualAdmission::Admitted(consume(
-        &session,
-        admitted,
-        expected.function,
-    )))
+    consume(&mut session, checked, expected.function)
 }
 
 fn prove_admitted_contextual(
@@ -3604,6 +3625,366 @@ mod contextual_admission_tests {
             ContextualAdmission::Admitted(digest) => Ok(digest),
             ContextualAdmission::UnsupportedModel(reason) => Err(reason.into()),
         })
+    }
+
+    use verify_proof::model::guarded_probe::evaluator as probe;
+
+    fn guarded_fixture(body: &str, expected: &str, predicate: Option<&str>) -> Fixture {
+        let mut source = String::from(
+            "pub struct Reading do\n  numerator :: Int\n  denominator :: Int\nend\n\
+             fn ignored(value :: Int) -> Int = 7\n",
+        );
+        let mut law = String::from(
+            "context from GuardedProbe import Reading\nfrom GuardedProbe import calc\n",
+        );
+        if let Some(predicate) = predicate {
+            source.push_str(&format!(
+                "pub fn eligible(input :: Reading) -> Bool = {predicate}\n"
+            ));
+            law.push_str("premise calc from GuardedProbe import eligible\n");
+        }
+        source.push_str(&format!(
+            "pub fn calc(input :: Reading) -> Int do\n{body}\nend\n"
+        ));
+        law.push_str(&format!(
+            "law calc(input :: Reading) -> Int do\n{expected}\nend\n"
+        ));
+        fixture("guarded_probe.mpl", &source, &law)
+    }
+
+    fn guarded_model(
+        law: &BoundLaw,
+        fixture: &Fixture,
+    ) -> Result<probe::Model, verify_solver::EncodingError> {
+        let context = law.context.as_ref().unwrap();
+        with_checked_contextual_law(
+            law,
+            context,
+            &fixture.project,
+            &fixture.checked,
+            &fixture.modules,
+            &fixture.signatures,
+            |session, binding, _| {
+                assert!(contextual_model_limitation(law, context).is_none());
+                assert!(law
+                    .expected_types
+                    .layout_only_nominal_constructors()
+                    .is_empty());
+                let model = verify_proof::model::guarded_probe::extract(
+                    session,
+                    binding,
+                    &law.entry.requirement_digest,
+                )?;
+                // Even a model without partial arithmetic cannot use the
+                // ordinary canonical or project digest from a probe session.
+                assert!(session.canonical_digest(&[]).is_err());
+                assert!(session.project_model_digest(&[]).is_err());
+                assert!(session.admit_contextual_result(binding).is_err());
+                Ok(model)
+            },
+        )
+    }
+
+    fn guarded_args(n: i64, d: i64) -> [probe::Value; 1] {
+        use mesh_verify_core::scalar::{Sort, Value};
+        [probe::Value::Record(
+            probe::Record {
+                package: "fixture".into(),
+                module: "GuardedProbe".into(),
+                name: "Reading".into(),
+                fields: vec![
+                    ("numerator".into(), Sort::Int),
+                    ("denominator".into(), Sort::Int),
+                ],
+            },
+            vec![Value::Int(n), Value::Int(d)],
+        )]
+    }
+
+    fn guarded_same(n: i64) -> probe::Observation {
+        let value = probe::Value::Scalar(mesh_verify_core::scalar::Value::Int(n));
+        probe::Observation::Compared {
+            actual: value.clone(),
+            expected: value,
+        }
+    }
+
+    #[test]
+    fn guarded_probe_checked_nominal_partial_model_keeps_production_refusal() {
+        for (op, result) in [("/", i64::MIN), ("%", 0)] {
+            let body = format!("input.numerator {op} input.denominator");
+            let fixture = guarded_fixture(&body, &body, Some("input.denominator != 0"));
+            let model = guarded_model(&fixture.law, &fixture).unwrap();
+            assert_eq!(
+                model.observe(model.identity(), &guarded_args(i64::MIN, -1)),
+                Ok(guarded_same(result))
+            );
+            assert_eq!(
+                model.observe(model.identity(), &guarded_args(7, 0)),
+                Ok(probe::Observation::OutsideDomain)
+            );
+            assert_refused(
+                &fixture,
+                Code::LawUnverified,
+                "unsupported kernel model binary operator",
+            );
+        }
+        let fixture = guarded_fixture(
+            "if input.denominator != 0 do\n  input.numerator / input.denominator\nelse\n  7\nend",
+            "7",
+            None,
+        );
+        let model = guarded_model(&fixture.law, &fixture).unwrap();
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(1, 0)),
+            Ok(guarded_same(7))
+        );
+        let mut wrong = guarded_args(1, 0);
+        let probe::Value::Record(owner, _) = &mut wrong[0] else {
+            unreachable!()
+        };
+        owner.module = "Other".into();
+        assert_eq!(
+            model.observe(model.identity(), &wrong),
+            Err(probe::Error::InvalidModel)
+        );
+        let mut wrong = guarded_args(1, 0);
+        let probe::Value::Record(owner, _) = &mut wrong[0] else {
+            unreachable!()
+        };
+        owner.fields.reverse();
+        assert_eq!(
+            model.observe(model.identity(), &wrong),
+            Err(probe::Error::InvalidModel)
+        );
+    }
+
+    #[test]
+    fn guarded_probe_checked_eager_evaluation_and_short_circuit() {
+        for body in [
+            "ignored(input.numerator / input.denominator)",
+            "let unused = input.numerator / input.denominator\n7",
+            "input.numerator / input.denominator\n7",
+            // Reversed source initializer order, with the unused field
+            // undefined. Projection is not permission to discard it.
+            "let next = Reading { denominator: input.numerator / input.denominator, numerator: 7 }\nnext.numerator",
+        ] {
+            let fixture = guarded_fixture(body, "7", None);
+            let model = guarded_model(&fixture.law, &fixture).unwrap();
+            assert_eq!(model.observe(model.identity(), &guarded_args(1, 1)), Ok(guarded_same(7)));
+            assert_eq!(model.observe(model.identity(), &guarded_args(1, 0)), Err(probe::Error::Undefined(probe::Root::Actual)));
+        }
+        for body in [
+            "if input.denominator != 0 && input.numerator / input.denominator == 1 do\n  7\nelse\n  7\nend",
+            "if input.denominator == 0 || input.numerator / input.denominator == 1 do\n  7\nelse\n  7\nend",
+        ] {
+            let fixture = guarded_fixture(body, "7", None);
+            let model = guarded_model(&fixture.law, &fixture).unwrap();
+            assert_eq!(model.observe(model.identity(), &guarded_args(1, 0)), Ok(guarded_same(7)));
+        }
+        let fixture = guarded_fixture(
+            "let next = Reading { denominator: input.numerator / input.denominator, numerator: 7 }\nnext.denominator",
+            "input.numerator / input.denominator", None,
+        );
+        let model = guarded_model(&fixture.law, &fixture).unwrap();
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(-7, 3)),
+            Ok(guarded_same(-2))
+        );
+    }
+
+    #[test]
+    fn guarded_probe_checked_guard_denominator_and_stale_binding() {
+        let actual = "input.numerator / input.denominator";
+        let predicate = "input.denominator != 0";
+        let fixture = guarded_fixture(actual, "7", Some(predicate));
+        let model = guarded_model(&fixture.law, &fixture).unwrap();
+        assert_eq!(
+            model.identity(),
+            guarded_model(&fixture.law, &fixture).unwrap().identity()
+        );
+        let mutation = guarded_fixture(
+            "input.numerator / (input.denominator - 1)",
+            "7",
+            Some(predicate),
+        );
+        let changed = guarded_model(&mutation.law, &mutation).unwrap();
+        assert_eq!(changed.identity().requirement, model.identity().requirement);
+        assert_ne!(changed.identity().model, model.identity().model);
+        assert_eq!(
+            changed.observe(model.identity(), &guarded_args(7, 1)),
+            Err(probe::Error::StaleIdentity)
+        );
+        assert_eq!(
+            changed.observe(changed.identity(), &guarded_args(7, 1)),
+            Err(probe::Error::Undefined(probe::Root::Actual))
+        );
+
+        let mutation = guarded_fixture(actual, "7", Some("input.denominator == 0"));
+        assert!(guarded_model(&fixture.law, &mutation)
+            .err()
+            .unwrap()
+            .reason
+            .contains("bound requirement"));
+        let changed = guarded_model(&mutation.law, &mutation).unwrap();
+        assert_ne!(changed.identity().requirement, model.identity().requirement);
+        assert_ne!(changed.identity().model, model.identity().model);
+        assert_eq!(
+            changed.observe(model.identity(), &guarded_args(7, 0)),
+            Err(probe::Error::StaleIdentity)
+        );
+        assert_eq!(
+            changed.observe(changed.identity(), &guarded_args(7, 0)),
+            Err(probe::Error::Undefined(probe::Root::Actual))
+        );
+    }
+
+    #[test]
+    fn guarded_probe_checked_field_and_helper_identity() {
+        const REQUIREMENT: &str = "context from GuardedProbe import Reading\nfrom GuardedProbe import calc\nlaw calc(input :: Reading) -> Int do 7 end\n";
+        let source = "pub struct Reading do\n  numerator :: Int\n  denominator :: Int\nend\nfn helper(n :: Int) -> Int = 7\npub fn calc(input :: Reading) -> Int = helper(input.numerator / input.denominator)\n";
+        let fixture = fixture("guarded_probe.mpl", source, REQUIREMENT);
+        let original = guarded_model(&fixture.law, &fixture).unwrap();
+        assert_eq!(
+            original.observe(original.identity(), &guarded_args(7, 1)),
+            Ok(guarded_same(7))
+        );
+
+        let edited = source.replace("Int = 7", "Int = 8");
+        let edited = fixture_with_sources("guarded_probe.mpl", &edited, REQUIREMENT, &[]);
+        let model = guarded_model(&edited.law, &edited).unwrap();
+        assert_eq!(
+            model.identity().requirement,
+            original.identity().requirement
+        );
+        assert_ne!(model.identity().model, original.identity().model);
+        assert_eq!(
+            model.observe(original.identity(), &guarded_args(7, 1)),
+            Err(probe::Error::StaleIdentity)
+        );
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(7, 1)),
+            Ok(probe::Observation::Compared {
+                actual: probe::Value::Scalar(mesh_verify_core::scalar::Value::Int(8)),
+                expected: probe::Value::Scalar(mesh_verify_core::scalar::Value::Int(7)),
+            }),
+        );
+
+        let edited = source.replace(
+            "numerator :: Int\n  denominator :: Int",
+            "denominator :: Int\n  numerator :: Int",
+        );
+        let edited = fixture_with_sources("guarded_probe.mpl", &edited, REQUIREMENT, &[]);
+        let model = guarded_model(&edited.law, &edited).unwrap();
+        assert_ne!(model.identity().model, original.identity().model);
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(7, 1)),
+            Err(probe::Error::InvalidModel)
+        );
+    }
+
+    #[test]
+    fn guarded_probe_does_not_change_ordinary_proof_or_replay_admission() {
+        const REQUIREMENT: &str = "context from GuardedProbe import Reading\nfrom GuardedProbe import calc\nlaw calc(input :: Reading) -> Int do 7 end\nproof calc do refl end\n";
+        let source = "pub struct Reading do\n  numerator :: Int\n  denominator :: Int\nend\npub fn calc(input :: Reading) -> Int = 7\n";
+        let ordinary = fixture("guarded_probe.mpl", source, REQUIREMENT);
+        let ordinary_digest = admit(&ordinary.law, &ordinary).unwrap();
+        let diagnostic = guarded_model(&ordinary.law, &ordinary).unwrap();
+        assert_ne!(ordinary_digest, diagnostic.identity().model);
+        let evidence = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            prove(
+                &ordinary.law,
+                &ordinary.project,
+                &ordinary.checked,
+                &ordinary.modules,
+                &ordinary.signatures,
+                verify_proof::Settings {
+                    emit: Some(evidence.path()),
+                    verdict: true
+                },
+                Mode::Verify(Backend::Native),
+            ),
+            Ok(Verdict::Verified)
+        ));
+        let files = fs::read_dir(evidence.path())
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        let artifact = verify_native::load_artifact(&files[0].path()).unwrap();
+        let settings = verify_proof::Settings {
+            emit: None,
+            verdict: true,
+        };
+        assert!(matches!(
+            prove(
+                &ordinary.law,
+                &ordinary.project,
+                &ordinary.checked,
+                &ordinary.modules,
+                &ordinary.signatures,
+                settings,
+                Mode::Replay(&artifact),
+            ),
+            Ok(Verdict::Verified)
+        ));
+        let changed = source.replace(
+            "= 7",
+            "do\n  let unused = input.numerator / input.denominator\n  7\nend",
+        );
+        let changed = fixture("guarded_probe.mpl", &changed, REQUIREMENT);
+        assert_eq!(
+            changed.law.entry.requirement_digest,
+            ordinary.law.entry.requirement_digest
+        );
+        assert_refused(
+            &changed,
+            Code::LawUnverified,
+            "unsupported kernel model binary operator",
+        );
+        let replay = prove(
+            &changed.law,
+            &changed.project,
+            &changed.checked,
+            &changed.modules,
+            &changed.signatures,
+            settings,
+            Mode::Replay(&artifact),
+        )
+        .err()
+        .expect("partial contextual replay must refuse");
+        assert_eq!(replay.code, Code::LawUnverified);
+        assert!(replay
+            .reason
+            .contains("unsupported kernel model binary operator"));
+    }
+
+    #[test]
+    fn guarded_probe_does_not_admit_a_partial_source_premise() {
+        let requirement = "context from GuardedProbe import Reading\nfrom GuardedProbe import calc\nlaw calc(input :: Reading) -> Int do 7 end\n";
+        let fixture = fixture(
+            "guarded_probe.mpl",
+            "pub struct Reading do\n  numerator :: Int\n  denominator :: Int\nend\npub fn eligible(input :: Reading) -> Bool = input.numerator / input.denominator == 7\npub fn calc(input :: Reading) -> Int = 7\n",
+            requirement,
+        );
+        let candidate = requirement.replace(
+            "law calc",
+            "premise calc from GuardedProbe import eligible\nlaw calc",
+        );
+        let path = "laws/context_admission.law";
+        let source = SourceFile::new(PathBuf::from(path), candidate.clone());
+        let error = bind_file(
+            "fixture",
+            path,
+            &source,
+            mesh_parser::law::parse(&candidate).unwrap(),
+            &fixture.project,
+            &fixture.checked,
+        )
+        .err()
+        .expect("ordinary source premise gate must refuse division");
+        assert!(crate::diagnostic_reason(&error).contains("Checked premise source refused"));
     }
 
     const TEXT: &str = include_str!("../tests/fixtures/context/context_text.mpl");

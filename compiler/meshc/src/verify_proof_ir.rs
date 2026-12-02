@@ -155,6 +155,10 @@ pub(crate) enum BinaryOperator {
     SignedGt,
     SignedLe,
     SignedGe,
+    #[cfg(test)]
+    ProbeDiv,
+    #[cfg(test)]
+    ProbeRem,
 }
 
 #[derive(Clone)]
@@ -428,6 +432,10 @@ impl Term {
                     BinaryOperator::SignedGt => format!("(BitVec.slt {r} {l})"),
                     BinaryOperator::SignedLe => format!("(BitVec.sle {l} {r})"),
                     BinaryOperator::SignedGe => format!("(BitVec.sle {r} {l})"),
+                    #[cfg(test)]
+                    BinaryOperator::ProbeDiv | BinaryOperator::ProbeRem => {
+                        panic!("guarded contextual probe has no reference rendering")
+                    }
                 }
             }
             If(cond, yes, no) => format!(
@@ -634,13 +642,43 @@ pub(crate) fn canonical_model_bytes(
     definitions: &[Definition],
     roots: &[DefinitionId],
 ) -> IdentityResult<Vec<u8>> {
+    canonical_model_bytes_in_domain(families, definitions, roots, IDENTITY_DOMAIN)
+}
+
+#[cfg(test)]
+const PROBE_DOMAIN: &[u8] = b"mesh-contextual-definedness-probe-v1\0";
+
+#[cfg(test)]
+pub(super) fn probe_model_digest(
+    families: &[FamilyDefinition],
+    definitions: &[Definition],
+    roots: &[DefinitionId],
+) -> IdentityResult<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    Ok(Sha256::digest(canonical_model_bytes_in_domain(
+        families,
+        definitions,
+        roots,
+        PROBE_DOMAIN,
+    )?)
+    .into())
+}
+
+fn canonical_model_bytes_in_domain(
+    families: &[FamilyDefinition],
+    definitions: &[Definition],
+    roots: &[DefinitionId],
+    domain: &[u8],
+) -> IdentityResult<Vec<u8>> {
     let mut encoder = IdentityEncoder {
+        #[cfg(test)]
+        probe: domain == PROBE_DOMAIN,
         bytes: Vec::new(),
         remaining: MAX_IDENTITY_NODES,
         families: BTreeMap::new(),
         available_families: 0,
     };
-    encoder.raw(IDENTITY_DOMAIN)?;
+    encoder.raw(domain)?;
     encoder.count(families.len())?;
     let mut name_bytes = 0usize;
     for (id, family) in families.iter().enumerate() {
@@ -685,6 +723,8 @@ pub(crate) fn canonical_model_digest(
 }
 
 struct IdentityEncoder<'a> {
+    #[cfg(test)]
+    probe: bool,
     bytes: Vec<u8>,
     remaining: usize,
     families: BTreeMap<&'a str, (usize, &'a FamilyDefinition)>,
@@ -1296,6 +1336,16 @@ impl IdentityEncoder<'_> {
                         BinaryOperator::SignedGt => 8,
                         BinaryOperator::SignedLe => 9,
                         BinaryOperator::SignedGe => 10,
+                        #[cfg(test)]
+                        BinaryOperator::ProbeDiv if self.probe => 11,
+                        #[cfg(test)]
+                        BinaryOperator::ProbeRem if self.probe => 12,
+                        #[cfg(test)]
+                        BinaryOperator::ProbeDiv | BinaryOperator::ProbeRem => {
+                            return Err(
+                                "guarded contextual probe has no executable model identity".into(),
+                            );
+                        }
                     })?;
                     pending.push(Work::Term(right, child));
                     pending.push(Work::Term(left, child));

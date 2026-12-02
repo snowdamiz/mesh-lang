@@ -381,6 +381,8 @@ impl ProjectIdentity<'_> {
 /// The caller checks native function resolution and builtin shadowing before
 /// importing any body.
 pub(crate) struct ModelSession<'a> {
+    #[cfg(test)]
+    guarded_probe: bool,
     modules: &'a [MirModule],
     declarations: &'a [NominalDeclaration<'a>],
     nominals: BTreeMap<String, NominalDef>,
@@ -405,6 +407,8 @@ impl<'a> ModelSession<'a> {
         declarations: &'a [NominalDeclaration<'a>],
     ) -> Self {
         Self {
+            #[cfg(test)]
+            guarded_probe: false,
             modules,
             declarations,
             nominals: BTreeMap::new(),
@@ -493,6 +497,10 @@ impl<'a> ModelSession<'a> {
         &self,
         roots: &[DefinitionId],
     ) -> Result<[u8; 32], EncodingError> {
+        #[cfg(test)]
+        if self.guarded_probe {
+            return Err("guarded contextual probe has no production model digest".into());
+        }
         canonical_model_digest(self.family_definitions(), self.definitions(), roots)
     }
 
@@ -502,6 +510,16 @@ impl<'a> ModelSession<'a> {
     pub(crate) fn project_model_digest(
         &self,
         roots: &[DefinitionId],
+    ) -> Result<[u8; 32], EncodingError> {
+        self.project_model_digest_in_domain(b"mesh-project-proof-model-v2\0", || {
+            self.canonical_digest(roots)
+        })
+    }
+
+    fn project_model_digest_in_domain(
+        &self,
+        domain: &[u8],
+        executable_digest: impl FnOnce() -> Result<[u8; 32], EncodingError>,
     ) -> Result<[u8; 32], EncodingError> {
         let owners = self
             .project_owners
@@ -515,8 +533,8 @@ impl<'a> ModelSession<'a> {
             hash: Sha256::new(),
             remaining: 200_000,
         };
-        encoder.hash.update(b"mesh-project-proof-model-v2\0");
-        encoder.hash.update(self.canonical_digest(roots)?);
+        encoder.hash.update(domain);
+        encoder.hash.update(executable_digest()?);
         encoder.number(self.family_definitions.len());
         for family in &self.family_definitions {
             let id = owners
@@ -1038,6 +1056,11 @@ impl<'a> ModelSession<'a> {
     }
 
     fn record_definition(&mut self, definition: Definition) -> String {
+        #[cfg(test)]
+        if self.guarded_probe {
+            self.definitions.push(definition);
+            return String::new();
+        }
         let rendered = definition.lean();
         self.definitions.push(definition);
         rendered
@@ -1432,6 +1455,17 @@ impl<'a> ModelSession<'a> {
         &mut self,
         checked: CheckedContextualResult<'_>,
     ) -> Result<AdmittedContextualResult, EncodingError> {
+        #[cfg(test)]
+        if self.guarded_probe {
+            return Err("guarded contextual probe cannot enter proof admission".into());
+        }
+        self.extract_contextual_result(checked)
+    }
+
+    fn extract_contextual_result(
+        &mut self,
+        checked: CheckedContextualResult<'_>,
+    ) -> Result<AdmittedContextualResult, EncodingError> {
         let CheckedContextualResult {
             selected,
             cross_module,
@@ -1512,6 +1546,16 @@ impl<'a> ModelSession<'a> {
         }
         let mut roots = vec![model.actual, model.expected];
         roots.extend(premise);
+        #[cfg(test)]
+        let digest = if self.guarded_probe {
+            self.project_model_digest_in_domain(
+                b"mesh-project-contextual-definedness-probe-v1\0",
+                || ir::probe_model_digest(self.family_definitions(), self.definitions(), &roots),
+            )?
+        } else {
+            self.project_model_digest(&roots)?
+        };
+        #[cfg(not(test))]
         let digest = self.project_model_digest(&roots)?;
         Ok(AdmittedContextualResult {
             model,
@@ -3482,6 +3526,9 @@ impl StructuralOrigin {
 #[path = "verify_proof_ir.rs"]
 mod ir;
 pub(crate) use ir::*;
+#[cfg(test)]
+#[path = "verify_proof_guarded_probe.rs"]
+pub(crate) mod guarded_probe;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PatternStorage {
@@ -4030,6 +4077,44 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
     ) -> Result<Term, EncodingError> {
         let left = self.expression(lhs, None, depth)?;
         let right = self.expression(rhs, Some(&left.ty), depth)?;
+        #[cfg(test)]
+        if self.types.session.guarded_probe {
+            use BinOp::*;
+            if left.ty == ModelType::Int && matches!(op, Div | Mod) {
+                let operator = if op == Div {
+                    BinaryOperator::ProbeDiv
+                } else {
+                    BinaryOperator::ProbeRem
+                };
+                return Ok(Term::new(
+                    TermKind::Binary(operator, Box::new(left), Box::new(right)),
+                    ModelType::Int,
+                ));
+            }
+            if left.ty == ModelType::Bool {
+                // Only the selected RHS is evaluated for native boolean
+                // operators. Do not conflate these with strict comparisons.
+                let literal = |b| Box::new(Term::new(TermKind::Bool(b), ModelType::Bool));
+                let (yes, no) = match op {
+                    And => (Box::new(right), literal(false)),
+                    Or => (literal(true), Box::new(right)),
+                    Lt | Gt | LtEq | GtEq => {
+                        return Err("guarded contextual probe refuses Bool ordering".into());
+                    }
+                    _ => {
+                        return self.total_binary(op, left, right);
+                    }
+                };
+                return Ok(Term::new(
+                    TermKind::If(Box::new(left), yes, no),
+                    ModelType::Bool,
+                ));
+            }
+        }
+        self.total_binary(op, left, right)
+    }
+
+    fn total_binary(&mut self, op: BinOp, left: Term, right: Term) -> Result<Term, EncodingError> {
         use BinOp::*;
         // Native Bool values order false before true. Admit both checked
         // operands and normalize comparisons to the existing logical terms,

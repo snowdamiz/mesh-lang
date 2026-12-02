@@ -211,6 +211,10 @@ impl<'a> Builder<'a> {
                         BinaryOperator::SignedGt => BinaryOp::Gt,
                         BinaryOperator::SignedLe => BinaryOp::LtEq,
                         BinaryOperator::SignedGe => BinaryOp::GtEq,
+                        #[cfg(test)]
+                        BinaryOperator::ProbeDiv | BinaryOperator::ProbeRem => {
+                            return Err(unsupported("guarded contextual probe is not proof input"));
+                        }
                     };
                     self.node(
                         Node::Binary { op, lhs, rhs },

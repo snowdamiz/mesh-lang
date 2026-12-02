@@ -348,6 +348,10 @@ impl Builder<'_> {
                     SignedGt => (BinaryOp::Gt, Type::Int, Type::Bool),
                     SignedLe => (BinaryOp::LtEq, Type::Int, Type::Bool),
                     SignedGe => (BinaryOp::GtEq, Type::Int, Type::Bool),
+                    #[cfg(test)]
+                    ProbeDiv | ProbeRem => {
+                        return Err(unsupported("guarded contextual probe is not proof input"));
+                    }
                 };
                 let lhs = self.typed(owner, lhs, &operand, locals, next)?;
                 let rhs = self.typed(owner, rhs, &operand, locals, next)?;

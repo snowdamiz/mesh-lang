@@ -903,6 +903,10 @@ impl Lower<'_> {
                         args.swap(0, 1);
                         Primitive::IntLe
                     }
+                    #[cfg(test)]
+                    ProbeDiv | ProbeRem => {
+                        return Err(unsupported("guarded contextual probe is not proof input"));
+                    }
                 };
                 let v = prim(p, args)?;
                 if *op == NotEq {
