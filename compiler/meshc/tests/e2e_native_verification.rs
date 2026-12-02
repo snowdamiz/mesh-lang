@@ -1794,6 +1794,79 @@ fn native_contextual_premise_replay_binds_predicate_layout_and_current_proof() {
 }
 
 #[test]
+fn native_contextual_replay_cannot_reuse_a_proof_after_a_checked_layout_becomes_unsupported() {
+    let dir = project();
+    let root = dir.path();
+    let implementation = "pub struct Envelope do\n  body :: Int\nend\npub fn keep(value :: Envelope) -> Envelope = value\n";
+    let requirement = "context from EnvelopePolicy import Envelope\nfrom EnvelopePolicy import keep\nlaw keep(value :: Envelope) -> Envelope do value end\n";
+    let proof = "proof keep do refl end\n";
+    write(root, "envelope_policy.mpl", implementation);
+    write(root, CONTEXT_LAW, &format!("{requirement}{proof}"));
+    let inventory_output = run(verify(root).arg("--list"));
+    let inventory = report(&inventory_output, true);
+    let baseline = root.join(".baseline.json");
+    fs::write(&baseline, inventory_output.stdout).unwrap();
+    let artifact = emit_checked(root, &root.join(".old-evidence"), 1);
+    assert_fresh_native_verdict(root, &artifact, 1);
+    assert_native_replay_independent(root, &artifact);
+    let replay_project = || {
+        run(replay(root, &artifact)
+            .arg("--project")
+            .arg(root)
+            .arg("--preserve")
+            .arg(&baseline))
+    };
+    let before = report(&replay_project(), true);
+    replay_status(&before, "matched", "verified");
+    assert_eq!(before["preservation"]["preserved"], true);
+
+    // Same checked target and law expression, but a concrete source field
+    // has a different type. The old proof cannot verify the new requirement.
+    write(
+        root,
+        "envelope_policy.mpl",
+        &implementation.replace("body :: Int", "body :: String"),
+    );
+    let changed = report(&run(verify(root).arg("--list")), true);
+    assert_eq!(only_law(&changed)["target"], only_law(&inventory)["target"]);
+    assert_ne!(
+        only_law(&changed)["requirement_digest"],
+        only_law(&inventory)["requirement_digest"]
+    );
+    let refused = replay_project();
+    let result = report(&refused, false);
+    replay_status(&result, "not_matched", "unverified");
+    assert_eq!(result["preservation"]["preserved"], false);
+    diagnostic(&refused, "V0002");
+
+    // Dropping the proof can only classify the newly bound model as
+    // unsupported, and also cannot make project-bound replay succeed.
+    write(root, CONTEXT_LAW, requirement);
+    let evidence = root.join(".new-evidence");
+    let refused = run(verify(root)
+        .args(["--verdict", "--preserve"])
+        .arg(&baseline)
+        .arg("--emit-proof")
+        .arg(&evidence));
+    let result = report(&refused, false);
+    unverified(
+        only_law(&result),
+        "checked field `EnvelopePolicy.Envelope.body` of type `String`",
+    );
+    assert_eq!(result["preservation"]["preserved"], false);
+    diagnostic(&refused, "V0003");
+    assert!(!evidence.exists());
+    let refused = replay_project();
+    replay_status(&report(&refused, false), "not_matched", "unverified");
+    diagnostic(&refused, "V0002");
+    replay_status(
+        &report(&run(&mut replay(root, &artifact)), true),
+        "not_checked",
+        "verified",
+    );
+}
+
+#[test]
 fn native_contextual_result_and_legacy_result_replay_are_distinct_routes() {
     let dir = project();
     let root = dir.path();

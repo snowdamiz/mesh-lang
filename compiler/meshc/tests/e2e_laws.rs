@@ -1158,10 +1158,6 @@ fn contextual_laws_refuse_wrong_imports_and_wrong_typed_expected_bodies() {
             "expected a public struct or sum type",
         ),
         (
-            "context from IngestQuota import ExtraText",
-            "expected a non-generic data struct with Int, Bool or tuple fields",
-        ),
-        (
             "context from IngestQuota import ProjectLimits",
             "duplicate context import",
         ),
@@ -1272,6 +1268,279 @@ end
         .ends_with("laws/transition.law"));
     assert_eq!(diagnostic["line"], 2);
     assert_eq!(diagnostic["col"], 1);
+}
+
+const CONTEXT_TEXT: &str = include_str!("fixtures/context/context_text.mpl");
+const CONTEXT_TEXT_LAW: &str = include_str!("fixtures/context/context_text.law");
+const CONTEXT_ARCHIVE_LAW: &str = include_str!("fixtures/context/context_archive.law");
+const CONTEXT_RESULT_LAW: &str = include_str!("fixtures/context/context_result.law");
+
+#[test]
+fn contextual_data_types_bind_before_the_explicit_model_boundary() {
+    let dir = project();
+    let root = dir.path();
+    write(root, "context_text.mpl", CONTEXT_TEXT);
+    let path = "laws/context_text.law";
+    for (law, function, signature, reason) in [
+        (
+            CONTEXT_TEXT_LAW,
+            "email_content",
+            "(String) -> Result<EmailContent, String>",
+            "checked signature type `String`",
+        ),
+        (
+            CONTEXT_ARCHIVE_LAW,
+            "archive",
+            "(Archive) -> Archive",
+            "checked field `ContextText.Archive.bytes` of type `Bytes`",
+        ),
+        (
+            CONTEXT_RESULT_LAW,
+            "status",
+            "(Bool) -> Result<Marker, Bool>",
+            "checked signature type `Result<Marker, Bool>`",
+        ),
+    ] {
+        write(root, path, law);
+        let listed = list(root);
+        let inventory = read_json(&listed, true);
+        let bound = &inventory["laws"][0];
+        assert_eq!(
+            bound["target"],
+            json!({
+                "package": "law-fixture", "module": "ContextText", "function": function,
+                "arity": 1, "signature": signature,
+            })
+        );
+        assert_eq!(bound["access"], "public");
+        assert_eq!(bound["declaration"]["path"], "context_text.mpl");
+        assert!(bound.get("status").is_none());
+        let baseline = root.join(".baseline.json");
+        fs::write(&baseline, listed.stdout).unwrap();
+        for backend in ["native", "reference"] {
+            for independent in [false, true] {
+                let evidence = root.join(".unsupported-proof");
+                let mut command = Command::new(env!("CARGO_BIN_EXE_meshc"));
+                command
+                    .arg("verify")
+                    .arg(root)
+                    .args(["--backend", backend, "--json", "--preserve"])
+                    .arg(&baseline)
+                    .arg("--emit-proof")
+                    .arg(&evidence)
+                    .env("MESH_VERIFY_LEAN", root.join("unavailable-lean"))
+                    .env("MESH_VERIFY_Z3", root.join("unavailable-solver"));
+                if independent {
+                    command.arg("--verdict");
+                }
+                let output = command.output().unwrap();
+                let report = read_json(&output, false);
+                let refusal = &report["laws"][0];
+                for key in ["target", "access", "declaration", "requirement_digest"] {
+                    assert_eq!(refusal[key], bound[key]);
+                }
+                assert_eq!(refusal["status"], "unverified");
+                assert!(
+                    refusal["reason"].as_str().unwrap().contains(reason),
+                    "{refusal}"
+                );
+                assert_eq!(refusal["unsupported_at"]["path"], path);
+                assert!(refusal.get("assurance").is_none());
+                assert_eq!(report["preservation"]["preserved"], true);
+                assert_eq!(diagnostics(&output)[0]["code"], "V0003");
+                assert!(!evidence.exists());
+
+                // An authored proof remains unverified, not pending.
+                write(
+                    root,
+                    path,
+                    &format!("{law}\nproof {function} do refl end\n"),
+                );
+                let with_proof = command.output().unwrap();
+                let report = read_json(&with_proof, false);
+                assert_eq!(
+                    report["laws"][0]["requirement_digest"],
+                    bound["requirement_digest"]
+                );
+                assert_eq!(report["laws"][0]["status"], "unverified");
+                assert_eq!(diagnostics(&with_proof)[0]["code"], "V0002");
+                assert!(!evidence.exists());
+                write(root, path, law);
+            }
+        }
+    }
+
+    // Nested selected data names are checked independent of import order.
+    write(root, path, CONTEXT_ARCHIVE_LAW);
+    let original = read_json(&list(root), true);
+    let reordered = CONTEXT_ARCHIVE_LAW.replace(
+        "context from ContextText import Archive\ncontext from ContextText import EmailContent",
+        "context from ContextText import EmailContent\ncontext from ContextText import Archive",
+    );
+    write(root, path, &reordered);
+    assert_eq!(
+        read_json(&list(root), true)["laws"][0]["requirement_digest"],
+        original["laws"][0]["requirement_digest"]
+    );
+
+    // The compiled implementation remains an ordinary executable contract.
+    let test = "tests/context_text.test.mpl";
+    write(
+        root,
+        test,
+        include_str!("fixtures/context/context_text.test.mpl"),
+    );
+    artifacts::ensure_mesh_rt_staticlib();
+    let tested = on_cli("test", &root.join(test)).output().unwrap();
+    assert!(
+        tested.status.success(),
+        "{}",
+        artifacts::command_output_text(&tested)
+    );
+    let stdout = String::from_utf8_lossy(&tested.stdout);
+    assert!(
+        stdout.contains("compiled contextual String and Result"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("compiled contextual collection and Result fields"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn contextual_actual_email_content_binds_and_refuses_without_evidence() {
+    let directory = project();
+    let root = directory.path();
+    write(
+        root,
+        "email_template.mpl",
+        include_str!("fixtures/context/actual_email/email_template.mpl"),
+    );
+    let path = "laws/email_content.law";
+    write(
+        root,
+        path,
+        include_str!("fixtures/context/actual_email/email_content.law"),
+    );
+    let output = list(root);
+    let inventory = read_json(&output, true);
+    let bound = &inventory["laws"][0];
+    assert_eq!(
+        bound["target"],
+        json!({
+            "package": "law-fixture", "module": "EmailTemplate", "function": "email_content",
+            "arity": 1, "signature": "(String) -> Result<EmailContent, String>",
+        })
+    );
+    let baseline = root.join(".baseline.json");
+    fs::write(&baseline, output.stdout).unwrap();
+    for backend in ["native", "reference"] {
+        for independent in [false, true] {
+            let evidence = root.join(".proofs");
+            let mut command = Command::new(env!("CARGO_BIN_EXE_meshc"));
+            command
+                .arg("verify")
+                .arg(root)
+                .args(["--backend", backend, "--json", "--preserve"])
+                .arg(&baseline)
+                .arg("--emit-proof")
+                .arg(&evidence)
+                .env("MESH_VERIFY_LEAN", root.join("unavailable-lean"))
+                .env("MESH_VERIFY_Z3", root.join("unavailable-solver"));
+            if independent {
+                command.arg("--verdict");
+            }
+            let output = command.output().unwrap();
+            let report = read_json(&output, false);
+            let refusal = &report["laws"][0];
+            assert_eq!(refusal["status"], "unverified");
+            for key in ["target", "access", "declaration", "requirement_digest"] {
+                assert_eq!(refusal[key], bound[key]);
+            }
+            assert!(
+                refusal["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("checked signature type `String`"),
+                "{refusal}"
+            );
+            assert_eq!(diagnostics(&output)[0]["code"], "V0003");
+            assert_eq!(report["preservation"]["preserved"], true);
+            assert!(refusal.get("assurance").is_none());
+            assert!(!evidence.exists());
+        }
+    }
+}
+
+#[test]
+fn contextual_data_model_refusal_cannot_hide_binding_or_type_errors() {
+    let dir = project();
+    let root = dir.path();
+    write(root, "context_text.mpl", CONTEXT_TEXT);
+    let path = "laws/context_text.law";
+    let cases = [
+        (
+            CONTEXT_TEXT_LAW.replace("body: \"body\"", "body: 7"),
+            "Invalid law body",
+        ),
+        (
+            CONTEXT_TEXT_LAW.replace("body: \"body\"", "body: missing()"),
+            "Invalid law body",
+        ),
+        (
+            CONTEXT_TEXT_LAW
+                .replace("Result<EmailContent, String>", "Result<EmailContent, Bool>")
+                .replace("Err(\"empty subject\")", "Err(false)"),
+            "does not match the concrete target",
+        ),
+        (
+            CONTEXT_TEXT_LAW.replace("import EmailContent", "import Missing"),
+            "expected a public struct or sum type",
+        ),
+        (
+            format!("context from ContextText import EmailContent\n{CONTEXT_TEXT_LAW}"),
+            "duplicate context import",
+        ),
+        (
+            CONTEXT_ARCHIVE_LAW.replace("context from ContextText import EmailContent\n", ""),
+            "field `latest` has unbound or inadmissible type",
+        ),
+    ];
+    for (law, reason) in cases {
+        write(root, path, &law);
+        for backend in ["native", "reference"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_meshc"))
+                .arg("verify")
+                .arg(root)
+                .args(["--backend", backend, "--json", "--verdict"])
+                .output()
+                .unwrap();
+            fails(&output, reason);
+            assert!(diagnostics(&output).iter().all(|d| d["code"] != "V0003"));
+            assert!(output.stdout.is_empty());
+        }
+    }
+    write(root, path, CONTEXT_TEXT_LAW);
+    write(
+        root,
+        "context_text.mpl",
+        &CONTEXT_TEXT.replace("body: \"body\"", "body: true"),
+    );
+    let malformed = list(root);
+    assert!(!malformed.status.success());
+    assert!(malformed.stdout.is_empty());
+    assert!(diagnostics(&malformed).iter().all(|d| d["code"] != "V0003"));
+    write(root, "context_text.mpl", CONTEXT_TEXT);
+
+    write(
+        root,
+        "other.mpl",
+        "pub struct EmailContent do\n  subject :: String\n  body :: String\nend\n",
+    );
+    let ambiguous = list(root);
+    fails(&ambiguous, "ambiguous nominal declaration name");
+    assert_eq!(diagnostics(&ambiguous)[0]["code"], "V0101");
 }
 
 #[test]
