@@ -5035,8 +5035,7 @@ law target(value :: Payload) -> Payload do local(value) end
     // With Copy importing Rule, Copy's earlier module ID alone cancels
     // Rule's displacement by Zzz. An independent module after Rule keeps
     // the fixture's module-ID versus lowering-index assertion meaningful.
-    const QUEUE_ORDER_SPACER: (&str, &str) =
-        ("spacer.mpl", "fn spacer_value() -> Int = 0\n");
+    const QUEUE_ORDER_SPACER: (&str, &str) = ("spacer.mpl", "fn spacer_value() -> Int = 0\n");
 
     #[test]
     fn queue_pop_generated_origin_and_independent_use_are_checked_before_model_refusal() {
