@@ -3239,7 +3239,16 @@ fn prove(
                 deadline,
                 proof_settings.emit.is_some(),
                 proof_settings.verdict,
-            )?;
+            );
+            #[cfg(test)]
+            round_up_observation::record(
+                &law.entry.native_requirement(),
+                &model,
+                &names,
+                &bindings,
+                &result,
+            );
+            let result = result?;
             verify_native::remaining(deadline)?;
             if let (Some(directory), Some(artifact)) =
                 (proof_settings.emit, result.artifact.as_ref())
@@ -5648,3 +5657,6 @@ end
         assert_ne!(admit(&signature.law, &signature).unwrap(), original);
     }
 }
+
+#[cfg(test)]
+mod round_up_observation;
