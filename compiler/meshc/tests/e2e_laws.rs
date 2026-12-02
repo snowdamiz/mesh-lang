@@ -2082,14 +2082,28 @@ fn contextual_actual_registry_public_dependency_closure_does_not_import_private_
     fails(&output, "must name public types");
     assert_eq!(diagnostics(&output)[0]["code"], "V0101");
 
-    for law in [
-        include_str!("fixtures/context/actual_registry_dependency/law_fixtures/projection.law"),
-        include_str!("fixtures/context/actual_registry_dependency/law_fixtures/typed_results.law"),
+    for (law, target, helper) in [
+        (
+            include_str!("fixtures/context/actual_registry_dependency/law_fixtures/projection.law"),
+            "ParserCheck.compare_projection",
+            "string_property",
+        ),
+        (
+            include_str!(
+                "fixtures/context/actual_registry_dependency/law_fixtures/typed_results.law"
+            ),
+            "ParserResult.same_number",
+            "decimal_parts",
+        ),
     ] {
         write(&registry, path, law);
         let output = list(&registry);
-        fails(&output, "Invalid law body");
-        assert!(diagnostics(&output)
+        let reason = format!("Invalid law body for `{target}`: undefined variable `{helper}`");
+        fails(&output, &reason);
+        let errors = diagnostics(&output);
+        assert_eq!(errors[0]["code"], "E0004");
+        assert!(errors[0]["message"].as_str().unwrap().contains(&reason));
+        assert!(errors
             .iter()
             .all(|diagnostic| diagnostic["code"] != "V0003"));
     }
@@ -2105,22 +2119,24 @@ fn contextual_actual_registry_public_dependency_closure_does_not_import_private_
 #[test]
 fn contextual_dependency_digest_is_portable_and_binds_package_edge_and_layout() {
     let source = "pub type Value do\n  Empty\n  Children(List<(String, Value)>)\nend\n";
+    let target_source = "from Data import Value\npub fn keep(value :: Value) -> Value = value\n";
+    let app_manifest = "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n";
     let law = "context from Data import Value\nfrom Target import keep\nlaw keep(value :: Value) -> Value do value end\n";
     let setup = |root: &Path, dep_path: &str, version: &str| {
         let app = root.join("app");
         let dep = root.join(dep_path);
-        write(&app, "mesh.toml", &format!("[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n[dependencies]\ndata = {{ path = \"../{dep_path}\" }}\n"));
+        write(
+            &app,
+            "mesh.toml",
+            &format!("{app_manifest}\n[dependencies]\ndata = {{ path = \"../{dep_path}\" }}\n"),
+        );
         write(
             &dep,
             "mesh.toml",
             &format!("[package]\nname = \"data\"\nversion = \"{version}\"\n"),
         );
         write(&dep, "data.mpl", source);
-        write(
-            &app,
-            "target.mpl",
-            "from Data import Value\npub fn keep(value :: Value) -> Value = value\n",
-        );
+        write(&app, "target.mpl", target_source);
         write(&app, "laws/keep.law", law);
         app
     };
@@ -2128,21 +2144,52 @@ fn contextual_dependency_digest_is_portable_and_binds_package_edge_and_layout() 
     let second = tempfile::tempdir().unwrap();
     let app = setup(first.path(), "dep", "1.0.0");
     let relocated = setup(second.path(), "dep", "1.0.0");
-    let digest =
-        |root: &Path| read_json(&list(root), true)["laws"][0]["requirement_digest"].clone();
-    let original = digest(&app);
-    assert_eq!(original, digest(&relocated));
+    let entry = |root: &Path| read_json(&list(root), true)["laws"][0].clone();
+    let original = entry(&app);
+    let relocated_entry = entry(&relocated);
+    assert_eq!(original["target"], relocated_entry["target"]);
+    assert_eq!(
+        original["requirement_digest"],
+        relocated_entry["requirement_digest"]
+    );
 
     let changed = setup(second.path(), "dep", "1.0.1");
-    assert_ne!(original, digest(&changed));
+    let changed_entry = entry(&changed);
+    assert_eq!(original["target"], changed_entry["target"]);
+    assert_ne!(
+        original["requirement_digest"],
+        changed_entry["requirement_digest"]
+    );
     let retargeted = setup(second.path(), "other_dep", "1.0.0");
-    assert_ne!(original, digest(&retargeted));
+    let external = entry(&retargeted);
+    assert_eq!(original["target"], external["target"]);
+    assert_ne!(
+        original["requirement_digest"],
+        external["requirement_digest"]
+    );
 
-    // Moving the module from a local declaration to a dependency-owned
-    // declaration (or vice versa) must not preserve requirement identity.
-    write(&retargeted, "mesh.toml", MANIFEST);
+    // Isolate declaring-package ownership. The target package manifest
+    // identity, target module/signature/declaration, actual body, expected
+    // body and nominal source all stay unchanged; only the manifest edge
+    // is removed and the byte-identical Data declaration becomes local.
+    write(&retargeted, "mesh.toml", app_manifest);
     write(&retargeted, "data.mpl", source);
-    assert_ne!(original, digest(&retargeted));
+    assert_eq!(
+        fs::read_to_string(retargeted.join("target.mpl")).unwrap(),
+        target_source
+    );
+    assert_eq!(
+        fs::read_to_string(retargeted.join("laws/keep.law")).unwrap(),
+        law
+    );
+    assert_eq!(
+        fs::read(retargeted.join("data.mpl")).unwrap(),
+        fs::read(second.path().join("other_dep/data.mpl")).unwrap()
+    );
+    let local = entry(&retargeted);
+    assert_eq!(external["target"], local["target"]);
+    assert_eq!(external["declaration"], local["declaration"]);
+    assert_ne!(external["requirement_digest"], local["requirement_digest"]);
 
     // An actual checked type of the same short name and same ABI layout
     // cannot be imported from a module that merely uses the declaration.
@@ -2240,6 +2287,13 @@ fn contextual_dependency_scope_rejects_unselected_private_and_unauthorized_owner
         "unique direct-declared-path dependency owner",
     );
     assert_eq!(diagnostics(&unauthorized)[0]["code"], "V0101");
+
+    // Declaring a path to the exact installed package root is not enough:
+    // both discovery origins must remain visible to contextual authority.
+    declare("data = { path = \".mesh/packages/data@1.0.0\" }\n");
+    let mixed = list(&app);
+    fails(&mixed, "unique direct-declared-path dependency owner");
+    assert_eq!(diagnostics(&mixed)[0]["code"], "V0101");
 
     // Even distinct package and module names cannot make ordinary short
     // nominal identity ambiguous. Never pick one based on the law's

@@ -465,9 +465,14 @@ pub(crate) fn load_modules_from_package(
     let discovered = crate::manifest::discover_source_dependencies(package)?;
     let mut package_roots: Vec<_> = discovered.packages.keys().cloned().collect();
     let packages_dir = package.join(".mesh").join("packages");
-    if packages_dir.exists() {
-        package_roots.extend(discover_installed_package_roots(&packages_dir)?);
-    }
+    let installed_roots = if packages_dir.exists() {
+        discover_installed_package_roots(&packages_dir)?
+    } else {
+        Vec::new()
+    };
+    // Deduplicate module loading, not the discovery origins that authorize
+    // contextual binding. A root may have both source and installed origins.
+    package_roots.extend(installed_roots.iter().cloned());
     package_roots.sort();
     package_roots.dedup();
     let mut dependency_files = Vec::new();
@@ -554,6 +559,7 @@ pub(crate) fn load_modules_from_package(
         &graph,
         &discovered,
         &package_roots,
+        &installed_roots,
         dependency_files,
     );
     let mut project = link(project_root, graph, module_sources, module_parses)?;
@@ -569,6 +575,7 @@ fn direct_path_context_owners(
     graph: &ModuleGraph,
     discovered: &crate::manifest::SourceDependencyDiscovery,
     package_roots: &[PathBuf],
+    installed_roots: &[PathBuf],
     files: Vec<(ModuleId, PathBuf, PathBuf)>,
 ) -> HashMap<ModuleId, DirectPathContextOwner> {
     use crate::manifest::{Manifest, SourcePackageIdentity};
@@ -577,6 +584,17 @@ fn direct_path_context_owners(
         return HashMap::new();
     }
     let Ok(local_root) = package.canonicalize() else {
+        return HashMap::new();
+    };
+    // Source path edges resolve canonical roots. Installed discovery may
+    // return a different spelling of the same directory; compare canonical
+    // identities before minting authority. If that cannot be established,
+    // refuse contextual dependency authority rather than assume disjointness.
+    let Ok(installed_roots) = installed_roots
+        .iter()
+        .map(|root| root.canonicalize())
+        .collect::<Result<std::collections::BTreeSet<_>, _>>()
+    else {
         return HashMap::new();
     };
     let mut identities = discovered.packages.clone();
@@ -607,6 +625,7 @@ fn direct_path_context_owners(
             };
             let identity = discovered.packages.get(&root)?;
             if root == local_root
+                || installed_roots.contains(&root)
                 || edge.key.is_empty()
                 || identity.version.is_empty()
                 || edge.parent.name.is_empty()
@@ -1352,6 +1371,64 @@ mod tests {
         assert!(project
             .direct_path_context_owner(project.graph.resolve("Installed").unwrap())
             .is_none());
+    }
+
+    #[test]
+    fn direct_path_context_authority_refuses_same_canonical_installed_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().canonicalize().unwrap();
+        let packages_dir = app.join(".mesh/packages");
+        let data = packages_dir.join("data@1.0.0");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(
+            app.join("mesh.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ndata = { path = \".mesh/packages/data@1.0.0\" }\n",
+        ).unwrap();
+        fs::write(
+            data.join("mesh.toml"),
+            "[package]\nname = \"data\"\nversion = \"1.0.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            data.join("data.mpl"),
+            "pub struct Value do\n  item :: Int\nend\n",
+        )
+        .unwrap();
+        fs::write(
+            app.join("target.mpl"),
+            "from Data import Value\npub fn keep(value :: Value) -> Value = value\n",
+        )
+        .unwrap();
+
+        // This is one ordinary module at the exact same root, discovered
+        // by both paths, not a duplicate package name at different roots.
+        let canonical = data.canonicalize().unwrap();
+        let declared = crate::manifest::discover_source_dependencies(&app).unwrap();
+        assert!(declared.packages.contains_key(&canonical));
+        assert!(matches!(
+            declared.direct_edges[&canonical].as_slice(),
+            [Some(_)]
+        ));
+        let installed = discover_installed_package_roots(&packages_dir).unwrap();
+        assert_eq!(installed, vec![canonical.clone()]);
+        let project = load_modules(&app, None, &[], false, &read_file).unwrap();
+        let owner = project.graph.resolve("Data").unwrap();
+        assert_eq!(
+            project.graph.get(owner).dependency_root.as_ref(),
+            Some(&canonical)
+        );
+        assert_eq!(
+            project
+                .graph
+                .modules
+                .iter()
+                .filter(|module| module.name == "Data")
+                .count(),
+            1
+        );
+        let checked = check_project(&project, false);
+        assert!(checked.typeck.iter().all(|result| result.errors.is_empty()));
+        assert!(project.direct_path_context_owner(owner).is_none());
     }
 
     #[test]
