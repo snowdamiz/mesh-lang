@@ -11,6 +11,9 @@ use std::process::{Command, Stdio};
 use Sort::{Bool, Int};
 use Value::{Bool as VBool, Int as VInt};
 
+#[path = "support/reserve_budget_model.rs"]
+mod reserve_fixture;
+
 struct Builder {
     inputs: Vec<Sort>,
     nodes: Vec<Node>,
@@ -816,6 +819,47 @@ fn check_reference(case: &Case, z3: &std::ffi::OsStr) {
         case.name,
         case.samples.len()
     );
+}
+
+#[test]
+#[ignore = "explicit reference lane requires Z3 4.15.7 (MESH_VERIFY_Z3 or PATH)"]
+fn pinned_z3_exact_reserve_budget_and_false_boundary() {
+    let z3 = std::env::var_os("MESH_VERIFY_Z3").unwrap_or_else(|| "z3".into());
+    let version = Command::new(&z3).arg("--version").output().unwrap();
+    assert!(version.status.success());
+    assert_eq!(
+        String::from_utf8(version.stdout)
+            .unwrap()
+            .split_whitespace()
+            .nth(2),
+        Some("4.15.7")
+    );
+    for mutation in [false, true] {
+        let case = Case {
+            name: if mutation {
+                "bind_reserve_budget_false_boundary"
+            } else {
+                "bind_reserve_budget"
+            },
+            model: reserve_fixture::reserve_budget(mutation),
+            equivalent: !mutation,
+            samples: vec![
+                sample(
+                    &[VInt(0), VInt(0), VInt(0)],
+                    VInt(if mutation { -1 } else { 0 }),
+                    VInt(0),
+                ),
+                same(&[VInt(i64::MAX), VInt(i64::MAX), VInt(1)], VInt(-1)),
+                same(
+                    &[VInt(i64::MAX), VInt(i64::MAX - 2), VInt(1)],
+                    VInt(i64::MAX - 1),
+                ),
+                same(&[VInt(i64::MIN), VInt(0), VInt(0)], VInt(-1)),
+            ],
+        };
+        check_samples(&case);
+        check_reference(&case, &z3);
+    }
 }
 
 #[test]

@@ -23,10 +23,11 @@ spec.loader.exec_module(baseline)
 
 TOOL_REMOVAL = {"scalar.missing-z3", "proof.flags-missing-lean"}
 NATIVE_FORMATS = {
-    "mesh-native-replay": (2, 2, "scalar-bdd-equivalence"),
-    "mesh-native-proof-replay": (1, 1, "first-order-proof"),
-    "mesh-native-list-replay": (1, 1, "list-proof"),
-    "mesh-native-dependent-replay": (2, 2, "dependent-proof"),
+    "mesh-native-replay": ((2, 2, "scalar-bdd-equivalence"),
+                           (3, 3, "scalar-bdd-factored-equivalence")),
+    "mesh-native-proof-replay": ((1, 1, "first-order-proof"),),
+    "mesh-native-list-replay": ((1, 1, "list-proof"),),
+    "mesh-native-dependent-replay": ((2, 2, "dependent-proof"),),
 }
 VERSION_FIELDS = ("artifact_version", "model_version", "semantics_version",
                   "evidence_version", "verifier_version")
@@ -218,11 +219,13 @@ def artifact_errors(case, backend, sample):
         if backend == "native":
             try:
                 require("parse_error" not in info, info.get("parse_error"))
-                evidence, verifier, kind = NATIVE_FORMATS[info["format"]]
+                supported = NATIVE_FORMATS[info["format"]]
                 meta = info["metadata"]
-                require(all(type(meta[key]) is int and meta[key] == value
-                            for key, value in zip(VERSION_FIELDS, (2, 1, 1, evidence, verifier)))
-                        and meta["evidence_kind"] == kind and meta["hash_algorithm"] == "sha256"
+                require(all(type(meta[key]) is int for key in VERSION_FIELDS)
+                        and tuple(meta[key] for key in VERSION_FIELDS[:3]) == (2, 1, 1)
+                        and (meta["evidence_version"], meta["verifier_version"],
+                             meta["evidence_kind"]) in supported
+                        and meta["hash_algorithm"] == "sha256"
                         and re.fullmatch(r"[0-9a-f]{64}", meta["obligation_digest"]), "native artifact metadata mismatch")
                 laws = sample["report"]["laws"]
                 expected = [dict(law["target"], access=law["access"],

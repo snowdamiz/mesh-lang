@@ -50,8 +50,12 @@ fn run() -> Result<(), String> {
         mesh_verify_core::replay::FORMAT => {
             let artifact = Artifact::decode(&bytes).map_err(|e| e.to_string())?;
             if verdict {
-                scalar_independent::check(&artifact.model, &artifact.certificate)
-                    .map_err(|e| e.to_string())?;
+                scalar_independent::check_mode(
+                    &artifact.model,
+                    &artifact.certificate,
+                    artifact.evidence_mode().map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())?;
             }
             report["requirement"] = serde_json::json!(artifact.requirement);
             report["obligation_digest"] = serde_json::json!(artifact.obligation_digest);

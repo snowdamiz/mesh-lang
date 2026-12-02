@@ -101,19 +101,25 @@ pub(crate) fn check_scalar(
     independent: bool,
 ) -> Result<ScalarCheck, EncodingError> {
     remaining(deadline)?;
-    let decision = scalar_decision::decide(model)
+    let (mode, decision) = scalar_decision::decide_result(model)
         .map_err(|error| EncodingError::new(Code::LawUnverified, error.to_string()))?;
     remaining(deadline)?;
     match decision {
         Decision::Equivalent(certificate) => {
             if independent {
-                scalar_independent::check(model, &certificate).map_err(replay_error)?;
+                scalar_independent::check_mode(model, &certificate, mode).map_err(replay_error)?;
                 remaining(deadline)?;
             }
             let artifact = if emit {
                 Some(
-                    Artifact::new_bound(requirement, model.clone(), certificate, bindings.clone())
-                        .map_err(replay_error)?,
+                    Artifact::new_bound_with_mode(
+                        requirement,
+                        model.clone(),
+                        certificate,
+                        bindings.clone(),
+                        mode,
+                    )
+                    .map_err(replay_error)?,
                 )
             } else {
                 None
@@ -178,9 +184,12 @@ pub(crate) fn replay_error(error: impl std::fmt::Display) -> EncodingError {
 
 pub(crate) fn check_independent(artifact: &NativeArtifact) -> Result<(), EncodingError> {
     match artifact {
-        NativeArtifact::Scalar(artifact) => {
-            scalar_independent::check(&artifact.model, &artifact.certificate).map_err(replay_error)
-        }
+        NativeArtifact::Scalar(artifact) => scalar_independent::check_mode(
+            &artifact.model,
+            &artifact.certificate,
+            artifact.evidence_mode().map_err(replay_error)?,
+        )
+        .map_err(replay_error),
         NativeArtifact::Proof(artifact) => check_independent_proof(&artifact.declarations),
         NativeArtifact::List(artifact) => {
             check_independent_list(&artifact.definitions, &artifact.goal, &artifact.evidence)

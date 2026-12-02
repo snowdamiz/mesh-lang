@@ -20,6 +20,7 @@
 
 use crate::scalar::{self, Model, ModelError};
 use crate::scalar_certificate::{self, Certificate, CertificateError};
+use crate::scalar_circuit::CircuitMode;
 use serde::{de, Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -37,6 +38,11 @@ pub const EVIDENCE_VERSION: u32 = 2;
 /// Version of the scalar evidence checking rules, not the compiler release.
 pub const VERIFIER_VERSION: u32 = 2;
 pub const EVIDENCE_KIND: &str = "scalar-bdd-equivalence";
+/// Version 3 uses the common-terminal-pair conditional disagreement circuit.
+/// Version 2 remains an exact legacy circuit and certificate format.
+pub const FACTORED_EVIDENCE_VERSION: u32 = 3;
+pub const FACTORED_VERIFIER_VERSION: u32 = 3;
+pub const FACTORED_EVIDENCE_KIND: &str = "scalar-bdd-factored-equivalence";
 pub const HASH_ALGORITHM: &str = "sha256";
 pub const MAX_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_REQUIREMENT_FIELD_BYTES: usize = 256 * 1024;
@@ -552,7 +558,17 @@ impl Artifact {
         model: Model,
         certificate: Certificate,
     ) -> Result<Self, ReplayError> {
-        Self::new_with_bindings(requirement, model, certificate, None)
+        Self::new_with_mode(requirement, model, certificate, CircuitMode::Legacy)
+    }
+
+    /// Detached evidence checks the stated model, not a project's source.
+    pub fn new_with_mode(
+        requirement: Requirement,
+        model: Model,
+        certificate: Certificate,
+        mode: CircuitMode,
+    ) -> Result<Self, ReplayError> {
+        Self::new_with_bindings(requirement, model, certificate, None, mode)
     }
 
     /// Construct an artifact with a validated definition binding trace.
@@ -562,7 +578,23 @@ impl Artifact {
         certificate: Certificate,
         bindings: BindingTrace,
     ) -> Result<Self, ReplayError> {
-        Self::new_with_bindings(requirement, model, certificate, Some(bindings))
+        Self::new_bound_with_mode(
+            requirement,
+            model,
+            certificate,
+            bindings,
+            CircuitMode::Legacy,
+        )
+    }
+
+    pub fn new_bound_with_mode(
+        requirement: Requirement,
+        model: Model,
+        certificate: Certificate,
+        bindings: BindingTrace,
+        mode: CircuitMode,
+    ) -> Result<Self, ReplayError> {
+        Self::new_with_bindings(requirement, model, certificate, Some(bindings), mode)
     }
 
     fn new_with_bindings(
@@ -570,17 +602,27 @@ impl Artifact {
         model: Model,
         certificate: Certificate,
         bindings: Option<BindingTrace>,
+        mode: CircuitMode,
     ) -> Result<Self, ReplayError> {
         let obligation_digest = obligation_digest(&requirement, &model, bindings.as_ref())?;
-        scalar_certificate::check(&model, &certificate).map_err(ReplayError::Certificate)?;
+        scalar_certificate::check_mode(&model, &certificate, mode)
+            .map_err(ReplayError::Certificate)?;
+        let (evidence_version, verifier_version, evidence_kind) = match mode {
+            CircuitMode::Legacy => (EVIDENCE_VERSION, VERIFIER_VERSION, EVIDENCE_KIND),
+            CircuitMode::Factored => (
+                FACTORED_EVIDENCE_VERSION,
+                FACTORED_VERIFIER_VERSION,
+                FACTORED_EVIDENCE_KIND,
+            ),
+        };
         Ok(Self {
             format: FORMAT.into(),
             artifact_version: ARTIFACT_VERSION,
             model_version: MODEL_VERSION,
             semantics_version: SEMANTICS_VERSION,
-            evidence_version: EVIDENCE_VERSION,
-            verifier_version: VERIFIER_VERSION,
-            evidence_kind: EVIDENCE_KIND.into(),
+            evidence_version,
+            verifier_version,
+            evidence_kind: evidence_kind.into(),
             hash_algorithm: HASH_ALGORITHM.into(),
             requirement,
             model,
@@ -667,21 +709,13 @@ impl Artifact {
                 "semantics_version",
                 self.semantics_version == SEMANTICS_VERSION,
             ),
-            (
-                "evidence_version",
-                self.evidence_version == EVIDENCE_VERSION,
-            ),
-            (
-                "verifier_version",
-                self.verifier_version == VERIFIER_VERSION,
-            ),
-            ("evidence_kind", self.evidence_kind == EVIDENCE_KIND),
             ("hash_algorithm", self.hash_algorithm == HASH_ALGORITHM),
         ] {
             if !valid {
                 return Err(ReplayError::UnsupportedHeader(field));
             }
         }
+        self.evidence_mode()?;
         if self.obligation_digest
             != obligation_digest(&self.requirement, &self.model, self.bindings.as_ref())?
         {
@@ -690,8 +724,30 @@ impl Artifact {
         Ok(())
     }
 
+    /// An exact supported header tuple selects the circuit to reconstruct.
+    /// An artifact cannot request a different circuit by mixing versions.
+    pub fn evidence_mode(&self) -> Result<CircuitMode, ReplayError> {
+        let (mode, verifier, kind) = match self.evidence_version {
+            EVIDENCE_VERSION => (CircuitMode::Legacy, VERIFIER_VERSION, EVIDENCE_KIND),
+            FACTORED_EVIDENCE_VERSION => (
+                CircuitMode::Factored,
+                FACTORED_VERIFIER_VERSION,
+                FACTORED_EVIDENCE_KIND,
+            ),
+            _ => return Err(ReplayError::UnsupportedHeader("evidence_version")),
+        };
+        if self.verifier_version != verifier {
+            return Err(ReplayError::UnsupportedHeader("verifier_version"));
+        }
+        if self.evidence_kind != kind {
+            return Err(ReplayError::UnsupportedHeader("evidence_kind"));
+        }
+        Ok(mode)
+    }
+
     fn check_evidence(&self) -> Result<(), ReplayError> {
-        scalar_certificate::check(&self.model, &self.certificate).map_err(ReplayError::Certificate)
+        scalar_certificate::check_mode(&self.model, &self.certificate, self.evidence_mode()?)
+            .map_err(ReplayError::Certificate)
     }
 
     fn canonical_json(&self) -> Result<Vec<u8>, ReplayError> {
@@ -866,6 +922,160 @@ mod tests {
             trace,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn versioned_factored_bound_replay_preserves_identity_and_rejects_forged_modes() {
+        use crate::scalar::UnaryOp;
+        use crate::scalar_decision::{decide, decide_result, Decision};
+        // Distinct source-node ranges for actual and expected; both leaves
+        // are shared input words, but their condition trees differ.
+        let model = Model {
+            inputs: vec![Sort::Bool, Sort::Bool, Sort::Int, Sort::Int],
+            nodes: vec![
+                Node::Input { index: 0 },
+                Node::Input { index: 1 },
+                Node::Input { index: 2 },
+                Node::Input { index: 3 },
+                Node::Select {
+                    condition: 1,
+                    yes: 3,
+                    no: 2,
+                },
+                Node::Select {
+                    condition: 0,
+                    yes: 2,
+                    no: 4,
+                },
+                Node::Unary {
+                    op: UnaryOp::Not,
+                    arg: 0,
+                },
+                Node::Binary {
+                    op: BinaryOp::And,
+                    lhs: 6,
+                    rhs: 1,
+                },
+                Node::Select {
+                    condition: 7,
+                    yes: 3,
+                    no: 2,
+                },
+            ],
+            actual: 5,
+            expected: 8,
+        };
+        let frame = |role, start, end, result_node, symbol: &str| BindingFrame {
+            role,
+            parent: None,
+            symbol: symbol.into(),
+            source_name: symbol.into(),
+            parameters: vec![
+                BindingSort::Bool,
+                BindingSort::Bool,
+                BindingSort::Int,
+                BindingSort::Int,
+            ],
+            result: BindingSort::Int,
+            arguments: (0..4).map(Some).collect(),
+            result_node: Some(result_node),
+            start,
+            end,
+        };
+        let trace = BindingTrace {
+            frames: vec![
+                frame(BindingRole::Actual, 4, 6, 5, "Main_choice"),
+                frame(BindingRole::Expected, 6, 9, 8, "expected_choice"),
+            ],
+        };
+        let requirement = Requirement {
+            arity: 4,
+            signature: "(Bool, Bool, Int, Int) -> Int".into(),
+            ..fixture().requirement
+        };
+        let Decision::Equivalent(legacy) = decide(&model).unwrap() else {
+            panic!("legacy equivalence")
+        };
+        let (mode, Decision::Equivalent(factored)) = decide_result(&model).unwrap() else {
+            panic!("factored equivalence")
+        };
+        assert_eq!(mode, CircuitMode::Factored);
+        assert_ne!(legacy, factored);
+        let old =
+            Artifact::new_bound(requirement.clone(), model.clone(), legacy, trace.clone()).unwrap();
+        let new = Artifact::new_bound_with_mode(
+            requirement.clone(),
+            model.clone(),
+            factored,
+            trace.clone(),
+            mode,
+        )
+        .unwrap();
+        assert_eq!(new.obligation_digest, old.obligation_digest);
+        for artifact in [&old, &new] {
+            let decoded = Artifact::decode(&artifact.encode().unwrap()).unwrap();
+            decoded
+                .check_project_bound(&requirement, &model, &trace)
+                .unwrap();
+            crate::scalar_independent::check_mode(
+                &decoded.model,
+                &decoded.certificate,
+                decoded.evidence_mode().unwrap(),
+            )
+            .unwrap();
+        }
+        assert_eq!(old.evidence_mode().unwrap(), CircuitMode::Legacy);
+        assert_eq!(new.evidence_mode().unwrap(), CircuitMode::Factored);
+        let mut forged = new.clone();
+        forged.evidence_version = EVIDENCE_VERSION;
+        assert!(matches!(
+            forged.check(),
+            Err(ReplayError::UnsupportedHeader(_))
+        ));
+        forged.verifier_version = VERIFIER_VERSION;
+        forged.evidence_kind = EVIDENCE_KIND.into();
+        assert!(forged.check().is_err());
+        assert!(crate::scalar_independent::check_mode(
+            &forged.model,
+            &forged.certificate,
+            CircuitMode::Legacy
+        )
+        .is_err());
+        let mut forged = new.clone();
+        *forged.certificate.gate_roots.last_mut().unwrap() = TRUE;
+        assert!(forged.check().is_err());
+        assert!(
+            crate::scalar_independent::check_mode(&forged.model, &forged.certificate, mode)
+                .is_err()
+        );
+
+        let mut changed = model.clone();
+        changed.nodes[8] = Node::Select {
+            condition: 7,
+            yes: 2,
+            no: 3,
+        };
+        assert!(new
+            .check_project_bound(&requirement, &changed, &trace)
+            .is_err());
+        let mut changed_requirement = requirement.clone();
+        changed_requirement.requirement_digest = "b".repeat(64);
+        assert!(new
+            .check_project_bound(&changed_requirement, &model, &trace)
+            .is_err());
+        let mut changed_trace = trace.clone();
+        changed_trace.frames[0].source_name = "Main_other".into();
+        assert!(new
+            .check_project_bound(&requirement, &model, &changed_trace)
+            .is_err());
+        let mut malformed = model.clone();
+        malformed.nodes.push(Node::Select {
+            condition: 0,
+            yes: 2,
+            no: 900,
+        });
+        assert!(scalar_certificate::check_mode(&malformed, &new.certificate, mode).is_err());
+        assert!(crate::scalar_independent::check_mode(&malformed, &new.certificate, mode).is_err());
     }
 
     #[test]

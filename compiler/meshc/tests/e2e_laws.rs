@@ -4275,6 +4275,41 @@ fn proves_that_compiled_sort_returns_an_ordered_permutation() {
 }
 
 #[test]
+fn reference_bind_reserve_budget_exact_and_false_boundary() {
+    let dir = project();
+    let root = dir.path();
+    let source = include_str!("fixtures/laws/bind-quota-arithmetic/reserve_budget.mpl");
+    write(
+        root,
+        "mesh.toml",
+        include_str!("fixtures/laws/bind-quota-arithmetic/reserve_budget.toml"),
+    );
+    write(root, "ingest_quota.mpl", source);
+    write(
+        root,
+        "laws/actual.law",
+        include_str!("fixtures/laws/bind-quota-arithmetic/reserve_budget.law"),
+    );
+    let valid = verify(root, true);
+    assert_eq!(valid["laws"][0]["status"], "verified");
+    assert_eq!(
+        valid["laws"][0]["requirement_digest"],
+        "f248e4a2456d3a06854eeb1dba3efdeaab22138d60946e6a0cb558f50a63a0f4"
+    );
+    write(
+        root,
+        "ingest_quota.mpl",
+        &source.replace("used > limit - bytes", "used >= limit - bytes"),
+    );
+    let invalid = verify(root, false);
+    assert_eq!(invalid["laws"][0]["status"], "falsified");
+    assert_eq!(
+        invalid["laws"][0]["requirement_digest"],
+        valid["laws"][0]["requirement_digest"]
+    );
+}
+
+#[test]
 fn reference_bind_utc_day_and_guarded_undefinedness() {
     let dir = project();
     let root = dir.path();

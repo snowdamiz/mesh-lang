@@ -1,0 +1,7 @@
+[package]
+name = "m17-reserve-budget"
+version = "0.1.0"
+description = "Exact Bind quota arithmetic law reproduction"
+
+[verify]
+law_roots = ["laws"]

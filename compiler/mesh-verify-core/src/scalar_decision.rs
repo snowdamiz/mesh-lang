@@ -10,7 +10,7 @@ use crate::scalar::{Model, ModelError, Sort, Value};
 use crate::scalar_certificate::{
     self, BddNode, Certificate, CertificateError, FALSE, MAX_BDD_NODES, TRUE,
 };
-use crate::scalar_circuit::{Circuit, CircuitError, Gate};
+use crate::scalar_circuit::{Circuit, CircuitError, CircuitMode, Gate};
 use std::collections::HashMap;
 use std::fmt;
 
@@ -320,6 +320,18 @@ impl Search {
 /// returned only after checking the complete certificate against the model.
 pub fn decide(model: &Model) -> std::result::Result<Decision, DecisionError> {
     let circuit = Circuit::build(model).map_err(DecisionError::Circuit)?;
+    decide_circuit(model, CircuitMode::Legacy, circuit)
+}
+
+/// Direct automatic result-law search. The selected circuit is carried
+/// into evidence checking and replay; dependent proof leaves retain v2.
+pub fn decide_result(model: &Model) -> std::result::Result<(CircuitMode, Decision), DecisionError> {
+    let (mode, circuit) = Circuit::build_result(model).map_err(DecisionError::Circuit)?;
+    let decision = decide_circuit(model, mode, circuit)?;
+    Ok((mode, decision))
+}
+
+fn decide_circuit(model: &Model, mode: CircuitMode, circuit: Circuit) -> Result<Decision> {
     let mut search = Search::new(MAX_SEARCH_STEPS, MAX_BDD_NODES);
     let mut gate_roots = Vec::new();
     gate_roots
@@ -369,7 +381,7 @@ pub fn decide(model: &Model) -> std::result::Result<Decision, DecisionError> {
     drop(search.memo);
     drop(search.frames);
     drop(search.results);
-    scalar_certificate::check(model, &cert).map_err(DecisionError::Certificate)?;
+    scalar_certificate::check_mode(model, &cert, mode).map_err(DecisionError::Certificate)?;
     Ok(Decision::Equivalent(cert))
 }
 

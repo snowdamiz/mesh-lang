@@ -200,6 +200,109 @@ fn native_retry_and_inventory_without_reference_tools() {
 }
 
 #[test]
+fn native_bind_reserve_budget_exact_factored_law_and_project_replay() {
+    use mesh_verify_core::scalar_circuit::CircuitMode;
+    let dir = project();
+    let root = dir.path();
+    let source = include_str!("fixtures/laws/bind-quota-arithmetic/reserve_budget.mpl");
+    let law = include_str!("fixtures/laws/bind-quota-arithmetic/reserve_budget.law");
+    write(
+        root,
+        "mesh.toml",
+        include_str!("fixtures/laws/bind-quota-arithmetic/reserve_budget.toml"),
+    );
+    write(root, "ingest_quota.mpl", source);
+    write(root, "laws/actual.law", law);
+    let inventory = report(&run(verify(root).arg("--list")), true);
+    let requirement = only_law(&inventory);
+    assert_eq!(
+        requirement["requirement_digest"],
+        "f248e4a2456d3a06854eeb1dba3efdeaab22138d60946e6a0cb558f50a63a0f4"
+    );
+    // Preserve the exact inventory, including the original expected body.
+    let baseline = root.join("inventory.json");
+    write(
+        root,
+        "inventory.json",
+        &serde_json::to_string(&inventory).unwrap(),
+    );
+    let emit = root.join(".proof-artifacts");
+    let result = report(
+        &run(verify(root)
+            .args(["--verdict", "--emit-proof"])
+            .arg(&emit)
+            .arg("--preserve")
+            .arg(&baseline)),
+        true,
+    );
+    let verified = only_law(&result);
+    assert_eq!(verified["status"], "verified");
+    assert_eq!(verified["assurance"], "native_second_checker");
+    assert_eq!(
+        verified["requirement_digest"],
+        requirement["requirement_digest"]
+    );
+    assert_eq!(result["preservation"]["preserved"], true);
+    let paths = fs::read_dir(&emit)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect::<Vec<_>>();
+    assert_eq!(paths.len(), 1);
+    let path = &paths[0];
+    let artifact = Artifact::decode(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(artifact.evidence_mode().unwrap(), CircuitMode::Factored);
+    assert!(artifact.bindings.is_some());
+    let matched = report(
+        &run(replay(root, path)
+            .args(["--verdict", "--project"])
+            .arg(root)),
+        true,
+    );
+    assert_eq!(matched["project_match"], "matched");
+    assert_eq!(matched["assurance"], "native_second_checker");
+
+    write(
+        root,
+        "tests/actual.test.mpl",
+        include_str!("fixtures/laws/bind-quota-arithmetic/reserve_budget.test.mpl"),
+    );
+    artifacts::ensure_mesh_rt_staticlib();
+    let compiled = run(cli(root).arg("test").arg(root));
+    assert!(
+        compiled.status.success(),
+        "{}",
+        artifacts::command_output_text(&compiled)
+    );
+
+    write(
+        root,
+        "ingest_quota.mpl",
+        &source.replace("used > limit - bytes", "used >= limit - bytes"),
+    );
+    let stale = run(replay(root, path)
+        .args(["--verdict", "--project"])
+        .arg(root));
+    diagnostic(&stale, "V0302");
+    let false_law = run(verify(root)
+        .arg("--verdict")
+        .arg("--preserve")
+        .arg(&baseline));
+    let result = report(&false_law, false);
+    diagnostic(&false_law, "V0001");
+    let law = only_law(&result);
+    assert_eq!(law["requirement_digest"], requirement["requirement_digest"]);
+    assert_eq!(result["preservation"]["preserved"], true);
+    assert_eq!(law["status"], "falsified");
+    let limit = law["inputs"]["limit"].as_i64().unwrap();
+    let used = law["inputs"]["used"].as_i64().unwrap();
+    let bytes = law["inputs"]["bytes"].as_i64().unwrap();
+    assert!(limit >= 0 && used >= 0 && bytes >= 0);
+    assert_eq!(limit as i128, used as i128 + bytes as i128);
+    assert_eq!(law["actual"], -1);
+    assert_eq!(law["expected"], limit);
+}
+
+#[test]
 fn native_bind_utc_day_exact_law_and_definedness_replay() {
     let dir = project();
     let root = dir.path();

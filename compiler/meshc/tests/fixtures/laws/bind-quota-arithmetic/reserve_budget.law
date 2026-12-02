@@ -1,0 +1,11 @@
+from IngestQuota import reserve_budget
+
+law reserve_budget(limit :: Int, used :: Int, bytes :: Int) -> Int do
+  if limit < 0 || used < 0 || bytes < 0 || used > limit do
+    -1
+  else if bytes > limit - used do
+    -1
+  else
+    used + bytes
+  end
+end

@@ -44,6 +44,19 @@ pub struct Circuit {
     pub disagreement: GateId,
 }
 
+/// Circuit identity is part of scalar evidence, not model semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CircuitMode {
+    Legacy,
+    Factored,
+}
+
+#[derive(Clone, Copy)]
+enum BuildMode {
+    Exact(CircuitMode),
+    PreferFactored,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CircuitError {
     Model(ModelError),
@@ -53,6 +66,7 @@ pub enum CircuitError {
     },
     Allocation,
     InvalidTranslation,
+    IneligibleFactoring,
 }
 
 impl fmt::Display for CircuitError {
@@ -64,6 +78,9 @@ impl fmt::Display for CircuitError {
             }
             Self::Allocation => write!(f, "scalar circuit allocation failed"),
             Self::InvalidTranslation => write!(f, "inconsistent scalar circuit translation"),
+            Self::IneligibleFactoring => {
+                write!(f, "model is not a total common-terminal-pair result choice")
+            }
         }
     }
 }
@@ -76,7 +93,7 @@ const ONE: GateId = 1;
 const WIDTH: usize = 64;
 type Word = [GateId; WIDTH];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Bits {
     Bool(GateId),
     Int(Word),
@@ -113,7 +130,26 @@ impl Circuit {
         Self::build_with_normalization(model, true)
     }
 
+    pub fn build_mode(model: &Model, mode: CircuitMode) -> Result<Self, CircuitError> {
+        Self::build_internal(model, true, BuildMode::Exact(mode)).map(|(_, circuit)| circuit)
+    }
+
+    /// Select one circuit before BDD search, without retrying on exhaustion.
+    /// This is only for direct automatic scalar result laws.
+    pub(crate) fn build_result(model: &Model) -> Result<(CircuitMode, Self), CircuitError> {
+        Self::build_internal(model, true, BuildMode::PreferFactored)
+    }
+
     fn build_with_normalization(model: &Model, normalize: bool) -> Result<Self, CircuitError> {
+        Self::build_internal(model, normalize, BuildMode::Exact(CircuitMode::Legacy))
+            .map(|(_, circuit)| circuit)
+    }
+
+    fn build_internal(
+        model: &Model,
+        normalize: bool,
+        mode: BuildMode,
+    ) -> Result<(CircuitMode, Self), CircuitError> {
         let validated = model.validate().map_err(CircuitError::Model)?;
         let bit_count = model.inputs.iter().try_fold(0usize, |total, sort| {
             let width = match sort {
@@ -225,10 +261,24 @@ impl Circuit {
             }
             values.push(bits);
         }
-        let mut disagreement = builder.different(
-            values[model.actual as usize],
-            values[model.expected as usize],
-        )?;
+        let factored = if !partial && !matches!(mode, BuildMode::Exact(CircuitMode::Legacy)) {
+            builder.factored_disagreement(model, &values)?
+        } else {
+            None
+        };
+        let (selected_mode, mut disagreement) = match factored {
+            Some(root) => (CircuitMode::Factored, root),
+            None if matches!(mode, BuildMode::Exact(CircuitMode::Factored)) => {
+                return Err(CircuitError::IneligibleFactoring);
+            }
+            None => (
+                CircuitMode::Legacy,
+                builder.different(
+                    values[model.actual as usize],
+                    values[model.expected as usize],
+                )?,
+            ),
+        };
         if partial {
             let both_defined = builder.and(
                 defined[model.actual as usize],
@@ -240,11 +290,14 @@ impl Circuit {
         // Slice only after including both roots' definedness in disagreement.
         // In particular, equality or a constant result cannot hide a panic.
         let (gates, disagreement) = builder.finish(disagreement)?;
-        Ok(Self {
-            input_bits,
-            gates,
-            disagreement,
-        })
+        Ok((
+            selected_mode,
+            Self {
+                input_bits,
+                gates,
+                disagreement,
+            },
+        ))
     }
 }
 
@@ -370,6 +423,124 @@ impl Builder {
         let neg = self.not(c)?;
         let off = self.and(neg, no)?;
         self.xor(on, off)
+    }
+
+    /// For two total Select DAGs with the same two terminal words, replace
+    /// the result muxes by (p XOR q) AND different(leaves). The predicates
+    /// are built from the original conditions; no assumptions are supplied
+    /// by search or evidence. Equal terminal *values* on some inputs are
+    /// significant: omitting the second conjunct could falsely reject a law.
+    ///
+    /// Backwards marking and forwards memoization are iterative. Each pass
+    /// visits each model position once and spends construction fuel, even
+    /// on shared subtrees or an ineligible pair.
+    fn factored_disagreement(
+        &mut self,
+        model: &Model,
+        values: &[Bits],
+    ) -> Result<Option<GateId>, CircuitError> {
+        if !matches!(model.nodes[model.actual as usize], Node::Select { .. })
+            || !matches!(model.nodes[model.expected as usize], Node::Select { .. })
+        {
+            return Ok(None);
+        }
+
+        let mut live = reserved(model.nodes.len())?;
+        live.resize(model.nodes.len(), false);
+        live[model.actual as usize] = true;
+        live[model.expected as usize] = true;
+        let mut first = None;
+        let mut second = None;
+        for (id, node) in model.nodes.iter().enumerate().rev() {
+            self.charge()?;
+            if !live[id] {
+                continue;
+            }
+            match *node {
+                Node::Select { yes, no, .. } => {
+                    live[yes as usize] = true;
+                    live[no as usize] = true;
+                }
+                _ => {
+                    let terminal = values[id];
+                    if first.is_none() {
+                        first = Some(terminal);
+                    } else if first != Some(terminal) && second != Some(terminal) {
+                        if second.is_some() {
+                            return Ok(None);
+                        }
+                        second = Some(terminal);
+                    }
+                }
+            }
+        }
+        let (Some(first), Some(second)) = (first, second) else {
+            return Ok(None);
+        };
+
+        // Check both roots have the common pair before constructing any
+        // additional predicates. A select's condition is not a result arm.
+        let mut outcomes = reserved(model.nodes.len())?;
+        outcomes.resize(model.nodes.len(), 0u8);
+        for (id, node) in model.nodes.iter().enumerate() {
+            self.charge()?;
+            if live[id] {
+                outcomes[id] = match *node {
+                    Node::Select { yes, no, .. } => outcomes[yes as usize] | outcomes[no as usize],
+                    _ if values[id] == first => 1,
+                    _ if values[id] == second => 2,
+                    _ => return Err(CircuitError::InvalidTranslation),
+                };
+            }
+        }
+        if outcomes[model.actual as usize] != 3 || outcomes[model.expected as usize] != 3 {
+            return Ok(None);
+        }
+
+        let mut predicates = reserved(model.nodes.len())?;
+        predicates.resize(model.nodes.len(), ZERO);
+        for (id, node) in model.nodes.iter().enumerate() {
+            self.charge()?;
+            if !live[id] {
+                continue;
+            }
+            predicates[id] = match outcomes[id] {
+                1 => ZERO,
+                2 => ONE,
+                3 => {
+                    let Node::Select { condition, yes, no } = *node else {
+                        return Err(CircuitError::InvalidTranslation);
+                    };
+                    let Bits::Bool(condition) = values[condition as usize] else {
+                        return Err(CircuitError::InvalidTranslation);
+                    };
+                    let yes = predicates[yes as usize];
+                    let no = predicates[no as usize];
+                    // Constant arms arise frequently in nested choices.
+                    // Express them directly as conjunctions/disjunctions.
+                    match (yes, no) {
+                        (ONE, _) => self.or(condition, no)?,
+                        (_, ZERO) => self.and(condition, yes)?,
+                        (ZERO, _) => {
+                            let other = self.not(condition)?;
+                            self.and(other, no)?
+                        }
+                        (_, ONE) => {
+                            let other = self.not(condition)?;
+                            self.or(other, yes)?
+                        }
+                        _ => self.mux(condition, yes, no)?,
+                    }
+                }
+                _ => return Err(CircuitError::InvalidTranslation),
+            };
+        }
+        let flags_differ = self.xor(
+            predicates[model.actual as usize],
+            predicates[model.expected as usize],
+        )?;
+        let terminals_differ = self.different(first, second)?;
+        Ok(Some(self.and(flags_differ, terminals_differ)?))
     }
 
     fn different(&mut self, a: Bits, b: Bits) -> Result<GateId, CircuitError> {
@@ -687,6 +858,240 @@ mod tests {
 
     fn input(index: u32) -> Node {
         Node::Input { index }
+    }
+
+    fn nested_choice_model() -> Model {
+        // actual = if p then x else if q then y else x
+        // expected = if !p && q then y else x
+        Model {
+            inputs: vec![Sort::Bool, Sort::Bool, Sort::Int, Sort::Int],
+            nodes: vec![
+                input(0),
+                input(1),
+                input(2),
+                input(3),
+                Node::Select {
+                    condition: 1,
+                    yes: 3,
+                    no: 2,
+                },
+                Node::Select {
+                    condition: 0,
+                    yes: 2,
+                    no: 4,
+                },
+                Node::Unary {
+                    op: UnaryOp::Not,
+                    arg: 0,
+                },
+                bin(BinaryOp::And, 6, 1),
+                Node::Select {
+                    condition: 7,
+                    yes: 3,
+                    no: 2,
+                },
+            ],
+            actual: 5,
+            expected: 8,
+        }
+    }
+
+    #[test]
+    fn exact_factored_disagreement_matches_original_values() {
+        let mut model = nested_choice_model();
+        let oracle_expected = model.expected;
+        for expected in [
+            Node::Select {
+                condition: 7,
+                yes: 3,
+                no: 2,
+            },
+            Node::Select {
+                condition: 7,
+                yes: 2,
+                no: 3,
+            },
+            Node::Select {
+                condition: 1,
+                yes: 3,
+                no: 2,
+            },
+        ] {
+            model.nodes[oracle_expected as usize] = expected;
+            let (mode, circuit) = Circuit::build_result(&model).unwrap();
+            assert_eq!(mode, CircuitMode::Factored);
+            assert_eq!(circuit, Circuit::build_mode(&model, mode).unwrap());
+            let legacy = Circuit::build(&model).unwrap();
+            for p in [false, true] {
+                for q in [false, true] {
+                    for x in [i64::MIN, -1, 0, 1, i64::MAX] {
+                        for y in [i64::MIN, -1, 0, 1, i64::MAX] {
+                            let args =
+                                [Value::Bool(p), Value::Bool(q), Value::Int(x), Value::Int(y)];
+                            check(&model, &circuit, &args);
+                            assert_eq!(evaluate(&legacy, &args), evaluate(&circuit, &args));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn factoring_requires_both_total_trees_to_have_the_common_pair() {
+        let mut model = nested_choice_model();
+        // One root has a singleton terminal set; a third terminal; a
+        // non-select result; even an unreachable partial node.
+        for extra in [
+            Node::Select {
+                condition: 0,
+                yes: 2,
+                no: 2,
+            },
+            Node::Select {
+                condition: 0,
+                yes: 2,
+                no: 9,
+            },
+            Node::Int(0),
+        ] {
+            let mut changed = model.clone();
+            changed.nodes.push(Node::Int(0));
+            changed.nodes.push(extra);
+            changed.expected = 10;
+            assert_eq!(
+                Circuit::build_mode(&changed, CircuitMode::Factored),
+                Err(CircuitError::IneligibleFactoring)
+            );
+            let (mode, circuit) = Circuit::build_result(&changed).unwrap();
+            assert_eq!(mode, CircuitMode::Legacy);
+            assert_eq!(circuit, Circuit::build(&changed).unwrap());
+        }
+        model.nodes.push(Node::Division {
+            op: DivisionOp::Quotient,
+            lhs: 2,
+            rhs: 3,
+        });
+        assert_eq!(
+            Circuit::build_mode(&model, CircuitMode::Factored),
+            Err(CircuitError::IneligibleFactoring)
+        );
+        let (mode, circuit) = Circuit::build_result(&model).unwrap();
+        assert_eq!(mode, CircuitMode::Legacy);
+        assert_eq!(circuit, Circuit::build(&model).unwrap());
+        // Admission still checks even a malformed unreachable node.
+        model.nodes.push(Node::Select {
+            condition: 0,
+            yes: 2,
+            no: 99,
+        });
+        assert!(matches!(
+            Circuit::build_mode(&model, CircuitMode::Factored),
+            Err(CircuitError::Model(_))
+        ));
+    }
+
+    #[test]
+    fn identical_terminal_words_and_boolean_choices() {
+        let mut model = nested_choice_model();
+        // x+0 normalizes to the same exact word as x; a singleton outcome
+        // must not manufacture a pair by counting distinct node IDs.
+        model.nodes.push(Node::Int(0));
+        model.nodes.push(bin(BinaryOp::Add, 2, 9));
+        model.nodes.push(Node::Select {
+            condition: 0,
+            yes: 2,
+            no: 10,
+        });
+        model.nodes.push(Node::Select {
+            condition: 1,
+            yes: 10,
+            no: 2,
+        });
+        model.actual = 11;
+        model.expected = 12;
+        let (mode, circuit) = Circuit::build_result(&model).unwrap();
+        assert_eq!(mode, CircuitMode::Legacy);
+        assert_eq!(circuit, Circuit::build(&model).unwrap());
+
+        let model = Model {
+            inputs: vec![Sort::Bool; 3],
+            nodes: vec![
+                input(0),
+                input(1),
+                input(2),
+                Node::Select {
+                    condition: 0,
+                    yes: 1,
+                    no: 2,
+                },
+                Node::Select {
+                    condition: 0,
+                    yes: 2,
+                    no: 1,
+                },
+            ],
+            actual: 3,
+            expected: 4,
+        };
+        let circuit = Circuit::build_mode(&model, CircuitMode::Factored).unwrap();
+        for p in [false, true] {
+            for x in [false, true] {
+                for y in [false, true] {
+                    check(
+                        &model,
+                        &circuit,
+                        &[Value::Bool(p), Value::Bool(x), Value::Bool(y)],
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_choice_nodes_are_memoized_and_factoring_spends_construction_fuel() {
+        // Traversing paths through this diamond chain would be exponential.
+        let mut model = nested_choice_model();
+        for _ in 0..20_000 {
+            let prior = model.actual;
+            model.actual = model.nodes.len() as u32;
+            model.nodes.push(Node::Select {
+                condition: 0,
+                yes: prior,
+                no: prior,
+            });
+        }
+        model.validate().unwrap();
+        let (mode, circuit) = Circuit::build_result(&model).unwrap();
+        assert_eq!(mode, CircuitMode::Factored);
+        assert!(!evaluate(
+            &circuit,
+            &[
+                Value::Bool(true),
+                Value::Bool(false),
+                Value::Int(1),
+                Value::Int(2)
+            ]
+        ));
+
+        // The new traversal itself is bounded by the existing build budget.
+        // Supply valid internal words for terminals and conditions; select
+        // values are not used to compute choice predicates.
+        let mut builder = Builder::new(100, 20).unwrap();
+        let mut values = vec![Bits::int_constant(0); model.nodes.len()];
+        values[0] = Bits::Bool(ONE);
+        values[1] = Bits::Bool(ZERO);
+        values[2] = Bits::int_constant(1);
+        values[3] = Bits::int_constant(2);
+        values[6] = Bits::Bool(ZERO);
+        values[7] = Bits::Bool(ZERO);
+        assert_eq!(
+            builder.factored_disagreement(&model, &values),
+            Err(CircuitError::LimitExceeded {
+                resource: "build steps",
+                limit: 20
+            })
+        );
     }
 
     fn binary_model(op: BinaryOp, sort: Sort) -> Model {
