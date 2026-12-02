@@ -1,120 +1,364 @@
-name: Build cache experiment
+name: Build cache experiment (temporary LLVM source signature diagnostic)
 
 on:
   workflow_dispatch:
     inputs:
       persist_trial_caches:
-        description: Allow this trial to save caches on main
+        description: Must remain false; the diagnostic never saves caches
         type: boolean
         default: false
 
-permissions:
-  contents: read
+permissions: {}
+
+concurrency:
+  group: llvm-23-1-6-source-signature-one-shot-20261202
+  cancel-in-progress: false
 
 jobs:
-  compare:
-    name: Compiler build (${{ matrix.cache }})
+  detached-signature:
+    name: LLVM 23.1.6 source detached signature only
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        cache: [cargo, sccache]
-    env:
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
-      CARGO_PROFILE_TEST_DEBUG: line-tables-only
-      CARGO_INCREMENTAL: '0'
-      SCCACHE_GHA_ENABLED: 'false'
-      SCCACHE_CACHE_SIZE: 1G
+    timeout-minutes: 8
     steps:
-      - uses: actions/checkout@v7
-
-      - name: Restore LLVM
-        uses: actions/cache/restore@v6
-        id: llvm
-        with:
-          path: ~/llvm
-          key: llvm-21.1.8-v4-x86_64-unknown-linux-gnu
-
-      - name: Install LLVM
-        if: steps.llvm.outputs.cache-hit != 'true'
+      - name: Verify pinned source archive signature (no checkout or build)
         shell: bash
         run: |
-          archive=LLVM-21.1.8-Linux-X64.tar.xz
-          curl -fsSL --retry 3 "https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/$archive" -o "$RUNNER_TEMP/$archive"
-          printf '%s  %s\n' 'b3b7f2801d15d50736acea3c73982994d025b01c2f035b91ae3b49d1b575732b' "$RUNNER_TEMP/$archive" | sha256sum --check
-          mkdir -p "$HOME/llvm"
-          tar -xJf "$RUNNER_TEMP/$archive" --strip-components=1 -C "$HOME/llvm"
+          /usr/bin/python3 -I - <<'PY'
+          """One-shot public LLVM source archive detached-signature check."""
+          import base64
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import selectors
+          import signal
+          import subprocess
+          import tempfile
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
 
-      - name: Configure LLVM
-        shell: bash
-        run: |
-          "$HOME/llvm/bin/llvm-config" --version
-          echo "LLVM_SYS_211_PREFIX=$HOME/llvm" >> "$GITHUB_ENV"
-          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=$GITHUB_WORKSPACE/scripts/ci-x86_64-linux-gnu-clang" >> "$GITHUB_ENV"
+          REPOSITORY = "snowdamiz/mesh-lang"
+          BRANCH = "diagnostic/llvm-23.1.6-source-signature-20261202-one-shot"
+          REF = "refs/heads/" + BRANCH
+          WORKFLOW_REF = REPOSITORY + "/.github/workflows/build-cache-experiment.yml@" + REF
+          RUN_NUMBER = "4"
+          FINGERPRINT = "D574BD5D1D0E98895E3BF90044F2485E45D59042"
+          KEY_ID = "44F2485E45D59042"
+          ARCHIVE = "llvm-project-23.1.6.src.tar.xz"
+          RELEASE = "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.6/"
+          ASSETS = {
+              "release-keys.asc": ("https://releases.llvm.org/release-keys.asc", 13300,
+                                   "f38bd19b7f2d22cafa755841e6ce9375b9a2e6d41f7b974e4953d6b084839001"),
+              ARCHIVE + ".sig": (RELEASE + ARCHIVE + ".sig", 466,
+                                 "08b4a9ccba92e82e50b9efaf4f1c832d071b708e073308d6d72472e879366d80"),
+              ARCHIVE: (RELEASE + ARCHIVE, 179172364,
+                        "d3b86ab29cfb4445a6652e5c2642ccc75e04e38084dde3701d323320f35a31da"),
+          }
+          TRANSFER_CAP = sum(size for _, size, _ in ASSETS.values()) + len(ASSETS)
+          OUTPUT_CAP = 8192  # per GPG stdout/stderr stream, four commands maximum
+          RECEIPT_CAP = 131072
+          EVENT_CAP = 65536
+          TOTAL_DEADLINE = 360
+          IO_TIMEOUT = 20
+          MAX_REDIRECTS = 4
+          GPG = "/usr/bin/gpg"
+          HOSTS = {"github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com",
+                   "github-releases.githubusercontent.com", "releases.llvm.org"}
+          GUARDS = {
+              "GITHUB_REPOSITORY": REPOSITORY,
+              "GITHUB_EVENT_NAME": "workflow_dispatch",
+              "GITHUB_REF": REF,
+              "GITHUB_REF_TYPE": "branch",
+              "GITHUB_WORKFLOW_REF": WORKFLOW_REF,
+              "GITHUB_RUN_NUMBER": RUN_NUMBER,
+              "GITHUB_RUN_ATTEMPT": "1",
+              "RUNNER_ENVIRONMENT": "github-hosted",
+              "RUNNER_OS": "Linux",
+              "RUNNER_ARCH": "X64",
+          }
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-unknown-linux-gnu
 
-      - name: Restore Cargo cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: ci-build-cache-experiment-${{ matrix.cache }}
-          cache-targets: ${{ matrix.cache == 'cargo' }}
-          save-if: ${{ github.ref == 'refs/heads/main' && inputs.persist_trial_caches }}
+          class Hold(Exception):
+              pass
 
-      - name: Configure bounded compiler cache
-        if: matrix.cache == 'sccache'
-        shell: bash
-        run: |
-          mkdir -p "$RUNNER_TEMP/mesh-ci-sccache"
-          echo "SCCACHE_DIR=$RUNNER_TEMP/mesh-ci-sccache" >> "$GITHUB_ENV"
 
-      - name: Restore trial compiler cache
-        if: matrix.cache == 'sccache'
-        id: sccache
-        uses: actions/cache/restore@v6
-        with:
-          path: ${{ runner.temp }}/mesh-ci-sccache
-          key: mesh-ci-sccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
-          restore-keys: |
-            mesh-ci-sccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}-
+          def require(condition, code):
+              if not condition:
+                  raise Hold(code)
 
-      - name: Install sccache
-        if: matrix.cache == 'sccache'
-        id: sccache-install
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba
-        with:
-          version: v0.20.1
-          disable_annotations: true
 
-      - name: Build compiler
-        shell: bash
-        env:
-          RUSTC_WRAPPER: ${{ matrix.cache == 'sccache' && 'sccache' || '' }}
-        run: |
-          /usr/bin/time -o "$RUNNER_TEMP/compile-time.txt" -f 'wall_seconds=%e user_seconds=%U system_seconds=%S' \
-            cargo build --locked -p meshc --bin meshc
-          sh scripts/verify-meshc-source-version.sh target/debug/meshc
-          {
-            rustc --version
-            cat "$RUNNER_TEMP/compile-time.txt"
-            du -sh target
-          } | tee -a "$GITHUB_STEP_SUMMARY"
+          def guard_environment(env):
+              # Python string comparison is case-sensitive; Actions expression equality
+              # is not sufficient for this preflight.
+              for name, value in GUARDS.items():
+                  require(env.get(name) == value, "guard_" + name)
+              commit = env.get("GITHUB_SHA", "")
+              require(re.fullmatch(r"[0-9a-f]{40}", commit) and env.get("GITHUB_WORKFLOW_SHA") == commit,
+                      "guard_workflow_commit")
+              require(re.fullmatch(r"[0-9]{1,20}", env.get("GITHUB_RUN_ID", "")), "guard_run_id")
 
-      - name: Compiler cache statistics
-        if: ${{ !cancelled() && matrix.cache == 'sccache' && steps.sccache-install.outcome == 'success' }}
-        shell: bash
-        run: |
-          sccache --show-stats | tee -a "$GITHUB_STEP_SUMMARY"
-          du -sh "$SCCACHE_DIR" | tee -a "$GITHUB_STEP_SUMMARY"
-          sccache --stop-server
 
-      - name: Save bounded trial compiler cache
-        if: matrix.cache == 'sccache' && github.ref == 'refs/heads/main' && inputs.persist_trial_caches && steps.sccache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        continue-on-error: true
-        with:
-          path: ${{ runner.temp }}/mesh-ci-sccache
-          key: ${{ steps.sccache.outputs.cache-primary-key }}
+          def guard_event(event):
+              require(isinstance(event, dict), "guard_event_shape")
+              require(event.get("ref") in (BRANCH, REF), "guard_event_ref")
+              inputs = event.get("inputs")
+              require(isinstance(inputs, dict) and set(inputs) == {"persist_trial_caches"},
+                      "guard_event_inputs")
+              value = inputs["persist_trial_caches"]
+              require(value is False or (type(value) is str and value == "false"), "guard_cache_input")
+
+
+          def bound_event(env):
+              path = Path(env["GITHUB_EVENT_PATH"])
+              with path.open("rb") as f:
+                  raw = f.read(EVENT_CAP + 1)
+              require(len(raw) <= EVENT_CAP, "event_size_cap")
+              return json.loads(raw)
+
+
+          def check_url(url):
+              p = urllib.parse.urlsplit(url)
+              require(p.scheme == "https" and p.hostname in HOSTS and
+                      not p.username and not p.password and p.port in (None, 443),
+                      "download_unapproved_url")
+
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None  # never auto-read a redirect response body
+
+
+          OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+
+          def open_release(url):
+              for _ in range(MAX_REDIRECTS + 1):
+                  check_url(url)
+                  request = urllib.request.Request(url, headers={
+                      "User-Agent": "llvm-source-archive-signature-only",
+                      "Accept-Encoding": "identity",
+                  })
+                  try:
+                      response = OPENER.open(request, timeout=IO_TIMEOUT)
+                  except urllib.error.HTTPError as error:
+                      try:
+                          require(error.code in (301, 302, 303, 307, 308), "download_http_status")
+                          location = error.headers.get("Location")
+                          require(location and len(location) <= 16384, "download_redirect_location")
+                          url = urllib.parse.urljoin(url, location)
+                          check_url(url)
+                      finally:
+                          error.close()
+                      continue
+                  try:
+                      check_url(response.geturl())
+                      require(response.status == 200 and response.headers.get("Content-Encoding", "identity") == "identity",
+                              "download_response_encoding")
+                      return response
+                  except BaseException:
+                      response.close()
+                      raise
+              raise Hold("download_redirect_cap")
+
+
+          def download(work, name, receipt):
+              url, size, expected = ASSETS[name]
+              dest = work / name
+              digest = hashlib.sha256()
+              record = {"asset": name, "expected_bytes": size, "expected_sha256": expected,
+                        "bytes": 0, "sha256": None, "complete": False}
+              receipt["downloads"].append(record)
+              try:
+                  with open_release(url) as response, dest.open("xb") as output:
+                      record["final_host"] = urllib.parse.urlsplit(response.geturl()).hostname
+                      require(response.headers.get("Content-Length") == str(size), "download_content_length")
+                      while record["bytes"] < size:
+                          amount = min(1048576, size - record["bytes"])
+                          require(receipt["transfer_read_bytes"] + amount <= TRANSFER_CAP, "aggregate_transfer_cap")
+                          data = response.read(amount)
+                          receipt["transfer_read_bytes"] += len(data)
+                          require(data and len(data) <= amount, "download_truncated_or_oversized")
+                          output.write(data)
+                          digest.update(data)
+                          record["bytes"] += len(data)
+                      require(receipt["transfer_read_bytes"] + 1 <= TRANSFER_CAP, "aggregate_transfer_cap")
+                      extra = response.read(1)
+                      receipt["transfer_read_bytes"] += len(extra)
+                      require(not extra, "download_exceeds_exact_size")
+                  require(record["bytes"] == size and digest.hexdigest() == expected, "download_identity_mismatch")
+                  record["complete"] = True
+                  dest.chmod(0o400)
+                  return dest
+              finally:
+                  record["sha256"] = digest.hexdigest()
+
+
+          def raw_record(data):
+              return {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+                      "base64": base64.b64encode(data).decode("ascii")}
+
+
+          def run_bounded(label, argv, env, cwd, receipt, timeout):
+              buffers = {"stdout": bytearray(), "stderr": bytearray()}
+              record = {"command": label, "exit_code": None, "failure": None,
+                        "stdout": None, "stderr": None}
+              receipt["commands"].append(record)
+              proc = None
+              selector = selectors.DefaultSelector()
+              deadline = time.monotonic() + timeout
+              failure = None
+              try:
+                  proc = subprocess.Popen(argv, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
+                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+                  for name, pipe in (("stdout", proc.stdout), ("stderr", proc.stderr)):
+                      selector.register(pipe, selectors.EVENT_READ, name)
+                  while selector.get_map():
+                      left = deadline - time.monotonic()
+                      require(left > 0, "gpg_command_deadline")
+                      events = selector.select(left)
+                      require(events, "gpg_command_deadline")
+                      for key, _ in events:
+                          buf = buffers[key.data]
+                          remaining = OUTPUT_CAP - len(buf)
+                          data = os.read(key.fileobj.fileno(), min(4096, remaining + 1))
+                          if not data:
+                              selector.unregister(key.fileobj)
+                              continue
+                          buf.extend(data[:remaining])
+                          require(len(data) <= remaining, "gpg_output_cap")
+                  record["exit_code"] = proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+              except Hold as error:
+                  failure = str(error)
+              except subprocess.TimeoutExpired:
+                  failure = "gpg_command_deadline"
+              except Exception as error:
+                  failure = "gpg_command_exception_" + type(error).__name__
+              finally:
+                  selector.close()
+                  if proc is not None:
+                      if proc.poll() is None:
+                          try:
+                              os.killpg(proc.pid, signal.SIGKILL)
+                          except ProcessLookupError:
+                              pass
+                          try:
+                              proc.wait(timeout=5)
+                          except subprocess.TimeoutExpired:
+                              failure = "gpg_cleanup_timeout"
+                      record["exit_code"] = proc.returncode
+                      proc.stdout.close()
+                      proc.stderr.close()
+                  record["stdout"] = raw_record(bytes(buffers["stdout"]))
+                  record["stderr"] = raw_record(bytes(buffers["stderr"]))
+                  record["failure"] = failure
+              require(failure is None, failure or "gpg_command_failed")
+              require(record["exit_code"] == 0, "gpg_nonzero_" + label)
+              return bytes(buffers["stdout"])
+
+
+          def validate_key_listing(raw):
+              records = [line.split(":") for line in raw.decode("utf-8", "strict").splitlines()]
+              pubs = [i for i, fields in enumerate(records) if fields[0] == "pub"]
+              require(len(pubs) == 1, "gpg_key_listing_primary_count")
+              i = pubs[0]
+              require(records[i][1] not in ("r", "e", "d", "i"), "gpg_key_invalid_expired_revoked_or_disabled")
+              require(i + 1 < len(records) and records[i + 1][0] == "fpr" and
+                      len(records[i + 1]) > 9 and records[i + 1][9] == FINGERPRINT,
+                      "gpg_key_listing_fingerprint")
+
+
+          def validate_status(raw):
+              statuses = []
+              for line in raw.decode("utf-8", "strict").splitlines():
+                  require(line.startswith("[GNUPG:] "), "gpg_nonstatus_stdout")
+                  fields = line[len("[GNUPG:] "):].split()
+                  require(fields, "gpg_empty_status")
+                  statuses.append(fields)
+              prohibited = {"BADSIG", "ERRSIG", "NO_PUBKEY", "NODATA", "FAILURE", "ERROR", "BADARMOR",
+                            "EXPSIG", "EXPKEYSIG", "REVKEYSIG", "KEYREVOKED", "KEYEXPIRED", "SIGEXPIRED",
+                            "TRUST_NEVER", "TRUST_EXPIRED"}
+              require(not any(fields[0] in prohibited for fields in statuses), "gpg_invalid_expired_revoked_or_error_status")
+              valid = [fields[1:] for fields in statuses if fields[0] == "VALIDSIG"]
+              good = [fields[1:] for fields in statuses if fields[0] == "GOODSIG"]
+              require(len(valid) == 1 and len(good) == 1, "gpg_signature_status_count")
+              args = valid[0]
+              require(len(args) == 10 and args[0] == FINGERPRINT and args[9] == FINGERPRINT,
+                      "gpg_exact_signer_and_primary_fingerprint")
+              require(good[0] and good[0][0] in (KEY_ID, FINGERPRINT), "gpg_goodsig_key_identity")
+              require(args[1] == "2026-11-17" and args[2] == "1794933023" and
+                      args[4] == "4" and args[6:9] == ["1", "8", "00"], "gpg_signature_metadata_mismatch")
+              return {"fingerprint": args[0], "primary_fingerprint": args[9],
+                      "trust_statuses": [fields[0] for fields in statuses if fields[0].startswith("TRUST_")]}
+
+
+          def deadline_handler(signum, frame):
+              raise Hold("total_deadline")
+
+
+          def main():
+              receipt = {
+                  "schema_version": 1, "scope": "llvm_source_archive_detached_signature_only",
+                  "status": "HOLD", "failure": None, "transfer_read_bytes": 0,
+                  "transfer_cap": TRANSFER_CAP, "gpg_stream_output_cap": OUTPUT_CAP,
+                  "receipt_cap": RECEIPT_CAP, "downloads": [], "commands": [],
+                  "runtime_qualification": "not_performed", "license_policy_qualification": "not_performed",
+              }
+              signal.signal(signal.SIGALRM, deadline_handler)
+              signal.alarm(TOTAL_DEADLINE)
+              try:
+                  # No network, GPG or temp directory creation occurs before exact guards.
+                  guard_environment(os.environ)
+                  guard_event(bound_event(os.environ))
+                  receipt["run"] = {key: os.environ[key] for key in list(GUARDS) + ["GITHUB_SHA", "GITHUB_RUN_ID"]}
+                  require(Path(GPG).is_file() and os.access(GPG, os.X_OK), "preinstalled_gpg_missing")
+                  with tempfile.TemporaryDirectory(prefix="llvm-source-signature-", dir=os.environ["RUNNER_TEMP"]) as directory:
+                      work = Path(directory)
+                      home = work / "gnupg"
+                      home.mkdir(mode=0o700)
+                      env = {"PATH": "/usr/bin:/bin", "HOME": str(work), "GNUPGHOME": str(home),
+                             "TMPDIR": str(work), "LC_ALL": "C", "LANG": "C"}
+                      args = [GPG, "--no-options", "--homedir", str(home), "--batch", "--no-tty",
+                              "--no-auto-key-retrieve", "--no-auto-key-import", "--no-auto-key-locate",
+                              "--disable-dirmngr", "--no-autostart", "--no-auto-check-trustdb"]
+                      version = run_bounded("version", args + ["--version"], env, work, receipt, 30)
+                      require(version.startswith(b"gpg (GnuPG) "), "unexpected_verifier_identity")
+                      keys = download(work, "release-keys.asc", receipt)
+                      sig = download(work, ARCHIVE + ".sig", receipt)
+                      run_bounded("import_public_keys", args + ["--status-fd", "1", "--import", str(keys)],
+                                  env, work, receipt, 30)
+                      listing = run_bounded("list_expected_public_key", args + ["--with-colons", "--fingerprint", "--list-keys", FINGERPRINT],
+                                            env, work, receipt, 30)
+                      validate_key_listing(listing)
+                      archive = download(work, ARCHIVE, receipt)
+                      raw = run_bounded("verify_detached", args + ["--status-fd", "1", "--verify", str(sig), str(archive)],
+                                        env, work, receipt, 90)
+                      receipt["valid_signature"] = validate_status(raw)
+                  # PASS is set only after the isolated temporary directory is cleaned.
+                  receipt["status"] = "PASS"
+                  receipt["trust_boundary"] = "exact pinned official key bundle and independently documented fingerprint; no ownertrust assigned or keyserver refresh"
+              except Hold as error:
+                  receipt["failure"] = str(error)
+              except Exception as error:
+                  # Do not print network exception messages (redirect URL queries) or raw
+                  # untrusted status lines. Raw bounded command output is base64 encoded.
+                  receipt["failure"] = "diagnostic_exception_" + type(error).__name__
+              finally:
+                  signal.alarm(0)
+              wire = json.dumps(receipt, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+              if len(wire) > RECEIPT_CAP:
+                  wire = json.dumps({"scope": receipt["scope"], "status": "HOLD",
+                                     "failure": "receipt_output_cap", "runtime_qualification": "not_performed"}).encode()
+                  receipt["status"] = "HOLD"
+              # Job log is the receipt channel. No artifact action, repository checkout,
+              # token, cache, deployment, or archive/source extraction is involved.
+              print("LLVM_SOURCE_SIGNATURE_RECEIPT_SHA256=" + hashlib.sha256(wire).hexdigest())
+              print("LLVM_SOURCE_SIGNATURE_RECEIPT=" + wire.decode("ascii"))
+              return 0 if receipt["status"] == "PASS" else 1
+
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          PY
