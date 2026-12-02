@@ -19,10 +19,14 @@ fn write(root: &Path, relative: &str, contents: &str) {
 }
 
 fn verify(root: &Path, args: &[&str]) -> Output {
+    verify_backend(root, "reference", args)
+}
+
+fn verify_backend(root: &Path, backend: &str, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_meshc"))
         .arg("verify")
         .arg(root)
-        .args(["--backend", "reference", "--json"])
+        .args(["--backend", backend, "--json"])
         .args(args)
         .env_remove("MESH_VERIFY_TIMEOUT_MS")
         .output()
@@ -316,22 +320,84 @@ fn inline_result_law_uses_original_byte_spans_and_survives_carrier_moves() {
     assert_eq!(moved["requirement_digest"], entry["requirement_digest"]);
     assert_eq!(moved["declaration"]["path"], "renamed.mpl");
 
-    if std::env::var_os("MESH_VERIFY_Z3").is_some() {
+    let inventory = root.join(".baseline.json");
+    let preserve_args = ["--preserve", inventory.to_str().unwrap()];
+    let native_args = ["--preserve", inventory.to_str().unwrap(), "--verdict"];
+    let native = report(verify_backend(root, "native", &native_args), true);
+    all_verified(&native);
+    assert_eq!(native["preservation"]["preserved"], true);
+    assert_eq!(
+        law(&native, "accepted")["assurance"],
+        "native_second_checker"
+    );
+
+    let reference_enabled = std::env::var_os("MESH_VERIFY_Z3").is_some();
+    if reference_enabled {
         let preserved = preserve(root, true);
         all_verified(&preserved);
         assert_eq!(preserved["preservation"]["preserved"], true);
     }
-    let unsupported = implementation.replace("x >= 0", "x % 2 == 0");
+
+    // Literal signed remainder is now admitted. The exact old mutant is
+    // false: for example x=1 gives false versus true; x=-2 gives true
+    // versus false. Both backends must report a real machine counterexample.
+    let falsified = implementation.replace("x >= 0", "x % 2 == 0");
+    write(root, "renamed.mpl", &falsified);
+    for (backend, args) in [
+        ("native", native_args.as_slice()),
+        ("reference", preserve_args.as_slice()),
+    ] {
+        if backend == "reference" && !reference_enabled {
+            continue;
+        }
+        let output = verify_backend(root, backend, args);
+        let diagnostic: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(diagnostic["code"], "V0001", "{backend}: {diagnostic}");
+        let rejected = report(output, false);
+        assert_eq!(rejected["preservation"]["preserved"], true);
+        let witness = law(&rejected, "accepted");
+        assert_eq!(witness["status"], "falsified", "{backend}: {witness}");
+        assert_eq!(witness["target"], entry["target"]);
+        assert_eq!(witness["requirement_digest"], entry["requirement_digest"]);
+        assert_eq!(witness["location"], entry["location"]);
+        assert_eq!(witness["declaration"]["path"], "renamed.mpl");
+        assert_eq!(
+            witness["declaration"]["start"],
+            entry["declaration"]["start"]
+        );
+        assert!(witness.get("unsupported_at").is_none());
+        assert_eq!(witness["inputs"].as_object().unwrap().len(), 1);
+        let x = witness["inputs"]["x"].as_i64().unwrap();
+        assert_eq!(witness["actual"], x % 2 == 0);
+        assert_eq!(witness["expected"], x >= 0);
+        assert_ne!(witness["actual"], witness["expected"]);
+    }
+
+    // Retain the byte-span refusal control with an actually unsupported
+    // unguarded variable divisor, at the same inline expression location.
+    let unsupported = implementation.replace("x >= 0", "x % x == 0");
     write(root, "renamed.mpl", &unsupported);
-    let rejected = preserve(root, false);
+    let output = verify(root, &preserve_args);
+    let diagnostic: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(diagnostic["code"], "V0003");
+    let rejected = report(output, false);
     assert_eq!(rejected["preservation"]["preserved"], true);
     let law = law(&rejected, "accepted");
     assert_eq!(law["status"], "unverified");
+    assert_eq!(law["target"], entry["target"]);
+    assert_eq!(law["requirement_digest"], entry["requirement_digest"]);
+    assert_eq!(law["location"], entry["location"]);
+    assert_eq!(law["declaration"]["path"], "renamed.mpl");
+    assert_eq!(law["declaration"]["start"], entry["declaration"]["start"]);
+    assert!(law["reason"]
+        .as_str()
+        .unwrap()
+        .contains("unsupported unguarded variable integer division or remainder"));
     let location = &law["unsupported_at"];
-    let start = unsupported.find("x % 2").unwrap();
+    let start = unsupported.find("x % x").unwrap();
     assert_eq!(location["path"], "renamed.mpl");
     assert_eq!(location["start"], start);
-    assert_eq!(location["end"], start + "x % 2".len());
+    assert_eq!(location["end"], start + "x % x".len());
     assert_eq!(location["line"], 4);
     assert_eq!(location["column"], 5);
 }
