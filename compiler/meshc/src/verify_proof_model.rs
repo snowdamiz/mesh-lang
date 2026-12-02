@@ -27,11 +27,12 @@ pub(super) struct KernelModel {
     pub(super) parameter_models: Vec<ModelType>,
 }
 
-/// A pair of successfully admitted contextual roots and its checked types.
+/// Successfully admitted contextual roots and their checked types.
 /// The caller must retain the originating session; this is not proof evidence.
 pub(crate) struct AdmittedContextualResult {
     pub(super) model: KernelModel,
     pub(super) result: ModelType,
+    pub(super) premise: Option<DefinitionId>,
     pub(crate) digest: [u8; 32],
     pub(super) selected: BTreeSet<String>,
 }
@@ -1071,6 +1072,7 @@ impl<'a> ModelSession<'a> {
         selected: &TypeRegistry,
         actual: CheckedCallee<'_>,
         expected: CheckedCallee<'_>,
+        premise: Option<CheckedCallee<'_>>,
         expected_module: &MirModule,
     ) -> Result<AdmittedContextualResult, EncodingError> {
         let owners = self
@@ -1126,7 +1128,12 @@ impl<'a> ModelSession<'a> {
         if !self.definitions.is_empty() || !self.families.is_empty() || !self.nominals.is_empty() {
             return Err("contextual model admission requires a fresh session".into());
         }
-        check_contextual_nominal_layouts(selected, actual.registry, expected.registry)?;
+        check_contextual_nominal_layouts(
+            selected,
+            actual.registry,
+            expected.registry,
+            premise.is_some(),
+        )?;
         let names = contextual_nominal_names(selected);
         for &name in &names {
             if owners.nominals.get(name) != Some(&Some(owner_id)) {
@@ -1178,10 +1185,67 @@ impl<'a> ModelSession<'a> {
         {
             return Err("typed contextual model signatures disagree or are unsupported".into());
         }
+        let selected_names: BTreeSet<String> =
+            names.iter().map(|name| (*name).to_owned()).collect();
+        let premise = if let Some(predicate) = premise {
+            let bound = self
+                .callees
+                .get(predicate.function.name.as_str())
+                .ok_or("missing checked premise model callee")?;
+            let entry = predicate
+                .checked_lowering()?
+                .ok_or("missing checked premise lowering")?;
+            let Ty::Fun(params, _) = actual.signature else {
+                return Err("missing contextual target function signature".into());
+            };
+            if std::ptr::eq(predicate.function, actual.function)
+                || !std::ptr::eq(predicate.registry, actual.registry)
+                || !std::ptr::eq(bound.function, predicate.function)
+                || !std::ptr::eq(bound.registry, predicate.registry)
+                || bound.signature != predicate.signature
+                || bound.lowering != predicate.lowering
+                || entry.source_file != Some(MirSourceId(owner_id.0 as usize))
+                || predicate.signature != &Ty::Fun(params.clone(), Box::new(Ty::bool()))
+                || !owner_module
+                    .functions
+                    .iter()
+                    .any(|f| std::ptr::eq(f, predicate.function))
+            {
+                return Err("checked premise model owner, identity or signature disagrees".into());
+            }
+            let id = self.import_definition(predicate.function.name.as_str())?;
+            let def = &self.definitions[id.0];
+            // The call-free predicate is imported first; no executable
+            // dependency may appear ahead of it. An actual caller can
+            // subsequently share this same cached checked definition.
+            if id.0 != 0
+                || self.definitions.len() != 1
+                || def.scope != DefinitionScope::Project
+                || def.native_symbol != predicate.function.name
+                || &def.signature != predicate.signature
+                || def.params != actual_types.0
+                || def.result != ModelType::Bool
+                || !def.checked_source.as_ref().is_some_and(|source| {
+                    source.name == entry.source_name
+                        && source.file == entry.source_file
+                        && source.start == u32::from(entry.declaration.start())
+                        && source.end == u32::from(entry.declaration.end())
+                })
+            {
+                return Err(
+                    "admitted premise model signature, identity or dependencies disagree".into(),
+                );
+            }
+            super::contextual::check_predicate(self, &selected_names, id)?;
+            Some(id)
+        } else {
+            None
+        };
         let model = self.translate(actual.function, actual.registry, expected)?;
         let actual_def = &self.definitions[model.actual.0];
         let expected_def = &self.definitions[model.expected.0];
         if model.actual == model.expected
+            || premise.is_some_and(|id| id.0 >= model.actual.0)
             || actual_def.params != actual_types.0
             || actual_def.result != actual_types.1
             || expected_def.params != expected_types.0
@@ -1201,12 +1265,15 @@ impl<'a> ModelSession<'a> {
         {
             return Err("contextual model uses an unselected nominal family".into());
         }
-        let digest = self.project_model_digest(&[model.actual, model.expected])?;
+        let mut roots = vec![model.actual, model.expected];
+        roots.extend(premise);
+        let digest = self.project_model_digest(&roots)?;
         Ok(AdmittedContextualResult {
             model,
             result: actual_types.1,
             digest,
-            selected: names.into_iter().map(str::to_owned).collect(),
+            premise,
+            selected: selected_names,
         })
     }
 
@@ -2550,9 +2617,10 @@ pub(crate) fn check_contextual_nominal_layouts(
     selected: &TypeRegistry,
     actual: &TypeRegistry,
     expected: &TypeRegistry,
+    allow_empty: bool,
 ) -> Result<(), EncodingError> {
     let names = contextual_nominal_names(selected);
-    if names.is_empty() {
+    if names.is_empty() && !allow_empty {
         return Err("missing selected contextual nominal layouts".into());
     }
     for name in names {

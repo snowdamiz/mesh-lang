@@ -153,6 +153,56 @@ includes the resolved module, type names and checked layouts in its
 requirement digest. Changing a selected field or constructor changes this
 digest; the existing digest for laws without context is unchanged.
 
+A conditional result law may select one actual compiled predicate with
+`premise <law> from <Module> import <predicate>`, before the law declaration.
+The predicate must be a distinct public non-generic function in the target's
+own package module, take exactly the target's positional argument types, and
+return `Bool`. It is not imported into the expected body's scope. A scalar
+conditional law needs no nominal context imports. The initial predicate
+fragment is closed and call-free: scalar literals and operations, selected
+record projections, named parameters, simple unannotated lexical lets, and
+conditionals with both branches. Calls (including discarded initializers),
+nonlocal values, recursion, effects, division/remainder, and early returns
+remain unsupported.
+
+For example:
+
+```mesh
+from Policy import select
+premise select from Policy import eligible
+law select(enabled :: Bool, value :: Int) -> Int do
+  value
+end
+proof select do
+  cases enabled do
+    false -> premise_false
+    true -> refl
+  end
+end
+```
+
+Here ordinary compiled `eligible` must return false when `enabled` is false;
+`select` must return `value` whenever its selected predicate returns true.
+The check is a closed theorem quantifying the same source arguments, followed
+by the logical premise `eligible(args) = true`, implying the actual result
+equals the expected result. The case split refines the entire implication.
+`premise_false` is permitted only in a conditional authored proof, and the
+checker must establish that the exact branch's premise gives `false = true`
+before it can discharge the branch. It supplies no arbitrary assumption.
+A true or unresolved predicate in that branch is not sufficient. Refl still
+requires actual and expected result equality in its branch.
+
+The conditional requirement identity includes the canonical checked predicate
+declaration and its selected layout and source identity; adding, removing,
+changing or redirecting the premise is a preservation change. The project
+model includes all three distinct executable roots. Native and independent
+checks and current-project replay use the closed theorem and exact current
+model and authored proof; detached replay does not check a project.
+Unconditional result laws retain their existing requirement and pair-root
+identity. This total-result fragment does not establish an application's
+reachability invariant, nor prove equality or successful return for partial
+computations.
+
 **A listed or admitted contextual law is not verified.** During verification,
 the compiler attempts to lower the expected body in a standalone namespace
 and compare the checked owner, selected layouts (including sum tags), and

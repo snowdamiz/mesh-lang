@@ -62,7 +62,17 @@ fn check_model(
     proof: &ProofTerm,
     settings: Settings<'_>,
 ) -> Result<Verdict, EncodingError> {
-    let source = render(model, expected, proof)
+    check_model_with_premise(model, expected, proof, None, settings)
+}
+
+fn check_model_with_premise(
+    model: model::KernelModel,
+    expected: &MirFunction,
+    proof: &ProofTerm,
+    predicate: Option<&str>,
+    settings: Settings<'_>,
+) -> Result<Verdict, EncodingError> {
+    let source = render_with_premise(model, expected, proof, predicate)
         .map_err(|reason| EncodingError::new(Code::ProofRejected, reason))?;
     check_artifact(source, &["mesh_law".to_owned()], settings)?;
     Ok(Verdict::Verified)
@@ -332,10 +342,11 @@ fn save_proof(directory: &Path, source: &str, extension: &str) -> io::Result<()>
     }
 }
 
-fn render(
+fn render_with_premise(
     model: model::KernelModel,
     expected: &MirFunction,
     proof: &ProofTerm,
+    predicate: Option<&str>,
 ) -> Result<String, String> {
     if model.parameter_types.len() != expected.params.len() {
         return Err("Proof model and law disagree on the parameter count".into());
@@ -356,14 +367,21 @@ fn render(
         write!(arguments, " {binder}").unwrap();
         scope.insert(name.as_str(), binder);
     }
-    writeln!(
-        source,
-        " : mesh_actual{arguments} = mesh_expected{arguments} := by"
-    )
-    .unwrap();
+    if let Some(predicate) = predicate {
+        writeln!(source,
+            " : {predicate}{arguments} = true → mesh_actual{arguments} = mesh_expected{arguments} := by"
+        ).unwrap();
+    } else {
+        writeln!(
+            source,
+            " : mesh_actual{arguments} = mesh_expected{arguments} := by"
+        )
+        .unwrap();
+    }
     ProofRenderer {
         source: &mut source,
         next_binder: 0,
+        has_premise: predicate.is_some(),
     }
     .term(proof, &scope, 2)?;
     Ok(source)
@@ -372,6 +390,7 @@ fn render(
 struct ProofRenderer<'a> {
     source: &'a mut String,
     next_binder: usize,
+    has_premise: bool,
 }
 
 impl ProofRenderer<'_> {
@@ -397,7 +416,20 @@ impl ProofRenderer<'_> {
                 .ok_or_else(|| format!("Unknown proof binding `{name}`"))
         };
         match term {
-            ProofTerm::Refl => self.line(indent, "rfl"),
+            ProofTerm::Refl => {
+                if self.has_premise {
+                    self.line(indent, "intro h");
+                }
+                self.line(indent, "rfl");
+            }
+            ProofTerm::PremiseFalse => {
+                if !self.has_premise {
+                    return Err("premise_false requires a checked premise".into());
+                }
+                self.line(indent, "intro h");
+                self.line(indent, "have impossible : false = true := h");
+                self.line(indent, "cases impossible");
+            }
             ProofTerm::Exact(name) => self.line(indent, format_args!("exact {}", binding(name)?)),
             ProofTerm::Congruence { head, hypothesis } => self.line(
                 indent,

@@ -8,9 +8,12 @@ use mesh_codegen::mir::{MirFunction, MirModule, MirSourceId, MirSourceSpan};
 use mesh_common::module_graph::ModuleId;
 use mesh_common::span::{LineIndex, Span};
 use mesh_diagnostics::{Code, Diagnostic, Failed, Reporter, SourceFile};
-use mesh_parser::ast::item::{FnDef, Item};
-use mesh_parser::law::{LawContextImport, LawDeclaration, LawFile, LawImport, LawProof, ProofTerm};
-use mesh_parser::{AstNode, SyntaxNode};
+use mesh_parser::ast::expr::Expr;
+use mesh_parser::ast::item::{Block, FnDef, Item, LetBinding};
+use mesh_parser::law::{
+    LawContextImport, LawDeclaration, LawFile, LawImport, LawPremise, LawProof, ProofTerm,
+};
+use mesh_parser::{AstNode, SyntaxKind, SyntaxNode};
 use mesh_pkg::project::{laws, CheckedProject, ProjectData};
 use mesh_typeck::ty::Ty;
 use serde::{Deserialize, Serialize};
@@ -310,6 +313,7 @@ struct BoundLaw {
     expected: mesh_parser::Parse,
     expected_types: mesh_typeck::TypeckResult,
     context: Option<CheckedLawContext>,
+    premise: Option<BoundPremise>,
     proof: Option<BoundProof>,
 }
 
@@ -320,6 +324,15 @@ struct CheckedLawContext {
     module: String,
     selected: mesh_typeck::TypeRegistry,
     digest_bindings: BTreeMap<String, serde_json::Value>,
+}
+
+struct BoundPremise {
+    owner: ModuleId,
+    source_symbol: String,
+    symbol: String,
+    signature: Ty,
+    declaration: Location,
+    cst_digest: String,
 }
 
 struct BoundProof {
@@ -1233,6 +1246,7 @@ fn bind_file(
     let LawFile {
         imports,
         context_imports,
+        premises,
         laws,
         proofs,
     } = file;
@@ -1242,6 +1256,20 @@ fn bind_file(
         .map(|law| law.name.as_str())
         .filter(|name| !names.insert(*name))
         .collect();
+    let mut premises_by_name = BTreeMap::new();
+    for premise in premises {
+        let name = premise.law.clone();
+        if ambiguous_names.contains(name.as_str()) || !names.contains(name.as_str()) {
+            return Err(binding(
+                premise.span,
+                format!("Premise must select a unique law in this file: `{name}`"),
+            ));
+        }
+        let span = premise.span;
+        if premises_by_name.insert(name.clone(), premise).is_some() {
+            return Err(binding(span, format!("Duplicate premise for `{name}`")));
+        }
+    }
     let mut proofs_by_name = BTreeMap::new();
     for proof in proofs {
         let span = proof.span;
@@ -1296,12 +1324,14 @@ fn bind_file(
         };
         used.insert(import.name.as_str());
         let proof = proofs_by_name.remove(&law.name);
+        let premise = premises_by_name.remove(&law.name);
         bound.push(bind_law(
             package,
             project,
             checked,
             import,
             &context_imports,
+            premise,
             law,
             proof,
             &at,
@@ -1335,13 +1365,14 @@ fn bind_law(
     checked: &CheckedProject,
     import: &LawImport,
     context_imports: &[LawContextImport],
+    premise: Option<LawPremise>,
     law: LawDeclaration,
     proof: Option<LawProof>,
     at: &impl Fn(Span) -> Location,
     source: &SourceFile,
 ) -> Result<BoundLaw, Diagnostic> {
     let location = at(law.span);
-    let contextual = !context_imports.is_empty();
+    let contextual = !context_imports.is_empty() || premise.is_some();
     let binding = |span, message| {
         Diagnostic::in_file(Code::LawBindingUnresolved, source, message).at(span, "")
     };
@@ -1546,6 +1577,19 @@ fn bind_law(
         }
     }
 
+    let premise = match (premise, &context) {
+        (Some(selection), Some(context)) => Some(bind_premise(
+            project,
+            checked,
+            context,
+            &selection,
+            &source_symbol,
+            actual_type,
+            source,
+        )?),
+        (Some(_), None) => return Err(signature("Missing checked premise context".into())),
+        (None, _) => None,
+    };
     let declaration = Location::new(
         &portable_path(&module.path)
             .map_err(|message| Diagnostic::new(Code::PathNotFound, message))?,
@@ -1561,7 +1605,15 @@ fn bind_law(
     };
     let entry = InventoryEntry {
         legacy_target: None,
-        requirement_digest: if let Some(context) = &context {
+        requirement_digest: if let (Some(context), Some(premise)) = (&context, &premise) {
+            premise_digest(
+                &target,
+                access,
+                expected_function.syntax(),
+                &context.digest_bindings,
+                premise,
+            )
+        } else if let Some(context) = &context {
             contextual_digest(
                 &target,
                 access,
@@ -1586,11 +1638,285 @@ fn bind_law(
         expected: law.expected,
         expected_types,
         context,
+        premise,
         proof: proof.map(|proof| BoundProof {
             term: proof.term,
             location: at(proof.span),
         }),
     })
+}
+
+/// The requirement selects a public declaration, not a callable value or a
+/// separately reconstructed predicate. Overloaded predicates are excluded
+/// from this first slice, even when one arity would be unambiguous.
+fn bind_premise(
+    project: &ProjectData,
+    checked: &CheckedProject,
+    context: &CheckedLawContext,
+    selection: &LawPremise,
+    actual_symbol: &str,
+    actual_type: &Ty,
+    source: &SourceFile,
+) -> Result<BoundPremise, Diagnostic> {
+    let import = &selection.predicate;
+    let invalid = |reason: &str| {
+        Diagnostic::in_file(
+            Code::LawBindingUnresolved,
+            source,
+            format!(
+                "Invalid premise `{}.{}`: {reason}",
+                import.module, import.name
+            ),
+        )
+        .at(selection.span, "")
+    };
+    let owner = context.owner;
+    let module = project.graph.get(owner);
+    if project.graph.resolve(&import.module) != Some(owner)
+        || module.dependency_root.is_some()
+        || module.path.is_absolute()
+        || module.is_entry
+    {
+        return Err(invalid(
+            "expected the target's own importable package module",
+        ));
+    }
+    let idx = owner.0 as usize;
+    let typeck = &checked.typeck[idx];
+    let tree = project.module_parses[idx].tree();
+    let mut candidates = tree
+        .fn_defs()
+        .filter(|f| f.name().and_then(|name| name.text()).as_deref() == Some(import.name.as_str()));
+    let function = candidates
+        .next()
+        .ok_or_else(|| invalid("missing ordinary declaration"))?;
+    if candidates.next().is_some()
+        || typeck.overloaded_fn_names.contains(&import.name)
+        || import.name == actual_symbol
+        || function.visibility().is_none()
+        || function.native_decl().is_some()
+        || function.export_decl().is_some()
+        || function.clustered_decl().is_some()
+        || function.display_decl().is_some()
+        || function.guard().is_some()
+        || function.syntax().children().any(|n| {
+            matches!(
+                n.kind(),
+                SyntaxKind::TYPE_PARAM_LIST | SyntaxKind::GENERIC_PARAM_LIST
+            )
+        })
+    {
+        return Err(invalid(
+            "expected a distinct, public, concrete ordinary function",
+        ));
+    }
+    let range = function.syntax().text_range();
+    let signature = typeck
+        .types
+        .get(&range)
+        .ok_or_else(|| invalid("missing checked declaration signature"))?;
+    let Ty::Fun(params, _) = actual_type else {
+        return Err(invalid("target is not a concrete function"));
+    };
+    if signature != &Ty::Fun(params.clone(), Box::new(Ty::bool()))
+        || signature.has_type_vars()
+        || !checked.exports[idx]
+            .as_ref()
+            .and_then(|exports| exports.functions.get(&import.name))
+            .is_some_and(|scheme| scheme.vars.is_empty() && &scheme.ty == signature)
+    {
+        return Err(invalid(
+            "expected the exact target parameter vector and public Bool result",
+        ));
+    }
+    // Keep a closed dependency surface for the requirement digest, even in
+    // inventory-only mode. The independently checked actual MIR must also
+    // pass the model admission below before any proof is considered.
+    check_premise_source(&function, typeck, &context.selected).map_err(|reason| {
+        Diagnostic::in_file(
+            Code::LawUnverified,
+            source,
+            format!("Checked premise source refused: {reason}"),
+        )
+        .at(selection.span, "")
+    })?;
+    Ok(BoundPremise {
+        owner,
+        source_symbol: import.name.clone(),
+        symbol: mesh_codegen::verification_function_symbol(&module.name, &import.name, true),
+        signature: signature.clone(),
+        declaration: Location::new(
+            &portable_path(&module.path).map_err(|reason| invalid(&reason))?,
+            &LineIndex::new(&project.module_sources[idx]),
+            Span::new(range.start().into(), range.end().into()),
+        ),
+        cst_digest: predicate_cst(function.syntax()),
+    })
+}
+
+fn predicate_cst(function: &SyntaxNode) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"mesh-law-predicate-cst-v1\0");
+    hash_syntax(function, &mut hash);
+    format!("{:x}", hash.finalize())
+}
+
+/// A deliberately closed source fragment. Walk initializers before binding
+/// their names and branch blocks in separate scopes; inspect even discarded
+/// expressions. Model admission independently checks the lowered body.
+fn check_premise_source(
+    function: &FnDef,
+    typeck: &mesh_typeck::TypeckResult,
+    selected: &mesh_typeck::TypeRegistry,
+) -> Result<(), &'static str> {
+    fn block(
+        body: &Block,
+        locals: &BTreeSet<String>,
+        typeck: &mesh_typeck::TypeckResult,
+        selected: &mesh_typeck::TypeRegistry,
+    ) -> bool {
+        let mut locals = locals.clone();
+        let mut tail = false;
+        for child in body.syntax().children() {
+            if let Some(binding) = LetBinding::cast(child.clone()) {
+                // Simple, unannotated, nonrecursive lexical local only.
+                let Some(name) = binding.name().and_then(|name| name.text()) else {
+                    return false;
+                };
+                if binding.pattern().is_some()
+                    || binding.type_annotation().is_some()
+                    || locals.contains(&name)
+                    || !binding
+                        .initializer()
+                        .is_some_and(|value| expr(&value, &locals, typeck, selected))
+                {
+                    return false;
+                }
+                locals.insert(name);
+                tail = false;
+            } else if let Some(value) = Expr::cast(child) {
+                if !expr(&value, &locals, typeck, selected) {
+                    return false;
+                }
+                tail = true;
+            } else {
+                return false;
+            }
+        }
+        tail
+    }
+    fn expr(
+        value: &Expr,
+        locals: &BTreeSet<String>,
+        typeck: &mesh_typeck::TypeckResult,
+        selected: &mesh_typeck::TypeRegistry,
+    ) -> bool {
+        use SyntaxKind::*;
+        let check = |value: Expr| expr(&value, locals, typeck, selected);
+        let scalar = |value: &Expr| {
+            typeck
+                .types
+                .get(&value.syntax().text_range())
+                .is_some_and(|ty| *ty == Ty::int() || *ty == Ty::bool())
+        };
+        match value {
+            Expr::Literal(lit) => lit
+                .token()
+                .is_some_and(|t| matches!(t.kind(), INT_LITERAL | TRUE_KW | FALSE_KW)),
+            Expr::NameRef(name) => name.text().is_some_and(|name| locals.contains(&name)),
+            Expr::UnaryExpr(unary) => {
+                unary
+                    .op()
+                    .is_some_and(|t| matches!(t.kind(), MINUS | BANG | NOT_KW))
+                    && unary.operand().is_some_and(|v| scalar(&v) && check(v))
+            }
+            Expr::BinaryExpr(binary) => {
+                binary.op().is_some_and(|t| {
+                    matches!(
+                        t.kind(),
+                        PLUS | MINUS
+                            | STAR
+                            | EQ_EQ
+                            | NOT_EQ
+                            | LT
+                            | GT
+                            | LT_EQ
+                            | GT_EQ
+                            | AND_KW
+                            | OR_KW
+                            | AMP_AMP
+                            | PIPE_PIPE
+                    )
+                }) && binary.lhs().is_some_and(|v| scalar(&v) && check(v))
+                    && binary.rhs().is_some_and(|v| scalar(&v) && check(v))
+            }
+            Expr::FieldAccess(field) => {
+                let Some(base) = field.base() else {
+                    return false;
+                };
+                let Some(name) = field.field() else {
+                    return false;
+                };
+                let Some(ty) = typeck.types.get(&base.syntax().text_range()) else {
+                    return false;
+                };
+                let head = match ty {
+                    Ty::Con(con) => con,
+                    Ty::App(con, args) if args.is_empty() => match con.as_ref() {
+                        Ty::Con(con) => con,
+                        _ => return false,
+                    },
+                    _ => return false,
+                };
+                head.indexed_origin.is_none()
+                    && selected
+                        .struct_defs
+                        .get(&head.name)
+                        .is_some_and(|def| def.fields.iter().any(|(field, _)| field == name.text()))
+                    && check(base)
+            }
+            Expr::IfExpr(branch) => {
+                branch.condition().is_some_and(check)
+                    && branch
+                        .then_branch()
+                        .is_some_and(|b| block(&b, locals, typeck, selected))
+                    && branch.else_branch().is_some_and(|b| {
+                        if let Some(body) = b.block() {
+                            block(&body, locals, typeck, selected)
+                        } else {
+                            b.if_expr()
+                                .is_some_and(|nested| check(Expr::IfExpr(nested)))
+                        }
+                    })
+            }
+            Expr::Block(body) => block(body, locals, typeck, selected),
+            _ => false,
+        }
+    }
+    let params = function.param_list().ok_or("missing explicit parameters")?;
+    let mut locals = BTreeSet::new();
+    for param in params.params() {
+        let name = param.name().ok_or("expected named parameters")?;
+        if param.is_self()
+            || param.pattern().is_some()
+            || param.type_annotation().is_none()
+            || param.ownership_modifier().is_some()
+            || !locals.insert(name.text().to_owned())
+        {
+            return Err("expected distinct, annotated ordinary parameters");
+        }
+    }
+    let valid = if let Some(body) = function.body() {
+        block(&body, &locals, typeck, selected)
+    } else {
+        function
+            .expr_body()
+            .is_some_and(|body| expr(&body, &locals, typeck, selected))
+    };
+    if !valid {
+        return Err("predicate must be a total call-free expression over its own parameters and lexical locals");
+    }
+    Ok(())
 }
 
 /// Ordinary Mesh nominal type equality is based on short names. This first
@@ -1890,6 +2216,36 @@ fn contextual_digest(
     format!("{:x}", hash.finalize())
 }
 
+/// Separate domain for conditional requirements. The predicate declaration
+/// hash uses the same trivia-independent structural CST encoding as the law.
+fn premise_digest(
+    target: &Target,
+    access: Access,
+    function: &SyntaxNode,
+    bindings: &BTreeMap<String, serde_json::Value>,
+    premise: &BoundPremise,
+) -> String {
+    let identity = serde_json::to_vec(&(
+        target,
+        access,
+        bindings,
+        &target.package,
+        &target.module,
+        &premise.source_symbol,
+        &premise.symbol,
+        "public",
+        target.arity,
+        premise.signature.to_string(),
+        &premise.cst_digest,
+    ))
+    .expect("law premise is serializable");
+    let mut hash = Sha256::new();
+    hash.update(b"mesh-law-context-premise-v1\0");
+    hash.update(identity);
+    hash_syntax(function, &mut hash);
+    format!("{:x}", hash.finalize())
+}
+
 /// Hash CST structure as well as token spelling. A newline that changes how
 /// Mesh parsed the function changes its tree even though trivia is skipped.
 fn hash_syntax(node: &SyntaxNode, hash: &mut Sha256) {
@@ -1964,6 +2320,51 @@ fn with_contextual_law<T>(
         return Err("lowered contextual target does not match its checked declaration".into());
     }
 
+    let premise = if let Some(bound) = &law.premise {
+        if bound.owner != context.owner || bound.symbol == law.symbol {
+            return Err("checked premise owner or root identity disagrees".into());
+        }
+        let idx = context.owner.0 as usize;
+        let tree = project.module_parses[idx].tree();
+        let mut declarations = tree.fn_defs().filter(|f| {
+            f.name().and_then(|name| name.text()).as_deref() == Some(bound.source_symbol.as_str())
+        });
+        let declaration = declarations
+            .next()
+            .ok_or("missing checked premise declaration")?;
+        if declarations.next().is_some() || predicate_cst(declaration.syntax()) != bound.cst_digest
+        {
+            return Err("checked premise declaration disagrees with the bound requirement".into());
+        }
+        check_premise_source(&declaration, &checked.typeck[idx], &context.selected)?;
+        let body = lowered_function(&modules[index], &bound.symbol)?;
+        verify_proof::require_unambiguous_definition(modules, body)?;
+        let callee = callees
+            .get(bound.symbol.as_str())
+            .copied()
+            .ok_or("missing unique checked premise callee")?;
+        let entry = callee.lowering.ok_or("missing lowered premise signature")?;
+        if !std::ptr::eq(callee.function, body)
+            || !std::ptr::eq(callee.registry, actual.registry)
+            || callee.signature != &bound.signature
+            || entry.source_name != bound.source_symbol
+            || entry.source_file != Some(MirSourceId(idx))
+            || entry.declaration != declaration.syntax().text_range()
+            || u32::from(entry.declaration.start()) != bound.declaration.start
+            || u32::from(entry.declaration.end()) != bound.declaration.end
+            || checked.typeck[idx].types.get(&entry.declaration) != Some(&bound.signature)
+            || !checked.exports[idx]
+                .as_ref()
+                .and_then(|exports| exports.functions.get(&bound.source_symbol))
+                .is_some_and(|scheme| scheme.vars.is_empty() && scheme.ty == bound.signature)
+        {
+            return Err("lowered premise does not match its checked public declaration".into());
+        }
+        Some(callee)
+    } else {
+        None
+    };
+
     let expected_source = MirSourceId(project.module_parses.len());
     let function = law
         .expected
@@ -1981,6 +2382,7 @@ fn with_contextual_law<T>(
         &context.selected,
         actual.registry,
         &law.expected_types.type_registry,
+        law.premise.is_some(),
     )?;
     let (expected_module, expected_signatures) =
         mesh_codegen::mir::lower::lower_contextual_law_to_mir_with_signatures(
@@ -2023,6 +2425,7 @@ fn with_contextual_law<T>(
         &context.selected,
         actual,
         expected,
+        premise,
         &expected_module,
     )?;
     Ok(consume(&session, admitted, expected.function))
@@ -2694,6 +3097,69 @@ mod contextual_admission_tests {
             &project.signatures,
             |_, admitted, _| admitted.digest,
         )
+    }
+
+    #[test]
+    fn checked_premise_admission_binds_current_owner_source_and_three_root_digest() {
+        const IMPL: &str = include_str!("../tests/fixtures/context/context_premise.mpl");
+        const LAW: &str = include_str!("../tests/fixtures/context/context_premise_select.law");
+        const SCALAR: &str = include_str!("../tests/fixtures/context/context_premise_scalar.law");
+        let initial = fixture("context_premise.mpl", IMPL, LAW);
+        let original = admit(&initial.law, &initial).unwrap();
+        assert_eq!(original, admit(&initial.law, &initial).unwrap());
+        let predicate = initial.law.premise.as_ref().unwrap();
+        assert_eq!(predicate.owner, initial.law.module_id);
+        assert_eq!(predicate.source_symbol, "eligible");
+        assert_ne!(predicate.symbol, initial.law.symbol);
+        let index = initial
+            .project
+            .compilation_order
+            .iter()
+            .position(|id| *id == predicate.owner)
+            .unwrap();
+        let entry = initial.signatures[index]
+            .iter()
+            .find(|entry| entry.symbol == predicate.symbol)
+            .unwrap();
+        assert_eq!(
+            entry.source_file,
+            Some(MirSourceId(predicate.owner.0 as usize))
+        );
+        assert_eq!(entry.signature, predicate.signature);
+        assert_eq!(
+            u32::from(entry.declaration.start()),
+            predicate.declaration.start
+        );
+        assert_eq!(
+            u32::from(entry.declaration.end()),
+            predicate.declaration.end
+        );
+
+        let changed = IMPL.replace("amount >= 0", "amount >= 1");
+        let changed = fixture("context_premise.mpl", &changed, LAW);
+        // Same source ranges and ABI, but a different predicate declaration.
+        assert!(admit(&initial.law, &changed)
+            .unwrap_err()
+            .reason
+            .contains("bound requirement"));
+        assert_ne!(admit(&changed.law, &changed).unwrap(), original);
+        assert_ne!(
+            initial.law.entry.requirement_digest,
+            changed.law.entry.requirement_digest
+        );
+
+        let plain = LAW.replace("premise select from ContextPremise import eligible\n", "");
+        let plain = fixture("context_premise.mpl", IMPL, &plain);
+        assert_ne!(admit(&plain.law, &plain).unwrap(), original);
+        let scalar = fixture("context_premise.mpl", IMPL, SCALAR);
+        assert!(scalar
+            .law
+            .context
+            .as_ref()
+            .unwrap()
+            .digest_bindings
+            .is_empty());
+        assert!(admit(&scalar.law, &scalar).is_ok());
     }
 
     #[test]

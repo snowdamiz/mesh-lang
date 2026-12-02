@@ -750,6 +750,382 @@ fn contextual_nested_reference_cases_and_export_no_clobber() {
     assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
 }
 
+const PREMISE_IMPL: &str = include_str!("fixtures/context/context_premise.mpl");
+const PREMISE_AGGREGATE: &str = include_str!("fixtures/context/context_premise_select.law");
+const PREMISE_SCALAR: &str = include_str!("fixtures/context/context_premise_scalar.law");
+const PREMISE_LAW: &str = "laws/context_premise.law";
+
+fn premise_project(law: &str) -> tempfile::TempDir {
+    let dir = project();
+    write(dir.path(), "context_premise.mpl", PREMISE_IMPL);
+    write(dir.path(), PREMISE_LAW, law);
+    dir
+}
+
+#[test]
+fn contextual_premise_reference_proofs_and_compiled_results() {
+    if std::env::var_os("MESH_VERIFY_LEAN").is_none() {
+        return;
+    }
+    let dir = premise_project(PREMISE_AGGREGATE);
+    let root = dir.path();
+    let test = "tests/context_premise.test.mpl";
+    write(
+        root,
+        test,
+        include_str!("fixtures/context/context_premise.test.mpl"),
+    );
+    artifacts::ensure_mesh_rt_staticlib();
+    let tested = on_cli("test", &root.join(test)).output().unwrap();
+    assert!(
+        tested.status.success(),
+        "{}",
+        artifacts::command_output_text(&tested)
+    );
+    let stdout = String::from_utf8_lossy(&tested.stdout);
+    assert!(stdout.contains("compiled conditional aggregate roots"));
+    assert!(stdout.contains("compiled conditional scalar roots"));
+
+    let verify = |evidence: &Path, verdict: bool| {
+        let mut command = on_cli("verify", root);
+        command
+            .args(["--json", "--emit-proof"])
+            .arg(evidence)
+            .env("MESH_VERIFY_Z3", root.join("unavailable-solver"));
+        if verdict {
+            command.arg("--verdict");
+        }
+        command.output().unwrap()
+    };
+    for (name, law) in [("aggregate", PREMISE_AGGREGATE), ("scalar", PREMISE_SCALAR)] {
+        write(root, PREMISE_LAW, law);
+        let inventory = read_json(&list(root), true);
+        for independent in [false, true] {
+            let directory = root.join(format!(".{name}-{independent}"));
+            let result = read_json(&verify(&directory, independent), true);
+            assert_eq!(result["laws"][0]["status"], "verified");
+            assert_eq!(
+                result["laws"][0]["requirement_digest"],
+                inventory["laws"][0]["requirement_digest"]
+            );
+            let extensions: std::collections::BTreeSet<_> = fs::read_dir(&directory)
+                .unwrap()
+                .map(|e| {
+                    e.unwrap()
+                        .path()
+                        .extension()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect();
+            assert_eq!(
+                extensions,
+                if independent {
+                    ["lean".to_owned(), "ndjson".to_owned()].into()
+                } else {
+                    ["lean".to_owned()].into()
+                }
+            );
+            let lean = fs::read_dir(&directory)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.extension().is_some_and(|e| e == "lean"))
+                .unwrap();
+            let source = fs::read_to_string(lean).unwrap();
+            assert!(source.contains(" = true → mesh_actual"));
+            assert!(source.contains("have impossible : false = true := h"));
+        }
+    }
+    for (i, (law, implementation)) in [
+        (
+            PREMISE_AGGREGATE.replace("Count(reading.amount)", "Count(reading.amount + 1)"),
+            PREMISE_IMPL.to_owned(),
+        ),
+        (
+            PREMISE_AGGREGATE.replace("true -> refl", "true -> premise_false"),
+            PREMISE_IMPL.to_owned(),
+        ),
+        (
+            PREMISE_AGGREGATE.to_owned(),
+            PREMISE_IMPL.replacen("  else\n    false\n  end", "  else\n    true\n  end", 1),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        write(root, PREMISE_LAW, &law);
+        write(root, "context_premise.mpl", &implementation);
+        read_json(&list(root), true);
+        for independent in [false, true] {
+            let directory = root.join(format!(".bad-{i}-{independent}"));
+            let output = verify(&directory, independent);
+            let result = read_json(&output, false);
+            assert_eq!(result["laws"][0]["status"], "unverified");
+            assert!(result["laws"][0].get("assurance").is_none());
+            assert_eq!(diagnostics(&output)[0]["code"], "V0301");
+            assert!(!directory.exists());
+        }
+    }
+    write(root, "context_premise.mpl", PREMISE_IMPL);
+    for (i, law) in [
+        PREMISE_AGGREGATE
+            .split("proof select")
+            .next()
+            .unwrap()
+            .to_owned(),
+        PREMISE_AGGREGATE.replace("premise select from ContextPremise import eligible\n", ""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        write(root, PREMISE_LAW, &law);
+        let directory = root.join(format!(".missing-{i}"));
+        let output = verify(&directory, true);
+        assert_eq!(read_json(&output, false)["laws"][0]["status"], "unverified");
+        assert_eq!(diagnostics(&output)[0]["code"], "V0002");
+        assert!(!directory.exists());
+    }
+}
+
+#[test]
+fn contextual_premise_binding_and_totality_refusals() {
+    let dir = premise_project(PREMISE_AGGREGATE);
+    let root = dir.path();
+    read_json(&list(root), true);
+    let refused = |output: &Output, code: &str, message: &str, line: u64| {
+        assert!(
+            !output.status.success(),
+            "{}",
+            artifacts::command_output_text(output)
+        );
+        let [diagnostic] = &diagnostics(output)[..] else {
+            panic!("{}", artifacts::command_output_text(output));
+        };
+        assert_eq!(diagnostic["code"], code, "{diagnostic}");
+        assert_eq!(diagnostic["severity"], "error", "{diagnostic}");
+        assert_eq!(diagnostic["message"], message, "{diagnostic}");
+        assert!(
+            Path::new(diagnostic["file"].as_str().unwrap()).ends_with(PREMISE_LAW),
+            "{diagnostic}"
+        );
+        assert_eq!(diagnostic["line"], line, "{diagnostic}");
+        assert_eq!(diagnostic["col"], 1, "{diagnostic}");
+    };
+    let selection = "premise select from ContextPremise import eligible";
+    for (law, message, line) in [
+        (
+            PREMISE_AGGREGATE.replace(
+                selection,
+                "premise other from ContextPremise import eligible",
+            ),
+            "Premise must select a unique law in this file: `other`",
+            4,
+        ),
+        (
+            PREMISE_AGGREGATE.replace(selection, &format!("{selection}\n{selection}")),
+            "Duplicate premise for `select`",
+            5,
+        ),
+        (
+            PREMISE_AGGREGATE.replace(selection, "premise select from Policy import eligible"),
+            "Invalid premise `Policy.eligible`: expected the target's own importable package module",
+            4,
+        ),
+        (
+            PREMISE_AGGREGATE.replace(
+                selection,
+                "premise select from ContextPremise import missing",
+            ),
+            "Invalid premise `ContextPremise.missing`: missing ordinary declaration",
+            4,
+        ),
+        (
+            PREMISE_AGGREGATE.replace(
+                selection,
+                "premise select from ContextPremise import eligible_scalar",
+            ),
+            "Invalid premise `ContextPremise.eligible_scalar`: expected the exact target parameter vector and public Bool result",
+            4,
+        ),
+        (
+            PREMISE_AGGREGATE.replace(
+                selection,
+                "premise select from ContextPremise import select",
+            ),
+            "Invalid premise `ContextPremise.select`: expected a distinct, public, concrete ordinary function",
+            4,
+        ),
+        (
+            PREMISE_AGGREGATE.replace("from ContextPremise import select\n", ""),
+            "Missing target import for `select`",
+            5,
+        ),
+    ] {
+        write(root, PREMISE_LAW, &law);
+        refused(&list(root), "V0101", message, line);
+    }
+    write(root, PREMISE_LAW, PREMISE_AGGREGATE);
+    write(
+        root,
+        "context_premise.mpl",
+        &PREMISE_IMPL.replace("pub fn eligible(", "fn eligible("),
+    );
+    refused(
+        &list(root),
+        "V0101",
+        "Invalid premise `ContextPremise.eligible`: expected a distinct, public, concrete ordinary function",
+        4,
+    );
+    write(root, "context_premise.mpl", PREMISE_IMPL);
+
+    // Same arity is not enough: checked positional types and Bool result
+    // must agree, and selection of an overloaded predicate is refused.
+    let candidates = format!(
+        "{PREMISE_IMPL}\n
+pub fn wrong_order(reading :: Reading, enabled :: Bool, approved :: Bool) -> Bool = enabled
+pub fn wrong_result(enabled :: Bool, reading :: Reading, approved :: Bool) -> Int = reading.amount
+pub fn overloaded(enabled :: Bool, reading :: Reading, approved :: Bool) -> Bool = enabled
+pub fn overloaded(enabled :: Bool) -> Bool = enabled
+"
+    );
+    write(root, "context_premise.mpl", &candidates);
+    for (predicate, reason) in [
+        (
+            "wrong_order",
+            "expected the exact target parameter vector and public Bool result",
+        ),
+        (
+            "wrong_result",
+            "expected the exact target parameter vector and public Bool result",
+        ),
+        (
+            "overloaded",
+            "expected a distinct, public, concrete ordinary function",
+        ),
+    ] {
+        write(
+            root,
+            PREMISE_LAW,
+            &PREMISE_AGGREGATE.replace("import eligible", &format!("import {predicate}")),
+        );
+        refused(
+            &list(root),
+            "V0101",
+            &format!("Invalid premise `ContextPremise.{predicate}`: {reason}"),
+            4,
+        );
+    }
+    let ambiguous = format!("{PREMISE_AGGREGATE}\nlaw select() -> Int do 0 end\n");
+    write(root, PREMISE_LAW, &ambiguous);
+    refused(
+        &list(root),
+        "V0101",
+        "Premise must select a unique law in this file: `select`",
+        4,
+    );
+    write(root, PREMISE_LAW, PREMISE_AGGREGATE);
+    write(root, "context_premise.mpl", PREMISE_IMPL);
+
+    // A well-typed but nonlocal call (even a discarded initializer) cannot
+    // contribute to a declaration-only predicate identity.
+    write(
+        root,
+        "other.mpl",
+        "pub fn nonnegative(n :: Int) -> Bool = n >= 0\n",
+    );
+    let imported = format!("from Other import nonnegative\n{PREMISE_IMPL}");
+    for (i, implementation) in [
+        imported.replace("amount >= 0", "nonnegative(amount)"),
+        imported.replace(
+            "let amount = reading.amount",
+            "let discarded = nonnegative(reading.amount)\n      let amount = reading.amount",
+        ),
+        PREMISE_IMPL.replace("amount >= 0", "amount / 1 >= 0"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        write(root, "context_premise.mpl", &implementation);
+        let message = "Checked premise source refused: predicate must be a total call-free expression over its own parameters and lexical locals";
+        refused(&list(root), "V0002", message, 4);
+        let evidence = root.join(format!(".nonlocal-{i}"));
+        let output = on_cli("verify", root)
+            .args(["--json", "--verdict", "--emit-proof"])
+            .arg(&evidence)
+            .output()
+            .unwrap();
+        refused(&output, "V0002", message, 4);
+        assert!(!evidence.exists());
+    }
+}
+
+#[test]
+fn contextual_premise_preservation_keeps_unconditional_identity() {
+    let dir = premise_project(PREMISE_AGGREGATE);
+    let root = dir.path();
+    // The original pair-root digest path is unchanged when a compiled
+    // predicate exists but is not selected, including when its body changes.
+    let plain =
+        PREMISE_AGGREGATE.replace("premise select from ContextPremise import eligible\n", "");
+    write(root, PREMISE_LAW, &plain);
+    let old = read_json(&list(root), true);
+    write(
+        root,
+        "context_premise.mpl",
+        &PREMISE_IMPL.replace("amount >= 0", "amount >= 1"),
+    );
+    let changed = read_json(&list(root), true);
+    assert_eq!(
+        old["laws"][0]["requirement_digest"],
+        changed["laws"][0]["requirement_digest"]
+    );
+    write(root, "context_premise.mpl", PREMISE_IMPL);
+    write(root, PREMISE_LAW, PREMISE_AGGREGATE);
+    let conditional = read_json(&list(root), true);
+    assert_eq!(old["laws"][0]["target"], conditional["laws"][0]["target"]);
+    assert_ne!(
+        old["laws"][0]["requirement_digest"],
+        conditional["laws"][0]["requirement_digest"]
+    );
+    write(
+        root,
+        "context_premise.mpl",
+        &PREMISE_IMPL.replace("amount >= 0", "amount  >=  0"),
+    );
+    let trivia = read_json(&list(root), true);
+    assert_eq!(
+        conditional["laws"][0]["requirement_digest"],
+        trivia["laws"][0]["requirement_digest"]
+    );
+    write(root, "context_premise.mpl", PREMISE_IMPL);
+    let baseline = root.join(".unconditional-baseline.json");
+    fs::write(&baseline, serde_json::to_vec(&old).unwrap()).unwrap();
+    let preserve = |baseline: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_meshc"))
+            .arg("verify")
+            .arg(root)
+            .args(["--backend", "native", "--json", "--preserve"])
+            .arg(baseline)
+            .output()
+            .unwrap()
+    };
+    let output = preserve(&baseline);
+    assert_eq!(
+        read_json(&output, false)["preservation"]["preserved"],
+        false
+    );
+    let baseline = root.join(".conditional-baseline.json");
+    fs::write(&baseline, serde_json::to_vec(&conditional).unwrap()).unwrap();
+    write(root, PREMISE_LAW, &plain);
+    let output = preserve(&baseline);
+    assert_eq!(
+        read_json(&output, false)["preservation"]["preserved"],
+        false
+    );
+}
+
 #[test]
 fn contextual_laws_refuse_wrong_imports_and_wrong_typed_expected_bodies() {
     let dir = project();
