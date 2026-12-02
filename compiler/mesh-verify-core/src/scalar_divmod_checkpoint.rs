@@ -366,6 +366,14 @@ impl TotalBuilder {
     }
 }
 
+// Retain the separate roots only in tests. Item-level cfg keeps this
+// parseable by the diagnostics witness/emitter scanner; production retains
+// a zero-sized unit rather than any additional proof state.
+#[cfg(test)]
+type RetainedViolations = [NodeId; 6];
+#[cfg(not(test))]
+type RetainedViolations = ();
+
 struct Derived {
     digest: String,
     plan: Plan,
@@ -373,8 +381,8 @@ struct Derived {
     build_steps: usize,
     // These separate roots are combined by an OR into one checked certificate.
     // Keeping them explicit lets tests detect omitted obligations.
-    #[cfg(test)]
-    violations: [NodeId; 6],
+    #[cfg_attr(not(test), allow(dead_code))]
+    violations: RetainedViolations,
 }
 
 fn derive_with_fuel(original: &Model, mut fuel: Fuel) -> Result<Derived> {
@@ -553,12 +561,13 @@ fn derive_with_fuel(original: &Model, mut fuel: Fuel) -> Result<Derived> {
     };
     b.fuel.charge(model.inputs.len() + model.nodes.len())?;
     model.validate().map_err(Error::Model)?;
+    #[cfg(not(test))]
+    let violations = ();
     Ok(Derived {
         digest,
         plan,
         model,
         build_steps: b.fuel.0,
-        #[cfg(test)]
         violations,
     })
 }
