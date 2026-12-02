@@ -72,14 +72,14 @@ pub struct MirModule {
 pub struct QueuePopOrigin {
     pub symbol: String,
     pub definition_index: usize,
-    pub element: mesh_typeck::Ty,
+    pub element: mesh_typeck::ty::Ty,
     pub uses: Vec<QueuePopUse>,
 }
 
 #[derive(Debug, Clone)]
 pub struct QueuePopUse {
     pub callee: Option<MirSourceSpan>,
-    pub element: mesh_typeck::Ty,
+    pub element: mesh_typeck::ty::Ty,
 }
 
 /// How a message names a definition the program wrote, and where it is.
