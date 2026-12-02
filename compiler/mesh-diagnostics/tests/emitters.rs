@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 
 use mesh_diagnostics::Code;
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
-use syn::parse::{ParseStream, Parser};
+use syn::parse::discouraged::Speculative;
+use syn::parse::{Parse, ParseStream, Parser};
 use syn::punctuated::Punctuated;
 use syn::{Meta, Token};
 
@@ -131,6 +132,40 @@ fn requires_test(meta: &Meta) -> bool {
     }
 }
 
+/// Consume exactly one attributed Rust construct on a successful fork.
+/// List entries must end at a comma or the end of their enclosing group:
+/// e.g. a variant parser accepting the name of a named field is not enough.
+fn consume_prefix<T>(
+    input: ParseStream<'_>,
+    parse: fn(ParseStream<'_>) -> syn::Result<T>,
+    list_entry: bool,
+) -> bool {
+    let fork = input.fork();
+    if parse(&fork).is_err() || (list_entry && !fork.is_empty() && !fork.peek(Token![,])) {
+        return false;
+    }
+    input.advance_to(&fork);
+    true
+}
+
+fn split_test_construct(input: ParseStream<'_>) -> syn::Result<TokenStream> {
+    // A complete match arm has its own fat arrow and optional comma.
+    // Parse it before a statement, which might stop at a block expression
+    // in the pattern. Retain the item/statement path for ordinary code.
+    if consume_prefix(input, syn::Arm::parse, false)
+        || consume_prefix(input, syn::Item::parse, false)
+        || consume_prefix(input, syn::Stmt::parse, false)
+        || consume_prefix(input, syn::Variant::parse, true)
+        || consume_prefix(input, syn::FieldValue::parse, true)
+        || consume_prefix(input, syn::Field::parse_named, true)
+        || consume_prefix(input, syn::Field::parse_unnamed, true)
+    {
+        input.parse()
+    } else {
+        Err(input.error("expected cfg(test) item, statement, match arm, variant or field"))
+    }
+}
+
 fn walk(
     stream: TokenStream,
     mut test_only: bool,
@@ -143,15 +178,7 @@ fn walk(
         if !test_only && is_punct(token, '#') {
             if tail.get(1).is_some_and(is_cfg_test) {
                 let rest: TokenStream = tail[2..].iter().cloned().collect();
-                let split_item = |input: ParseStream<'_>| {
-                    if input.fork().parse::<syn::Item>().is_ok() {
-                        input.parse::<syn::Item>()?;
-                    } else {
-                        input.parse::<syn::Stmt>()?;
-                    }
-                    input.parse::<TokenStream>()
-                };
-                let rest: Vec<_> = split_item.parse2(rest)?.into_iter().collect();
+                let rest: Vec<_> = split_test_construct.parse2(rest)?.into_iter().collect();
                 let end = tail.len() - rest.len();
                 walk(tail[2..end].iter().cloned().collect(), true, visit)?;
                 tokens = rest;
@@ -374,4 +401,126 @@ fn out_of_line_test_modules_are_test_code() {
         ]
     );
     assert_eq!(sites, ["live.rs: stderr()"]);
+}
+
+fn assert_cfg_scope(source: &str, production: &[&str], tests: &[&str]) {
+    // These are Rust grammar controls, not arbitrary token sequences.
+    syn::parse_file(source).expect("valid Rust fixture");
+    let mut actual = [Vec::new(), Vec::new()];
+    walk(source.parse().unwrap(), false, &mut |tokens, test_only| {
+        if let Some(variant) = code_variant(tokens) {
+            actual[usize::from(test_only)].push(variant);
+        }
+    })
+    .unwrap();
+    for (found, expected) in actual.iter_mut().zip([production, tests]) {
+        found.sort();
+        let mut expected = expected.to_vec();
+        expected.sort();
+        assert_eq!(*found, expected);
+    }
+}
+
+#[test]
+fn cfg_test_match_arms_stop_at_adjacent_production_arms() {
+    assert_cfg_scope(
+        r#"
+        fn choose(x: i32) -> Code {
+            match x {
+                0 => Code::Before,
+                #[cfg(test)]
+                1 | 2 if x > 0 => { Code::TestBlock }
+                #[cfg(not(test))]
+                3 => Code::AfterBlock,
+                #[cfg(all(test, feature = "extra"))]
+                4 => Code::TestExpr,
+                #[cfg(any(test, feature = "extra"))]
+                5 => Code::Either,
+                _ => Code::AfterExpr,
+            }
+        }
+        "#,
+        &["Before", "AfterBlock", "Either", "AfterExpr"],
+        &["TestBlock", "TestExpr"],
+    );
+}
+
+#[test]
+fn cfg_test_enum_variants_stop_at_adjacent_production_variants() {
+    assert_cfg_scope(
+        r#"
+        enum Choice {
+            Before([u8; Code::Before as usize]),
+            #[cfg(test)]
+            Only,
+            #[cfg(test)]
+            TestTuple([u8; Code::TestTuple as usize]),
+            #[cfg(test)]
+            TestNamed { n: [u8; Code::TestNamed as usize] },
+            #[cfg(not(test))]
+            After([u8; Code::After as usize]),
+        }
+        #[repr(isize)]
+        enum Discriminant {
+            Before = Code::BeforeDiscriminant as isize,
+            #[cfg(test)]
+            Test = Code::TestDiscriminant as isize,
+            After = Code::AfterDiscriminant as isize,
+        }
+        "#,
+        &["Before", "After", "BeforeDiscriminant", "AfterDiscriminant"],
+        &["TestTuple", "TestNamed", "TestDiscriminant"],
+    );
+}
+
+#[test]
+fn cfg_test_declared_fields_stop_at_adjacent_production_fields() {
+    assert_cfg_scope(
+        r#"
+        struct Named {
+            before: [u8; Code::BeforeNamed as usize],
+            #[cfg(test)]
+            pub only: [u8; Code::TestNamed as usize],
+            #[cfg(any(test, feature = "extra"))]
+            either: [u8; Code::Either as usize],
+            after: [u8; Code::AfterNamed as usize],
+        }
+        struct Tuple(
+            [u8; Code::BeforeTuple as usize],
+            #[cfg(test)]
+            pub [u8; Code::TestTuple as usize],
+            [u8; Code::AfterTuple as usize],
+        );
+        "#,
+        &[
+            "BeforeNamed",
+            "Either",
+            "AfterNamed",
+            "BeforeTuple",
+            "AfterTuple",
+        ],
+        &["TestNamed", "TestTuple"],
+    );
+}
+
+#[test]
+fn cfg_test_initializer_fields_stop_at_adjacent_production_fields() {
+    assert_cfg_scope(
+        r#"
+        fn create() -> Named {
+            Named {
+                before: Code::Before,
+                #[cfg(test)]
+                only: if true { Code::TestThen } else { Code::TestElse },
+                #[cfg(test)]
+                flag: false,
+                #[cfg(not(test))]
+                after: Code::After,
+                last: Code::Last,
+            }
+        }
+        "#,
+        &["Before", "After", "Last"],
+        &["TestThen", "TestElse"],
+    );
 }
