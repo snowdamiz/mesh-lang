@@ -1,0 +1,21 @@
+from ParserRuntime.Value import private decimal_integer
+from ParserRuntime.Value import seconds_milliseconds
+
+# The complete float grammar applies to exact seconds. For valid input,
+# inserting a zero before a leading decimal point must preserve the exact
+# truncating Int64 result (including overflow). This is a normalization law,
+# using the unchanged whole-part decimal path as the arithmetic reference.
+# Pending M17: String, Regex and Result<Int, String> support.
+law seconds_milliseconds(text :: String) -> Int!String do
+  if !Regex.is_match(~r/\A[+-]?(?:[0-9]+(?:[.][0-9]+)?|[.][0-9]+)(?:[eE][+-]?[0-9]+)?\z/, text) do
+    return Err("type_mismatch")
+  end
+  let normalized = if String.starts_with(text, ".") do
+    "0" <> text
+  else if String.starts_with(text, "-.") || String.starts_with(text, "+.") do
+    String.slice(text, 0, 1) <> "0" <> String.slice(text, 1, String.length(text))
+  else
+    text
+  end
+  decimal_integer(normalized, 3, true)
+end

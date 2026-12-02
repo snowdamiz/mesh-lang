@@ -1,0 +1,125 @@
+context from RecordJson import JsonValue
+from ParserResult import private decimal_parts
+from ParserResult import private same_number
+from ParserResult import private has_bits
+from ParserResult import confidence_in_range
+from ParserResult import matches_expectation
+from ParserResult import same_json
+from ParserResult import same_sql_value
+from ParserRuntime.Value import integer_token
+from ParserRuntime.Value import property
+from ParserRuntime.Value import required
+from ParserRuntime.Value import string_property
+from RecordJson import parse_json_value
+
+# Exact decimal equality is over canonical significands and decimal exponents,
+# not doubles. Identical encoded tokens reflexively agree even if normalization
+# cannot represent their exponent.
+law same_number(left :: String, right :: String) -> Bool do
+  case (decimal_parts(left), decimal_parts(right)) do
+    (Some((digits, exponent)), Some((other_digits, other_exponent))) ->
+      digits == other_digits && exponent == other_exponent
+    _ -> left == right
+  end
+end
+
+# A nonzero positive normalized integer significand of d digits times
+# 10^exponent is below one exactly when exponent <= -d. One itself is allowed.
+law confidence_in_range(token :: String) -> Bool do
+  case decimal_parts(token) do
+    None -> false
+    Some(("0", _)) -> true
+    Some(("1", 0)) -> true
+    Some((digits, exponent)) ->
+      !String.starts_with(digits, "-") && exponent <= 0 - String.length(digits)
+  end
+end
+
+# Structural equality: distinguish JSON kinds, preserve array/member
+# occurrence order, ignore only object key ordering and decimal spelling.
+law same_json(left :: JsonValue, right :: JsonValue) -> Bool do
+  case (left, right) do
+    (JsonNull, JsonNull) -> true
+    (JsonBool(a), JsonBool(b)) -> a == b
+    (JsonString(a), JsonString(b)) -> a == b
+    (JsonNumber(a), JsonNumber(b)) -> same_number(a, b)
+    (JsonArray(a), JsonArray(b)) ->
+      if List.length(a) != List.length(b) do
+        return false
+      end
+      for index in 0..List.length(a) do
+        if !same_json(List.get(a, index), List.get(b, index)) do
+          return false
+        end
+      end
+      true
+    (JsonObject(a), JsonObject(b)) ->
+      if List.length(a) != List.length(b) do
+        return false
+      end
+      List.all(a, fn(entry) do
+        let (key, _) = entry
+        let left_values = for (name, value) in a when name == key do value end
+        let right_values = for (name, value) in b when name == key do value end
+        same_json(JsonArray(left_values), JsonArray(right_values))
+      end)
+    _ -> false
+  end
+end
+
+# A parse failure is never a positive expectation. Only non-value statuses
+# missing, dropped and redacted accept null. A successful typed result is
+# compared in its own domain: exact Int64, binary64 bits, timestamp or JSON.
+law matches_expectation(field :: JsonValue, expected :: JsonValue) -> Bool!String do
+  let status = string_property(field, "status")?
+  if status != "ok" do
+    return Ok(List.contains(["missing", "dropped", "redacted"], status) && same_json(expected, JsonNull))
+  end
+  let kind = string_property(field, "type")?
+  case property(field, "value") do
+    None -> Ok(false)
+    Some(actual) ->
+      case kind do
+        "int" ->
+          case (expected, actual) do
+            (JsonString(a), JsonString(b)) -> Ok(a == b)
+            (JsonNumber(_), JsonString(b)) ->
+              case integer_token(expected) do
+                Ok(n) -> Ok(Int.to_string(n) == b)
+                Err(_) -> Ok(false)
+              end
+            _ -> Ok(false)
+          end
+        "timestamp" ->
+          case (integer_token(expected), integer_token(actual)) do
+            (Ok(a), Ok(b)) -> Ok(a == b)
+            _ -> Ok(false)
+          end
+        "float" ->
+          case (expected, actual) do
+            (JsonNumber(token), JsonString(bits)) -> Ok(has_bits(token, bits))
+            _ -> Ok(false)
+          end
+        _ -> Ok(same_json(expected, actual))
+      end
+  end
+end
+
+# The SQL projection must carry exact decimal timestamp text and JSON
+# serialization. In particular numeric JSON values may not masquerade as
+# Int64 decimal strings or Float64 hex strings.
+law same_sql_value(kind :: String, expected :: JsonValue, sql :: JsonValue) -> Bool!String do
+  if kind == "json" do
+    case sql do
+      JsonString(encoded) -> Ok(same_json(expected, parse_json_value(encoded)?))
+      _ -> Ok(false)
+    end
+  else if kind == "timestamp" do
+    case (expected, sql) do
+      (JsonNumber(token), JsonString(text)) -> Ok(token == text)
+      _ -> Ok(false)
+    end
+  else
+    Ok(same_json(expected, sql))
+  end
+end

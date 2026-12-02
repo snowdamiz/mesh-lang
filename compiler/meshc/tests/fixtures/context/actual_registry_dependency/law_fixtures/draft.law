@@ -1,0 +1,83 @@
+context from ParserDraft import ParserDraft
+from Parser import compile_spec
+from ParserDraft import read_draft
+from ParserDraft import private check_unique
+from ParserDraft import private keys
+from ParserDraft import private source_commit
+from ParserDraft import private check_match
+from ParserDraft import private check_field
+from ParserDraft import private draft_test
+from ParserRuntime.Value import array_property
+from ParserRuntime.Value import integer_token
+from ParserRuntime.Value import property
+from ParserRuntime.Value import required
+from ParserRuntime.Value import string_property
+from ParserRuntime.Value import strings
+from RecordJson import parse_json_value
+
+# Draft acceptance requires the intersection of document validation and
+# executable parser compilation. Every successful result preserves identity,
+# source commit, the compiled parser, match kind/literals, ordered tests and
+# the independently validated JSON-hole decision. No test is discarded, and
+# no duplicate JSON member or field identity may enter the immutable draft.
+# Compose the subordinate validators here as the publication contract; use
+# occurrence counting rather than the implementation's field-ID set.
+law read_draft(raw :: String) -> ParserDraft!String do
+  let document = parse_json_value(raw)?
+  check_unique(document)?
+  keys(document, ["spec_version", "template", "event", "version", "status", "origin", "source", "match", "fields", "tests"])?
+
+  let template_id = string_property(document, "template")?
+  let event_name = string_property(document, "event")?
+  let version = integer_token(required(document, "version")?)?
+  let status = string_property(document, "status")?
+  let origin = string_property(document, "origin")?
+  let valid_identity = Regex.is_match(~r/\Atpl_[0-9A-Za-z]{4,64}\z/, template_id)
+    && Regex.is_match(~r/\A[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*\z/, event_name)
+    && version >= 1 && version <= 4294967295
+    && (status == "active" || status == "provisional")
+    && (origin == "agent" || origin == "user")
+  if !valid_identity do
+    return Err("invalid parser draft identity")
+  end
+
+  let commit = source_commit(required(document, "source")?)?
+  let pattern = required(document, "match")?
+  let kind = string_property(pattern, "kind")?
+  let json_hole = check_match(pattern, kind)?
+  let ids = for field in array_property(document, "fields")? do
+    check_field(field, kind, Option.is_some(property(pattern, "message")))?
+  end
+  for id in ids do
+    let occurrences = List.filter(ids, fn(other) do other == id end)
+    if List.length(occurrences) != 1 do
+      return Err("duplicate parser field id")
+    end
+  end
+
+  let parser = compile_spec(document)?
+  let examples = array_property(document, "tests")?
+  if List.length(examples) < 1 do
+    return Err("parser spec needs at least one test")
+  end
+  let tests = for example in examples do
+    draft_test(example, kind)?
+  end
+  let literals = case kind do
+    "args" -> strings(array_property(pattern, "strings")?)?
+    _ -> []
+  end
+  Ok(ParserDraft {
+    template_id: template_id,
+    event_name: event_name,
+    version: version,
+    status: status,
+    origin: origin,
+    release_commit: commit,
+    mesh: parser,
+    kind: kind,
+    strings: literals,
+    tests: tests,
+    has_json_hole: json_hole
+  })
+end

@@ -1764,6 +1764,7 @@ impl<'a> Lowerer<'a> {
                 let (_, ty, _) = fns.iter().find(|(name, _, _)| *name == symbol)?;
                 Self::ty_contains_var(ty).then_some(symbol)?
             }
+            mesh_typeck::FunctionReference::LawHelper(_) => return None,
             mesh_typeck::FunctionReference::Imported(name) => {
                 self.types
                     .get(&range)
@@ -8322,6 +8323,14 @@ impl<'a> Lowerer<'a> {
             return MirExpr::Unit;
         }
         let resolved_ty = self.resolve_range(range);
+
+        // This reference was independently bound to an exact checked
+        // declaration for a law. Do not re-resolve its surface spelling.
+        if let Some(mesh_typeck::FunctionReference::LawHelper(symbol)) =
+            self.function_references.get(&range)
+        {
+            return MirExpr::Var(symbol.clone(), resolved_ty);
+        }
 
         // Check if this is a nullary variant constructor (e.g., Red, None, Point).
         // These are NameRef nodes that refer to sum type variants with no fields.
@@ -17691,6 +17700,189 @@ pub fn native_value() -> Int
             .iter()
             .any(|f| f.name == "native_value"));
         assert!(mir.functions.iter().any(|f| f.is_closure_fn));
+    }
+
+    #[test]
+    fn private_helper_law_lowering_retains_the_exact_checked_symbol_and_call_span() {
+        let law = mesh_parser::law::parse(include_str!(
+            "../../../meshc/tests/fixtures/private_helpers/seconds_milliseconds.law"
+        ))
+        .unwrap()
+        .laws
+        .pop()
+        .unwrap();
+        let record = mesh_parser::parse(include_str!(
+            "../../../meshc/tests/fixtures/private_helpers/record_json.mpl"
+        ));
+        let cursor = mesh_parser::parse(include_str!(
+            "../../../meshc/tests/fixtures/private_helpers/cursor.mpl"
+        ));
+        let implementation = mesh_parser::parse(include_str!(
+            "../../../meshc/tests/fixtures/private_helpers/value.mpl"
+        ));
+        let record_types = mesh_typeck::check(&record);
+        let cursor_types = mesh_typeck::check(&cursor);
+        assert!(record_types.errors.is_empty(), "{:?}", record_types.errors);
+        assert!(cursor_types.errors.is_empty(), "{:?}", cursor_types.errors);
+        let mut imports = mesh_typeck::ImportContext::empty();
+        for (name, parse, types) in [
+            ("RecordJson", &record, &record_types),
+            ("ParserRuntime.Cursor", &cursor, &cursor_types),
+        ] {
+            imports.module_exports.insert(
+                name.into(),
+                mesh_typeck::ModuleExports::new(
+                    name.into(),
+                    &mesh_typeck::collect_exports(parse, types),
+                ),
+            );
+        }
+        imports.current_module = Some("ParserRuntime.Value".into());
+        let implementation_types = mesh_typeck::check_with_imports(&implementation, &imports);
+        assert!(
+            implementation_types.errors.is_empty(),
+            "{:?}",
+            implementation_types.errors
+        );
+        let exports = mesh_typeck::collect_exports(&implementation, &implementation_types);
+        assert!(exports.private_names.contains("decimal_integer"));
+        assert!(!exports.functions.contains_key("decimal_integer"));
+        let declaration = implementation
+            .tree()
+            .fn_defs()
+            .find(|f| f.name().and_then(|name| name.text()).as_deref() == Some("decimal_integer"))
+            .unwrap();
+        let declaration_range = declaration.syntax().text_range();
+        let signature = implementation_types
+            .types
+            .get(&declaration_range)
+            .unwrap()
+            .clone();
+        assert_eq!(
+            signature,
+            Ty::fun(
+                vec![Ty::string(), Ty::int(), Ty::bool()],
+                Ty::result(Ty::int(), Ty::string())
+            )
+        );
+        let actual_file = MirSourceId(3);
+        let (actual, actual_entries) = lower_module_to_mir_with_signatures(
+            &implementation,
+            &implementation_types,
+            "ParserRuntime.Value",
+            &exports.functions.keys().cloned().collect(),
+            &HashMap::new(),
+            &[(&record, &record_types), (&cursor, &cursor_types)],
+            |_| Some(actual_file),
+        )
+        .unwrap();
+        let actual_entry = actual_entries
+            .iter()
+            .find(|entry| entry.symbol == "ParserRuntime_Value__decimal_integer")
+            .unwrap();
+        assert_eq!(actual_entry.source_file, Some(actual_file));
+        assert_eq!(actual_entry.source_name, "decimal_integer");
+        assert_eq!(actual_entry.declaration, declaration_range);
+        assert_eq!(actual_entry.signature, signature);
+        let actual_helper = actual
+            .functions
+            .iter()
+            .find(|f| f.name == actual_entry.symbol)
+            .unwrap();
+        assert_eq!(
+            actual_helper
+                .params
+                .iter()
+                .map(|(_, ty)| ty)
+                .collect::<Vec<_>>(),
+            vec![&MirType::String, &MirType::Int, &MirType::Bool]
+        );
+        let Ty::Fun(_, result) = &signature else {
+            panic!("missing helper signature")
+        };
+        let abi = super::super::types::resolve_type(result, &implementation_types.type_registry);
+        assert_eq!(actual_helper.return_type, abi);
+        for expr in actual_helper.body.descendants() {
+            if let MirExpr::Return(value, _) = expr {
+                assert!(
+                    matches!(value.result_ty(), MirType::Never) || value.result_ty() == &abi,
+                    "helper return has wrong ABI: {value:?}"
+                );
+            }
+        }
+        let actual_target = actual
+            .functions
+            .iter()
+            .find(|f| f.name == "seconds_milliseconds")
+            .unwrap();
+        assert!(actual_target.body.descendants().into_iter().any(|expr|
+            matches!(expr, MirExpr::Call {func, ..} if func.var_name() == Some(actual_entry.symbol.as_str()))));
+        let bindings = [(
+            "decimal_integer".into(),
+            "ParserRuntime_Value__decimal_integer".into(),
+            signature.clone(),
+        )];
+        assert!(!mesh_typeck::check(&law.expected).errors.is_empty());
+        let checked = mesh_typeck::check_with_law_helpers(&law.expected, &bindings).unwrap();
+        assert!(checked.errors.is_empty(), "{:?}", checked.errors);
+        let file = MirSourceId(99);
+        let (mir, entries) = lower_module_to_mir_with_signatures(
+            &law.expected,
+            &checked,
+            "",
+            &HashSet::new(),
+            &HashMap::new(),
+            &[],
+            |_| Some(file),
+        )
+        .unwrap();
+        assert_eq!(entries.len(), 1);
+        let function = mir
+            .functions
+            .iter()
+            .find(|f| f.name == "seconds_milliseconds")
+            .unwrap();
+        let source = law.expected.syntax().text().to_string();
+        let call_text = "decimal_integer(normalized, 3, true)";
+        let start = source.find(call_text).unwrap() as u32;
+        let expected_span = Span::new(start, start + call_text.len() as u32);
+        let calls: Vec<_> = function
+            .body
+            .descendants()
+            .into_iter()
+            .filter_map(|expr| match expr {
+                MirExpr::Call {
+                    func,
+                    args,
+                    ty,
+                    source_span,
+                } if func.var_name() == Some("ParserRuntime_Value__decimal_integer") => {
+                    Some((func, args, ty, source_span))
+                }
+                _ => None,
+            })
+            .collect();
+        let [(func, args, ty, span)] = calls.as_slice() else {
+            panic!("missing exact checked helper call: {calls:?}")
+        };
+        let MirType::Closure(params, result) =
+            super::super::types::resolve_type(&signature, &checked.type_registry)
+        else {
+            panic!("missing callable signature")
+        };
+        assert_eq!(func.ty(), &MirType::FnPtr(params.clone(), result.clone()));
+        assert_eq!(*ty, result.as_ref());
+        assert!(args
+            .iter()
+            .zip(&params)
+            .all(|(argument, ty)| argument.ty() == ty));
+        assert_eq!(
+            **span,
+            Some(MirSourceSpan {
+                file,
+                span: expected_span
+            })
+        );
     }
 
     #[test]

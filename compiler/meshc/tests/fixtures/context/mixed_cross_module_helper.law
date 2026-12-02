@@ -1,0 +1,7 @@
+context from Shapes import Reading
+from MixedRule import private local
+from MixedRule import target
+
+law target(value :: Int) -> Int do
+  local(Reading { value: value })
+end

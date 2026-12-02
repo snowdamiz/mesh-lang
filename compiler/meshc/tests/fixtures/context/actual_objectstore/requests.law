@@ -1,0 +1,23 @@
+context from SigV4 import SigningHeader
+from ObjectStore import valid_metadata
+
+# Nonrecursive reference: each new name must occur exactly once among the
+# proposed headers, and zero times among the already accepted names.
+# Values and names are checked against literal byte alphabets rather than
+# relying on uri_encode or on the validator's recursive accumulator.
+law valid_metadata(headers :: List<SigningHeader>, names :: List<String>) -> Bool do
+  let lower = "abcdefghijklmnopqrstuvwxyz0123456789-._~"
+  let name_bytes = Bytes.to_list(Bytes.from_utf8(lower))
+  let value_bytes = Bytes.to_list(Bytes.from_utf8(lower <> "ABCDEFGHIJKLMNOPQRSTUVWXYZ"))
+  let proposed = List.map(headers, fn header -> header.name end)
+  List.all(headers, fn header do
+    let duplicates = List.filter(proposed, fn name -> name == header.name end)
+    !List.contains(names, header.name)
+      && List.length(duplicates) == 1
+      && String.starts_with(header.name, "x-amz-meta-")
+      && String.length(header.name) > 11
+      && List.all(Bytes.to_list(Bytes.from_utf8(header.name)), fn byte -> List.contains(name_bytes, byte) end)
+      && header.value != ""
+      && List.all(Bytes.to_list(Bytes.from_utf8(header.value)), fn byte -> List.contains(value_bytes, byte) end)
+  end)
+end

@@ -1,0 +1,22 @@
+context from ObjectStore import WriteCondition
+context from SigV4 import SigningHeader
+from ObjectStore import conditional_header
+
+# Conditional writes preserve the exact header value, including the quotes
+# of a matching ETag. Splitting on quotes describes the grammar directly.
+law conditional_header(condition :: WriteCondition) -> SigningHeader!String do
+  case condition do
+    WriteCondition.CreateOnly -> Ok(SigningHeader { name: "if-none-match", value: "*" })
+    WriteCondition.MatchETag(tag) ->
+      let alphabet = Bytes.to_list(Bytes.from_utf8("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"))
+      case String.split(tag, "\"") do
+        ["", value, ""] ->
+          if value != "" && List.all(Bytes.to_list(Bytes.from_utf8(value)), fn byte -> List.contains(alphabet, byte) end) do
+            Ok(SigningHeader { name: "if-match", value: tag })
+          else
+            Err("invalid object ETag")
+          end
+        _ -> Err("invalid object ETag")
+      end
+  end
+end

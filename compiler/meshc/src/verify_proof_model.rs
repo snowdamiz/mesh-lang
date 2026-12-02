@@ -11,7 +11,7 @@ use mesh_codegen::mir::{
 };
 use mesh_common::module_graph::ModuleId;
 use mesh_parser::ast::item::Item;
-use mesh_pkg::project::ProjectData;
+use mesh_pkg::project::{DirectPathContextOwner, ProjectData};
 use mesh_typeck::ty::{NatIndex, Ty, TyCon, TyVar};
 use mesh_typeck::{TypeRegistry, VariantFieldInfo};
 use sha2::{Digest, Sha256};
@@ -41,6 +41,7 @@ pub(crate) struct AdmittedContextualResult {
 #[derive(Clone, Copy)]
 pub(crate) struct CheckedContextualResult<'a> {
     selected: &'a TypeRegistry,
+    cross_module: bool,
     actual: CheckedCallee<'a>,
     expected: CheckedCallee<'a>,
     premise: Option<CheckedCallee<'a>>,
@@ -102,6 +103,15 @@ pub(crate) struct NominalDeclaration<'a> {
     pub registry: &'a TypeRegistry,
 }
 
+/// The source-selected nominal owner, independently checked against the
+/// project's declaration inventory, checked registry, and defining MIR.
+pub(crate) struct ContextualNominalOwner<'a> {
+    pub id: ModuleId,
+    pub module: &'a str,
+    pub dependency: Option<&'a DirectPathContextOwner>,
+    pub registry: &'a TypeRegistry,
+}
+
 /// One uniquely resolved top-level MIR body and its exact checked signature.
 #[derive(Clone, Copy)]
 pub(crate) struct CheckedCallee<'a> {
@@ -141,12 +151,14 @@ pub(crate) enum DefinitionScope {
 struct ModuleOwner {
     package: String,
     module: String,
+    local_context: bool,
 }
 
 struct ProjectOwners {
     modules: Vec<Result<ModuleOwner, String>>,
     lowering_order: Vec<ModuleId>,
     nominals: BTreeMap<String, Option<ModuleId>>,
+    direct_path_context_owners: Vec<Option<DirectPathContextOwner>>,
 }
 
 impl ProjectOwners {
@@ -159,7 +171,9 @@ impl ProjectOwners {
                 // Source discovery records the owning dependency root even
                 // for inline modules. Paths and nearest manifests are not
                 // authoritative ownership metadata.
-                let package = if let Some(root) = &module.dependency_root {
+                let package = if let Some(owner) = project.direct_path_context_owner(module.id) {
+                    owner.package.clone()
+                } else if let Some(root) = &module.dependency_root {
                     mesh_pkg::manifest::Manifest::from_file(&root.join("mesh.toml"))
                         .map_err(|error| crate::diagnostic_reason(&error))?
                         .package
@@ -170,6 +184,9 @@ impl ProjectOwners {
                 Ok(ModuleOwner {
                     package,
                     module: module.name.clone(),
+                    local_context: module.dependency_root.is_none()
+                        && !module.path.is_absolute()
+                        && !module.is_entry,
                 })
             })
             .collect();
@@ -193,6 +210,12 @@ impl ProjectOwners {
             modules,
             lowering_order: project.compilation_order.clone(),
             nominals,
+            direct_path_context_owners: project
+                .graph
+                .modules
+                .iter()
+                .map(|module| project.direct_path_context_owner(module.id).cloned())
+                .collect(),
         }
     }
 
@@ -1081,9 +1104,76 @@ impl<'a> ModelSession<'a> {
         module_name: &str,
         package: &str,
         selected: &'b TypeRegistry,
+        nominal_owners: &BTreeMap<String, ContextualNominalOwner<'_>>,
         actual: CheckedCallee<'b>,
         expected: CheckedCallee<'b>,
         premise: Option<CheckedCallee<'b>>,
+        expected_module: &'b MirModule,
+    ) -> Result<CheckedContextualResult<'b>, EncodingError>
+    where
+        'a: 'b,
+    {
+        self.check_contextual_result_impl(
+            owner_id,
+            module_name,
+            package,
+            selected,
+            nominal_owners,
+            actual,
+            expected,
+            premise,
+            &[],
+            expected_module,
+        )
+    }
+
+    /// Check the same concrete nominal/source/MIR gate for a mixed law.
+    /// Deliberately return no model-admission handle: helper calls cannot
+    /// enter an authored proof or replay path through this entry point.
+    pub(crate) fn check_contextual_helper_result<'b>(
+        &self,
+        owner_id: ModuleId,
+        module_name: &str,
+        package: &str,
+        selected: &'b TypeRegistry,
+        nominal_owners: &BTreeMap<String, ContextualNominalOwner<'_>>,
+        actual: CheckedCallee<'b>,
+        expected: CheckedCallee<'b>,
+        helpers: &[CheckedCallee<'b>],
+        expected_module: &'b MirModule,
+    ) -> Result<(), EncodingError>
+    where
+        'a: 'b,
+    {
+        if helpers.is_empty() {
+            return Err("missing checked contextual private helpers".into());
+        }
+        self.check_contextual_result_impl(
+            owner_id,
+            module_name,
+            package,
+            selected,
+            nominal_owners,
+            actual,
+            expected,
+            None,
+            helpers,
+            expected_module,
+        )
+        .map(|_| ())
+    }
+
+    fn check_contextual_result_impl<'b>(
+        &self,
+        owner_id: ModuleId,
+        module_name: &str,
+        package: &str,
+        selected: &'b TypeRegistry,
+        nominal_owners: &BTreeMap<String, ContextualNominalOwner<'_>>,
+        actual: CheckedCallee<'b>,
+        expected: CheckedCallee<'b>,
+        premise: Option<CheckedCallee<'b>>,
+        helpers: &[CheckedCallee<'b>],
         expected_module: &'b MirModule,
     ) -> Result<CheckedContextualResult<'b>, EncodingError>
     where
@@ -1096,6 +1186,7 @@ impl<'a> ModelSession<'a> {
         let owner = owners.module(owner_id)?;
         if owner.module != module_name
             || owner.package != package
+            || !owner.local_context
             || owners.lowering_order.len() != self.modules.len()
         {
             return Err("contextual model project owner disagrees with checked binding".into());
@@ -1153,20 +1244,84 @@ impl<'a> ModelSession<'a> {
             premise.is_some(),
         )?;
         let names = contextual_nominal_names(selected);
+        if names.len() != nominal_owners.len() {
+            return Err("contextual nominal owner set disagrees with selection".into());
+        }
+        let mut defining_modules = BTreeMap::new();
         for &name in &names {
-            if owners.nominals.get(name) != Some(&Some(owner_id)) {
+            let binding = nominal_owners
+                .get(name)
+                .ok_or("missing selected contextual nominal owner")?;
+            let source_owner = owners.module(binding.id)?;
+            let dependency = owners
+                .direct_path_context_owners
+                .get(binding.id.0 as usize)
+                .ok_or("missing contextual dependency owner slot")?
+                .as_ref();
+            let package_agrees = match (binding.dependency, dependency) {
+                (None, None) => source_owner.local_context && source_owner.package == package,
+                (Some(bound), Some(current)) => {
+                    !source_owner.local_context
+                        && bound == current
+                        && current.parent_package == package
+                        && current.package == source_owner.package
+                }
+                _ => false,
+            };
+            if !package_agrees
+                || source_owner.module != binding.module
+                || owners.nominals.get(name) != Some(&Some(binding.id))
+            {
                 return Err(
                     format!("contextual nominal `{name}` has a different checked owner").into(),
                 );
             }
             let mut declarations = self.declarations.iter().filter(|decl| decl.name == name);
-            if !matches!(declarations.next(), Some(decl) if std::ptr::eq(decl.registry, actual.registry))
+            if !matches!(declarations.next(), Some(decl) if std::ptr::eq(decl.registry, binding.registry))
                 || declarations.next().is_some()
             {
                 return Err(format!(
                     "contextual nominal `{name}` has a different checked owner registry"
                 )
                 .into());
+            }
+            check_contextual_nominal_layout(name, selected, binding.registry)?;
+            let index = owners
+                .lowering_order
+                .iter()
+                .position(|id| *id == binding.id)
+                .ok_or("missing contextual nominal defining module MIR")?;
+            defining_modules.insert(name, &modules[index]);
+        }
+
+        if !helpers.is_empty() && premise.is_some() {
+            return Err("mixed private helper and premise admission is unsupported".into());
+        }
+        let mut helper_symbols = BTreeSet::new();
+        for helper in helpers {
+            let bound = self
+                .callees
+                .get(helper.function.name.as_str())
+                .ok_or("missing checked contextual private helper callee")?;
+            let entry = helper
+                .checked_lowering()?
+                .ok_or("missing contextual private helper lowering")?;
+            if !helper_symbols.insert(helper.function.name.as_str())
+                || std::ptr::eq(helper.function, actual.function)
+                || !std::ptr::eq(helper.registry, actual.registry)
+                || !std::ptr::eq(bound.function, helper.function)
+                || !std::ptr::eq(bound.registry, helper.registry)
+                || bound.signature != helper.signature
+                || bound.lowering != helper.lowering
+                || entry.source_file != Some(MirSourceId(owner_id.0 as usize))
+                || !owner_module
+                    .functions
+                    .iter()
+                    .any(|f| std::ptr::eq(f, helper.function))
+            {
+                return Err(
+                    "contextual private helper owner, identity or signature disagrees".into(),
+                );
             }
         }
 
@@ -1197,18 +1352,24 @@ impl<'a> ModelSession<'a> {
                 return Err("checked premise model owner, identity or signature disagrees".into());
             }
         }
-        check_contextual_representations(
+        check_contextual_representations_with_helpers(
             selected,
             actual,
             expected,
             premise,
+            helpers,
             modules,
             owner_module,
+            &defining_modules,
+            nominal_owners,
             expected_module,
             self.declarations,
         )?;
         Ok(CheckedContextualResult {
             selected,
+            cross_module: nominal_owners
+                .values()
+                .any(|binding| binding.id != owner_id),
             actual,
             expected,
             premise,
@@ -1273,12 +1434,16 @@ impl<'a> ModelSession<'a> {
     ) -> Result<AdmittedContextualResult, EncodingError> {
         let CheckedContextualResult {
             selected,
+            cross_module,
             actual,
             expected,
             premise,
             owner_module,
             expected_module,
         } = checked;
+        if cross_module {
+            return Err("cross-module nominal proof-model admission is unsupported".into());
+        }
         check_contextual_nominal_layouts(
             selected,
             actual.registry,
@@ -2675,19 +2840,26 @@ pub(crate) fn check_contextual_semantic_layouts(
         return Err("missing selected contextual nominal layouts".into());
     }
     for name in names {
-        let checked = CheckedNominal::read_semantic(name, selected)?;
         for registry in [selected, actual, expected] {
-            if registry
-                .struct_defs
-                .get(name)
-                .is_some_and(|def| def.schema.is_some())
-                || CheckedNominal::read_semantic(name, registry)? != checked
-            {
-                return Err(
-                    format!("checked contextual nominal layout disagrees for `{name}`").into(),
-                );
-            }
+            check_contextual_nominal_layout(name, selected, registry)?;
         }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_contextual_nominal_layout(
+    name: &str,
+    selected: &TypeRegistry,
+    registry: &TypeRegistry,
+) -> Result<(), EncodingError> {
+    let checked = CheckedNominal::read_semantic(name, selected)?;
+    if registry
+        .struct_defs
+        .get(name)
+        .is_some_and(|def| def.schema.is_some())
+        || CheckedNominal::read_semantic(name, registry)? != checked
+    {
+        return Err(format!("checked contextual nominal layout disagrees for `{name}`").into());
     }
     Ok(())
 }
@@ -2766,6 +2938,27 @@ fn contextual_sum_reaches(registry: &TypeRegistry, start: &str, target: &str) ->
     false
 }
 
+/// Compute a selected aggregate field's native slot. Generic builtin
+/// payloads and direct recursive sum payloads are boxed by ordinary lowering.
+fn contextual_field_storage(
+    name: &str,
+    checked: &CheckedNominal,
+    ty: &Ty,
+    registry: &TypeRegistry,
+) -> MirType {
+    if checked.kind == NominalKind::Sum
+        && (matches!(ty, Ty::Con(con) if checked.parameters.contains(&con.name))
+            || ty.con_name().is_some_and(|inner| {
+                registry.sum_type_defs.contains_key(inner)
+                    && contextual_sum_reaches(registry, inner, name)
+            }))
+    {
+        MirType::Ptr
+    } else {
+        contextual_storage(ty, registry)
+    }
+}
+
 /// Compare a concrete type layout with every emitted copy, independently of
 /// proof extraction. Also require the defining module and the isolated
 /// expected module to have emitted that layout.
@@ -2781,16 +2974,7 @@ fn check_contextual_layout(
         ctor.fields
             .iter()
             .map(|(field, ty)| {
-                let storage = if checked.kind == NominalKind::Sum
-                    && (matches!(ty, Ty::Con(con) if checked.parameters.contains(&con.name))
-                        || ty.con_name().is_some_and(|inner| {
-                            registry.sum_type_defs.contains_key(inner)
-                                && contextual_sum_reaches(registry, inner, name)
-                        })) {
-                    MirType::Ptr
-                } else {
-                    contextual_storage(ty, registry)
-                };
+                let storage = contextual_field_storage(name, checked, ty, registry);
                 (field.clone(), storage)
             })
             .collect::<Vec<_>>()
@@ -2835,33 +3019,49 @@ fn check_contextual_layout(
     Ok(())
 }
 
-/// Struct fields are held by value. A cycle through those fields has no
-/// concrete native size, even when every individual MIR field agrees.
-fn check_contextual_struct_sizes(
+/// Check finite aggregate storage using actual native field slots. A
+/// struct-to-sum-to-struct cycle is just as unsized as a struct-only cycle.
+/// Lists, queues, tuples and boxed recursive sum payloads are pointer
+/// edges, not by-value edges. Their element types are checked separately.
+fn check_contextual_aggregate_sizes(
     selected: &TypeRegistry,
     registry: &TypeRegistry,
 ) -> Result<(), EncodingError> {
-    let fields = |name: &str| -> Vec<String> {
-        selected
-            .struct_defs
-            .get(name)
-            .into_iter()
-            .flat_map(|def| &def.fields)
-            .filter_map(|(_, ty)| match contextual_storage(ty, registry) {
-                MirType::Struct(name) => Some(name),
-                _ => None,
-            })
-            .collect()
-    };
-    for start in selected.struct_defs.keys() {
-        let mut pending = fields(start);
+    let names = contextual_nominal_names(selected);
+    let mut edges = BTreeMap::new();
+    for &name in &names {
+        let checked = CheckedNominal::read_semantic(name, selected)?;
+        let fields = checked
+            .constructors
+            .iter()
+            .flat_map(|ctor| &ctor.fields)
+            .filter_map(
+                |(_, ty)| match contextual_field_storage(name, &checked, ty, registry) {
+                    MirType::Struct(name) | MirType::SumType(name)
+                        if names.contains(name.as_str()) =>
+                    {
+                        Some(name)
+                    }
+                    _ => None,
+                },
+            )
+            .collect::<Vec<_>>();
+        edges.insert(name, fields);
+    }
+    for &start in &names {
+        let mut pending = edges[start].clone();
         let mut seen = BTreeSet::new();
         while let Some(name) = pending.pop() {
-            if &name == start {
-                return Err(format!("native struct `{start}` holds itself by value").into());
+            if name == start {
+                let kind = if selected.struct_defs.contains_key(start) {
+                    "struct"
+                } else {
+                    "sum"
+                };
+                return Err(format!("native {kind} `{start}` holds itself by value").into());
             }
             if seen.insert(name.clone()) {
-                pending.extend(fields(&name));
+                pending.extend(edges[name.as_str()].iter().cloned());
             }
         }
     }
@@ -2914,13 +3114,42 @@ fn check_contextual_function_representation(
     Ok(())
 }
 
-fn check_contextual_representations(
+/// Private helper admission shares the checked native representation gate,
+/// but does not create a contextual proof model or a synthetic predicate.
+pub(crate) fn check_private_helper_representations(
+    actual: CheckedCallee<'_>,
+    expected: CheckedCallee<'_>,
+    helpers: &[CheckedCallee<'_>],
+    modules: &[MirModule],
+    owner: &MirModule,
+    expected_module: &MirModule,
+    declarations: &[NominalDeclaration<'_>],
+) -> Result<(), EncodingError> {
+    check_contextual_representations_with_helpers(
+        &TypeRegistry::default(),
+        actual,
+        expected,
+        None,
+        helpers,
+        modules,
+        owner,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        expected_module,
+        declarations,
+    )
+}
+
+fn check_contextual_representations_with_helpers(
     selected: &TypeRegistry,
     actual: CheckedCallee<'_>,
     expected: CheckedCallee<'_>,
     premise: Option<CheckedCallee<'_>>,
+    helpers: &[CheckedCallee<'_>],
     modules: &[MirModule],
     owner: &MirModule,
+    defining_modules: &BTreeMap<&str, &MirModule>,
+    nominal_owners: &BTreeMap<String, ContextualNominalOwner<'_>>,
     expected_module: &MirModule,
     declarations: &[NominalDeclaration<'_>],
 ) -> Result<(), EncodingError> {
@@ -2930,12 +3159,27 @@ fn check_contextual_representations(
     for callee in [Some(actual), Some(expected), premise]
         .into_iter()
         .flatten()
+        .chain(helpers.iter().copied())
     {
         check_contextual_function_representation(callee)?;
     }
-    check_contextual_struct_sizes(selected, actual.registry)?;
-    let mut pending: Vec<_> = actual.signature.parts().collect();
+    check_contextual_aggregate_sizes(selected, actual.registry)?;
+    let mut pending: Vec<_> = actual
+        .signature
+        .parts()
+        .map(|ty| (ty, actual.registry))
+        .chain(helpers.iter().flat_map(|helper| {
+            helper
+                .signature
+                .parts()
+                .map(move |ty| (ty, helper.registry))
+        }))
+        .collect();
     for name in contextual_nominal_names(selected) {
+        let source_registry = nominal_owners
+            .get(name)
+            .ok_or("missing contextual nominal declaring registry")?
+            .registry;
         // The source binding accepts declarations independently of their
         // native tag range. The representation does not: tags are u8.
         let checked = CheckedNominal::read(name, selected)?;
@@ -2950,6 +3194,7 @@ fn check_contextual_representations(
         };
         if resolve_type(&source, actual.registry) != abi
             || resolve_type(&source, expected.registry) != abi
+            || resolve_type(&source, source_registry) != abi
         {
             return Err(format!("contextual nominal `{name}` has a runtime ABI override").into());
         }
@@ -2958,18 +3203,23 @@ fn check_contextual_representations(
             &checked,
             actual.registry,
             modules,
-            owner,
+            defining_modules
+                .get(name)
+                .copied()
+                .ok_or("missing contextual nominal defining module MIR")?,
             expected_module,
         )?;
         // Use the original registry's fields so their references outlive
         // the local declaration used to check the layout.
         if let Some(def) = selected.struct_defs.get(name) {
-            pending.extend(def.fields.iter().map(|(_, ty)| ty));
+            pending.extend(def.fields.iter().map(|(_, ty)| (ty, source_registry)));
         }
         if let Some(def) = selected.sum_type_defs.get(name) {
             pending.extend(def.variants.iter().flat_map(|ctor| &ctor.fields).map(
                 |field| match field {
-                    VariantFieldInfo::Positional(ty) | VariantFieldInfo::Named(_, ty) => ty,
+                    VariantFieldInfo::Positional(ty) | VariantFieldInfo::Named(_, ty) => {
+                        (ty, source_registry)
+                    }
                 },
             ));
         }
@@ -2979,9 +3229,11 @@ fn check_contextual_representations(
     // slots, but their concrete tag and boxed payload layout is the base
     // sum. Check both and refuse any exact-name override of the fallback.
     let mut checked_bases = BTreeSet::new();
-    while let Some(ty) = pending.pop() {
+    while let Some((ty, source_registry)) = pending.pop() {
         let actual_abi = contextual_storage(ty, actual.registry);
-        if actual_abi != contextual_storage(ty, expected.registry) {
+        if actual_abi != contextual_storage(ty, expected.registry)
+            || actual_abi != contextual_storage(ty, source_registry)
+        {
             return Err(
                 format!("checked contextual native representations disagree for `{ty}`").into(),
             );
@@ -2998,6 +3250,7 @@ fn check_contextual_representations(
                     "Bool" => MirType::Bool,
                     "String" => MirType::String,
                     "Bytes" => MirType::Ptr,
+                    "Float" => MirType::Float,
                     name if selected.struct_defs.contains_key(name) => {
                         MirType::Struct(name.to_owned())
                     }
@@ -3012,13 +3265,16 @@ fn check_contextual_representations(
             }
             Ty::App(head, args) if matches!(head.as_ref(), Ty::Con(con) if con.indexed_origin.is_none()) =>
             {
-                pending.extend(args);
+                pending.extend(args.iter().map(|ty| (ty, source_registry)));
                 match (head.con_name(), args.len()) {
-                    (Some("List" | "Set"), 1) | (Some("Map"), 2) if actual_abi == MirType::Ptr => {}
+                    (Some("List" | "Set" | "Queue"), 1) | (Some("Map"), 2)
+                        if actual_abi == MirType::Ptr => {}
                     (Some("Option"), 1) | (Some("Result"), 2) => {}
                     (Some(name), 0)
                         if selected.struct_defs.contains_key(name)
-                            || selected.sum_type_defs.contains_key(name) =>
+                            && actual_abi == MirType::Struct(name.to_owned())
+                            || selected.sum_type_defs.contains_key(name)
+                                && actual_abi == MirType::SumType(name.to_owned()) =>
                     {
                         // The concrete selected declaration is checked above.
                     }
@@ -3048,8 +3304,14 @@ fn check_contextual_representations(
                         )
                         .into());
                     }
+                    let checked = CheckedNominal::read(base, actual.registry)?;
+                    if checked != CheckedNominal::read(base, source_registry)? {
+                        return Err(format!(
+                            "checked contextual declaring builtin layout disagrees for `{base}`"
+                        )
+                        .into());
+                    }
                     if checked_bases.insert(base) {
-                        let checked = CheckedNominal::read(base, actual.registry)?;
                         if checked != CheckedNominal::read(base, expected.registry)?
                             || checked.kind != NominalKind::Sum
                             || checked.origin.is_some()
@@ -3072,7 +3334,7 @@ fn check_contextual_representations(
                 }
             }
             Ty::Tuple(parts) => {
-                pending.extend(parts);
+                pending.extend(parts.iter().map(|ty| (ty, source_registry)));
                 if actual_abi
                     != if parts.is_empty() {
                         MirType::Unit

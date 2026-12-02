@@ -1,0 +1,11 @@
+[package]
+name = "bind-registry"
+version = "0.1.0"
+
+[dependencies]
+bind-parser = { path = "../parser" }
+bind-parser-sql = { path = "../parser_sql" }
+bind-record = { path = "../record" }
+
+[verify]
+law_roots = ["laws"]

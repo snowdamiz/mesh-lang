@@ -1,0 +1,80 @@
+from MatchTokens import private collect_block
+context from ParserRuntime.Cursor import ScanInput
+context from MatchTokens import Token
+
+# Provisional, unclassified. Intended domain, not a checked premise.
+# source is the exact ScanInput of a valid UTF-8 String, size <= 65536.
+# at is zero, EOF, or the boundary just after a complete separator.
+# 0 <= remaining <= 32; tokens is the ordered prefix already
+# emitted in this leaf, ending at or before at (or empty), with
+# List.length(tokens) + remaining <= 32. Independently enumerate
+# all suffix runs and extend the prefix by the first min(N,remaining).
+# A saturated budget resumes after its final run and first delimiter;
+# unsaturated collection reaches EOF, zero leaves the cursor alone.
+law collect_block(source :: ScanInput, at :: Int, remaining :: Int, tokens :: List<Token>) -> (List<Token>, Int) do
+  let size = source.size
+  let bytes = source.bytes
+  let width = fn(pos) do
+    if pos < 0 || pos >= size do
+      0
+    else
+      let first = List.get(bytes, pos)
+      if first < 128 do
+        if List.contains([9, 10, 11, 12, 13, 32, 44, 61], first) do
+          1
+        else
+          0
+        end
+      else if first >= 192 && first < 224 && pos + 1 < size do
+        let scalar = (first - 192) * 64 + List.get(bytes, pos + 1) - 128
+        if scalar == 133 || scalar == 160 do
+          2
+        else
+          0
+        end
+      else if first >= 224 && first < 240 && pos + 2 < size do
+        let scalar = (first - 224) * 4096
+          + (List.get(bytes, pos + 1) - 128) * 64
+          + List.get(bytes, pos + 2) - 128
+        if (scalar >= 8192 && scalar <= 8202)
+          || List.contains([5760, 8232, 8233, 8239, 8287, 12288], scalar) do
+          3
+        else
+          0
+        end
+      else
+        0
+      end
+    end
+  end
+  let after_separator = fn(pos) do
+    width(pos - 1) == 1 || width(pos - 2) == 2 || width(pos - 3) == 3
+  end
+  let starts = for pos in at..size when width(pos) == 0
+    && (List.get(bytes, pos) < 128 || List.get(bytes, pos) >= 192)
+    && (pos == at || after_separator(pos)) do
+    pos
+  end
+  let stops = for pos in (at + 1)..(size + 1) when (pos == size || width(pos) > 0)
+    && !after_separator(pos) do
+    pos
+  end
+  let count = List.length(starts)
+  let amount = if count < remaining do
+    count
+  else
+    remaining
+  end
+  let emitted = for index in 0..amount do
+    Token { start: List.get(starts, index), stop: List.get(stops, index) }
+  end
+  let resume = if remaining == 0 do
+    at
+  else if count < remaining do
+    size
+  else
+    let stop = List.get(stops, amount - 1)
+    stop + width(stop)
+  end
+  (tokens ++ emitted, resume)
+end

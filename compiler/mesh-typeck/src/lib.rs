@@ -338,12 +338,14 @@ pub struct ClusteredRouteWrapperMetadata {
 pub enum FunctionReference {
     Defined(String),
     Imported(String),
+    /// An explicitly selected, already checked law-only helper's exact MIR symbol.
+    LawHelper(String),
 }
 
 impl FunctionReference {
     pub fn name(&self) -> &str {
         match self {
-            Self::Defined(name) | Self::Imported(name) => name,
+            Self::Defined(name) | Self::Imported(name) | Self::LawHelper(name) => name,
         }
     }
 }
@@ -478,6 +480,26 @@ pub fn check_with_nominal_context(
     import_ctx: &ImportContext,
 ) -> Result<TypeckResult, (String, String)> {
     infer::infer_with_nominal_context(parse, import_ctx)
+}
+
+/// Bind an isolated expected law to concrete helper signatures selected by
+/// the verifier. These are lexical bindings, never ordinary module exports.
+pub fn check_with_law_helpers(
+    parse: &mesh_parser::Parse,
+    helpers: &[(String, String, Ty)],
+) -> Result<TypeckResult, (String, String)> {
+    infer::infer_with_law_helpers(parse, helpers)
+}
+
+/// Check one isolated expected law with both explicitly selected checked
+/// nominal layouts and law-local helper signatures. The helper bindings do
+/// not enter the ordinary module export table.
+pub fn check_with_nominal_context_and_law_helpers(
+    parse: &mesh_parser::Parse,
+    import_ctx: &ImportContext,
+    helpers: &[(String, String, Ty)],
+) -> Result<TypeckResult, (String, String)> {
+    infer::infer_with_nominal_context_and_law_helpers(parse, import_ctx, helpers)
 }
 
 /// Collect what a type-checked module exports: its public functions (each
@@ -678,4 +700,80 @@ pub fn collect_exports(parse: &mesh_parser::Parse, typeck: &TypeckResult) -> Exp
     }
 
     exports
+}
+
+#[cfg(test)]
+mod law_helper_binding_tests {
+    use super::*;
+
+    #[test]
+    fn checked_nominal_context_and_helpers_share_one_collision_checked_environment() {
+        let source = mesh_parser::parse(
+            r#"
+pub type Reading do
+  Sample(Int)
+end
+fn read(value :: Reading) -> Int do
+  case value do
+    Sample(n) -> n
+  end
+end
+"#,
+        );
+        let types = check(&source);
+        assert!(types.errors.is_empty());
+        let mut imports = ImportContext::empty();
+        imports.module_exports.insert(
+            "Owner".into(),
+            ModuleExports::new("Owner".into(), &collect_exports(&source, &types)),
+        );
+        let expected = mesh_parser::parse("fn target(n :: Int) -> Int do read(Sample(n)) end");
+        use mesh_parser::AstNode;
+        let helper = source.tree().fn_defs().next().unwrap();
+        let signature = types
+            .types
+            .get(&helper.syntax().text_range())
+            .unwrap()
+            .clone();
+        let helpers = [("read".into(), "Owner__read".into(), signature.clone())];
+        let checked =
+            check_with_nominal_context_and_law_helpers(&expected, &imports, &helpers).unwrap();
+        assert!(checked.errors.is_empty(), "{:?}", checked.errors);
+        assert!(checked.function_references.values().any(|reference| matches!(reference, FunctionReference::LawHelper(symbol) if symbol == "Owner__read")));
+        for name in ["Reading", "Sample"] {
+            let collision = [(name.into(), "Owner__read".into(), signature.clone())];
+            assert!(
+                check_with_nominal_context_and_law_helpers(&expected, &imports, &collision)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn checked_helper_binds_only_in_law_environment() {
+        let source = mesh_parser::parse("fn target(text :: String) -> String do local(text) end");
+        let signature = Ty::Fun(vec![Ty::string()], Box::new(Ty::string()));
+        let bindings = [("local".into(), "Owner__local".into(), signature.clone())];
+        assert!(!check(&source).errors.is_empty());
+        let result = check_with_law_helpers(&source, &bindings).unwrap();
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert!(result.function_references.iter().any(|(range, reference)| {
+            matches!(reference, FunctionReference::LawHelper(symbol) if symbol == "Owner__local")
+                && result.types.get(range) == Some(&signature)
+        }));
+        let wrong = mesh_parser::parse("fn target() -> String do local(4) end");
+        assert!(!check_with_law_helpers(&wrong, &bindings)
+            .unwrap()
+            .errors
+            .is_empty());
+        let shadowed = mesh_parser::parse("fn target(local :: String) -> String do local end");
+        let result = check_with_law_helpers(&shadowed, &bindings).unwrap();
+        assert!(result.errors.is_empty());
+        assert!(!result
+            .function_references
+            .values()
+            .any(|reference| matches!(reference, FunctionReference::LawHelper(_))));
+        let collision = [("println".into(), "Owner__println".into(), signature)];
+        assert!(check_with_law_helpers(&source, &collision).is_err());
+    }
 }
