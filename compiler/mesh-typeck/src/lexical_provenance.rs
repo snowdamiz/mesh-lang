@@ -52,7 +52,7 @@ pub struct LexicalProvenance {
     // not authority for an exact lexical capture.
     bindings: FxHashMap<TextRange, Option<CheckedBinding>>,
     references: FxHashMap<TextRange, Option<TextRange>>,
-    list_any: FxHashSet<TextRange>,
+    list_any: FxHashMap<TextRange, bool>,
 }
 
 fn exact_type(left: &Ty, right: &Ty) -> bool {
@@ -112,8 +112,13 @@ impl LexicalProvenance {
         }
     }
 
-    pub(crate) fn record_list_any(&mut self, range: TextRange) {
-        self.list_any.insert(range);
+    pub(crate) fn record_list_any(&mut self, range: TextRange, unshadowed_builtin: bool) {
+        // A conflicting or shadowed visit is sticky, just as for local
+        // binding identities.
+        self.list_any
+            .entry(range)
+            .and_modify(|prior| *prior &= unshadowed_builtin)
+            .or_insert(unshadowed_builtin);
     }
 
     pub(crate) fn resolve_types(&mut self, ctx: &mut InferCtx) {
@@ -495,6 +500,33 @@ fn capture_operand(
     Ok((binding, reference))
 }
 
+// Independently refuse any ambiguous use of the namespace spelling in
+// this narrow source slice. Only qualified references and type annotations
+// can mention List; all other occurrences (including top-level declarations,
+// branch-local lets, import names, and unsupported binders) fail closed.
+// Ordinary inference's branch environment is intentionally not changed.
+fn source_list_namespace_unshadowed(parse: &Parse) -> bool {
+    parse
+        .syntax()
+        .descendants_with_tokens()
+        .filter_map(|element| element.into_token())
+        .filter(|token| token.kind() == SyntaxKind::IDENT && token.text() == "List")
+        .all(|token| {
+            let Some(node) = token.parent() else {
+                return false;
+            };
+            node.ancestors()
+                .any(|ancestor| ancestor.kind() == SyntaxKind::TYPE_ANNOTATION)
+                || (node.kind() == SyntaxKind::NAME_REF
+                    && node
+                        .parent()
+                        .and_then(FieldAccess::cast)
+                        .is_some_and(|access| {
+                            matches!(access.base(), Some(Expr::NameRef(base)) if base.syntax() == &node)
+                        }))
+        })
+}
+
 /// Validate the two actual retry-cache predicate source shapes: a direct
 /// builtin List.any with a literal one-parameter closure, destructuring a
 /// (String, Int) pair once, then conjunctive comparisons of the two local
@@ -523,15 +555,15 @@ pub fn checked_list_any_predicate(
     let callee_range = callee.syntax().text_range();
     if !matches!(callee.base(), Some(Expr::NameRef(name)) if name.text().as_deref() == Some("List"))
         || !callee.field().is_some_and(|field| field.text() == "any")
-        || !checked.lexical_provenance.list_any.contains(&callee_range)
+        || checked.lexical_provenance.list_any.get(&callee_range) != Some(&true)
         || checked.function_references.contains_key(&callee_range)
-        || checked
-            .qualified_modules
-            .get("List")
-            .is_some_and(|names| names.iter().any(|name| name == "any"))
+        || checked.qualified_modules.contains_key("List")
         || call.trailing_closure().is_some()
     {
         return Err("List.any requires a direct checked builtin identity");
+    }
+    if !source_list_namespace_unshadowed(parse) {
+        return Err("shadowed or ambiguous List.any source namespace");
     }
     let args = call.args();
     let [list, Expr::ClosureExpr(closure)] = args.as_slice() else {
@@ -613,9 +645,6 @@ pub fn checked_list_any_predicate(
         binding_fact(checked, second)?,
     ];
     let ambient = ambient_bindings(checked, &call)?;
-    if ambient.iter().any(|binding| binding.name == "List") {
-        return Err("shadowed List.any source namespace");
-    }
     let (first_test, second_test) = binary(&expression, &[SyntaxKind::AMP_AMP])?;
     if ![&expression, &first_test, &second_test].iter().all(|expr| {
         checked_type(checked, expr.syntax()).is_ok_and(|ty| exact_type(ty, &Ty::bool()))
@@ -676,6 +705,39 @@ pub fn checked_list_any_predicate(
             != references.len()
     {
         return Err("List.any predicate reference inventory disagrees");
+    }
+    // The three validated declaration facts must also be the complete
+    // closure-owned inventory. Consider both map keys and claimed owner/
+    // scope so an inconsistent extra record cannot hide outside the span.
+    let expected_declarations = [
+        parameter_fact.site.declaration,
+        pattern[0].site.declaration,
+        pattern[1].site.declaration,
+    ];
+    let local_declarations: FxHashSet<_> = checked
+        .lexical_provenance
+        .bindings
+        .iter()
+        .filter(|(range, fact)| {
+            owner.contains_range(**range)
+                || fact.as_ref().is_some_and(|binding| {
+                    [
+                        binding.site.declaration,
+                        binding.site.owner,
+                        binding.site.scope,
+                    ]
+                    .iter()
+                    .any(|range| owner.contains_range(*range))
+                })
+        })
+        .map(|(range, _)| *range)
+        .collect();
+    if local_declarations.len() != expected_declarations.len()
+        || !expected_declarations
+            .iter()
+            .all(|range| local_declarations.contains(range))
+    {
+        return Err("List.any predicate declaration inventory disagrees");
     }
     Ok(CheckedListAnyPredicate {
         call: call_range,
@@ -818,6 +880,95 @@ mod tests {
     }
 
     #[test]
+    fn builtin_namespace_requires_both_environment_identity_and_source() {
+        // The same predicate and checked callable signature remain valid
+        // under ordinary inference even when List is an ordinary binding.
+        let plain = source(PREDICATE);
+        let (parse, checked, call) = fixture(&plain);
+        assert_eq!(
+            checked
+                .lexical_provenance
+                .list_any
+                .values()
+                .copied()
+                .collect::<Vec<_>>(),
+            [true]
+        );
+        assert!(checked_list_any_predicate(&parse, &checked, call).is_ok());
+
+        for shadowed in [
+            format!("let List = 0\n{plain}"),
+            source(&format!(
+                "  if true do\n    let List = 0\n    false\n  else\n    {PREDICATE}\n  end"
+            )),
+        ] {
+            let (parse, mut checked, call) = fixture(&shadowed);
+            let callee = *checked.lexical_provenance.list_any.keys().next().unwrap();
+            assert_eq!(
+                checked.lexical_provenance.list_any.get(&callee),
+                Some(&false)
+            );
+            assert_eq!(
+                checked_list_any_predicate(&parse, &checked, call).unwrap_err(),
+                "List.any requires a direct checked builtin identity"
+            );
+            // Even a substituted positive marker cannot hide the separate
+            // source declaration, including the preceding sibling branch.
+            checked.lexical_provenance.list_any.insert(callee, true);
+            assert_eq!(
+                checked_list_any_predicate(&parse, &checked, call).unwrap_err(),
+                "shadowed or ambiguous List.any source namespace"
+            );
+            checked.lexical_provenance.record_list_any(callee, false);
+            checked.lexical_provenance.record_list_any(callee, true);
+            assert_eq!(
+                checked.lexical_provenance.list_any.get(&callee),
+                Some(&false)
+            );
+        }
+    }
+
+    #[test]
+    fn closure_declaration_inventory_requires_all_and_only_source_binders() {
+        let (parse, mut checked, call) = fixture(&source(PREDICATE));
+        let receipt = checked_list_any_predicate(&parse, &checked, call).unwrap();
+        let extra_range = receipt.closure();
+        let mut extra = receipt.pattern()[0].clone();
+        extra.name = "unused".into();
+        extra.site.declaration = extra_range;
+        extra.site.kind = BindingKind::NamedLet;
+        assert!(checked
+            .lexical_provenance
+            .bindings
+            .insert(extra_range, Some(extra.clone()))
+            .is_none());
+        assert_eq!(
+            checked_list_any_predicate(&parse, &checked, call).unwrap_err(),
+            "List.any predicate declaration inventory disagrees"
+        );
+        checked.lexical_provenance.bindings.remove(&extra_range);
+        assert!(checked_list_any_predicate(&parse, &checked, call).is_ok());
+
+        // A counterfeit record under a key outside the closure still
+        // claims a closure-owned declaration and must not escape inventory.
+        assert!(checked
+            .lexical_provenance
+            .bindings
+            .insert(call, Some(extra))
+            .is_none());
+        assert_eq!(
+            checked_list_any_predicate(&parse, &checked, call).unwrap_err(),
+            "List.any predicate declaration inventory disagrees"
+        );
+        checked.lexical_provenance.bindings.remove(&call);
+        assert!(checked_list_any_predicate(&parse, &checked, call).is_ok());
+
+        let required = receipt.pattern()[1].site.declaration;
+        checked.lexical_provenance.bindings.remove(&required);
+        assert!(checked_list_any_predicate(&parse, &checked, call).is_err());
+    }
+
+    #[test]
     fn tuple_capture_owner_and_each_occurrence_are_checked() {
         let source = r#"struct Confirmation do
   key :: String
@@ -933,7 +1084,7 @@ end
         // No qualified-builtin authority can be inferred solely from the
         // textual shape or call signature.
         let (parse, mut checked, call) = fixture(&source(PREDICATE));
-        let callee = *checked.lexical_provenance.list_any.iter().next().unwrap();
+        let callee = *checked.lexical_provenance.list_any.keys().next().unwrap();
         checked.lexical_provenance.list_any.remove(&callee);
         assert!(checked_list_any_predicate(&parse, &checked, call).is_err());
     }

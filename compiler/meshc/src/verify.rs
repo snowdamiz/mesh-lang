@@ -5122,6 +5122,70 @@ law target(value :: Payload) -> Payload do local(value) end
             law.entry.requirement_digest,
             "bf66e1c4c749bfea547c073dae5c7168fba5439095b3811def213cd09dcfe9bc"
         );
+
+        // Recheck the full independently parsed authentic law body against
+        // its selected layouts/helper signature, changing only the source
+        // namespace binding. Ordinary type checking still succeeds, but
+        // neither direct predicate acquires a builtin provenance receipt.
+        let context = law.context.as_ref().unwrap();
+        let mut imports = mesh_typeck::ImportContext::empty();
+        imports.module_exports.insert(
+            context.module.clone(),
+            mesh_typeck::ModuleExports {
+                module_name: context.module.clone(),
+                struct_defs: context.selected.struct_defs.clone(),
+                ..Default::default()
+            },
+        );
+        imports.project_modules = project
+            .graph
+            .modules
+            .iter()
+            .map(|module| module.name.clone())
+            .collect();
+        let helper_symbol = types
+            .function_references
+            .values()
+            .find_map(|reference| match reference {
+                mesh_typeck::FunctionReference::LawHelper(symbol) => Some(symbol.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let helpers = [(
+            "valid_retry_key".to_owned(),
+            helper_symbol,
+            Ty::fun(vec![Ty::string()], Ty::bool()),
+        )];
+        let authentic = parse.syntax().text().to_string();
+        assert!(authentic.contains("return cache"));
+        let shadows = [
+            format!("let List = 0\n{authentic}"),
+            authentic.replacen("return cache", "let List = 0\n    return cache", 1),
+        ];
+        for shadow in shadows {
+            let parse = mesh_parser::parse(&shadow);
+            assert!(parse.errors().is_empty(), "{:?}", parse.errors());
+            let checked =
+                mesh_typeck::check_with_nominal_context_and_law_helpers(&parse, &imports, &helpers)
+                    .unwrap();
+            assert!(checked.errors.is_empty(), "{:?}", checked.errors);
+            let calls: Vec<_> = parse.syntax().descendants()
+                .filter_map(mesh_parser::ast::expr::CallExpr::cast)
+                .filter(|call| {
+                    matches!(call.callee(), Some(Expr::FieldAccess(field))
+                        if matches!(field.base(), Some(Expr::NameRef(name)) if name.text().as_deref() == Some("List"))
+                        && field.field().is_some_and(|token| token.text() == "any"))
+                })
+                .collect();
+            assert_eq!(calls.len(), 2);
+            for call in calls {
+                assert_eq!(
+                    checked_list_any_predicate(&parse, &checked, call.syntax().text_range())
+                        .unwrap_err(),
+                    "List.any requires a direct checked builtin identity"
+                );
+            }
+        }
     }
 
     #[test]
