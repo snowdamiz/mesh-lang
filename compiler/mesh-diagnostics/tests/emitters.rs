@@ -1,12 +1,13 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use mesh_diagnostics::Code;
-use proc_macro2::{Delimiter, TokenStream, TokenTree};
+use proc_macro2::{Delimiter, Span, TokenStream, TokenTree};
 use syn::parse::discouraged::Speculative;
 use syn::parse::{Parse, ParseStream, Parser};
 use syn::punctuated::Punctuated;
+use syn::visit::{self, Visit};
 use syn::{Meta, Token};
 
 const LIBRARIES: &[&str] = &[
@@ -29,23 +30,38 @@ fn compiler() -> PathBuf {
 /// Each Rust file under `dir`, parsed, and whether only tests compile it:
 /// the file of a module a `#[cfg(test)] mod name;` declares, or a module
 /// under it.
-fn rust_files(dir: &Path, visit: &mut impl FnMut(&Path, TokenStream, bool)) {
+fn rust_files(dir: &Path, visit: &mut impl FnMut(&Path, TokenStream, bool, &Constructs)) {
     let mut files = Vec::new();
     collect_rust_files(dir, &mut files);
-    let mut test_modules = Vec::new();
-    for (path, tokens) in &files {
-        walk(tokens.clone(), false, &mut |tokens, test_only| {
-            if test_only {
-                test_modules.extend(test_module_file(path, tokens));
-            }
+    // A file's attribute contexts are independent of which pass is
+    // inspecting it. Parse once for module discovery and the final walk.
+    let files: Vec<_> = files
+        .into_iter()
+        .map(|(path, tokens)| {
+            let constructs =
+                Constructs::parse(&tokens).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            (path, tokens, constructs)
         })
+        .collect();
+    let mut test_modules = Vec::new();
+    for (path, tokens, constructs) in &files {
+        walk_tokens(
+            tokens.clone(),
+            false,
+            constructs,
+            &mut |tokens, test_only| {
+                if test_only {
+                    test_modules.extend(test_module_file(path, tokens));
+                }
+            },
+        )
         .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     }
-    for (path, tokens) in files {
+    for (path, tokens, constructs) in files {
         let test_only = test_modules
             .iter()
             .any(|module| path == module.with_extension("rs") || path.starts_with(module));
-        visit(&path, tokens, test_only);
+        visit(&path, tokens, test_only, &constructs);
     }
 }
 
@@ -148,27 +164,145 @@ fn consume_prefix<T>(
     true
 }
 
-fn split_test_construct(input: ParseStream<'_>) -> syn::Result<TokenStream> {
-    // A complete match arm has its own fat arrow and optional comma.
-    // Parse it before a statement, which might stop at a block expression
-    // in the pattern. Retain the item/statement path for ordinary code.
-    if consume_prefix(input, syn::Arm::parse, false)
-        || consume_prefix(input, syn::Item::parse, false)
-        || consume_prefix(input, syn::Stmt::parse, false)
-        || consume_prefix(input, syn::Variant::parse, true)
-        || consume_prefix(input, syn::FieldValue::parse, true)
-        || consume_prefix(input, syn::Field::parse_named, true)
-        || consume_prefix(input, syn::Field::parse_unnamed, true)
-    {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Construct {
+    Arm,
+    Variant,
+    NamedField,
+    UnnamedField,
+    FieldValue,
+}
+
+/// Attribute locations come from the enclosing parsed Rust syntax, not
+/// from guessing whether the following tokens look like a type or an
+/// expression. Preserve the token walk (including opaque macro tokens).
+#[derive(Default)]
+struct Constructs {
+    by_attribute: HashMap<(usize, usize), Construct>,
+    conflict: Option<syn::Error>,
+}
+
+fn span_key(span: Span) -> (usize, usize) {
+    let start = span.start();
+    (start.line, start.column)
+}
+
+// Do not build an AST index when there is no outer test-only attribute
+// that can require a construct split. The token walk still scans all files.
+fn has_test_attribute(stream: TokenStream) -> bool {
+    let mut tokens = stream.into_iter().peekable();
+    while let Some(token) = tokens.next() {
+        if is_punct(&token, '#') && tokens.peek().is_some_and(is_cfg_test) {
+            return true;
+        }
+        if let TokenTree::Group(group) = token {
+            if has_test_attribute(group.stream()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+impl Constructs {
+    fn parse(stream: &TokenStream) -> syn::Result<Self> {
+        let mut constructs = Self::default();
+        if has_test_attribute(stream.clone()) {
+            constructs.visit_file(&syn::parse2::<syn::File>(stream.clone())?);
+            if let Some(error) = constructs.conflict.take() {
+                return Err(error);
+            }
+        }
+        Ok(constructs)
+    }
+
+    fn record(&mut self, attrs: &[syn::Attribute], construct: Construct) {
+        for attr in attrs {
+            let span = attr.pound_token.span;
+            if self
+                .by_attribute
+                .insert(span_key(span), construct)
+                .is_some_and(|previous| previous != construct)
+            {
+                self.conflict = Some(syn::Error::new(span, "ambiguous attributed construct"));
+            }
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for Constructs {
+    fn visit_arm(&mut self, node: &'ast syn::Arm) {
+        self.record(&node.attrs, Construct::Arm);
+        visit::visit_arm(self, node);
+    }
+
+    fn visit_variant(&mut self, node: &'ast syn::Variant) {
+        self.record(&node.attrs, Construct::Variant);
+        visit::visit_variant(self, node);
+    }
+
+    fn visit_field(&mut self, node: &'ast syn::Field) {
+        let construct = if node.ident.is_some() {
+            Construct::NamedField
+        } else {
+            Construct::UnnamedField
+        };
+        self.record(&node.attrs, construct);
+        visit::visit_field(self, node);
+    }
+
+    fn visit_field_value(&mut self, node: &'ast syn::FieldValue) {
+        self.record(&node.attrs, Construct::FieldValue);
+        visit::visit_field_value(self, node);
+    }
+}
+
+fn split_test_construct(
+    input: ParseStream<'_>,
+    construct: Option<Construct>,
+) -> syn::Result<TokenStream> {
+    // A list entry's parser is chosen from its actual AST node. A comma
+    // alone is not a sufficient boundary: it may be a generic type comma
+    // where an expression parser accepts a shorter comparison.
+    let parsed = match construct {
+        Some(Construct::Arm) => consume_prefix(input, syn::Arm::parse, false),
+        Some(Construct::Variant) => consume_prefix(input, syn::Variant::parse, true),
+        Some(Construct::NamedField) => consume_prefix(input, syn::Field::parse_named, true),
+        Some(Construct::UnnamedField) => consume_prefix(input, syn::Field::parse_unnamed, true),
+        Some(Construct::FieldValue) => consume_prefix(input, syn::FieldValue::parse, true),
+        // Ordinary items/statements and unambiguous fat-arrow arms inside
+        // opaque macro groups retain their original prefix handling.
+        // Never guess a field or variant grammar without enclosing context.
+        None => {
+            consume_prefix(input, syn::Arm::parse, false)
+                || consume_prefix(input, syn::Item::parse, false)
+                || consume_prefix(input, syn::Stmt::parse, false)
+        }
+    };
+    if parsed {
         input.parse()
     } else {
-        Err(input.error("expected cfg(test) item, statement, match arm, variant or field"))
+        Err(input.error("expected cfg(test) construct in its Rust syntactic context"))
     }
 }
 
 fn walk(
     stream: TokenStream,
+    test_only: bool,
+    visit: &mut impl FnMut(&[TokenTree], bool),
+) -> syn::Result<()> {
+    let constructs = if test_only {
+        Constructs::default()
+    } else {
+        Constructs::parse(&stream)?
+    };
+    walk_tokens(stream, test_only, &constructs, visit)
+}
+
+fn walk_tokens(
+    stream: TokenStream,
     mut test_only: bool,
+    constructs: &Constructs,
     visit: &mut impl FnMut(&[TokenTree], bool),
 ) -> syn::Result<()> {
     let mut tokens: Vec<_> = stream.into_iter().collect();
@@ -178,9 +312,22 @@ fn walk(
         if !test_only && is_punct(token, '#') {
             if tail.get(1).is_some_and(is_cfg_test) {
                 let rest: TokenStream = tail[2..].iter().cloned().collect();
-                let rest: Vec<_> = split_test_construct.parse2(rest)?.into_iter().collect();
+                let construct = constructs
+                    .by_attribute
+                    .get(&span_key(token.span()))
+                    .copied();
+                let rest: Vec<_> =
+                    (|input: ParseStream<'_>| split_test_construct(input, construct))
+                        .parse2(rest)?
+                        .into_iter()
+                        .collect();
                 let end = tail.len() - rest.len();
-                walk(tail[2..end].iter().cloned().collect(), true, visit)?;
+                walk_tokens(
+                    tail[2..end].iter().cloned().collect(),
+                    true,
+                    constructs,
+                    visit,
+                )?;
                 tokens = rest;
                 idx = 0;
                 continue;
@@ -192,7 +339,7 @@ fn walk(
         }
         visit(tail, test_only);
         if let TokenTree::Group(group) = token {
-            walk(group.stream(), test_only, visit)?;
+            walk_tokens(group.stream(), test_only, constructs, visit)?;
         }
         idx += 1;
     }
@@ -251,8 +398,8 @@ fn libraries_do_not_print() {
     for name in LIBRARIES {
         rust_files(
             &compiler().join(name).join("src"),
-            &mut |path, tokens, test_file| {
-                walk(tokens, test_file, &mut |tokens, test_only| {
+            &mut |path, tokens, test_file, constructs| {
+                walk_tokens(tokens, test_file, constructs, &mut |tokens, test_only| {
                     if test_only {
                         return;
                     }
@@ -276,8 +423,10 @@ fn libraries_do_not_print() {
 fn every_active_code_has_an_emitter() {
     let mut emitted = HashSet::new();
     for krate in diagnostic_crates() {
-        rust_files(&krate.join("src"), &mut |path, tokens, test_file| {
-            walk(tokens, test_file, &mut |tokens, test_only| {
+        rust_files(
+            &krate.join("src"),
+            &mut |path, tokens, test_file, constructs| {
+                walk_tokens(tokens, test_file, constructs, &mut |tokens, test_only| {
                 if test_only {
                     return;
                 }
@@ -294,7 +443,8 @@ fn every_active_code_has_an_emitter() {
                 }
             })
             .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        });
+            },
+        );
     }
     let missing: Vec<_> = Code::all()
         .filter(|code| !emitted.contains(&format!("{code:?}")))
@@ -317,25 +467,30 @@ fn every_active_code_has_a_witness() {
             if !dir.is_dir() {
                 continue;
             }
-            rust_files(&dir, &mut |path, tokens, test_file| {
-                walk(tokens, test_only || test_file, &mut |tokens, test_only| {
-                    if !test_only {
-                        return;
-                    }
-                    if let Some(variant) = code_variant(tokens) {
-                        witnessed_variants.insert(variant);
-                    }
-                    if let TokenTree::Literal(literal) = &tokens[0] {
-                        for word in literal
-                            .to_string()
-                            .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
-                        {
-                            if let Some(&id) = active_ids.get(word) {
-                                witnessed_ids.insert(id);
+            rust_files(&dir, &mut |path, tokens, test_file, constructs| {
+                walk_tokens(
+                    tokens,
+                    test_only || test_file,
+                    constructs,
+                    &mut |tokens, test_only| {
+                        if !test_only {
+                            return;
+                        }
+                        if let Some(variant) = code_variant(tokens) {
+                            witnessed_variants.insert(variant);
+                        }
+                        if let TokenTree::Literal(literal) = &tokens[0] {
+                            for word in literal
+                                .to_string()
+                                .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+                            {
+                                if let Some(&id) = active_ids.get(word) {
+                                    witnessed_ids.insert(id);
+                                }
                             }
                         }
-                    }
-                })
+                    },
+                )
                 .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             });
         }
@@ -378,10 +533,10 @@ fn out_of_line_test_modules_are_test_code() {
     }
     let mut seen = Vec::new();
     let mut sites = Vec::new();
-    rust_files(&root, &mut |path, tokens, test_file| {
+    rust_files(&root, &mut |path, tokens, test_file, constructs| {
         let name = path.strip_prefix(&root).unwrap().display().to_string();
         seen.push((name.clone(), test_file));
-        walk(tokens, test_file, &mut |tokens, test_only| {
+        walk_tokens(tokens, test_file, constructs, &mut |tokens, test_only| {
             if let Some((site, _)) = print_site(tokens).filter(|_| !test_only) {
                 sites.push(format!("{name}: {site}"));
             }
@@ -522,5 +677,80 @@ fn cfg_test_initializer_fields_stop_at_adjacent_production_fields() {
         "#,
         &["Before", "After", "Last"],
         &["TestThen", "TestElse"],
+    );
+}
+
+#[test]
+fn cfg_test_generic_struct_field_owns_entire_declared_type() {
+    assert_cfg_scope(
+        r#"
+        struct Named {
+            before: [u8; Code::Before as usize],
+            #[cfg(test)]
+            only: Pair<u8, [u8; Code::Test as usize]>,
+            after: [u8; Code::Live as usize],
+        }
+        "#,
+        &["Before", "Live"],
+        &["Test"],
+    );
+}
+
+#[test]
+fn cfg_test_generic_enum_field_owns_entire_declared_type() {
+    assert_cfg_scope(
+        r#"
+        enum Choice {
+            Named {
+                before: [u8; Code::Before as usize],
+                #[cfg(test)]
+                only: Pair<u8, [u8; Code::Test as usize]>,
+                after: [u8; Code::LiveField as usize],
+            },
+            Live([u8; Code::LiveVariant as usize]),
+        }
+        "#,
+        &["Before", "LiveField", "LiveVariant"],
+        &["Test"],
+    );
+}
+
+#[test]
+fn cfg_test_comparison_initializer_uses_expression_grammar() {
+    assert_cfg_scope(
+        r#"
+        fn create() -> Named {
+            Named {
+                before: Code::Before,
+                #[cfg(test)]
+                only: Code::TestLeft < Code::TestRight,
+                #[cfg(not(test))]
+                after: Code::LiveLeft > Code::LiveRight,
+                last: Code::Last,
+            }
+        }
+        "#,
+        &["Before", "LiveLeft", "LiveRight", "Last"],
+        &["TestLeft", "TestRight"],
+    );
+}
+
+#[test]
+fn cfg_test_opaque_macro_tokens_remain_visible() {
+    assert_cfg_scope(
+        r#"
+        macro_rules! example {
+            () => {
+                Code::Before;
+                #[cfg(test)]
+                fn helper() {
+                    Code::Test;
+                }
+                Code::After;
+            };
+        }
+        "#,
+        &["Before", "After"],
+        &["Test"],
     );
 }
