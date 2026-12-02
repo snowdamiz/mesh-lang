@@ -1,5 +1,7 @@
 //! Check Mesh proof terms against definitions generated from the checked program.
 
+#[path = "verify_proof_contextual.rs"]
+pub(crate) mod contextual;
 #[path = "verify_dependent_builtins.rs"]
 pub(crate) mod dependent_builtins;
 #[path = "verify_dependent_model.rs"]
@@ -51,7 +53,16 @@ pub(crate) fn check(
     settings: Settings<'_>,
 ) -> Result<Verdict, EncodingError> {
     let model = session.translate(actual.0, actual.1, expected)?;
-    let source = render(model, expected.function, proof)
+    check_model(model, expected.function, proof, settings)
+}
+
+fn check_model(
+    model: model::KernelModel,
+    expected: &MirFunction,
+    proof: &ProofTerm,
+    settings: Settings<'_>,
+) -> Result<Verdict, EncodingError> {
+    let source = render(model, expected, proof)
         .map_err(|reason| EncodingError::new(Code::ProofRejected, reason))?;
     check_artifact(source, &["mesh_law".to_owned()], settings)?;
     Ok(Verdict::Verified)

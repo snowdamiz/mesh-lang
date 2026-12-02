@@ -1,0 +1,23 @@
+context from ContextAdmission import Reading
+context from ContextAdmission import Choice
+from ContextAdmission import adjust
+
+law adjust(reading :: Reading, choice :: Choice, pair :: (Int, Bool)) -> (Reading, Choice, (Int, Bool)) do
+  case choice do
+    Count(n) -> (Reading {
+      sample: reading.sample,
+      ready: reading.ready,
+      amount: n + reading.amount
+    }, Flag(reading.ready), (reading.amount, reading.ready))
+    Flag(active) -> (Reading {
+      ready: active,
+      amount: reading.amount,
+      sample: reading.sample
+    }, Waiting, pair)
+    Waiting -> (Reading {
+      sample: reading.sample,
+      amount: reading.amount + 1,
+      ready: reading.ready
+    }, Count(reading.amount), pair)
+  end
+end

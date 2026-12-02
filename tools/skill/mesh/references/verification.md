@@ -108,6 +108,106 @@ rerun verification. Expect exit 1 and `falsified`. Replay `inputs` against
 the compiled function and compare `expected` with `actual`. Restore the
 implementation and rerun verification.
 
+## Bind a result law that refers to a public nominal type
+
+A context import is distinct from a target import. Each context line selects
+one public type from the target's own module. It supplies the checked type
+definition, including its public constructors, to the expected expression:
+
+```text
+context from Policy import State
+context from Policy import Decision
+from Policy import assess
+
+law assess(state :: State, bytes :: Int) -> (State, Decision) do
+  if bytes > state.remaining do
+    (state, Deferred(1))
+  else
+    (State { remaining: state.remaining - bytes }, Accepted)
+  end
+end
+```
+
+This example assumes that ordinary `Policy` source declares public `State`
+(a struct with `remaining :: Int`), `Decision` (a sum type with `Accepted`
+and `Deferred(Int)`), and the matching public function. Context imports
+precede laws, use one type per line, and apply to every result law in that
+file. They are not law targets. They do not expose the rest of the module's
+exports, private declarations or functions.
+
+The contextual authored-result candidate first performs **binding, ordinary
+type checking and restricted typed MIR admission**. It accepts unambiguous
+non-generic structs and ordinary sum types
+declared publicly in the target's own same-package, importable module,
+with closed `Int`, `Bool`, or tuple fields. The law signature must exactly
+match the checked target; it can use those types, scalar types and tuples.
+Use ordinary unqualified type and constructor spellings in the expected
+expression. Duplicate/ambiguous type or constructor names, aliases as
+context imports, resource types, plaintext types, schemas, indexed/generic
+types, other-module or dependency contexts, and function imports are not
+supported. Trait imports are not included. A private target still requires
+an explicit private *target* import; context imports are public-only.
+
+`meshc verify . --list --json` binds and checks the expected expression and
+includes the resolved module, type names and checked layouts in its
+requirement digest. Changing a selected field or constructor changes this
+digest; the existing digest for laws without context is unchanged.
+
+**A listed or admitted contextual law is not verified.** During verification,
+the compiler attempts to lower the expected body in a standalone namespace
+and compare the checked owner, selected layouts (including sum tags), and
+typed model signatures against the real project. This is restricted to the
+existing model's supported expressions and explicitly selected concrete
+nominal families. Admission alone still never satisfies the requirement.
+
+The restricted authored-result route requires a proof:
+
+```text
+proof choose do
+  cases allow do
+    false -> refl
+    true -> refl
+  end
+end
+```
+
+For a law named `choose`, `allow` must be a Bool parameter of that law.
+Use `refl` only when the two admitted bodies really are definitionally
+equal. The initial route accepts `refl` and cases of
+available Bool parameters, including nested splits on distinct parameters.
+The entire retained executable model must be total, division-free and
+nonrecursive: Int/Bool values, selected concrete nominal values, tuples
+with at least two fields, supported wrapping Int/scalar operations, lexical
+bindings, projections, constructors, conditionals and dependency-ordered
+concrete calls. Matches must have one irrefutable pattern, or cover each
+Bool/tag once with irrefutable fields; other pattern matrices are out of
+scope. Discarded initializers, helpers and every branch are checked as well.
+Lists, Unit intermediates, rigid or indexed forms, division, remainder,
+early returns, effectful calls and other proof forms are not supported.
+
+The reference route renders the admitted model, then checks the actual
+versus expected equality with Lean (and ConLeche for `--verdict`). The
+native route translates that very same typed model into the dependent
+core, checks the universally quantified equality of the two distinct
+root applications with the authored evidence, and checks the independent
+dependent checker for `--verdict`. Neither backend falls back to another.
+Missing proof, unsupported model or unsupported proof forms remain
+`LawUnverified` (V0002); a rejected authored proof is not a verified law.
+
+Native emission uses the existing dependent proof artifact with one
+public/private requirement and the checked project-model digest. Replay
+with `--project` repeats binding, type checking, admission, translation
+and checking the current authored proof before matching the saved
+requirement and complete ordered declaration model. Detached replay
+checks saved evidence only, not current project applicability. Existing
+laws without context retain their verification forms.
+
+This source candidate requires hosted qualification with both backends,
+independent verdicts, compiled regressions and project-bound replay before
+it can be treated as supported. It adds neither reachable-input implication
+nor signed division/remainder or early-return semantics, and cannot yet
+establish a quota transition that requires those features.
+
 ## Prove a named property
 
 Save these theorems in `laws/retry-properties.law` beside the result law.

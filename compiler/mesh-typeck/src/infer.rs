@@ -4772,6 +4772,22 @@ pub fn infer(parse: &Parse) -> TypeckResult {
 /// symbols from already-type-checked dependency modules, which are
 /// pre-seeded into the type environments before inference begins.
 pub fn infer_with_imports(parse: &Parse, import_ctx: &ImportContext) -> TypeckResult {
+    infer_with_imports_impl(parse, import_ctx, false)
+        .expect("ordinary imports do not use strict nominal context validation")
+}
+
+pub(crate) fn infer_with_nominal_context(
+    parse: &Parse,
+    import_ctx: &ImportContext,
+) -> Result<TypeckResult, (String, String)> {
+    infer_with_imports_impl(parse, import_ctx, true)
+}
+
+fn infer_with_imports_impl(
+    parse: &Parse,
+    import_ctx: &ImportContext,
+    strict_nominal_context: bool,
+) -> Result<TypeckResult, (String, String)> {
     let mut ctx = InferCtx::new();
     ctx.project_modules = import_ctx.project_modules.clone();
     ctx.current_module = import_ctx.current_module.clone();
@@ -4890,6 +4906,33 @@ pub fn infer_with_imports(parse: &Parse, import_ctx: &ImportContext) -> TypeckRe
     });
 
     let builtin_types = builtin_type_names(&env, &type_registry, &trait_registry);
+    if strict_nominal_context {
+        let mut names = Vec::new();
+        for exports in import_ctx.module_exports.values() {
+            for name in exports.struct_defs.keys() {
+                names.push((name, name));
+            }
+            for (name, def) in &exports.sum_type_defs {
+                names.push((name, name));
+                names.extend(def.variants.iter().map(|variant| (name, &variant.name)));
+            }
+        }
+        names.sort_unstable();
+        let mut seen = FxHashSet::default();
+        for (nominal, name) in names {
+            if builtin_types.contains(name)
+                || is_known_type(name, &type_registry)
+                || env.lookup(name).is_some()
+                || matches!(
+                    name.as_str(),
+                    "Self" | "Fun" | "Succ" | crate::proof_values::PROOF_TYPE
+                )
+                || !seen.insert(name)
+            {
+                return Err((nominal.clone(), name.clone()));
+            }
+        }
+    }
     ctx.builtin_types = builtin_types.clone();
 
     // Pre-seed with imported trait defs (XMOD-05: globally visible)
@@ -5586,7 +5629,7 @@ pub fn infer_with_imports(parse: &Parse, import_ctx: &ImportContext) -> TypeckRe
         .map(|(mod_name, functions)| (mod_name.clone(), functions.keys().cloned().collect()))
         .collect();
 
-    TypeckResult {
+    Ok(TypeckResult {
         proof_values: local_proof_values,
         types: resolved_types,
         errors: ctx.errors,
@@ -5611,7 +5654,7 @@ pub fn infer_with_imports(parse: &Parse, import_ctx: &ImportContext) -> TypeckRe
         fn_constraints,
         assoc_projections,
         plaintext: plaintext.facts,
-    }
+    })
 }
 
 fn register_crypto_v2_types(type_registry: &mut TypeRegistry) {
