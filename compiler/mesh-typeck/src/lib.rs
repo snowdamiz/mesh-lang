@@ -30,6 +30,7 @@ pub mod env;
 pub mod error;
 pub mod exhaustiveness;
 pub mod infer;
+pub mod lexical_provenance;
 mod ownership;
 mod plaintext;
 mod proof_values;
@@ -361,6 +362,8 @@ pub struct TypeckResult {
     // Nominal/variant pairs whose complete layouts were retained but whose
     // conflicting lexical bindings were withheld in an isolated law.
     pub(crate) layout_only_nominal_constructors: Vec<(String, String)>,
+    /// Checked local binder/reference facts, independent of MIR capture discovery.
+    pub lexical_provenance: lexical_provenance::LexicalProvenance,
     /// References resolved to a top-level function and its selected arity.
     pub function_references: FxHashMap<TextRange, FunctionReference>,
     /// Qualified Queue.pop references resolved through the builtin module, not aliases.

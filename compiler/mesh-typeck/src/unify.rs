@@ -111,6 +111,7 @@ pub struct DeriveNeed {
 /// errors.
 #[derive(Default)]
 pub struct InferCtx {
+    pub(crate) lexical_provenance: crate::lexical_provenance::LexicalProvenance,
     pub function_references: FxHashMap<TextRange, crate::FunctionReference>,
     pub queue_pop_references: FxHashSet<TextRange>,
     pub let_references: FxHashMap<TextRange, TextRange>,
