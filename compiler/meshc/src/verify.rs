@@ -5032,6 +5032,12 @@ law target(value :: Payload) -> Payload do local(value) end
         );
     }
 
+    // With Copy importing Rule, Copy's earlier module ID alone cancels
+    // Rule's displacement by Zzz. An independent module after Rule keeps
+    // the fixture's module-ID versus lowering-index assertion meaningful.
+    const QUEUE_ORDER_SPACER: (&str, &str) =
+        ("spacer.mpl", "fn spacer_value() -> Int = 0\n");
+
     #[test]
     fn queue_pop_generated_origin_and_independent_use_are_checked_before_model_refusal() {
         use mesh_codegen::mir::{MirExpr, MirNativeFunction};
@@ -5065,7 +5071,12 @@ law target(queue :: Queue<Entry>, key :: String) -> Queue<Entry> do
 end
 "#;
         const COPY: &str = "from Rule import Entry\npub fn other(queue :: Queue<Entry>) -> Queue<Entry> do\n  let (_, tail) = Queue.pop(queue)\n  tail\nend\n";
-        let mut fixture = fixture_with_sources("rule.mpl", SOURCE, LAW, &[("copy.mpl", COPY)]);
+        let mut fixture = fixture_with_sources(
+            "rule.mpl",
+            SOURCE,
+            LAW,
+            &[("copy.mpl", COPY), QUEUE_ORDER_SPACER],
+        );
         let owner = owner_index(&fixture);
         let copy = fixture
             .project
@@ -5881,8 +5892,12 @@ end
             "from Rule import Entry\n{}",
             WIDER.replace("List<Int>", "List<Entry>")
         );
-        let mut nested =
-            fixture_with_sources("rule.mpl", &source, &law, &[("copy.mpl", &copy_source)]);
+        let mut nested = fixture_with_sources(
+            "rule.mpl",
+            &source,
+            &law,
+            &[("copy.mpl", &copy_source), QUEUE_ORDER_SPACER],
+        );
         let id = nested.project.graph.resolve("Copy").unwrap();
         let copy = nested
             .project

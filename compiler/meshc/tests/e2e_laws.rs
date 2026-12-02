@@ -5869,21 +5869,47 @@ fn public_helper_selection_does_not_reinterpret_targets_or_overloaded_declaratio
         "from Rule import local\nlaw local(value :: Bool) -> Bool do value end\n",
     );
     let baseline = list(root);
-    assert_eq!(
-        read_json(&baseline, true)["laws"].as_array().unwrap().len(),
-        2
-    );
+    let inventory = read_json(&baseline, true);
+    let laws = inventory["laws"].as_array().unwrap();
+    assert_eq!(laws.len(), 2);
+    let local = laws
+        .iter()
+        .find(|law| law["target"]["function"] == "local")
+        .unwrap();
+    assert_eq!(local["target"]["package"], "law-fixture");
+    assert_eq!(local["target"]["module"], "Rule");
+    assert_eq!(local["target"]["arity"], 1);
+    let target = laws
+        .iter()
+        .find(|law| law["target"]["function"] == "target")
+        .unwrap();
     let baseline_path = root.join(".baseline.json");
     fs::write(&baseline_path, baseline.stdout).unwrap();
     fs::remove_file(root.join("laws/local.law")).unwrap();
     let omitted = on_cli("verify", root)
-        .args(["--list", "--json", "--preserve"])
+        .args(["--json", "--preserve"])
         .arg(&baseline_path)
         .output()
         .unwrap();
-    assert!(!omitted.status.success());
+    assert_eq!(omitted.status.code(), Some(1));
     let report = read_json(&omitted, false);
     assert_eq!(report["preservation"]["preserved"], false);
+    assert_eq!(
+        report["preservation"]["changes"],
+        json!([{
+            "change": "missing",
+            "target": local["target"],
+            "old_location": local["location"],
+            "new_location": null,
+        }])
+    );
+    let remaining = report["laws"].as_array().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["target"], target["target"]);
+    assert_eq!(
+        remaining[0]["requirement_digest"],
+        target["requirement_digest"]
+    );
 
     // Neither arity overloading nor ordinary source syntax is admitted by
     // selecting a public law helper.
