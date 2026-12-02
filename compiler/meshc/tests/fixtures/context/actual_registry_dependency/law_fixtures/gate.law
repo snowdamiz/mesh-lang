@@ -1,0 +1,80 @@
+context from ParserDraft import ParserDraft
+context from ParserRuntime.Transform import ParserContext
+context from Publish import PublishTarget
+context from RecordJson import JsonValue
+from ParserCheck import private check_mesh
+from ParserCheck import check_mesh_tests
+from ParserCheck import sql_refusal_allowed
+from ParserDraft import private check_unique
+from Publish import matches_target
+
+# No SQL refusal other than the compiler's reserved tag for an independently
+# validated balanced JSON hole is a success.
+law sql_refusal_allowed(has_json_hole :: Bool, reason :: String) -> Bool do
+  let tag = "unsupported_json_hole:"
+  if !has_json_hole || String.length(reason) < String.length(tag) do
+    false
+  else
+    String.slice(reason, 0, String.length(tag)) == tag
+  end
+end
+
+law matches_target(target :: PublishTarget, draft :: ParserDraft) -> Bool do
+  if draft.template_id != target.template_id || draft.origin != target.origin
+    || draft.status != target.status do
+    false
+  else
+    case (target.release_commit, draft.release_commit) do
+      (None, None) -> true
+      (Some(a), Some(b)) -> a == b
+      _ -> false
+    end
+  end
+end
+
+# A draft contains one or more tests. Publication uses the complete ordered
+# result list iff every test passes; a failure keeps its 1-based test index.
+law check_mesh_tests(draft :: ParserDraft, context :: ParserContext) -> List<JsonValue>!String do
+  if List.length(draft.tests) == 0 do
+    return Err("parser spec needs at least one test")
+  end
+  let outcomes = List.map(draft.tests, fn(test_case) do check_mesh(draft, test_case, context) end)
+  for index in 0..List.length(outcomes) do
+    case List.get(outcomes, index) do
+      Err(reason) -> return Err("parser test #{index + 1}: " <> reason)
+      _ -> ()
+    end
+  end
+  let results = for outcome in outcomes do
+    outcome?
+  end
+  Ok(results)
+end
+
+# Exact source must not contain ambiguous duplicate members at any nesting
+# level. This validation is a gate-local document restriction, not a change
+# to the parser runtime's structured-record last-wins contract.
+law check_unique(value :: JsonValue) -> Unit!String do
+  case value do
+    JsonObject(entries) ->
+      for (key, _) in entries do
+        let same_keys = List.filter(entries, fn(entry) do
+          let (other, _) = entry
+          key == other
+        end)
+        if List.length(same_keys) != 1 do
+          return Err("duplicate JSON member")
+        end
+      end
+      for (_, child) in entries do
+        check_unique(child)?
+      end
+      Ok(())
+    JsonArray(items) ->
+      for item in items do
+        check_unique(item)?
+      end
+      Ok(())
+    _ -> Ok(())
+  end
+end

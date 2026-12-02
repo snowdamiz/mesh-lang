@@ -1,0 +1,96 @@
+context from ParserSql import CompiledParser
+context from ParserSql import SqlField
+context from RecordJson import JsonValue
+from ParserCheck import compare_sql
+from ParserCheck import private compare_projection
+from ParserResult import same_json
+from ParserRuntime.Value import required
+from ParserRuntime.Value import string_property
+from RecordJson import parse_json_value
+
+# A projection agrees completely iff its status, typed value (or lack
+# thereof), and status-specific detail agree. These are result laws, so
+# the first error also has to be preserved. The caller supplies the Mesh
+# runtime's canonical typed result and the compiler's declared field kind.
+law compare_projection(field :: SqlField, index :: Int, mesh :: JsonValue, sql :: JsonValue) -> Unit!String do
+  let expected_status = string_property(mesh, "status")?
+  let status = string_property(sql, "s#{index}")?
+  let value = required(sql, "v#{index}")?
+  let detail = required(sql, "d#{index}")?
+  if status != expected_status do
+    return Err("ClickHouse field status differs")
+  end
+  let expected_detail = case expected_status do
+    "ok" ->
+      let kind = string_property(mesh, "type")?
+      let expected = required(mesh, "value")?
+      if kind != field.kind do
+        return Err("ClickHouse typed value differs")
+      end
+      # Int64 decimal and Float64 bit strings, Bool and text keep their
+      # JSON kind. Timestamp and structured JSON have explicit SQL encodings.
+      let equal = case (kind, expected, value) do
+        ("timestamp", JsonNumber(token), JsonString(text)) -> token == text
+        ("timestamp", _, _) -> false
+        ("json", _, JsonString(encoded)) -> same_json(expected, parse_json_value(encoded)?)
+        ("json", _, _) -> false
+        _ -> same_json(expected, value)
+      end
+      if !equal do
+        return Err("ClickHouse typed value differs")
+      end
+      JsonNull
+    _ ->
+      if !same_json(JsonNull, value) do
+        return Err("ClickHouse returned a value for a non-success field")
+      end
+      case expected_status do
+        "redacted" -> required(mesh, "token")?
+        "parse_error" -> required(mesh, "code")?
+        _ -> JsonNull
+      end
+  end
+  if same_json(expected_detail, detail) do
+    Ok(())
+  else
+    Err("ClickHouse field detail differs")
+  end
+end
+
+# An accepting matched row has exactly one match column and one status,
+# value and detail column per declared field. Mesh names must follow plan
+# order; SQL member order is irrelevant, but none may be missing, repeated,
+# or additional. No filtering by the sample's expect keys is permitted.
+law compare_sql(plan :: CompiledParser, fields :: JsonValue, sql :: JsonValue) -> Unit!String do
+  let matched = required(sql, "matched")?
+  if !same_json(matched, JsonBool(true)) do
+    case matched do
+      JsonNumber("1") -> ()
+      _ -> return Err("ClickHouse match differs")
+    end
+  end
+  let results = case fields do
+    JsonObject(entries) -> entries
+    _ -> return Err("invalid Mesh field results")
+  end
+  let columns = case sql do
+    JsonObject(entries) -> entries
+    _ -> []
+  end
+  let count = List.length(plan.fields)
+  if List.length(results) != count
+    || List.length(columns) != 1 + 3 * count do
+    return Err("ClickHouse field count differs")
+  end
+  for (index, field) in List.enumerate(plan.fields) do
+    let (name, result) = List.get(results, index)
+    if name != field.name do
+      return Err("ClickHouse field order differs")
+    end
+    case compare_projection(field, index, result, sql) do
+      Err(reason) -> return Err(reason <> " for " <> name)
+      Ok(_) -> ()
+    end
+  end
+  Ok(())
+end

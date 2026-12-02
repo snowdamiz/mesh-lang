@@ -446,34 +446,73 @@ fn normalize_native_path(path: &Path, extension: &str, label: &str) -> Result<Pa
     Ok(normalized)
 }
 
+/// Loaded identity from the manifest used to discover a source package.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SourcePackageIdentity {
+    pub name: String,
+    pub version: String,
+}
+
+impl From<&Manifest> for SourcePackageIdentity {
+    fn from(manifest: &Manifest) -> Self {
+        Self {
+            name: manifest.package.name.clone(),
+            version: manifest.package.version.clone(),
+        }
+    }
+}
+
+/// An exact direct manifest edge; only relative path edges are eligible for
+/// contextual nominal binding. Ordinary dependency discovery is unchanged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DirectPathEdge {
+    pub key: String,
+    pub path: String,
+    pub parent: SourcePackageIdentity,
+}
+
+#[derive(Default)]
+pub(crate) struct SourceDependencyDiscovery {
+    pub packages: BTreeMap<PathBuf, SourcePackageIdentity>,
+    // Retain all root edges, even when DFS has previously visited a package.
+    // Multiple edges to the same root are not unique ownership authority.
+    pub direct_edges: BTreeMap<PathBuf, Vec<Option<DirectPathEdge>>>,
+}
+
 /// The roots of a project's path and git dependencies, and of theirs, each
 /// once. A path dependency is read where it is; a git dependency from its
 /// `meshc deps` checkout under `<project>/.mesh/deps/<name>`. Registry
 /// packages live under `.mesh/packages` and are found separately.
 pub fn source_dependency_roots(project_root: &Path) -> Result<Vec<PathBuf>, Diagnostic> {
-    let manifest_path = project_root.join("mesh.toml");
-    if !manifest_path.is_file() {
-        return Ok(Vec::new());
-    }
-    let mut roots = Vec::new();
-    let mut visited = BTreeSet::new();
-    collect_source_dependency_roots(
-        project_root,
-        project_root,
-        &Manifest::from_file(&manifest_path)?,
-        &mut visited,
-        &mut roots,
-    )?;
-    roots.sort();
-    Ok(roots)
+    Ok(discover_source_dependencies(project_root)?
+        .packages
+        .into_keys()
+        .collect())
 }
 
-fn collect_source_dependency_roots(
+pub(crate) fn discover_source_dependencies(
+    project_root: &Path,
+) -> Result<SourceDependencyDiscovery, Diagnostic> {
+    let manifest_path = project_root.join("mesh.toml");
+    let mut discovered = SourceDependencyDiscovery::default();
+    if manifest_path.is_file() {
+        collect_source_dependencies(
+            project_root,
+            project_root,
+            &Manifest::from_file(&manifest_path)?,
+            true,
+            &mut discovered,
+        )?;
+    }
+    Ok(discovered)
+}
+
+fn collect_source_dependencies(
     project_root: &Path,
     package_root: &Path,
     manifest: &Manifest,
-    visited: &mut BTreeSet<PathBuf>,
-    roots: &mut Vec<PathBuf>,
+    direct: bool,
+    discovered: &mut SourceDependencyDiscovery,
 ) -> Result<(), Diagnostic> {
     for (name, dependency) in &manifest.dependencies {
         let root = match dependency {
@@ -505,12 +544,35 @@ fn collect_source_dependency_roots(
             }
             Dependency::RegistryShorthand(_) | Dependency::Registry { .. } => continue,
         };
-        if !visited.insert(root.clone()) {
+        if direct {
+            let edge = match dependency {
+                Dependency::Path { path }
+                    if !Path::new(path).components().any(|component| {
+                        matches!(component, Component::RootDir | Component::Prefix(_))
+                    }) =>
+                {
+                    Some(DirectPathEdge {
+                        key: name.clone(),
+                        path: path.clone(),
+                        parent: manifest.into(),
+                    })
+                }
+                _ => None,
+            };
+            discovered
+                .direct_edges
+                .entry(root.clone())
+                .or_default()
+                .push(edge);
+        }
+        if discovered.packages.contains_key(&root) {
             continue;
         }
         let dependency_manifest = Manifest::from_file(&root.join("mesh.toml"))?;
-        roots.push(root.clone());
-        collect_source_dependency_roots(project_root, &root, &dependency_manifest, visited, roots)?;
+        discovered
+            .packages
+            .insert(root.clone(), (&dependency_manifest).into());
+        collect_source_dependencies(project_root, &root, &dependency_manifest, false, discovered)?;
     }
     Ok(())
 }

@@ -5,10 +5,12 @@ These are the unchanged parser and its record dependency sources from Bind
 `lib/record`). The two actual pending law files, from
 `lib/parser/laws-pending`, are intentionally unchanged.
 
-Admitting the exact Float primitive is not enough to make
-`unix_integer.law` eligible for V0003: `FieldValue.JsonField` also
-references an unselected dependency-owned `JsonValue`, and its expected
-body calls a private helper. The fixture tests continued binding refusal;
-an isolated checked Float fixture exercises successful semantic binding
-and independent MIR representation refusal. The unrelated helper error in
-`seconds_milliseconds.law` stays a separate task.
+The original `unix_integer.law` omits the explicit dependency-owned
+`JsonValue` selection. The combined fixture adds only that context header
+at test runtime: the law body and exact private `int_value` remain unchanged.
+Both the recursive external nominal layout and the private helper's checked
+identity must pass admission before the genuine proof-model refusal. Removing
+either selection is a binding failure. The separate context-only semantic
+probe remains a regression for dependency ownership, not a surrogate
+`unix_integer` obligation. The original `seconds_milliseconds.law`
+exercises the helper-only boundary on the full package.

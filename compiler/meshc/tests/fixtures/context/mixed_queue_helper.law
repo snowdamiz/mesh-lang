@@ -1,0 +1,8 @@
+context from MixedRule import Marker
+from MixedRule import private make_queue
+from MixedRule import private count_queue
+from MixedRule import target
+
+law target(value :: Int) -> Int do
+  count_queue(make_queue(Marker { value: value }))
+end

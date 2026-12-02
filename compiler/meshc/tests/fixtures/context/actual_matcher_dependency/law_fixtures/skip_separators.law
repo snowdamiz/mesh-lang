@@ -1,0 +1,53 @@
+from MatchTokens import private skip_separators
+context from ParserRuntime.Cursor import ScanInput
+
+# Provisional, unclassified. Intended domain, not a checked premise.
+# source is the exact ScanInput of a valid UTF-8 String, size <= 65536.
+# at is any scalar boundary in [0,size], including recursive skips.
+# Select the earliest nonseparator character start, or EOF. The
+# independent code point classifier does not call separator_width.
+law skip_separators(source :: ScanInput, at :: Int) -> Int do
+  let size = source.size
+  let bytes = source.bytes
+  let width = fn(pos) do
+    if pos < 0 || pos >= size do
+      0
+    else
+      let first = List.get(bytes, pos)
+      if first < 128 do
+        if List.contains([9, 10, 11, 12, 13, 32, 44, 61], first) do
+          1
+        else
+          0
+        end
+      else if first >= 192 && first < 224 && pos + 1 < size do
+        let scalar = (first - 192) * 64 + List.get(bytes, pos + 1) - 128
+        if scalar == 133 || scalar == 160 do
+          2
+        else
+          0
+        end
+      else if first >= 224 && first < 240 && pos + 2 < size do
+        let scalar = (first - 224) * 4096
+          + (List.get(bytes, pos + 1) - 128) * 64
+          + List.get(bytes, pos + 2) - 128
+        if (scalar >= 8192 && scalar <= 8202)
+          || List.contains([5760, 8232, 8233, 8239, 8287, 12288], scalar) do
+          3
+        else
+          0
+        end
+      else
+        0
+      end
+    end
+  end
+  let positions = for pos in at..size when width(pos) == 0
+    && (List.get(bytes, pos) < 128 || List.get(bytes, pos) >= 192) do
+    pos
+  end
+  case positions do
+    [] -> size
+    _ -> List.head(positions)
+  end
+end

@@ -1,0 +1,73 @@
+from MatchTokens import tokenize
+context from ParserRuntime.Cursor import ScanInput
+context from MatchTokens import Token
+context from MatchTokens import TextBody
+
+# Provisional, unclassified. Intended domain, not a checked premise.
+# All valid Mesh Strings. The old byte cap applies before materializing
+# source.bytes. For admitted values independently pair the OLD start
+# predicate (scalar start, nonseparator, following delimiter or zero)
+# with each first separator lead or EOF closing a nonempty run. Retain
+# the source bytes and exact order/count; no production collector call.
+law tokenize(body :: String) -> Result<TextBody, String> do
+  let raw = Bytes.from_utf8(body)
+  let size = Bytes.length(raw)
+  if size > 65536 do
+    return Err("matcher body exceeds 65536 bytes")
+  end
+  let bytes = Bytes.to_list(raw)
+  let at = 0
+  let width = fn(pos) do
+    if pos < 0 || pos >= size do
+      0
+    else
+      let first = List.get(bytes, pos)
+      if first < 128 do
+        if List.contains([9, 10, 11, 12, 13, 32, 44, 61], first) do
+          1
+        else
+          0
+        end
+      else if first >= 192 && first < 224 && pos + 1 < size do
+        let scalar = (first - 192) * 64 + List.get(bytes, pos + 1) - 128
+        if scalar == 133 || scalar == 160 do
+          2
+        else
+          0
+        end
+      else if first >= 224 && first < 240 && pos + 2 < size do
+        let scalar = (first - 224) * 4096
+          + (List.get(bytes, pos + 1) - 128) * 64
+          + List.get(bytes, pos + 2) - 128
+        if (scalar >= 8192 && scalar <= 8202)
+          || List.contains([5760, 8232, 8233, 8239, 8287, 12288], scalar) do
+          3
+        else
+          0
+        end
+      else
+        0
+      end
+    end
+  end
+  let after_separator = fn(pos) do
+    width(pos - 1) == 1 || width(pos - 2) == 2 || width(pos - 3) == 3
+  end
+  let starts = for pos in at..size when width(pos) == 0
+    && (List.get(bytes, pos) < 128 || List.get(bytes, pos) >= 192)
+    && (pos == at || after_separator(pos)) do
+    pos
+  end
+  let stops = for pos in (at + 1)..(size + 1) when (pos == size || width(pos) > 0)
+    && !after_separator(pos) do
+    pos
+  end
+  let tokens = for index in 0..List.length(starts) do
+    Token { start: List.get(starts, index), stop: List.get(stops, index) }
+  end
+  Ok(TextBody {
+    source: ScanInput { raw: raw, bytes: bytes, size: size },
+    tokens: tokens,
+    count: List.length(starts)
+  })
+end

@@ -1,0 +1,6 @@
+[package]
+name = "bind-parser-sql"
+version = "0.1.0"
+
+[dependencies]
+bind-record = { path = "../record" }
