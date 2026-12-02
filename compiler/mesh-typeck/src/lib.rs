@@ -358,6 +358,9 @@ impl FunctionReference {
 /// to determine memory layouts, and the trait registry for trait method
 /// dispatch resolution during MIR lowering.
 pub struct TypeckResult {
+    // Nominal/variant pairs whose complete layouts were retained but whose
+    // conflicting lexical bindings were withheld in an isolated law.
+    pub(crate) layout_only_nominal_constructors: Vec<(String, String)>,
     /// References resolved to a top-level function and its selected arity.
     pub function_references: FxHashMap<TextRange, FunctionReference>,
     /// Each name reference bound by a named let, mapped to that declaration.
@@ -437,6 +440,11 @@ pub struct TypeckResult {
 }
 
 impl TypeckResult {
+    /// Nominal/variant pairs admitted for layout checking only.
+    pub fn layout_only_nominal_constructors(&self) -> &[(String, String)] {
+        &self.layout_only_nominal_constructors
+    }
+
     /// Every error and then every warning, as diagnostics in `file`, the
     /// source that was checked.
     pub fn diagnostics<'a>(
@@ -469,8 +477,9 @@ pub fn check_with_imports(parse: &mesh_parser::Parse, import_ctx: &ImportContext
 
 /// Type-check an expected law body with explicitly selected checked nominal
 /// exports. Ordinary nominal constructors use unqualified registry keys;
-/// unlike normal imports, this entry point refuses any builtin or imported
-/// constructor/type name collision before seeding that registry.
+/// unlike normal imports, this entry point rejects name collisions before
+/// seeding that registry, except for an unused, withheld builtin-conflicting
+/// constructor recorded explicitly as layout-only.
 ///
 /// The caller must supply only public, already-resolved nominal exports with
 /// established declaration identity. An error names the nominal and conflicting
@@ -705,6 +714,159 @@ pub fn collect_exports(parse: &mesh_parser::Parse, typeck: &TypeckResult) -> Exp
 #[cfg(test)]
 mod law_helper_binding_tests {
     use super::*;
+
+    fn nominal_imports(sources: &[(&str, &str)]) -> ImportContext {
+        let mut imports = ImportContext::empty();
+        for &(module, source) in sources {
+            let parse = mesh_parser::parse(source);
+            assert!(parse.ok(), "{:?}", parse.errors());
+            let types = check(&parse);
+            assert!(types.errors.is_empty(), "{:?}", types.errors);
+            imports.module_exports.insert(
+                module.into(),
+                ModuleExports::new(module.into(), &collect_exports(&parse, &types)),
+            );
+        }
+        imports
+    }
+
+    #[test]
+    fn isolated_context_withholds_only_an_unused_conflicting_variant_binding() {
+        let source = "pub type Value do
+  Whole(Int)
+  Decimal(Float)
+  Text(String)
+end
+";
+        let imports = nominal_imports(&[("Owner", source)]);
+        let identity = mesh_parser::parse("fn keep(value :: Value) -> Value = value");
+        let checked = check_with_nominal_context(&identity, &imports).unwrap();
+        assert!(checked.errors.is_empty(), "{:?}", checked.errors);
+        assert_eq!(
+            checked.layout_only_nominal_constructors(),
+            &[("Value".to_owned(), "Text".to_owned())]
+        );
+        let variants = &checked.type_registry.sum_type_defs["Value"].variants;
+        assert_eq!(
+            variants.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(),
+            ["Whole", "Decimal", "Text"]
+        );
+        assert!(matches!(
+            variants[2].fields.as_slice(),
+            [VariantFieldInfo::Positional(ty)] if *ty == Ty::string()
+        ));
+        let other_ctor = mesh_parser::parse("fn make() -> Value = Value.Whole(4)");
+        assert!(check_with_nominal_context(&other_ctor, &imports)
+            .unwrap()
+            .errors
+            .is_empty());
+
+        for body in [
+            r#"fn make() -> Value = Text("value")"#,
+            r#"fn make() -> Value = Value.Text("value")"#,
+            r#"fn make() -> DbValue = DbValue.Text("value")"#,
+            r#"fn make() -> Value do
+  let make = Text
+  make("value")
+end"#,
+            "fn match_value(v :: Value) -> Bool do case v do Text(_) -> true\n _ -> false end end",
+            "fn match_value(v :: Value) -> Bool do case v do Value.Text(_) -> true\n _ -> false end end",
+            "fn match_value(v :: Value) -> Bool do case v do Text -> true\n _ -> false end end",
+            "fn match_value(v :: Value) -> Bool do case v do Value.Text -> true\n _ -> false end end",
+            "fn match_value(v :: DbValue) -> Bool do case v do DbValue.Text(_) -> true\n _ -> false end end",
+            r##"fn render() -> String = "#{Value.Text("value")}" "##,
+        ] {
+            let expected = mesh_parser::parse(body);
+            assert!(expected.ok(), "{body}: {:?}", expected.errors());
+            assert_eq!(
+                check_with_nominal_context(&expected, &imports).err(),
+                Some(("Value".to_owned(), "Text".to_owned())),
+                "{body}"
+            );
+        }
+        let helper = [(
+            "Text".into(),
+            "Owner__Text".into(),
+            Ty::fun(vec![], Ty::int()),
+        )];
+        assert_eq!(
+            check_with_nominal_context_and_law_helpers(&identity, &imports, &helper).err(),
+            Some(("Value".to_owned(), "Text".to_owned()))
+        );
+
+        // Ordinary checking retains both local and builtin qualified
+        // constructors. The strict context's exception is not a new rule
+        // for ordinary modules.
+        let ordinary = check(&mesh_parser::parse(&format!(
+            r#"{source}
+fn value() -> Value = Text("v")
+fn db() -> DbValue = DbValue.Text("d")
+fn qualified() -> Value = Value.Text("q")
+"#
+        )));
+        assert!(ordinary.errors.is_empty(), "{:?}", ordinary.errors);
+        assert!(ordinary.layout_only_nominal_constructors().is_empty());
+    }
+
+    #[test]
+    fn unused_variant_exception_preserves_other_strict_context_collisions() {
+        let expected = mesh_parser::parse("fn keep(n :: Int) -> Int = n");
+        for (source, name, conflicting) in [
+            (
+                "pub struct Text do
+  n :: Int
+end",
+                "Text",
+                "Text",
+            ),
+            (
+                "pub type Collision do
+  Int
+end",
+                "Collision",
+                "Int",
+            ),
+            (
+                "pub type Collision do
+  Some(Int)
+end",
+                "Collision",
+                "Some",
+            ),
+            ("pub type Collision do\n  Fun\nend", "Collision", "Fun"),
+            (
+                "pub type Collision do\n  println\nend",
+                "Collision",
+                "println",
+            ),
+        ] {
+            let imports = nominal_imports(&[("Owner", source)]);
+            assert_eq!(
+                check_with_nominal_context(&expected, &imports).err(),
+                Some((name.to_owned(), conflicting.to_owned())),
+                "{source}"
+            );
+        }
+        let duplicate_types = nominal_imports(&[
+            ("OwnerA", "pub type Shared do\n  Alpha\nend"),
+            ("OwnerB", "pub type Shared do\n  Beta\nend"),
+        ]);
+        assert_eq!(
+            check_with_nominal_context(&expected, &duplicate_types).err(),
+            Some(("Shared".to_owned(), "Shared".to_owned()))
+        );
+        let first = "pub type First do
+  Text(String)
+end";
+        let second = "pub type Second do
+  Text(String)
+end";
+        let imports = nominal_imports(&[("OwnerA", first), ("OwnerB", second)]);
+        assert_eq!(
+            check_with_nominal_context(&expected, &imports).err(),
+            Some(("Second".to_owned(), "Text".to_owned()))
+        );
+    }
 
     #[test]
     fn checked_nominal_context_and_helpers_share_one_collision_checked_environment() {

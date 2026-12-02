@@ -1,0 +1,20 @@
+from Matcher import lower_id_wins
+from Matcher import more_literals_win
+
+# Keep the existing terminal only if it has a smaller ID.
+law lower_id_wins(existing :: Int, candidate :: Int) -> Bool do
+  if candidate <= existing do
+    false
+  else
+    true
+  end
+end
+
+# At equal specificity keep the first path in the traversal preference order.
+law more_literals_win(current :: Int, candidate :: Int) -> Bool do
+  if candidate <= current do
+    false
+  else
+    true
+  end
+end
