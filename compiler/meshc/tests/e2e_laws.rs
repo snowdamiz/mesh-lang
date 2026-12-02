@@ -5708,6 +5708,54 @@ fn explicit_public_helper_binds_actual_retry_cache_delegation_without_proving_it
 }
 
 #[test]
+fn public_helper_selection_requires_module_visibility_outside_file() {
+    let directory = project();
+    let root = directory.path();
+    let inline = r#"module InlineRule do
+  pub fn inline_helper(value :: String) -> String = value
+  pub fn inline_target(value :: String) -> String = inline_helper(value)
+end
+"#;
+    let path = "laws/target.law";
+    let law = "from InlineRule import inline_target\nhelper from InlineRule import inline_helper\nlaw inline_target(value :: String) -> String do inline_helper(value) end\n";
+    write(root, "container.mpl", inline);
+    write(root, path, law);
+    for output in [
+        list(root),
+        on_cli("verify", root).arg("--json").output().unwrap(),
+    ] {
+        fails(&output, "public helper owner is private to its source file");
+        let errors = diagnostics(&output);
+        assert_eq!(errors[0]["code"], "V0101");
+        assert!(errors.iter().all(|d| d["code"] != "V0003"));
+    }
+
+    // Only the inline module's visibility changes; the same public
+    // declarations and identical law now reach the checked model boundary.
+    write(root, "container.mpl", &format!("pub {inline}"));
+    assert_semantic_model_boundary_with_reason(
+        root,
+        path,
+        law,
+        "inline_target",
+        "Public helper law proof model does not support checked signature type",
+    );
+
+    write(
+        root,
+        "plain.mpl",
+        "pub fn plain_helper(value :: String) -> String = value\npub fn plain_target(value :: String) -> String = plain_helper(value)\n",
+    );
+    assert_semantic_model_boundary_with_reason(
+        root,
+        path,
+        "from Plain import plain_target\nhelper from Plain import plain_helper\nlaw plain_target(value :: String) -> String do plain_helper(value) end\n",
+        "plain_target",
+        "Public helper law proof model does not support checked signature type",
+    );
+}
+
+#[test]
 fn public_helper_selection_does_not_reinterpret_targets_or_overloaded_declarations() {
     let directory = project();
     let root = directory.path();

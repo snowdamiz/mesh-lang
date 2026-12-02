@@ -237,6 +237,9 @@ pub(super) fn bind(
                 "expected the target's own importable same-package module",
             ));
         }
+        if access.is_public() && !project.module_visible_outside_file(owner) {
+            return Err(invalid("public helper owner is private to its source file"));
+        }
         if !names.insert(name) || name == "main" || name == law.name {
             return Err(invalid(&format!(
                 "duplicate or reserved {} helper name",
@@ -743,6 +746,9 @@ pub(super) fn prove(
             || modules.len() != signatures.len()
         {
             return Err("private helper law project owner or lowering order disagrees".into());
+        }
+        if access.is_public() && !project.module_visible_outside_file(owner) {
+            return Err("checked public helper owner is private to its source file".into());
         }
         let index = project
             .compilation_order

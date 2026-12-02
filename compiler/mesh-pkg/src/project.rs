@@ -320,10 +320,22 @@ pub struct ProjectData {
     pub module_sources: Vec<String>,
     /// Parsed AST for each module (indexed by ModuleId.0).
     pub module_parses: Vec<mesh_parser::Parse>,
+    private_inline: HashMap<ModuleId, ModuleId>,
     direct_path_context_owners: HashMap<ModuleId, DirectPathContextOwner>,
 }
 
 impl ProjectData {
+    /// Whether discovery permits importing this module from another file.
+    /// File-private inline modules retain the same restriction used when
+    /// linking ordinary imports, regardless of their function exports.
+    pub fn module_visible_outside_file(&self, id: ModuleId) -> bool {
+        self.graph.modules.get(id.0 as usize).is_some_and(|module| {
+            module.id == id
+                && self.graph.resolve(&module.name) == Some(id)
+                && !self.private_inline.contains_key(&id)
+        })
+    }
+
     /// Authority minted only while discovering ordinary file modules; a
     /// dependency root alone is not sufficient. Inline and native-only
     /// modules are deliberately outside the contextual dependency slice.
@@ -860,6 +872,7 @@ fn link(
         compilation_order,
         module_sources,
         module_parses,
+        private_inline,
         direct_path_context_owners: HashMap::new(),
     })
 }
@@ -1850,6 +1863,47 @@ from Baz.Qux import { name1, name2 }
         .unwrap();
         let error = build_project(root).err().unwrap();
         assert!(error.message().contains("is private to"), "{error:?}");
+    }
+
+    #[test]
+    fn module_visibility_outside_file_retains_inline_visibility_authority() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("plain.mpl"),
+            "pub fn plain_helper(value :: String) -> String = value\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("container.mpl"),
+            "module Hidden do\n  pub fn hidden_helper(value :: String) -> String = value\nend\n\npub module Visible do\n  pub fn visible_helper(value :: String) -> String = value\nend\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("main.mpl"),
+            "from Plain import plain_helper\nfrom Visible import visible_helper\n\nfn main() do\n  println(visible_helper(plain_helper(\"ok\")))\nend\n",
+        )
+        .unwrap();
+        let project = build_project(root).unwrap();
+        let checked = check_project(&project, false);
+        assert!(checked.typeck.iter().all(|result| result.errors.is_empty()));
+        for (name, helper, path, visible) in [
+            ("Hidden", "hidden_helper", "container.mpl", false),
+            ("Visible", "visible_helper", "container.mpl", true),
+            ("Plain", "plain_helper", "plain.mpl", true),
+        ] {
+            let id = project.graph.resolve(name).unwrap();
+            let info = project.graph.get(id);
+            assert!(!info.is_entry && info.dependency_root.is_none());
+            assert_eq!(info.path, Path::new(path));
+            assert!(checked.exports[id.0 as usize]
+                .as_ref()
+                .unwrap()
+                .functions
+                .contains_key(helper));
+            assert_eq!(project.module_visible_outside_file(id), visible, "{name}");
+        }
+        assert!(!project.module_visible_outside_file(ModuleId(u32::MAX)));
     }
 
     /// Using an interface adds a dependency on the module defining it,
