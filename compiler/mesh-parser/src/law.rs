@@ -10,6 +10,7 @@ use crate::{Parse, ParseError, SyntaxKind};
 pub struct LawFile {
     pub imports: Vec<LawImport>,
     pub context_imports: Vec<LawContextImport>,
+    pub helper_imports: Vec<LawHelperImport>,
     pub premises: Vec<LawPremise>,
     pub laws: Vec<LawDeclaration>,
     pub proofs: Vec<LawProof>,
@@ -24,6 +25,13 @@ pub struct LawImport {
 
 /// An explicit public type import for the expected expression, not a law target.
 pub struct LawContextImport {
+    pub module: String,
+    pub name: String,
+    pub span: Span,
+}
+
+/// Explicit law-local public function selection, never a law target.
+pub struct LawHelperImport {
     pub module: String,
     pub name: String,
     pub span: Span,
@@ -111,6 +119,7 @@ fn parse_law_file(source: &str) -> Result<LawFile, ParseError> {
     let root = parser.open();
     let mut imports = Vec::new();
     let mut context_imports = Vec::new();
+    let mut helper_imports = Vec::new();
     let mut premises = Vec::new();
     let mut laws = Vec::new();
     let mut proofs = Vec::new();
@@ -123,6 +132,12 @@ fn parse_law_file(source: &str) -> Result<LawFile, ParseError> {
                     context_imports.push(import);
                 }
             }
+            "helper" if laws.is_empty() => {
+                if let Some(import) = parse_helper_import(&mut parser) {
+                    helper_imports.push(import);
+                }
+            }
+            "helper" => parser.error("helper selections must precede laws"),
             "premise" if laws.is_empty() => {
                 if let Some(premise) = parse_premise(&mut parser) {
                     premises.push(premise);
@@ -183,6 +198,7 @@ fn parse_law_file(source: &str) -> Result<LawFile, ParseError> {
     Ok(LawFile {
         imports,
         context_imports,
+        helper_imports,
         premises,
         laws,
         proofs,
@@ -207,6 +223,30 @@ fn parse_context_import(parser: &mut Parser<'_>) -> Option<LawContextImport> {
         return None;
     }
     Some(LawContextImport {
+        module: import.module,
+        name: import.name,
+        span,
+    })
+}
+
+fn parse_helper_import(parser: &mut Parser<'_>) -> Option<LawHelperImport> {
+    let start = parser.current_span().start;
+    parser.advance(); // helper
+    if parser.current_text() != "from" {
+        parser.error("expected `from` after `helper`");
+        return None;
+    }
+    let import = parse_import(parser);
+    let span = Span::new(start, import.span.end);
+    if import.private {
+        parser.report_here(ParseError::new(
+            Code::LawSyntax,
+            "helper selections must name public functions",
+            span,
+        ));
+        return None;
+    }
+    Some(LawHelperImport {
         module: import.module,
         name: import.name,
         span,
@@ -468,6 +508,40 @@ mod tests {
             format!("context Stats.List import Entry\n{LAW}"),
         ] {
             assert!(parse(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn public_helper_selection_is_distinct_from_targets_and_context() {
+        let helper = "helper from Stats.List import local_count";
+        let source = format!(
+            "context from Stats.List import Entry\n{helper}\nfrom Stats.List import count\n{LAW}"
+        );
+        let file = parse(&source).unwrap();
+        assert_eq!(file.imports.len(), 1);
+        assert_eq!(file.imports[0].name, "count");
+        assert_eq!(file.context_imports.len(), 1);
+        assert_eq!(file.helper_imports.len(), 1);
+        let selection = &file.helper_imports[0];
+        assert_eq!(selection.module, "Stats.List");
+        assert_eq!(selection.name, "local_count");
+        let start = source.find(helper).unwrap() as u32;
+        assert_eq!(
+            selection.span,
+            Span::new(start, start + helper.len() as u32)
+        );
+        assert_eq!(
+            file.laws[0].span.start,
+            source.find("law count").unwrap() as u32
+        );
+        for invalid in [
+            format!("{LAW}{helper}\n"),
+            format!("helper from Stats.List import private local_count\n{LAW}"),
+            format!("helper from Stats.List import local_count, other\n{LAW}"),
+            format!("helper from Stats.List import local_count as other\n{LAW}"),
+            format!("helper Stats.List import local_count\n{LAW}"),
+        ] {
+            assert!(parse(&invalid).is_err(), "{invalid}");
         }
     }
 

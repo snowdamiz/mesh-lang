@@ -5620,3 +5620,182 @@ fn mixed_helper_signatures_cover_cross_module_nominals_and_concrete_queues() {
     fails(&output, "checked builtin value signature");
     assert_eq!(diagnostics(&output)[0]["code"], "V0101");
 }
+
+#[test]
+fn explicit_public_helper_binds_actual_retry_cache_delegation_without_proving_it() {
+    let directory = project();
+    let root = directory.path();
+    write(
+        root,
+        "mesh.toml",
+        include_str!("fixtures/context/actual_retry_cache/mesh.toml"),
+    );
+    write(
+        root,
+        "sdk_retry_cache.mpl",
+        include_str!("fixtures/context/actual_retry_cache/sdk_retry_cache.mpl"),
+    );
+    let original = include_str!("fixtures/context/actual_retry_cache/remember_confirmation.law");
+    let header = "from SdkRetryCache import record_write_result\n";
+    let helper = "helper from SdkRetryCache import record_write_result\n";
+    let law = original.replace(header, helper);
+    assert_eq!(
+        original.split_once("law remember_confirmation").unwrap().1,
+        law.split_once("law remember_confirmation").unwrap().1
+    );
+    let path = "laws/remember.law";
+    assert_semantic_model_boundary(root, path, &law, "remember_confirmation");
+    let inventory = read_json(&list(root), true);
+    assert_eq!(inventory["laws"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        inventory["laws"][0]["target"]["package"],
+        "bind-gatewaybatch"
+    );
+    assert_eq!(inventory["laws"][0]["target"]["module"], "SdkRetryCache");
+    let digest = inventory["laws"][0]["requirement_digest"].clone();
+
+    // A genuine helper selection is not a target. Changing the selected
+    // helper's actual body changes the requirement even when its checked
+    // signature, target and selected nominal types stay the same.
+    write(
+        root,
+        "sdk_retry_cache.mpl",
+        &include_str!("fixtures/context/actual_retry_cache/sdk_retry_cache.mpl").replace(
+            "if full(Queue.size(cache.order), cache.limit) do",
+            "if full(Queue.size(cache.order), cache.limit + 1) do",
+        ),
+    );
+    assert_ne!(
+        read_json(&list(root), true)["laws"][0]["requirement_digest"],
+        digest
+    );
+    write(
+        root,
+        "sdk_retry_cache.mpl",
+        include_str!("fixtures/context/actual_retry_cache/sdk_retry_cache.mpl"),
+    );
+    write(
+        root,
+        "other_owner.mpl",
+        "pub fn unrelated(n :: Int) -> Int = n\n",
+    );
+
+    for (bad, reason, code) in [
+        (original.to_owned(), "undefined variable", "E0004"),
+        (law.replace(helper, ""), "undefined variable", "E0004"),
+        (law.replace("helper from SdkRetryCache import record_write_result", "helper from SdkRetryCache import absent"), "missing ordinary public helper declaration", "V0101"),
+        (law.replace("helper from SdkRetryCache import record_write_result", "helper from OtherOwner import unrelated"), "target's own importable same-package module", "V0101"),
+        (law.replace("helper from SdkRetryCache import record_write_result", "helper from SdkRetryCache import valid_retry_key"), "expected one concrete ordinary public helper declaration", "V0101"),
+        (format!("{helper}{law}"), "duplicate or reserved public helper name", "V0101"),
+        (law.replace("from SdkRetryCache import remember_confirmation\n", ""), "Missing target import for", "V0101"),
+        (law.replace("from SdkRetryCache import remember_confirmation\n", "")
+            .replace(helper, "helper from SdkRetryCache import remember_confirmation\n"), "Missing target import for", "V0101"),
+        (format!("{header}{law}"), "conflicts with a target import", "V0101"),
+        (law.replace("context from SdkRetryCache import Confirmation\n", ""), "has unbound or inadmissible type", "V0101"),
+        (law.replace("record_write_result(cache, key, true, now)", "record_write_result(cache, true, true, now)"), "type mismatch", "E0001"),
+        (law.replace("  record_write_result(cache, key, true, now)", "  cache"), "directly used checked function", "V0101"),
+        (law.replace("  record_write_result(cache, key, true, now)", "  let f = record_write_result\n  f(cache, key, true, now)"), "public helper must be used as a direct call", "V0101"),
+        (law.replace("law remember_confirmation", "premise remember_confirmation from SdkRetryCache import recently_confirmed\nlaw remember_confirmation"), "single law without premises", "V0101"),
+        (format!("from SdkRetryCache import recently_confirmed\n{law}\nlaw recently_confirmed(cache :: SdkRetryCache, key :: String, now :: Int) -> Bool do false end\n"), "single law without premises", "V0101"),
+    ] {
+        write(root, path, &bad);
+        let output = list(root);
+        fails(&output, reason);
+        let errors = diagnostics(&output);
+        assert_eq!(errors[0]["code"], code);
+        assert!(errors.iter().all(|d| d["code"] != "V0003"));
+    }
+}
+
+#[test]
+fn public_helper_selection_does_not_reinterpret_targets_or_overloaded_declarations() {
+    let directory = project();
+    let root = directory.path();
+    let implementation = "pub fn local(value :: Bool) -> Bool = value\npub fn target(value :: Bool) -> Bool = local(value)\n";
+    let law = "from Rule import target\nhelper from Rule import local\nlaw target(value :: Bool) -> Bool do local(value) end\n";
+    write(root, "rule.mpl", implementation);
+    write(root, "laws/target.law", law);
+    read_json(&list(root), true);
+
+    // A bare, unused public target import still demands its own law.
+    write(root, "laws/target.law", "from Rule import target\nfrom Rule import local\nlaw target(value :: Bool) -> Bool do value end\n");
+    fails(&list(root), "has no law");
+
+    // Preservation binds the independently required law, not a helper.
+    write(root, "laws/target.law", law);
+    write(
+        root,
+        "laws/local.law",
+        "from Rule import local\nlaw local(value :: Bool) -> Bool do value end\n",
+    );
+    let baseline = list(root);
+    assert_eq!(
+        read_json(&baseline, true)["laws"].as_array().unwrap().len(),
+        2
+    );
+    let baseline_path = root.join(".baseline.json");
+    fs::write(&baseline_path, baseline.stdout).unwrap();
+    fs::remove_file(root.join("laws/local.law")).unwrap();
+    let omitted = on_cli("verify", root)
+        .args(["--list", "--json", "--preserve"])
+        .arg(&baseline_path)
+        .output()
+        .unwrap();
+    assert!(!omitted.status.success());
+    let report = read_json(&omitted, false);
+    assert_eq!(report["preservation"]["preserved"], false);
+
+    // Neither arity overloading nor ordinary source syntax is admitted by
+    // selecting a public law helper.
+    write(
+        root,
+        "rule.mpl",
+        &format!(
+            "{implementation}pub fn local(value :: Bool, extra :: Bool) -> Bool = value && extra\n"
+        ),
+    );
+    fails(
+        &list(root),
+        "one concrete ordinary public helper declaration",
+    );
+    write(root, "rule.mpl", implementation);
+
+    // Even an otherwise valid public function in a direct declared path
+    // dependency cannot become a same-module law helper.
+    let dep = root.join("dep");
+    write(
+        &dep,
+        "mesh.toml",
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &dep,
+        "remote.mpl",
+        "pub fn remote(value :: Bool) -> Bool = value\n",
+    );
+    write(
+        root,
+        "mesh.toml",
+        &format!("{MANIFEST}\n[dependencies]\ndep = {{ path = \"dep\" }}\n"),
+    );
+    write(
+        root,
+        "laws/target.law",
+        &law.replace(
+            "helper from Rule import local",
+            "helper from Remote import remote",
+        )
+        .replace("do local(value)", "do remote(value)"),
+    );
+    fails(&list(root), "target's own importable same-package module");
+
+    write(
+        root,
+        "main.mpl",
+        "helper from Rule import local\nfn main() do nil end\n",
+    );
+    fails(
+        &on_cli("build", root).arg("--json").output().unwrap(),
+        "P0001",
+    );
+}

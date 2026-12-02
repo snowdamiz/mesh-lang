@@ -159,6 +159,16 @@ Git or registry dependency contexts, and function imports are not supported. Tra
 imports are not included. A private target still requires an explicit
 private *target* import; context imports are public-only.
 
+For a single result law without a premise, explicitly select an ordinary
+public function in the target's own module with
+`helper from Module import name`. This is a separate law-file-only
+selection, never a target import, alias, public export, or proof dependency.
+Existing explicit non-target private imports retain their restricted
+meaning. A helper-bearing law must check its exact source declaration,
+signature, selected context and actual/expected native call identities
+before model refusal; admitting these bindings never grants proof or
+replay acceptance. A bare public target import still requires its own law.
+
 `meshc verify . --list --json` binds and checks the expected expression and
 includes the resolved module, type names and checked layouts in its
 requirement digest. External selections also bind the declaring package

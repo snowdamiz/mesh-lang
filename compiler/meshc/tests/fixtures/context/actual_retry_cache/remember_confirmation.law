@@ -1,0 +1,12 @@
+context from SdkRetryCache import Confirmation
+context from SdkRetryCache import SdkRetryCache
+from SdkRetryCache import remember_confirmation
+from SdkRetryCache import record_write_result
+
+# M17: these laws require String, Map, Queue and struct domains.
+
+# The backwards-compatible entry point is exclusively for the writer's
+# confirmed-append branch, and is the same state transition as stored=true.
+law remember_confirmation(cache :: SdkRetryCache, key :: String, now :: Int) -> SdkRetryCache do
+  record_write_result(cache, key, true, now)
+end

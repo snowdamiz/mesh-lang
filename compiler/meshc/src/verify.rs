@@ -11,7 +11,8 @@ use mesh_diagnostics::{Code, Diagnostic, Failed, Reporter, SourceFile};
 use mesh_parser::ast::expr::Expr;
 use mesh_parser::ast::item::{Block, FnDef, Item, LetBinding};
 use mesh_parser::law::{
-    LawContextImport, LawDeclaration, LawFile, LawImport, LawPremise, LawProof, ProofTerm,
+    LawContextImport, LawDeclaration, LawFile, LawHelperImport, LawImport, LawPremise, LawProof,
+    ProofTerm,
 };
 use mesh_parser::{AstNode, SyntaxKind, SyntaxNode};
 use mesh_pkg::project::{laws, CheckedProject, ProjectData};
@@ -1256,6 +1257,7 @@ fn bind_file(
     let LawFile {
         imports,
         context_imports,
+        helper_imports: public_helpers,
         premises,
         laws,
         proofs,
@@ -1307,17 +1309,39 @@ fn bind_file(
             .or_default()
             .push(import);
     }
-    // A private import without a law declaration is a law-local helper,
-    // never an ordinary Mesh import. Keep this slice isolated from
-    // multi-target files and conditional proof selection.
+    // Preserve the existing private-helper convention, but public helpers
+    // are a distinct syntax category; a bare public import remains a
+    // target import and can never disappear into the helper selection.
+    for helper in &public_helpers {
+        if imports.iter().any(|import| import.name == helper.name) {
+            return Err(binding(
+                helper.span,
+                format!(
+                    "Public helper `{}.{}` conflicts with a target import",
+                    helper.module, helper.name,
+                ),
+            ));
+        }
+    }
     let helpers: Vec<_> = imports
         .iter()
         .filter(|import| import.private && !names.contains(import.name.as_str()))
+        .map(private_helpers::HelperSelection::Private)
+        .chain(
+            public_helpers
+                .iter()
+                .map(private_helpers::HelperSelection::Public),
+        )
         .collect();
     if !helpers.is_empty() && (laws.len() != 1 || !premises_by_name.is_empty()) {
         return Err(binding(
-            helpers[0].span,
-            "Private helper imports require a single law without premises".into(),
+            helpers[0].span(),
+            if public_helpers.is_empty() {
+                "Private helper imports require a single law without premises"
+            } else {
+                "Public helper selections require a single law without premises"
+            }
+            .into(),
         ));
     }
     let mut used = BTreeSet::new();
@@ -1389,7 +1413,7 @@ fn bind_law(
     checked: &CheckedProject,
     import: &LawImport,
     context_imports: &[LawContextImport],
-    helper_imports: &[&LawImport],
+    helper_imports: &[private_helpers::HelperSelection<'_>],
     premise: Option<LawPremise>,
     law: LawDeclaration,
     proof: Option<LawProof>,
@@ -2012,7 +2036,7 @@ fn check_law_context(
     checked: &CheckedProject,
     target: ModuleId,
     imports: &[LawContextImport],
-    helper_imports: &[&LawImport],
+    helper_imports: &[private_helpers::HelperSelection<'_>],
     actual_type: &Ty,
     law: &LawDeclaration,
     source: &SourceFile,
@@ -4840,6 +4864,336 @@ law keep(note :: String, value :: CycleRecord) -> CycleRecord do value end
             "{refused}"
         );
         assert!(refused.contains("argument 1 type"), "{refused}");
+    }
+
+    #[test]
+    fn public_contextual_helper_refuses_stale_exports_and_malformed_actual_or_expected_representation(
+    ) {
+        const SOURCE: &str = r#"
+pub struct Payload do
+  text :: String
+end
+pub fn local(value :: Payload) -> Payload do
+  Payload { text: value.text <> "a" }
+end
+pub fn target(value :: Payload) -> Payload = local(value)
+"#;
+        const LAW: &str = r#"context from Rule import Payload
+from Rule import target
+helper from Rule import local
+law target(value :: Payload) -> Payload do local(value) end
+"#;
+        let mut fixture = fixture("rule.mpl", SOURCE, LAW);
+        assert_refused(&fixture, Code::LawUnsupported, "checked field");
+        let owner = owner_index(&fixture);
+        let idx = fixture.law.module_id.0 as usize;
+        let original = fixture.modules[owner].clone();
+
+        // Public symbols are unqualified; the exact checked source
+        // declaration and native representation still bind the call.
+        fixture.modules[owner]
+            .functions
+            .iter_mut()
+            .find(|f| f.name == "local")
+            .unwrap()
+            .params[0]
+            .1 = MirType::Int;
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "native MIR representation disagree",
+        );
+        fixture.modules[owner] = original.clone();
+
+        // A duplicate project MIR definition must remain ambiguous even
+        // though its signature and body are identical.
+        let duplicate = original
+            .functions
+            .iter()
+            .find(|f| f.name == "local")
+            .unwrap()
+            .clone();
+        let other = fixture
+            .modules
+            .iter()
+            .enumerate()
+            .find(|(i, _)| *i != owner)
+            .unwrap()
+            .0;
+        let other_original = fixture.modules[other].clone();
+        fixture.modules[other].functions.push(duplicate);
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "missing uniquely checked helper/target callee",
+        );
+        fixture.modules[other] = other_original;
+
+        let entry = fixture.signatures[owner]
+            .iter()
+            .position(|entry| entry.symbol == "local")
+            .unwrap();
+        let original_entry = fixture.signatures[owner][entry].clone();
+        fixture.signatures[owner][entry].source_file = Some(MirSourceId(usize::MAX));
+        assert_refused(&fixture, Code::LawUnverified, "checked source declaration");
+        fixture.signatures[owner][entry] = original_entry.clone();
+        fixture.signatures[owner][entry].signature = Ty::fun(vec![Ty::int()], Ty::int());
+        assert_refused(&fixture, Code::LawUnverified, "checked source declaration");
+        fixture.signatures[owner][entry] = original_entry;
+
+        let scheme = fixture.checked.exports[idx]
+            .as_ref()
+            .unwrap()
+            .functions
+            .get("local")
+            .unwrap()
+            .clone();
+        fixture.checked.exports[idx]
+            .as_mut()
+            .unwrap()
+            .functions
+            .get_mut("local")
+            .unwrap()
+            .ty = Ty::fun(vec![Ty::int()], Ty::int());
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "public helper visibility or overload identity disagrees",
+        );
+        fixture.checked.exports[idx]
+            .as_mut()
+            .unwrap()
+            .functions
+            .insert("local".into(), scheme);
+
+        let field = fixture
+            .law
+            .expected_types
+            .type_registry
+            .struct_defs
+            .get_mut("Payload")
+            .unwrap();
+        let old_type = field.fields[0].1.clone();
+        field.fields[0].1 = Ty::int();
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "checked contextual nominal layout disagree",
+        );
+        fixture
+            .law
+            .expected_types
+            .type_registry
+            .struct_defs
+            .get_mut("Payload")
+            .unwrap()
+            .fields[0]
+            .1 = old_type;
+
+        let reference = fixture
+            .law
+            .expected_types
+            .function_references
+            .values_mut()
+            .find(|reference| matches!(reference, mesh_typeck::FunctionReference::LawHelper(_)))
+            .unwrap();
+        *reference = mesh_typeck::FunctionReference::LawHelper("unselected".into());
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "unselected checked helper reference",
+        );
+
+        let current = self::fixture("rule.mpl", SOURCE, LAW);
+        let mut changed = self::fixture("rule.mpl", &SOURCE.replace("\"a\"", "\"b\""), LAW);
+        changed.law = current.law;
+        assert_refused(
+            &changed,
+            Code::LawUnverified,
+            "public helper source disagrees with its binding",
+        );
+
+        let private_source = SOURCE.replace("pub fn local", "    fn local");
+        let private_law = LAW.replace(
+            "helper from Rule import local",
+            "from Rule import private local",
+        );
+        let mut private = self::fixture("rule.mpl", &private_source, &private_law);
+        let public = self::fixture("rule.mpl", SOURCE, LAW);
+        assert_ne!(
+            private.law.entry.requirement_digest,
+            public.law.entry.requirement_digest
+        );
+        private.law = public.law;
+        assert_refused(
+            &private,
+            Code::LawUnverified,
+            "public helper visibility or overload identity disagrees",
+        );
+    }
+
+    #[test]
+    fn public_helper_requires_exact_independent_expected_mir_call_span_and_abi() {
+        use mesh_codegen::mir::MirExpr;
+        let fixture = fixture(
+            "rule.mpl",
+            "pub fn local(value :: Bool) -> Bool = value\npub fn target(value :: Bool) -> Bool = local(value)\n",
+            "from Rule import target\nhelper from Rule import local\nlaw target(value :: Bool) -> Bool do local(value) end\n",
+        );
+        let law = &fixture.law;
+        let source = MirSourceId(fixture.project.module_parses.len());
+        let (expected, _) = mesh_codegen::mir::lower::lower_module_to_mir_with_signatures(
+            &law.expected,
+            &law.expected_types,
+            "",
+            &Default::default(),
+            &Default::default(),
+            &[],
+            |_| Some(source),
+        )
+        .unwrap();
+        let callees = verify_proof::checked_callees(
+            &fixture.project,
+            &fixture.checked,
+            &fixture.modules,
+            &fixture.signatures,
+        );
+        let actual_helpers = [callees["local"]];
+        let refs = private_helpers::check_references(
+            &law.expected,
+            &law.expected_types,
+            &law.helpers,
+            None,
+        )
+        .unwrap();
+        let check = |module: &MirModule| {
+            let function = lowered_function(module, "target").unwrap();
+            private_helpers::check_calls(
+                module,
+                function,
+                source,
+                &refs,
+                &law.helpers,
+                &actual_helpers,
+                &fixture.modules,
+                &law.expected_types.type_registry,
+            )
+        };
+        check(&expected).unwrap();
+
+        fn selected_call(expr: &mut MirExpr) -> Option<&mut MirExpr> {
+            if matches!(expr, MirExpr::Call { func, .. } if func.var_name() == Some("local")) {
+                return Some(expr);
+            }
+            for child in expr.children_mut() {
+                if let Some(call) = selected_call(child) {
+                    return Some(call);
+                }
+            }
+            None
+        }
+
+        let mut wrong = expected.clone();
+        let function = wrong
+            .functions
+            .iter_mut()
+            .find(|f| f.name == "target")
+            .unwrap();
+        let MirExpr::Call { source_span, .. } = selected_call(&mut function.body).unwrap() else {
+            unreachable!();
+        };
+        *source_span = Some(MirSourceSpan {
+            file: source,
+            span: Span::new(0, 0),
+        });
+        assert!(check(&wrong)
+            .unwrap_err()
+            .reason
+            .contains("unselected or unbound expected MIR project call"));
+
+        let mut wrong = expected.clone();
+        let function = wrong
+            .functions
+            .iter_mut()
+            .find(|f| f.name == "target")
+            .unwrap();
+        let MirExpr::Call { func, .. } = selected_call(&mut function.body).unwrap() else {
+            unreachable!();
+        };
+        *func = Box::new(MirExpr::Var(
+            "local".into(),
+            MirType::FnPtr(vec![MirType::Int], Box::new(MirType::Bool)),
+        ));
+        assert!(check(&wrong)
+            .unwrap_err()
+            .reason
+            .contains("expected MIR helper call signature or multiplicity disagrees"));
+    }
+
+    #[test]
+    fn modeled_public_helper_law_neither_proves_nor_accepts_matching_scalar_replay() {
+        const SOURCE: &str = "pub fn local(value :: Bool) -> Bool = value\npub fn target(value :: Bool) -> Bool = local(value)\n";
+        const LAW: &str = "from Rule import target\nhelper from Rule import local\nlaw target(value :: Bool) -> Bool do local(value) end\n";
+        let fixture = fixture("rule.mpl", SOURCE, LAW);
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "proof of the selected helper law is not implemented",
+        );
+        let authored = self::fixture(
+            "rule.mpl",
+            SOURCE,
+            &format!("{LAW}proof target do refl end\n"),
+        );
+        assert_refused(
+            &authored,
+            Code::LawUnverified,
+            "proof of the selected helper law is not implemented",
+        );
+
+        // A valid standalone scalar evidence object carrying this exact
+        // helper-bearing requirement is still not a project replay path.
+        use mesh_verify_core::replay::Artifact;
+        use mesh_verify_core::scalar::{Model, Node, Sort};
+        use mesh_verify_core::scalar_certificate::{Certificate, FALSE};
+        let artifact = NativeArtifact::Scalar(
+            Artifact::new(
+                fixture.law.entry.native_requirement(),
+                Model {
+                    inputs: vec![Sort::Bool],
+                    nodes: vec![Node::Input { index: 0 }],
+                    actual: 0,
+                    expected: 0,
+                },
+                Certificate {
+                    nodes: vec![],
+                    gate_roots: vec![FALSE],
+                },
+            )
+            .unwrap(),
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let evidence = directory.path().join("evidence");
+        let error = match prove(
+            &fixture.law,
+            &fixture.project,
+            &fixture.checked,
+            &fixture.modules,
+            &fixture.signatures,
+            verify_proof::Settings {
+                emit: Some(&evidence),
+                verdict: true,
+            },
+            Mode::Replay(&artifact),
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("public helper replay unexpectedly accepted"),
+        };
+        assert_eq!(error.code, Code::LawUnverified);
+        assert!(error
+            .reason
+            .contains("proof of the selected helper law is not implemented"));
+        assert!(!evidence.exists());
     }
 
     #[test]

@@ -94,6 +94,9 @@ For a private function in the same package, use `from Policy import private retr
 
 A single result law can also explicitly select a concrete private helper in its target's own package module with `from Policy import private helper`. When no law has the helper's name, that import binds direct calls in the expected body to the checked declaration, without making it an application export. Inventory records the selected helper's source identity. A single law may combine these helper imports with explicit public nominal context imports; helper signatures must be closed over the selected context. Mixed helper and premise selections, and helper selections in multiple-target files, are rejected. This binding does not add a helper proof calculus: verification reports unsupported only after all selected declarations and native representations agree and the checked types are outside the model. An incomplete proof remains unverified.
 
+Use `helper from Policy import eligible` to select an ordinary public function as a law-local helper in the target's own module. This selection is distinct from `from Policy import eligible`, which still requires a law for that target. Selecting a helper does not satisfy or remove its own separate law obligation. Public helper selections have a separate access-bound requirement identity and use the same check-only admission as private helpers; they do not enable proof or replay acceptance.
+
+
 List the resolved target without a solver.
 
 ```sh

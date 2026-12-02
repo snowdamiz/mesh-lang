@@ -1,11 +1,68 @@
-//! Law-local private helper admission. No helper binding is published as an
+//! Law-local checked helper admission. No helper binding is published as an
 //! ordinary Mesh export, and this admission does not construct proof evidence.
 use super::*;
 use mesh_codegen::mir::{lower::LoweredSignature, types::resolve_type, MirExpr, MirType};
 use mesh_parser::ast::expr::CallExpr;
 use mesh_typeck::{FunctionReference, TypeRegistry, TypeckResult};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HelperAccess {
+    Private,
+    Public,
+}
+
+impl HelperAccess {
+    fn is_public(self) -> bool {
+        self == Self::Public
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::Public => "public",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Private => "Private",
+            Self::Public => "Public",
+        }
+    }
+}
+
+/// Only a legacy explicit private non-target import, or a separately parsed
+/// public helper selection, can enter this checked law-local environment.
+pub(super) enum HelperSelection<'a> {
+    Private(&'a LawImport),
+    Public(&'a LawHelperImport),
+}
+
+impl HelperSelection<'_> {
+    fn parts(&self) -> (&str, &str, Span, HelperAccess) {
+        match self {
+            Self::Private(import) => (
+                &import.module,
+                &import.name,
+                import.span,
+                HelperAccess::Private,
+            ),
+            Self::Public(import) => (
+                &import.module,
+                &import.name,
+                import.span,
+                HelperAccess::Public,
+            ),
+        }
+    }
+
+    pub(super) fn span(&self) -> Span {
+        self.parts().2
+    }
+}
+
 pub(super) struct BoundHelper {
+    access: HelperAccess,
     owner: ModuleId,
     module: String,
     name: String,
@@ -15,16 +72,21 @@ pub(super) struct BoundHelper {
     cst_digest: String,
 }
 
-fn helper_declaration(project: &ProjectData, owner: ModuleId, name: &str) -> Result<FnDef, String> {
+fn helper_declaration(
+    project: &ProjectData,
+    owner: ModuleId,
+    name: &str,
+    access: HelperAccess,
+) -> Result<FnDef, String> {
     let tree = project.module_parses[owner.0 as usize].tree();
     let mut declarations = tree
         .fn_defs()
         .filter(|f| f.name().and_then(|n| n.text()).as_deref() == Some(name));
     let function = declarations
         .next()
-        .ok_or("missing ordinary private helper declaration")?;
+        .ok_or_else(|| format!("missing ordinary {} helper declaration", access.as_str()))?;
     if declarations.next().is_some()
-        || function.visibility().is_some()
+        || function.visibility().is_some() != access.is_public()
         || function.native_decl().is_some()
         || function.export_decl().is_some()
         || function.clustered_decl().is_some()
@@ -48,14 +110,20 @@ fn helper_declaration(project: &ProjectData, owner: ModuleId, name: &str) -> Res
         })
         || (function.body().is_none() && function.expr_body().is_none())
     {
-        return Err("expected one concrete ordinary private helper declaration".into());
+        return Err(format!(
+            "expected one concrete ordinary {} helper declaration",
+            access.as_str()
+        ));
     }
     Ok(function)
 }
 
-fn cst_digest(function: &FnDef) -> String {
+fn cst_digest(function: &FnDef, access: HelperAccess) -> String {
     let mut hash = Sha256::new();
-    hash.update(b"mesh-law-private-helper-cst-v1\0");
+    hash.update(match access {
+        HelperAccess::Private => b"mesh-law-private-helper-cst-v1\0".as_slice(),
+        HelperAccess::Public => b"mesh-law-public-helper-cst-v1\0".as_slice(),
+    });
     hash_syntax(function.syntax(), &mut hash);
     format!("{:x}", hash.finalize())
 }
@@ -83,11 +151,31 @@ fn helper_value_type(ty: &Ty) -> bool {
     }
 }
 
+fn checked_visibility(
+    exports: Option<&mesh_typeck::ExportedSymbols>,
+    name: &str,
+    signature: &Ty,
+    access: HelperAccess,
+) -> bool {
+    exports.is_some_and(|exports| match access {
+        HelperAccess::Private => {
+            !exports.functions.contains_key(name) && exports.private_names.contains(name)
+        }
+        HelperAccess::Public => {
+            !exports.private_names.contains(name)
+                && exports
+                    .functions
+                    .get(name)
+                    .is_some_and(|scheme| scheme.vars.is_empty() && &scheme.ty == signature)
+        }
+    })
+}
+
 pub(super) fn bind(
     project: &ProjectData,
     checked: &CheckedProject,
     owner: ModuleId,
-    imports: &[&LawImport],
+    imports: &[HelperSelection<'_>],
     target_signature: &Ty,
     context: Option<&BTreeMap<String, serde_json::Value>>,
     law: &LawDeclaration,
@@ -124,20 +212,23 @@ pub(super) fn bind(
                 || (context.is_some() && matches!(name.as_str(), "Float" | "Queue"))
         })
         .collect();
-    for import in imports {
+    for selection in imports {
+        let (import_module, name, span, access) = selection.parts();
         let invalid = |reason: &str| {
             Diagnostic::in_file(
                 Code::LawBindingUnresolved,
                 source,
                 format!(
-                    "Invalid private helper import `{}.{}`: {reason}",
-                    import.module, import.name
+                    "Invalid {} helper import `{}.{}`: {reason}",
+                    access.as_str(),
+                    import_module,
+                    name
                 ),
             )
-            .at(import.span, "")
+            .at(span, "")
         };
-        if project.graph.resolve(&import.module) != Some(owner)
-            || import.module != module.name
+        if project.graph.resolve(import_module) != Some(owner)
+            || import_module != module.name
             || module.dependency_root.is_some()
             || module.path.is_absolute()
             || module.is_entry
@@ -146,22 +237,22 @@ pub(super) fn bind(
                 "expected the target's own importable same-package module",
             ));
         }
-        if !names.insert(import.name.clone()) || import.name == "main" {
-            return Err(invalid("duplicate or reserved private helper name"));
+        if !names.insert(name) || name == "main" || name == law.name {
+            return Err(invalid(&format!(
+                "duplicate or reserved {} helper name",
+                access.as_str()
+            )));
         }
         let function =
-            helper_declaration(project, owner, &import.name).map_err(|reason| invalid(&reason))?;
+            helper_declaration(project, owner, name, access).map_err(|reason| invalid(&reason))?;
         let range = function.syntax().text_range();
         let typeck = &checked.typeck[idx];
         let signature = typeck
             .types
             .get(&range)
             .ok_or_else(|| invalid("missing checked helper signature"))?;
-        if typeck.overloaded_fn_names.contains(&import.name)
-            || checked.exports[idx].as_ref().is_none_or(|exports| {
-                exports.functions.contains_key(&import.name)
-                    || !exports.private_names.contains(&import.name)
-            })
+        if typeck.overloaded_fn_names.contains(name)
+            || !checked_visibility(checked.exports[idx].as_ref(), name, signature, access)
             || !allowed(signature)
             || !allowed(target_signature)
             || shadowed
@@ -175,17 +266,22 @@ pub(super) fn bind(
             }));
         }
         helpers.push(BoundHelper {
+            access,
             owner,
             module: module.name.clone(),
-            name: import.name.clone(),
-            symbol: mesh_codegen::verification_function_symbol(&module.name, &import.name, false),
+            name: name.to_owned(),
+            symbol: mesh_codegen::verification_function_symbol(
+                &module.name,
+                name,
+                access.is_public(),
+            ),
             signature: signature.clone(),
             declaration: Location::new(
                 &portable_path(&module.path).map_err(|reason| invalid(&reason))?,
                 &LineIndex::new(&project.module_sources[idx]),
                 Span::new(range.start().into(), range.end().into()),
             ),
-            cst_digest: cst_digest(&function),
+            cst_digest: cst_digest(&function, access),
         });
     }
     // No synthetic imports, extra definitions, or alternate source contexts.
@@ -252,7 +348,13 @@ pub(super) fn check_expected(
             Diagnostic::in_file(
                 Code::LawBindingUnresolved,
                 source,
-                format!("Private helper `{name}` conflicts with an existing binding"),
+                format!(
+                    "{} helper `{name}` conflicts with an existing binding",
+                    helpers
+                        .iter()
+                        .find(|helper| helper.name == name)
+                        .map_or("Private", |helper| helper.access.title())
+                ),
             )
             .at(law.span, "")
         },
@@ -337,14 +439,15 @@ pub(super) fn check_references(
         let call = parse.syntax().descendants().filter_map(CallExpr::cast).find(|call|
             call.callee().is_some_and(|callee| callee.syntax().text_range() == *range
                 && matches!(callee, Expr::NameRef(ref name) if name.text().as_deref() == Some(&helper.name))))
-            .ok_or("private helper must be used as a direct call")?;
+            .ok_or_else(|| format!("{} helper must be used as a direct call", helper.access.as_str()))?;
         let Ty::Fun(params, result) = &helper.signature else {
             return Err("invalid checked helper signature".into());
         };
         let call_range = call.syntax().text_range();
         let mismatch = |detail: String| {
             format!(
-                "private helper call does not match its checked signature: `{}` {detail}",
+                "{} helper call does not match its checked signature: `{}` {detail}",
+                helper.access.as_str(),
                 helper.name
             )
         };
@@ -401,6 +504,29 @@ pub(super) fn digest(
     function: &SyntaxNode,
     helpers: &[BoundHelper],
 ) -> String {
+    if helpers.iter().any(|helper| helper.access.is_public()) {
+        let identities: Vec<_> = helpers
+            .iter()
+            .map(|helper| {
+                (
+                    helper.access.as_str(),
+                    &helper.module,
+                    &helper.name,
+                    &helper.symbol,
+                    helper.signature.to_string(),
+                    &helper.cst_digest,
+                )
+            })
+            .collect();
+        let mut hash = Sha256::new();
+        hash.update(b"mesh-law-explicit-public-helpers-v1\0");
+        hash.update(
+            serde_json::to_vec(&(target, access, identities))
+                .expect("helper identities are serializable"),
+        );
+        hash_syntax(function, &mut hash);
+        return format!("{:x}", hash.finalize());
+    }
     let identities: Vec<_> = helpers
         .iter()
         .map(|h| {
@@ -435,7 +561,11 @@ pub(super) fn mixed_digest(
     let context_identity = contextual_digest(target, access, function, context);
     let helper_identity = digest(target, access, function, helpers);
     let mut hash = Sha256::new();
-    hash.update(b"mesh-law-context-private-helpers-v1\0");
+    hash.update(if helpers.iter().any(|helper| helper.access.is_public()) {
+        b"mesh-law-context-explicit-public-helpers-v1\0".as_slice()
+    } else {
+        b"mesh-law-context-private-helpers-v1\0".as_slice()
+    });
     hash.update(
         serde_json::to_vec(&(context_identity, helper_identity))
             .expect("mixed contextual helper identities are serializable"),
@@ -482,7 +612,7 @@ fn verify_lowered<'a>(
     Ok(callee)
 }
 
-fn check_calls(
+pub(super) fn check_calls(
     expected: &MirModule,
     function: &MirFunction,
     expected_source: MirSourceId,
@@ -590,6 +720,11 @@ pub(super) fn prove(
 ) -> Result<Verdict, verify_solver::EncodingError> {
     // This slice provides checked binding/representation, not a new proof
     // calculus. In particular a proof/replay attempt cannot get V0003.
+    let access = if law.helpers.iter().any(|helper| helper.access.is_public()) {
+        HelperAccess::Public
+    } else {
+        HelperAccess::Private
+    };
     let validate = || -> Result<(), verify_solver::EncodingError> {
         let owner = law.module_id;
         let module = project.graph.get(owner);
@@ -639,31 +774,49 @@ pub(super) fn prove(
         for helper in &law.helpers {
             if helper.owner != owner
                 || helper.module != module.name
+                || (helper.access.is_public()
+                    && project.graph.resolve(&helper.module) != Some(owner))
                 || helper.symbol == law.symbol
                 || helper.symbol
-                    != mesh_codegen::verification_function_symbol(&module.name, &helper.name, false)
+                    != mesh_codegen::verification_function_symbol(
+                        &module.name,
+                        &helper.name,
+                        helper.access.is_public(),
+                    )
             {
-                return Err("checked private helper owner or symbol disagrees".into());
+                return Err(format!(
+                    "checked {} helper owner or symbol disagrees",
+                    helper.access.as_str()
+                )
+                .into());
             }
             let idx = owner.0 as usize;
             if checked.typeck[idx]
                 .overloaded_fn_names
                 .contains(&helper.name)
-                || checked.exports[idx].as_ref().is_none_or(|exports| {
-                    exports.functions.contains_key(&helper.name)
-                        || !exports.private_names.contains(&helper.name)
-                })
+                || !checked_visibility(
+                    checked.exports[idx].as_ref(),
+                    &helper.name,
+                    &helper.signature,
+                    helper.access,
+                )
             {
-                return Err(
-                    "checked private helper visibility or overload identity disagrees".into(),
-                );
+                return Err(format!(
+                    "checked {} helper visibility or overload identity disagrees",
+                    helper.access.as_str()
+                )
+                .into());
             }
-            let declaration = helper_declaration(project, owner, &helper.name)?;
-            if cst_digest(&declaration) != helper.cst_digest
+            let declaration = helper_declaration(project, owner, &helper.name, helper.access)?;
+            if cst_digest(&declaration, helper.access) != helper.cst_digest
                 || u32::from(declaration.syntax().text_range().start()) != helper.declaration.start
                 || u32::from(declaration.syntax().text_range().end()) != helper.declaration.end
             {
-                return Err("checked private helper source disagrees with its binding".into());
+                return Err(format!(
+                    "checked {} helper source disagrees with its binding",
+                    helper.access.as_str()
+                )
+                .into());
             }
             actual_helpers.push(verify_lowered(
                 project,
@@ -780,7 +933,11 @@ pub(super) fn prove(
     validate().map_err(|error| {
         let mut refusal = verify_solver::EncodingError::new(
             Code::LawUnverified,
-            format!("Checked private helper admission refused: {}", error.reason),
+            format!(
+                "Checked {} helper admission refused: {}",
+                access.as_str(),
+                error.reason
+            ),
         );
         refusal.location = error.location;
         refusal
@@ -788,10 +945,18 @@ pub(super) fn prove(
     // Only after both concrete admission gates and all call identities
     // have been checked may we report a genuine proof-model limitation.
     let limitation = if let Some(context) = &law.context {
-        contextual_model_limitation(law, context).or_else(|| law.helpers.iter()
-            .flat_map(|helper| helper.signature.parts())
-            .find(|ty| !contextual_model_signature_type(ty, &context.digest_bindings))
-            .map(|ty| format!("Private helper law proof model does not support checked signature type `{ty}`")))
+        contextual_model_limitation(law, context).or_else(|| {
+            law.helpers
+                .iter()
+                .flat_map(|helper| helper.signature.parts())
+                .find(|ty| !contextual_model_signature_type(ty, &context.digest_bindings))
+                .map(|ty| {
+                    format!(
+                        "{} helper law proof model does not support checked signature type `{ty}`",
+                        access.title()
+                    )
+                })
+        })
     } else {
         std::iter::once(&law.signature)
             .chain(law.helpers.iter().map(|h| &h.signature))
@@ -799,7 +964,8 @@ pub(super) fn prove(
             .find(|ty| !contextual_model_field_type(ty))
             .map(|ty| {
                 format!(
-                    "Private helper law proof model does not support checked signature type `{ty}`"
+                    "{} helper law proof model does not support checked signature type `{ty}`",
+                    access.title()
                 )
             })
     };
@@ -807,7 +973,7 @@ pub(super) fn prove(
         Some(reason) if law.proof.is_none() && matches!(mode, Mode::Verify(_)) =>
             Err(verify_solver::EncodingError::new(Code::LawUnsupported, reason)),
         _ => Err(verify_solver::EncodingError::new(Code::LawUnverified,
-            "Checked private helper admission succeeded; proof of the selected helper law is not implemented")),
+            format!("Checked {} helper admission succeeded; proof of the selected helper law is not implemented", access.as_str()))),
     }
 }
 
