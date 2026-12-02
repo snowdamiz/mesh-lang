@@ -4422,8 +4422,46 @@ fn unverified_ranges_use_the_helper_and_law_source_files() {
     assert_eq!(location["end"], start + expression.len());
 
     write(root, "policy.mpl", POLICY);
-    let law = "from Policy import retry\n\n# δ is measured in bytes\nlaw retry(status :: Int, left :: Int) -> Bool do\n  left % 2 > 0\nend\n";
-    write(root, "laws/retry.law", law);
+    let literal_law = "from Policy import retry\n\n# δ is measured in bytes\nlaw retry(status :: Int, left :: Int) -> Bool do\n  left % 2 > 0\nend\n";
+    write(root, "laws/retry.law", literal_law);
+    let original = read_json(&list(root), true);
+    let requirement = &original["laws"][0];
+    // The old literal-remainder requirement is now supported, but is false
+    // (e.g. retry(429, 2) is true while 2 % 2 > 0 is false).
+    let check_witness = |output: Output| {
+        let result = read_json(&output, false);
+        assert_eq!(diagnostics(&output)[0]["code"], "V0001");
+        let witness = &result["laws"][0];
+        assert_eq!(witness["status"], "falsified");
+        assert_eq!(witness["target"], requirement["target"]);
+        assert_eq!(
+            witness["requirement_digest"],
+            requirement["requirement_digest"]
+        );
+        assert_eq!(witness["location"], requirement["location"]);
+        let status = witness["inputs"]["status"].as_i64().unwrap();
+        let left = witness["inputs"]["left"].as_i64().unwrap();
+        assert_eq!(witness["actual"], matches!(status, 429 | 503) && left > 0);
+        assert_eq!(witness["expected"], left % 2 > 0);
+        assert_ne!(witness["actual"], witness["expected"]);
+    };
+    check_witness(
+        Command::new(env!("CARGO_BIN_EXE_meshc"))
+            .arg("verify")
+            .arg(root)
+            .args(["--backend", "native", "--json", "--verdict"])
+            .env_remove("MESH_VERIFY_TIMEOUT_MS")
+            .output()
+            .unwrap(),
+    );
+    if pinned_solver_available() {
+        check_witness(on_cli("verify", root).arg("--json").output().unwrap());
+    }
+
+    // Keep the source-range diagnostic assertion on a genuinely unsupported
+    // unguarded variable denominator in the law, not in its implementation.
+    let law = literal_law.replace("left % 2", "left % status");
+    write(root, "laws/retry.law", &law);
 
     let output = on_cli("verify", root).arg("--json").output().unwrap();
     let result = read_json(&output, false);
@@ -4435,13 +4473,18 @@ fn unverified_ranges_use_the_helper_and_law_source_files() {
         .as_str()
         .unwrap()
         .ends_with("laws/retry.law"));
+    assert_eq!(result["laws"][0]["status"], "unverified");
+    assert!(result["laws"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("unsupported unguarded variable integer division or remainder"));
     let location = &result["laws"][0]["unsupported_at"];
     assert_eq!(location["path"], "laws/retry.law");
-    let start = law.find("left % 2").unwrap();
+    let start = law.find("left % status").unwrap();
     assert_eq!(diagnostic["spans"][0]["start"], start);
-    assert_eq!(diagnostic["spans"][0]["end"], start + "left % 2".len());
+    assert_eq!(diagnostic["spans"][0]["end"], start + "left % status".len());
     assert_eq!(location["start"], start);
-    assert_eq!(location["end"], start + "left % 2".len());
+    assert_eq!(location["end"], start + "left % status".len());
     assert_eq!(location["line"], 5);
     assert_eq!(location["column"], 3);
     let output = on_cli("verify", root).output().unwrap();
