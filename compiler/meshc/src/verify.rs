@@ -5291,6 +5291,39 @@ end
             .unwrap()
             .source_file = original_source;
         let original = fixture.modules[copy].clone();
+        // This is an independent actual caller, not the law target or
+        // selected helper. Keep its source binding, Queue.pop call and
+        // recorded checked expression type untouched for each mutation.
+        let caller_mutations: [fn(&mut MirFunction); 5] = [
+            |caller| caller.params[0].1 = MirType::Int,
+            |caller| caller.return_type = MirType::Int,
+            |caller| caller.is_closure_fn = true,
+            |caller| {
+                caller
+                    .captures
+                    .push(("unexpected_capture".into(), MirType::Int))
+            },
+            |caller| {
+                caller.body = MirExpr::Block(
+                    vec![caller.body.clone(), MirExpr::IntLit(0, MirType::Int)],
+                    MirType::Int,
+                )
+            },
+        ];
+        for mutate in caller_mutations {
+            let caller = fixture.modules[copy]
+                .functions
+                .iter_mut()
+                .find(|function| function.name == "other")
+                .unwrap();
+            mutate(caller);
+            assert_refused(
+                &fixture,
+                Code::LawUnverified,
+                "checked signature and native MIR representation disagree for `other`",
+            );
+            fixture.modules[copy] = original.clone();
+        }
         fixture.modules[copy].queue_pop_origins.clear();
         assert_refused(
             &fixture,
@@ -5331,6 +5364,107 @@ end
             &fixture,
             Code::LawUnverified,
             "shadowed Queue.pop runtime symbol",
+        );
+    }
+
+    #[test]
+    fn queue_pop_conflicting_wider_source_type_cannot_disappear_with_its_emission() {
+        use mesh_codegen::mir::MirExpr;
+        const SOURCE: &str = r#"pub struct List_of_Int_end do
+  value :: Int
+end
+fn allowed(n :: Int) -> Bool = n > 0
+pub fn target(queue :: Queue<List_of_Int_end>, n :: Int) -> Queue<List_of_Int_end> do
+  if allowed(n) do
+    let (_, tail) = Queue.pop(queue)
+    tail
+  else
+    queue
+  end
+end
+"#;
+        const LAW: &str = r#"context from Rule import List_of_Int_end
+from Rule import target
+from Rule import private allowed
+law target(queue :: Queue<List_of_Int_end>, n :: Int) -> Queue<List_of_Int_end> do
+  if allowed(n) do
+    let (_, tail) = Queue.pop(queue)
+    tail
+  else
+    queue
+  end
+end
+"#;
+        const WIDER: &str = "pub fn other(queue :: Queue<List<Int>>) -> Queue<List<Int>> do\n  let (_, tail) = Queue.pop(queue)\n  tail\nend\n";
+        // An unrelated wider source use with a different actual emitted
+        // label is not an authority for, nor an obstruction to, admission.
+        let different = fixture_with_sources(
+            "rule.mpl",
+            SOURCE,
+            LAW,
+            &[("copy.mpl", &WIDER.replace("List<Int>", "List<Bool>"))],
+        );
+        assert_refused(&different, Code::LawUnsupported, "checked signature type");
+
+        let mut fixture = fixture_with_sources("rule.mpl", SOURCE, LAW, &[("copy.mpl", WIDER)]);
+        let owner = owner_index(&fixture);
+        let copy = fixture
+            .project
+            .compilation_order
+            .iter()
+            .position(|id| fixture.project.graph.get(*id).name == "Copy")
+            .unwrap();
+        let owner_origin = &fixture.modules[owner].queue_pop_origins[0];
+        let copy_origin = &fixture.modules[copy].queue_pop_origins[0];
+        assert_eq!(owner_origin.symbol, "__queue_pop_List_of_Int_end");
+        assert_eq!(copy_origin.symbol, owner_origin.symbol);
+        assert_ne!(owner_origin.element, copy_origin.element);
+        assert_eq!(copy_origin.element, Ty::list(Ty::int()));
+        let actual_id = fixture.project.compilation_order[copy];
+        assert_eq!(
+            fixture.checked.typeck[actual_id.0 as usize]
+                .queue_pop_references
+                .len(),
+            1
+        );
+        // Present copy: the wider checked element is not the selected
+        // nominal even though the spelling is identical.
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "unsupported checked Queue element type",
+        );
+
+        // Missing copy: remove the generated body, its origin and the MIR
+        // call, leaving the independent checked source use intact. Neither
+        // existing-definition checks nor residual MIR references can detect
+        // this case; the complete lowering spelling must account for it.
+        let generated = fixture.modules[copy].queue_pop_origins[0].definition_index;
+        fixture.modules[copy].functions.remove(generated);
+        fixture.modules[copy].queue_pop_origins.clear();
+        fixture.modules[copy]
+            .functions
+            .iter_mut()
+            .find(|function| function.name == "other")
+            .unwrap()
+            .body = MirExpr::Var("queue".into(), MirType::Ptr);
+        assert!(fixture.modules[copy].queue_pop_origins.is_empty());
+        assert!(fixture.modules[copy].functions.iter().all(|function| {
+            function.name != "__queue_pop_List_of_Int_end"
+                && function.body.descendants().into_iter().all(|expr| {
+                    !matches!(expr, MirExpr::Var(name, _) | MirExpr::MakeClosure { fn_name: name, .. } if name == "__queue_pop_List_of_Int_end")
+                })
+        }));
+        assert_eq!(
+            fixture.checked.typeck[actual_id.0 as usize]
+                .queue_pop_references
+                .len(),
+            1
+        );
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "actual Queue.pop specialization lacks checked emission origin",
         );
     }
 

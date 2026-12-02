@@ -1,6 +1,6 @@
 //! Check-only admission of the compiler's concrete, direct Queue.pop specialization.
 use super::*;
-use mesh_codegen::mir::{QueuePopOrigin, QueuePopUse};
+use mesh_codegen::mir::{lower::queue_pop_specialization_symbol, QueuePopOrigin, QueuePopUse};
 
 // Neither flattened symbol names nor TyCon equality (which ignores display
 // prefixes) identifies a selected nominal. Resolve every occurrence against
@@ -126,10 +126,10 @@ fn element(
 // its constructor in specialization spelling even when the selected type
 // checker treats them as the same ordinary struct.
 fn specialization_symbol(ty: &Ty) -> Option<String> {
-    let (name, suffix) = match ty {
-        Ty::Con(con) => (con.name.as_str(), ""),
+    let name = match ty {
+        Ty::Con(con) => con.name.as_str(),
         Ty::App(head, args) if args.is_empty() => match head.as_ref() {
-            Ty::Con(con) => (con.name.as_str(), "_of__end"),
+            Ty::Con(con) => con.name.as_str(),
             _ => return None,
         },
         _ => return None,
@@ -137,7 +137,7 @@ fn specialization_symbol(ty: &Ty) -> Option<String> {
     if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return None;
     }
-    Some(format!("__queue_pop_{name}{suffix}"))
+    Some(queue_pop_specialization_symbol(ty))
 }
 
 fn queue_element(
@@ -396,13 +396,12 @@ fn relevant_checked_uses(
             let Ty::Fun(_, result) = types.types.get(range)? else {
                 return None;
             };
-            let Ty::Tuple(parts) = result.as_ref() else {
-                return None;
-            };
-            let [element, _] = parts.as_slice() else {
-                return None;
-            };
-            (specialization_symbol(element).as_deref() == Some(symbol)).then_some(MirSourceSpan {
+            // Use exactly the lowerer's element extraction and complete
+            // spelling here, including types outside our admitted fragment.
+            // A wider checked type may flatten to a selected nominal's
+            // symbol even when the conflicting MIR emission is absent.
+            let element = result.parts().next()?;
+            (queue_pop_specialization_symbol(element) == symbol).then_some(MirSourceSpan {
                 file: source,
                 span: Span::new(range.start().into(), range.end().into()),
             })
@@ -462,7 +461,16 @@ fn checked_call_owner(
     if recorded.next().is_some() {
         return Err("ambiguous Queue.pop lowered expression type".into());
     }
-    checked_pair(result, item, &types.type_registry, context)
+    checked_pair(result, item, &types.type_registry, context)?;
+    // The caller may be an additional ordinary source function from a
+    // different checked module, not one of the law's target/helpers. Apply
+    // the same native representation gate to that exact lowered body too.
+    verify_proof::model::check_contextual_function_representation(verify_proof::CheckedCallee {
+        function,
+        signature: &entry.signature,
+        registry: &types.type_registry,
+        lowering: Some(entry),
+    })
 }
 
 fn validate_definition(

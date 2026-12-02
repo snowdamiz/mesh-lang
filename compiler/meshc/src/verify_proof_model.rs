@@ -3070,7 +3070,7 @@ fn check_contextual_aggregate_sizes(
 
 /// Require exact function slots from the checked signature, not a model
 /// approximation of an unsupported source type.
-fn check_contextual_function_representation(
+pub(crate) fn check_contextual_function_representation(
     callee: CheckedCallee<'_>,
 ) -> Result<(), EncodingError> {
     let Ty::Fun(params, result) = callee.signature else {

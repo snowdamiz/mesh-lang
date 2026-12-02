@@ -646,6 +646,16 @@ fn mir_type_to_sql_type(ty: &MirType) -> &'static str {
     }
 }
 
+/// The actual flattened Queue.pop specialization label. This spelling is
+/// useful for accounting for all possible symbol collisions, but is not a
+/// checked source type or definition identity.
+pub fn queue_pop_specialization_symbol(element: &Ty) -> String {
+    format!(
+        "__queue_pop_{}",
+        Lowerer::ty_specialization_component(element)
+    )
+}
+
 impl<'a> Lowerer<'a> {
     fn new(
         typeck: &'a TypeckResult,
@@ -12998,7 +13008,7 @@ impl<'a> Lowerer<'a> {
     /// here so the element takes a tuple field's form (an aggregate of one
     /// word inline), not the queue slot's (always boxed).
     fn resolve_queue_pop(&mut self, elem_ty: &Ty, checked_site: Option<TextRange>) -> String {
-        let name = format!("__queue_pop_{}", Self::ty_specialization_component(elem_ty));
+        let name = queue_pop_specialization_symbol(elem_ty);
         let request = self.lowered_signatures.is_some().then(|| QueuePopUse {
             callee: checked_site.and_then(|range| self.source_location(range)),
             element: elem_ty.clone(),
