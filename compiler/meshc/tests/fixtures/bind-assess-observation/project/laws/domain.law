@@ -1,0 +1,24 @@
+context from IngestQuota import ProjectLimits
+context from IngestQuota import ProjectState
+context from IngestQuota import QuotaTime
+from IngestQuota import valid_assess_domain
+
+# All validated limits are representable in byte-nanoseconds. The retained
+# day is in the valid UTC clock range and retained usage can exceed quota.
+# The sampled and retained clocks can be in either order.
+law valid_assess_domain(limits :: ProjectLimits, state :: ProjectState, now :: QuotaTime, bytes :: Int) -> Bool do
+  let bounded_limits = limits.bytes_per_second > 0 && limits.burst_bytes > 0
+    && limits.burst_bytes <= 9223372036 && limits.daily_bytes >= 0
+  if bounded_limits do
+    state.credit >= 0 && state.credit <= limits.burst_bytes * 1000000000
+      && state.monotonic_ns >= 0 && state.utc_day >= 0 && state.utc_day <= 106751991166
+      && state.used_bytes >= 0 && now.unix_ms >= 0 && now.unix_ms <= 9223372036768375807
+      && now.monotonic_ns >= 0 && bytes >= 0
+  else
+    false
+  end
+end
+
+proof valid_assess_domain do
+  refl
+end

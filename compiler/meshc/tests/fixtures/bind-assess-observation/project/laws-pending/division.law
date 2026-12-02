@@ -1,0 +1,78 @@
+from IngestQuota import utc_day
+from IngestQuota import valid_reply_timeout
+from IngestQuota import valid_project_limits
+from IngestQuota import round_up
+from IngestQuota import refill_credit
+from IngestQuota import rate_retry_seconds
+
+# The service admits only representable limits and deadlines. The fixed-point
+# bucket needs room for burst * 10^9 in a signed Int.
+law valid_reply_timeout(timeout_ms :: Int) -> Bool do
+  if timeout_ms < 1 || timeout_ms > 9223372036854 do
+    false
+  else
+    true
+  end
+end
+
+law valid_project_limits(rate :: Int, burst :: Int, daily :: Int) -> Bool do
+  if rate <= 0 || burst < 1 || burst > 9223372036 || daily < 0 do
+    false
+  else
+    true
+  end
+end
+
+law utc_day(unix_ms :: Int) -> Int do
+  unix_ms / 86400000
+end
+
+# Calculate the least whole unit that covers the nonnegative wait, without
+# adding unit - 1 to a potentially maximal Int. Inputs with no positive
+# wait/denominator are outside admission's division path.
+law round_up(value :: Int, unit :: Int) -> Int do
+  if value <= 0 || unit <= 0 do
+    0
+  else if value % unit == 0 do
+    value / unit
+  else
+    value / unit + 1
+  end
+end
+
+# Reference saturation uses the number of entire refill intervals that fit
+# the missing credit, rather than the implementation's ceiling-to-full.
+# Multiplication is safe precisely in the branch where it cannot exceed
+# remaining capacity; even a very large elapsed interval saturates.
+law refill_credit(capacity :: Int, credit :: Int, elapsed :: Int, rate :: Int) -> Int do
+  if capacity < 0 || credit < 0 || credit > capacity || elapsed < 0 || rate <= 0 do
+    0
+  else if elapsed <= (capacity - credit) / rate do
+    credit + elapsed * rate
+  else
+    capacity
+  end
+end
+
+# No refill delay is needed if credit already suffices. Otherwise take
+# the ceiling of both nanosecond delays together. Count the whole seconds
+# covering refill, then consume the unused fraction with the clock lag.
+law rate_retry_seconds(lag_ns :: Int, refill_ns :: Int) -> Int do
+  if lag_ns < 0 || refill_ns <= 0 do
+    0
+  else
+    let rounded_refill = 1 + (refill_ns - 1) / 1000000000
+    let remainder = refill_ns % 1000000000
+    let spare = if remainder == 0 do
+      0
+    else
+      1000000000 - remainder
+    end
+    let seconds = rounded_refill + lag_ns / 1000000000
+    if lag_ns % 1000000000 > spare do
+      seconds + 1
+    else
+      seconds
+    end
+  end
+end

@@ -1,0 +1,6 @@
+[package]
+name = "bind-ingestquota"
+version = "0.1.0"
+
+[verify]
+law_roots = ["laws"]

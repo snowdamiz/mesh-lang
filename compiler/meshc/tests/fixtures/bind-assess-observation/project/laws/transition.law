@@ -1,0 +1,95 @@
+context from IngestQuota import ProjectLimits
+context from IngestQuota import ProjectState
+context from IngestQuota import QuotaTime
+context from IngestQuota import QuotaDecision
+from IngestQuota import assess
+premise assess from IngestQuota import valid_assess_domain
+
+# Specify the actual actor transition on reachable inputs: validated
+# limits/clock, nonnegative bytes, 0 <= credit <= burst * 10^9, nonnegative
+# retained clock/day within the valid clock domain, and nonnegative usage
+# (including a seed above the daily allowance). The reference does not
+# call the reservation, admission, refill or retry helpers. It computes
+# remaining daily bytes and whole available tokens directly.
+#
+# The returned state observes both clocks on every outcome. Only Admitted
+# consumes credit and daily usage, and only a strictly later day resets
+# usage. Both debits must fit, including the burst bound. Denials leave
+# the observed budgets untouched and return the applicable retry delay.
+# This typed law needs the struct/tuple/sum domains; qualify with the
+# candidate compiler before moving it to laws-pending under M17.
+law assess(limits :: ProjectLimits, state :: ProjectState, now :: QuotaTime, bytes :: Int) -> (ProjectState, QuotaDecision) do
+  let capacity = limits.burst_bytes * 1000000000
+  let stamp = if now.monotonic_ns > state.monotonic_ns do
+    now.monotonic_ns
+  else
+    state.monotonic_ns
+  end
+  let elapsed = stamp - state.monotonic_ns
+  let available = if elapsed > (capacity - state.credit) / limits.bytes_per_second do
+    capacity
+  else
+    state.credit + elapsed * limits.bytes_per_second
+  end
+  let observed_day = now.unix_ms / 86400000
+  let (day, used) = if observed_day > state.utc_day do
+    (observed_day, 0)
+  else
+    (state.utc_day, state.used_bytes)
+  end
+  let fits_daily = bytes >= 0 && used <= limits.daily_bytes && bytes <= limits.daily_bytes - used
+  let fits_burst = bytes >= 0 && bytes <= limits.burst_bytes
+  let fits_tokens = bytes <= available / 1000000000
+  if fits_daily && fits_burst && fits_tokens do
+    return (ProjectState {
+        credit: available - bytes * 1000000000,
+        monotonic_ns: stamp,
+        utc_day: day,
+        used_bytes: used + bytes
+      }, Admitted)
+  end
+  let observed = ProjectState {
+    credit: available,
+    monotonic_ns: stamp,
+    utc_day: day,
+    used_bytes: used
+  }
+  # For an oversized batch the rate delay refers to filling the bucket;
+  # the actual admission still requires a batch within the burst bound.
+  let desired = if fits_burst do
+    bytes * 1000000000
+  else
+    capacity
+  end
+  let deficit = desired - available
+  let rate_seconds = if deficit <= 0 do
+    0
+  else
+    let refill = 1 + (deficit - 1) / limits.bytes_per_second
+    let lag = stamp - now.monotonic_ns
+    # Independently count whole seconds plus the remainder carry,
+    # without adding the two potentially maximal nanosecond values.
+    let seconds = refill / 1000000000 + lag / 1000000000
+    let fraction = refill % 1000000000 + lag % 1000000000
+    if fraction == 0 do
+      seconds
+    else if fraction <= 1000000000 do
+      seconds + 1
+    else
+      seconds + 2
+    end
+  end
+  if !fits_daily do
+    let midnight_ms = (day + 1) * 86400000
+    let day_seconds = 1 + (midnight_ms - now.unix_ms - 1) / 1000
+    if day_seconds >= rate_seconds do
+      (observed, DailyQuotaExceeded(day_seconds))
+    else
+      (observed, DailyQuotaExceeded(rate_seconds))
+    end
+  else if rate_seconds == 0 do
+    (observed, RateLimited(1))
+  else
+    (observed, RateLimited(rate_seconds))
+  end
+end

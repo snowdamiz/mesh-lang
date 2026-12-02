@@ -3485,6 +3485,10 @@ mod native_named_identity_tests {
 }
 
 #[cfg(test)]
+#[path = "verify_assess_observation_tests.rs"]
+mod assess_observation_tests;
+
+#[cfg(test)]
 mod contextual_admission_tests {
     use super::*;
     use mesh_codegen::mir::lower::LoweredSignature;

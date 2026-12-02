@@ -18,10 +18,159 @@ pub(crate) fn extract(
     }
     session.guarded_probe = true;
     let admitted = session.extract_contextual_result(checked)?;
-    let lower = Lower {
-        session,
-        selected: &admitted.selected,
-    };
+    let definitions = lower_definitions(session, &admitted.selected)?;
+    evaluator::Model::new(
+        evaluator::Identity {
+            requirement: requirement.to_owned(),
+            model: admitted.digest,
+        },
+        definitions,
+        admitted.model.actual.0,
+        admitted.model.expected.0,
+        admitted.premise.map(|id| id.0),
+    )
+    .map_err(|err| format!("guarded contextual probe model validation refused: {err:?}").into())
+}
+
+/// A separately bound original scalar law for an actual checked call path.
+/// Observation is of that dependency, never a result or domain proof for the
+/// contextual caller. Both its own requirement and caller source are bound.
+pub(crate) struct DependencyLaw<'a> {
+    pub path: &'a [&'a str],
+    pub symbol: &'a str,
+    pub expected: CheckedCallee<'a>,
+    pub requirement: &'a str,
+    pub caller_requirement: &'a str,
+    pub caller_source: &'a str,
+}
+
+pub(crate) fn extract_dependency(
+    session: &mut ModelSession<'_>,
+    checked: CheckedContextualResult<'_>,
+    law: DependencyLaw<'_>,
+) -> Result<evaluator::Model, EncodingError> {
+    if session.guarded_probe || !session.definitions.is_empty() || law.path.is_empty() {
+        return Err(
+            "guarded dependency observation requires a fresh checked session and call path".into(),
+        );
+    }
+    if checked.cross_module {
+        return Err("guarded dependency observation requires a single checked owner".into());
+    }
+    check_contextual_nominal_layouts(
+        checked.selected,
+        checked.actual.registry,
+        checked.expected.registry,
+        checked.premise.is_some(),
+    )?;
+    // Resolve each actual MIR call to the uniquely checked callee. Names
+    // select a source declaration for the diagnostic, never its behavior.
+    let mut caller = checked.actual;
+    let owner = caller
+        .checked_lowering()?
+        .ok_or("missing checked caller source")?
+        .source_file;
+    for source_name in law.path {
+        let mut matches = caller
+            .function
+            .body
+            .descendants()
+            .into_iter()
+            .filter_map(|expression| {
+                let MirExpr::Call { func, args, .. } = expression else {
+                    return None;
+                };
+                let MirExpr::Var(symbol, MirType::FnPtr(params, result)) = func.as_ref() else {
+                    return None;
+                };
+                let callee = session.callees.get(symbol.as_str()).copied()?;
+                let entry = callee.checked_lowering().ok()??;
+                (entry.source_name == *source_name).then_some((callee, entry, params, result, args))
+            });
+        let (callee, entry, params, result, args) = matches
+            .next()
+            .ok_or("missing actual checked dependency call")?;
+        if matches.next().is_some()
+            || entry.source_file != owner
+            || !std::ptr::eq(callee.registry, checked.actual.registry)
+            || !checked
+                .owner_module
+                .functions
+                .iter()
+                .any(|function| std::ptr::eq(function, callee.function))
+            || params.len() != args.len()
+            || !params
+                .iter()
+                .eq(callee.function.params.iter().map(|(_, ty)| ty))
+            || !params.iter().eq(args.iter().map(MirExpr::ty))
+            || result.as_ref() != &callee.function.return_type
+        {
+            return Err("actual checked dependency call or owner disagrees".into());
+        }
+        caller = callee;
+    }
+    if caller.function.name != law.symbol
+        || caller.signature != law.expected.signature
+        || !caller
+            .signature
+            .parts()
+            .all(|ty| *ty == Ty::int() || *ty == Ty::bool())
+    {
+        return Err("actual dependency disagrees with the separately bound scalar law".into());
+    }
+    law.expected
+        .checked_lowering()?
+        .ok_or("missing checked dependency law lowering")?;
+    session.guarded_probe = true;
+    let premise = session
+        .check_contextual_premise(&checked)?
+        .ok_or("missing checked caller premise")?;
+    let model = session.translate(caller.function, caller.registry, law.expected)?;
+    let roots = [model.actual, model.expected, premise];
+    let digest = session.project_model_digest_in_domain(
+        b"mesh-project-contextual-dependency-observation-v1\0",
+        || {
+            let executable = ir::probe_model_digest(
+                session.family_definitions(),
+                session.definitions(),
+                &roots,
+            )?;
+            let mut hash = Sha256::new();
+            hash.update(executable);
+            hash.update(Sha256::digest(law.caller_requirement.as_bytes()));
+            hash.update(Sha256::digest(law.caller_source.as_bytes()));
+            for step in law.path {
+                hash.update(Sha256::digest(step.as_bytes()));
+            }
+            Ok(hash.finalize().into())
+        },
+    )?;
+    let selected = contextual_nominal_names(checked.selected)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let definitions = lower_definitions(session, &selected)?;
+    // The actual assess premise was checked and is included in the diagnostic
+    // identity, but it takes assess arguments, not scalar helper arguments.
+    // Never interpret a helper observation as selection of the caller domain.
+    evaluator::Model::new(
+        evaluator::Identity {
+            requirement: law.requirement.to_owned(),
+            model: digest,
+        },
+        definitions,
+        model.actual.0,
+        model.expected.0,
+        None,
+    )
+    .map_err(|err| format!("guarded dependency observation validation refused: {err:?}").into())
+}
+
+fn lower_definitions(
+    session: &ModelSession<'_>,
+    selected: &BTreeSet<String>,
+) -> Result<Vec<evaluator::Definition>, EncodingError> {
+    let lower = Lower { session, selected };
     let mut definitions = Vec::new();
     for definition in session.definitions() {
         if definition.scope == DefinitionScope::Parametric
@@ -44,17 +193,7 @@ pub(crate) fn extract(
             body: lower.term(&definition.body)?,
         });
     }
-    evaluator::Model::new(
-        evaluator::Identity {
-            requirement: requirement.to_owned(),
-            model: admitted.digest,
-        },
-        definitions,
-        admitted.model.actual.0,
-        admitted.model.expected.0,
-        admitted.premise.map(|id| id.0),
-    )
-    .map_err(|err| format!("guarded contextual probe model validation refused: {err:?}").into())
+    Ok(definitions)
 }
 
 struct Lower<'a, 'b> {

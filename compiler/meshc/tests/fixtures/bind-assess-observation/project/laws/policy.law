@@ -1,0 +1,56 @@
+from IngestQuota import valid_quota_time
+from IngestQuota import max_value
+from IngestQuota import reserve_budget
+from IngestQuota import quota_admitted
+from IngestQuota import daily_usage
+
+law valid_quota_time(unix_ms :: Int, monotonic_ns :: Int) -> Bool do
+  if unix_ms < 0 || unix_ms > 9223372036768375807 || monotonic_ns < 0 do
+    false
+  else
+    true
+  end
+end
+
+# Both clocks and the two Retry-After constraints are combined by the later
+# value. Observations in the past never mint credit or clear daily usage.
+law max_value(a :: Int, b :: Int) -> Int do
+  if b > a do
+    b
+  else
+    a
+  end
+end
+
+law daily_usage(previous_day :: Int, observed_day :: Int, used :: Int) -> Int do
+  if observed_day <= previous_day do
+    used
+  else
+    0
+  end
+end
+
+# Nonnegative requests within both budgets are the only possible admits.
+# On success the new total is the precise old total + request, at most limit.
+# Checking the remaining budget first avoids overflow at Int64 boundaries.
+# The actor uses this same primitive for daily bytes, burst size, and the
+# consumed portion of the refilled fixed-point token bucket.
+law reserve_budget(limit :: Int, used :: Int, bytes :: Int) -> Int do
+  if limit < 0 || used < 0 || bytes < 0 || used > limit do
+    -1
+  else if bytes > limit - used do
+    -1
+  else
+    used + bytes
+  end
+end
+
+# A failed reservation of EITHER budget prevents admission. A fitting
+# fixed-point reservation cannot legalize a request larger than the burst.
+law quota_admitted(fits_burst :: Bool, reserved_daily :: Int, reserved_tokens :: Int) -> Bool do
+  if !fits_burst || reserved_daily < 0 || reserved_tokens < 0 do
+    false
+  else
+    true
+  end
+end
