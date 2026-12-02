@@ -167,6 +167,7 @@ type Location = (usize, usize);
 #[derive(Default)]
 struct Constructs {
     by_attribute: HashMap<Location, Location>,
+    by_list_start: HashMap<Location, Location>,
     conflict: Option<syn::Error>,
 }
 
@@ -229,6 +230,41 @@ impl Constructs {
         }
     }
 
+    // In expression lists, Syn may attach leading attributes to a child
+    // (e.g. the lhs of a comparison). The enclosing list, not that child,
+    // determines the full entry extent. Use original leading token spans.
+    fn record_entry(&mut self, node: &impl Spanned) {
+        let span = node.span();
+        if self
+            .by_list_start
+            .insert(span_key(span), span_end(span))
+            .is_some_and(|previous| previous != span_end(span))
+        {
+            self.conflict = Some(syn::Error::new(span, "ambiguous list entry"));
+        }
+    }
+
+    fn entry_end(&self, tokens: &[TokenTree], idx: usize) -> syn::Result<Option<Location>> {
+        let mut start = idx;
+        // The cfg attribute need not be the entry's first attribute.
+        while start >= 2
+            && is_punct(&tokens[start - 2], '#')
+            && matches!(&tokens[start - 1], TokenTree::Group(g) if g.delimiter() == Delimiter::Bracket)
+        {
+            start -= 2;
+        }
+        let list = self.by_list_start.get(&span_key(tokens[start].span()));
+        let direct = self.by_attribute.get(&span_key(tokens[idx].span()));
+        match (list, direct) {
+            (Some(list), Some(direct)) if list != direct => Err(syn::Error::new(
+                tokens[idx].span(),
+                "conflicting cfg(test) list and node extents",
+            )),
+            (Some(end), _) | (_, Some(end)) => Ok(Some(*end)),
+            (None, None) => Ok(None),
+        }
+    }
+
     // A literal item sequence inside a macro has concrete grammar too.
     // Do not guess the meaning of a partial macro template: if the entire
     // group is not an item sequence, look only for nested complete groups.
@@ -252,6 +288,41 @@ impl Constructs {
 // parsing does not establish the boundary. Use the same extent rule for
 // declared types, initializer expressions, patterns, and parameters.
 impl<'ast> Visit<'ast> for Constructs {
+    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        for entry in &node.args {
+            self.record_entry(entry);
+        }
+        visit::visit_expr_call(self, node);
+    }
+
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        for entry in &node.args {
+            self.record_entry(entry);
+        }
+        visit::visit_expr_method_call(self, node);
+    }
+
+    fn visit_expr_array(&mut self, node: &'ast syn::ExprArray) {
+        for entry in &node.elems {
+            self.record_entry(entry);
+        }
+        visit::visit_expr_array(self, node);
+    }
+
+    fn visit_expr_tuple(&mut self, node: &'ast syn::ExprTuple) {
+        for entry in &node.elems {
+            self.record_entry(entry);
+        }
+        visit::visit_expr_tuple(self, node);
+    }
+
+    fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
+        for entry in &node.inputs {
+            self.record_entry(entry);
+        }
+        visit::visit_expr_closure(self, node);
+    }
+
     fn visit_arm(&mut self, node: &'ast syn::Arm) {
         self.record(&node.attrs, node);
         visit::visit_arm(self, node);
@@ -366,7 +437,7 @@ fn walk_tokens(
         let tail = &tokens[idx..];
         if !test_only && is_punct(token, '#') {
             if tail.get(1).is_some_and(is_cfg_test) {
-                let end = if let Some(&end) = constructs.by_attribute.get(&span_key(token.span())) {
+                let end = if let Some(end) = constructs.entry_end(&tokens, idx)? {
                     // The AST extent must end on one original token in this
                     // group. Never consume a prefix based on a generic comma.
                     tail[2..]
@@ -895,5 +966,57 @@ fn cfg_test_literal_macro_item_fields_preserve_adjacent_fields() {
         "#,
         &["LiveStruct", "LiveEnum", "LiveVariant"],
         &["TestStruct", "TestEnum"],
+    );
+}
+
+#[test]
+fn cfg_test_expression_list_entries_preserve_adjacent_expressions() {
+    assert_cfg_scope(
+        r#"
+        fn f() {
+            callee(Code::BeforeCall, #[cfg(test)] Code::TestCall, Code::LiveCall);
+            let array = [Code::BeforeArray, #[cfg(test)] Code::TestArray, Code::LiveArray];
+            let tuple = (Code::BeforeTuple, #[cfg(test)] Code::TestTuple, Code::LiveTuple);
+            receiver.method(Code::BeforeMethod,
+                #[allow(unused)]
+                #[cfg(test)] Code::TestLeft < Code::TestRight,
+                Code::LiveMethod);
+            callee(#[cfg(test)] make::<Pair<u8, [u8; Code::TestGeneric as usize]>>(), Code::LiveGeneric);
+        }
+        "#,
+        &[
+            "BeforeCall",
+            "LiveCall",
+            "BeforeArray",
+            "LiveArray",
+            "BeforeTuple",
+            "LiveTuple",
+            "BeforeMethod",
+            "LiveMethod",
+            "LiveGeneric",
+        ],
+        &[
+            "TestCall",
+            "TestArray",
+            "TestTuple",
+            "TestLeft",
+            "TestRight",
+            "TestGeneric",
+        ],
+    );
+}
+
+#[test]
+fn cfg_test_untyped_closure_parameters_preserve_adjacent_patterns() {
+    assert_cfg_scope(
+        r#"
+        fn f() {
+            let closure = |#[cfg(test)] (x, y), z| Code::Live;
+            let closure = |#[cfg(test)] Named { field: Code::TestPattern }, z| Code::LiveBody;
+            let closure = |x, #[cfg(test)] y: [u8; Code::TestTyped as usize], z| Code::LiveTyped;
+        }
+        "#,
+        &["Live", "LiveBody", "LiveTyped"],
+        &["TestPattern", "TestTyped"],
     );
 }
