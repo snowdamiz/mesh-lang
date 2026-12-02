@@ -8,7 +8,7 @@
 use rowan::TextRange;
 use rustc_hash::FxHashMap;
 
-use crate::ty::Scheme;
+use crate::ty::{Scheme, Ty};
 use crate::FunctionReference;
 
 pub(crate) struct Binding {
@@ -16,6 +16,7 @@ pub(crate) struct Binding {
     pub function: Option<FunctionReference>,
     pub let_definition: Option<TextRange>,
     pub lexical_definition: Option<TextRange>,
+    builtin_list_namespace: bool,
 }
 
 /// A type environment: a stack of scopes mapping names to type schemes.
@@ -54,6 +55,24 @@ impl TypeEnv {
         self.insert_binding(name, scheme, None, None);
     }
 
+    // The ordinary List constructor scheme remains unchanged. Only the
+    // builtin registration path may attach namespace identity; every
+    // ordinary insertion, even of an identical scheme, clears it.
+    pub(crate) fn insert_builtin_list_namespace(&mut self) {
+        self.insert("List".into(), Scheme::mono(Ty::list_untyped()));
+        self.scopes
+            .last_mut()
+            .expect("scope stack should never be empty")
+            .get_mut("List")
+            .expect("just inserted builtin List")
+            .builtin_list_namespace = true;
+    }
+
+    pub(crate) fn has_builtin_list_namespace(&self) -> bool {
+        self.binding("List")
+            .is_some_and(|binding| binding.builtin_list_namespace)
+    }
+
     pub(crate) fn insert_function_definition(&mut self, name: String, scheme: Scheme) {
         let function = (self.depth() == 1).then(|| FunctionReference::Defined(name.clone()));
         self.insert_binding(name, scheme, function, None);
@@ -76,6 +95,7 @@ impl TypeEnv {
                     function,
                     let_definition,
                     lexical_definition: None,
+                    builtin_list_namespace: false,
                 },
             );
     }
@@ -207,6 +227,24 @@ mod tests {
         // After popping, outer x is visible again.
         let scheme = env.lookup("x").unwrap();
         assert_eq!(scheme.ty, Ty::int());
+    }
+
+    #[test]
+    fn builtin_list_namespace_is_binding_identity_not_scheme_equality() {
+        let mut env = TypeEnv::new();
+        env.insert_builtin_list_namespace();
+        assert!(env.has_builtin_list_namespace());
+        assert_eq!(env.lookup("List").unwrap().ty, Ty::list_untyped());
+
+        env.push_scope();
+        env.insert("List".into(), Scheme::mono(Ty::list_untyped()));
+        assert!(!env.has_builtin_list_namespace());
+        env.pop_scope();
+        assert!(env.has_builtin_list_namespace());
+
+        env.insert("List".into(), Scheme::mono(Ty::list_untyped()));
+        assert!(!env.has_builtin_list_namespace());
+        assert_eq!(env.lookup("List").unwrap().ty, Ty::list_untyped());
     }
 
     #[test]

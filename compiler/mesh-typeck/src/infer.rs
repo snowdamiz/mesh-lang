@@ -14120,6 +14120,8 @@ fn infer_field_access(
         _ => None,
     };
     if let Some(base_name) = qualifier {
+        let list_any_site =
+            (base_name == "List" && field_name == "any").then(|| fa.syntax().text_range());
         if base_name == "Continuity" && field_name == "promote" {
             let err = TypeError::ManualContinuityPromotionDisabled {
                 span: fa.syntax().text_range(),
@@ -14136,6 +14138,9 @@ fn infer_field_access(
             .and_then(|functions| functions.get(&field_name))
             .cloned()
         {
+            if let Some(site) = list_any_site {
+                ctx.lexical_provenance.record_list_any(site, false);
+            }
             if scheme.ty.is_callable_theorem() {
                 return Err(theorem_requires_application(ctx, fa.syntax().text_range()));
             }
@@ -14148,6 +14153,9 @@ fn infer_field_access(
         if let Some(scheme) = module_variant(ctx, &base_name, &field_name)
             .and_then(|qualified| env.lookup(&qualified).cloned())
         {
+            if let Some(site) = list_any_site {
+                ctx.lexical_provenance.record_list_any(site, false);
+            }
             return Ok(ctx.instantiate(&scheme));
         }
 
@@ -14166,9 +14174,14 @@ fn infer_field_access(
             if base_name == "Queue" && field_name == "pop" {
                 ctx.queue_pop_references.insert(fa.syntax().text_range());
             }
-            if base_name == "List" && field_name == "any" {
-                ctx.lexical_provenance
-                    .record_list_any(fa.syntax().text_range());
+            if let Some(site) = list_any_site {
+                // The ordinary stdlib resolution above can still win in
+                // the presence of a local/global List binding. Record
+                // actual namespace identity without changing that behavior.
+                ctx.lexical_provenance.record_list_any(
+                    site,
+                    env.has_builtin_list_namespace() && !ctx.qualified_modules.contains_key("List"),
+                );
             }
             if base_name == "Jobs"
                 && matches!(field_name.as_str(), "start" | "start_effects" | "drain")

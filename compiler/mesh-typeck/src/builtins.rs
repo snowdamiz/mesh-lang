@@ -1722,7 +1722,7 @@ pub fn register_builtins(
     // ── Standard library: Collection types (Phase 8) ─────────────────
 
     // Type constructors for collection types (bare names).
-    env.insert("List".into(), Scheme::mono(Ty::list_untyped()));
+    env.insert_builtin_list_namespace();
     env.insert("Map".into(), Scheme::mono(Ty::map_untyped()));
     env.insert("Set".into(), Scheme::mono(Ty::Con(TyCon::new("Set"))));
     env.insert("Range".into(), Scheme::mono(Ty::range()));
