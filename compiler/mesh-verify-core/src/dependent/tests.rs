@@ -3302,3 +3302,6 @@ fn scalar_reconstruction_resource_error_is_not_invalid_evidence() {
     );
     assert!(before - fuel.remaining() >= SCALAR_PROOF_CHECK_COST);
 }
+
+#[path = "contextual_list_tests.rs"]
+mod contextual_list_tests;

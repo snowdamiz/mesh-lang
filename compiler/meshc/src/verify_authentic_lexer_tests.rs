@@ -130,6 +130,27 @@ fn assert_scan_input(fixture: &Fixture) -> usize {
     ] {
         assert_eq!(registry.struct_defs["ScanInput"].fields, fields);
     }
+    // The existing structural list type mapping must consume the real
+    // declaring registry's checked element type, not a native pointer slot.
+    // This observes the field type alone; it does not model ScanInput or get.
+    let declarations = verify_proof::nominal_declarations(&fixture.project, &fixture.checked);
+    let mut session = verify_proof::ModelSession::new(&fixture.modules, &declarations);
+    let checked_fields = &owner.registry.struct_defs["ScanInput"].fields;
+    let list = session
+        .checked_type(&checked_fields[1].1, owner.registry)
+        .unwrap();
+    assert!(matches!(list, verify_proof::model::ModelType::List(element)
+        if *element == verify_proof::model::ModelType::Int));
+    let bool_list = session
+        .checked_type(&Ty::list(Ty::bool()), owner.registry)
+        .unwrap();
+    assert!(
+        matches!(bool_list, verify_proof::model::ModelType::List(element)
+        if *element == verify_proof::model::ModelType::Bool)
+    );
+    assert!(session
+        .checked_type(&checked_fields[0].1, owner.registry)
+        .is_err());
     let index = module_index(fixture, cursor);
     let layout = fixture.modules[index]
         .structs
