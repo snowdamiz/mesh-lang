@@ -5,7 +5,7 @@
 //! gate's Boolean relation by synchronized Shannon decomposition.
 
 use crate::scalar::Model;
-use crate::scalar_circuit::{Circuit, CircuitError, CircuitMode, Gate, MAX_GATES};
+use crate::scalar_circuit::{Circuit, CircuitError, CircuitMode, Gate, MAX_BUILD_STEPS, MAX_GATES};
 use serde::{de, Deserialize, Deserializer, Serialize};
 use std::{collections::HashSet, fmt, marker::PhantomData};
 
@@ -362,9 +362,19 @@ pub fn check_mode(
     cert: &Certificate,
     mode: CircuitMode,
 ) -> Result<(), CertificateError> {
+    check_mode_with_fuel(model, cert, mode, MAX_BUILD_STEPS)
+}
+
+pub(crate) fn check_mode_with_fuel(
+    model: &Model,
+    cert: &Certificate,
+    mode: CircuitMode,
+    build_steps: usize,
+) -> Result<(), CertificateError> {
     limit("BDD nodes", cert.nodes.len(), MAX_BDD_NODES)?;
     limit("gate roots", cert.gate_roots.len(), MAX_GATE_ROOTS)?;
-    let circuit = Circuit::build_mode(model, mode).map_err(CertificateError::Circuit)?;
+    let circuit = Circuit::build_mode_with_fuel(model, mode, build_steps)
+        .map_err(CertificateError::Circuit)?;
     check_circuit(&circuit, cert, &mut Fuel(MAX_CHECK_STEPS))
 }
 

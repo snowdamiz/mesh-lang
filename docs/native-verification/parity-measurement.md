@@ -230,9 +230,16 @@ matching the report. The integrated formats use these exact versions:
 | Format | Artifact | Model | Semantics | Evidence | Verifier | Evidence kind |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | `mesh-native-replay` | 2 | 1 | 1 | 2 | 2 | `scalar-bdd-equivalence` |
+| `mesh-native-replay` | 2 | 1 | 1 | 3 | 3 | `scalar-bdd-factored-equivalence` |
 | `mesh-native-proof-replay` | 2 | 1 | 1 | 1 | 1 | `first-order-proof` |
 | `mesh-native-list-replay` | 2 | 1 | 1 | 1 | 1 | `list-proof` |
 | `mesh-native-dependent-replay` | 2 | 1 | 1 | 2 | 2 | `dependent-proof` |
+
+Scalar evidence v2 reconstructs the legacy circuit. Evidence v3 reconstructs
+the exact total-model common-terminal-pair factored circuit; mixed version
+or kind tuples are rejected. The original requirement, model and binding
+digest is unchanged by evidence mode. The v3 row specifies the supported
+header, not a claim that the historical parity measurement used it.
 
 Scalar and list artifacts carry a singular `requirement`. First-order and
 dependent artifacts carry a `requirements` array of entries containing

@@ -131,24 +131,43 @@ impl Circuit {
     }
 
     pub fn build_mode(model: &Model, mode: CircuitMode) -> Result<Self, CircuitError> {
-        Self::build_internal(model, true, BuildMode::Exact(mode)).map(|(_, circuit)| circuit)
+        Self::build_mode_with_fuel(model, mode, MAX_BUILD_STEPS)
+    }
+
+    // A checked derivation can spend part of the existing construction
+    // allowance before building its single aggregate scalar obligation.
+    pub(crate) fn build_mode_with_fuel(
+        model: &Model,
+        mode: CircuitMode,
+        steps: usize,
+    ) -> Result<Self, CircuitError> {
+        if steps > MAX_BUILD_STEPS {
+            return Err(limit("build steps", MAX_BUILD_STEPS));
+        }
+        Self::build_internal(model, true, BuildMode::Exact(mode), steps).map(|(_, circuit)| circuit)
     }
 
     /// Select one circuit before BDD search, without retrying on exhaustion.
     /// This is only for direct automatic scalar result laws.
     pub(crate) fn build_result(model: &Model) -> Result<(CircuitMode, Self), CircuitError> {
-        Self::build_internal(model, true, BuildMode::PreferFactored)
+        Self::build_internal(model, true, BuildMode::PreferFactored, MAX_BUILD_STEPS)
     }
 
     fn build_with_normalization(model: &Model, normalize: bool) -> Result<Self, CircuitError> {
-        Self::build_internal(model, normalize, BuildMode::Exact(CircuitMode::Legacy))
-            .map(|(_, circuit)| circuit)
+        Self::build_internal(
+            model,
+            normalize,
+            BuildMode::Exact(CircuitMode::Legacy),
+            MAX_BUILD_STEPS,
+        )
+        .map(|(_, circuit)| circuit)
     }
 
     fn build_internal(
         model: &Model,
         normalize: bool,
         mode: BuildMode,
+        build_steps: usize,
     ) -> Result<(CircuitMode, Self), CircuitError> {
         let validated = model.validate().map_err(CircuitError::Model)?;
         let bit_count = model.inputs.iter().try_fold(0usize, |total, sort| {
@@ -162,7 +181,7 @@ impl Circuit {
                 .ok_or_else(|| limit("input bits", MAX_INPUT_BITS))
         })?;
 
-        let mut builder = Builder::new(MAX_GATES, MAX_BUILD_STEPS)?;
+        let mut builder = Builder::new(MAX_GATES, build_steps)?;
         let mut input_bits = reserved(bit_count)?;
         let mut inputs = reserved(model.inputs.len())?;
         inputs.extend(model.inputs.iter().copied().map(Bits::from_sort));

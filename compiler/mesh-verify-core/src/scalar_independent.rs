@@ -8,7 +8,9 @@
 
 use crate::scalar::Model;
 use crate::scalar_certificate::{BddNode, Certificate, FALSE, MAX_BDD_NODES, MAX_GATE_ROOTS, TRUE};
-use crate::scalar_circuit::{Circuit, CircuitError, CircuitMode, Gate, MAX_INPUT_BITS};
+use crate::scalar_circuit::{
+    Circuit, CircuitError, CircuitMode, Gate, MAX_BUILD_STEPS, MAX_INPUT_BITS,
+};
 use std::{collections::HashMap, fmt};
 
 pub const MAX_INDEPENDENT_STEPS: usize = 25_000_000;
@@ -382,8 +384,18 @@ pub fn check_mode(
     cert: &Certificate,
     mode: CircuitMode,
 ) -> Result<(), IndependentError> {
+    check_mode_with_fuel(model, cert, mode, MAX_BUILD_STEPS)
+}
+
+pub(crate) fn check_mode_with_fuel(
+    model: &Model,
+    cert: &Certificate,
+    mode: CircuitMode,
+    build_steps: usize,
+) -> Result<(), IndependentError> {
     size_checks(cert)?;
-    let circuit = Circuit::build_mode(model, mode).map_err(IndependentError::Circuit)?;
+    let circuit = Circuit::build_mode_with_fuel(model, mode, build_steps)
+        .map_err(IndependentError::Circuit)?;
     check_circuit(
         &circuit,
         cert,

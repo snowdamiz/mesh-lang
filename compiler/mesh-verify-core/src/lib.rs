@@ -17,4 +17,5 @@ pub mod scalar;
 pub mod scalar_certificate;
 pub mod scalar_circuit;
 pub mod scalar_decision;
+pub mod scalar_divmod_checkpoint;
 pub mod scalar_independent;

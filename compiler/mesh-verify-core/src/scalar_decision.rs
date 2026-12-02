@@ -10,7 +10,7 @@ use crate::scalar::{Model, ModelError, Sort, Value};
 use crate::scalar_certificate::{
     self, BddNode, Certificate, CertificateError, FALSE, MAX_BDD_NODES, TRUE,
 };
-use crate::scalar_circuit::{Circuit, CircuitError, CircuitMode, Gate};
+use crate::scalar_circuit::{Circuit, CircuitError, CircuitMode, Gate, MAX_BUILD_STEPS};
 use std::collections::HashMap;
 use std::fmt;
 
@@ -320,18 +320,29 @@ impl Search {
 /// returned only after checking the complete certificate against the model.
 pub fn decide(model: &Model) -> std::result::Result<Decision, DecisionError> {
     let circuit = Circuit::build(model).map_err(DecisionError::Circuit)?;
-    decide_circuit(model, CircuitMode::Legacy, circuit)
+    decide_circuit(model, CircuitMode::Legacy, circuit, MAX_BUILD_STEPS)
 }
 
 /// Direct automatic result-law search. The selected circuit is carried
 /// into evidence checking and replay; dependent proof leaves retain v2.
 pub fn decide_result(model: &Model) -> std::result::Result<(CircuitMode, Decision), DecisionError> {
     let (mode, circuit) = Circuit::build_result(model).map_err(DecisionError::Circuit)?;
-    let decision = decide_circuit(model, mode, circuit)?;
+    let decision = decide_circuit(model, mode, circuit, MAX_BUILD_STEPS)?;
     Ok((mode, decision))
 }
 
-fn decide_circuit(model: &Model, mode: CircuitMode, circuit: Circuit) -> Result<Decision> {
+pub(crate) fn decide_with_fuel(model: &Model, build_steps: usize) -> Result<Decision> {
+    let circuit = Circuit::build_mode_with_fuel(model, CircuitMode::Legacy, build_steps)
+        .map_err(DecisionError::Circuit)?;
+    decide_circuit(model, CircuitMode::Legacy, circuit, build_steps)
+}
+
+fn decide_circuit(
+    model: &Model,
+    mode: CircuitMode,
+    circuit: Circuit,
+    build_steps: usize,
+) -> Result<Decision> {
     let mut search = Search::new(MAX_SEARCH_STEPS, MAX_BDD_NODES);
     let mut gate_roots = Vec::new();
     gate_roots
@@ -381,7 +392,8 @@ fn decide_circuit(model: &Model, mode: CircuitMode, circuit: Circuit) -> Result<
     drop(search.memo);
     drop(search.frames);
     drop(search.results);
-    scalar_certificate::check_mode(model, &cert, mode).map_err(DecisionError::Certificate)?;
+    scalar_certificate::check_mode_with_fuel(model, &cert, mode, build_steps)
+        .map_err(DecisionError::Certificate)?;
     Ok(Decision::Equivalent(cert))
 }
 
