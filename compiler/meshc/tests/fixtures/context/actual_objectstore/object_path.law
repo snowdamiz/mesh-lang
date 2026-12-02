@@ -1,0 +1,17 @@
+context from ObjectStore import ObjectStore
+from ObjectStore import object_path
+
+# A key is not a URI yet: count bytes, reject whole dot components, and
+# retain the supplied key verbatim for exactly one later encoding pass.
+law object_path(store :: ObjectStore, key :: String) -> String!String do
+  let size = List.length(Bytes.to_list(Bytes.from_utf8(key)))
+  if size == 0 || size > 1024 do
+    return Err("invalid object key length")
+  end
+  let dots = List.filter(String.split(key, "/"), fn component -> component == "." || component == ".." end)
+  if List.length(dots) != 0 do
+    Err("object key contains a dot segment")
+  else
+    Ok(store.bucket_path <> "/" <> key)
+  end
+end

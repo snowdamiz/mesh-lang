@@ -1,0 +1,14 @@
+context from ParserRuntime.Transform import FieldValue
+from ParserRuntime.Transform import private int_value
+from ParserRuntime.Transform import private unix_integer
+
+# Preserve every successful integer conversion exactly; regardless of the
+# original failure reason, a failed explicit Unix timestamp conversion is
+# invalid_time. In particular an oversized Unix ns/us input cannot become
+# valid by dividing it first.
+law unix_integer(value :: FieldValue) -> Int!String do
+  case int_value(value) do
+    Ok(n) -> Ok(n)
+    Err(_) -> Err("invalid_time")
+  end
+end

@@ -323,6 +323,7 @@ struct CheckedLawContext {
     owner: ModuleId,
     module: String,
     selected: mesh_typeck::TypeRegistry,
+    nominal_owners: BTreeMap<String, (ModuleId, String)>,
     digest_bindings: BTreeMap<String, serde_json::Value>,
 }
 
@@ -1934,9 +1935,11 @@ fn check_premise_source(
 }
 
 /// Ordinary Mesh nominal type equality is based on short names. This first
-/// slice permits only the target module's own public, globally unambiguous,
-/// non-generic declarations. Its checked exports, not reconstructed source
-/// declarations or the target's entire private environment, seed inference.
+/// slice permits only public, globally unambiguous, non-generic declarations
+/// in importable modules of the selected package. The declaring module's
+/// checked exports, not reconstructed source or the target's entire private
+/// environment, seed inference. The target's checked registry must also
+/// contain the exact selected layouts.
 /// Selected fields and target signatures must be closed over these exact
 /// declarations and the admitted ordinary builtin value-type constructors.
 /// This is source binding, not proof-model admission.
@@ -1957,10 +1960,15 @@ fn check_law_context(
     let module = project.graph.get(target);
     let idx = target.0 as usize;
     let mut context = ImportContext::empty();
-    let mut selected = ModuleExports {
-        module_name: module.name.clone(),
-        ..Default::default()
-    };
+    context.module_exports.insert(
+        module.name.clone(),
+        ModuleExports {
+            module_name: module.name.clone(),
+            ..Default::default()
+        },
+    );
+    let mut selected = mesh_typeck::TypeRegistry::default();
+    let mut nominal_owners = BTreeMap::new();
     let mut bindings = BTreeMap::new();
     // A checked ordinary nominal key is not module-qualified. Count actual
     // declaration owners, including private types and aliases, before any
@@ -1996,25 +2004,25 @@ fn check_law_context(
             .graph
             .resolve(&import.module)
             .ok_or_else(|| invalid("unknown checked module"))?;
-        if id != target
-            || module.dependency_root.is_some()
-            || module.path.is_absolute()
-            || module.is_entry
-        {
+        let owner = project.graph.get(id);
+        if [module, owner].iter().any(|module| {
+            module.dependency_root.is_some() || module.path.is_absolute() || module.is_entry
+        }) {
             return Err(invalid(
-                "only the target's own same-package nominal declarations are supported",
+                "expected an importable same-package nominal declaration",
             ));
         }
+        let owner_idx = id.0 as usize;
         if bindings.contains_key(&import.name) {
             return Err(invalid("duplicate context import"));
         }
-        let exports = checked.exports[idx]
+        let exports = checked.exports[owner_idx]
             .as_ref()
             .ok_or_else(|| invalid("missing checked module exports"))?;
         if exports.private_names.contains(&import.name) {
             return Err(invalid("context imports must name public types"));
         }
-        let tree = project.module_parses[idx].tree();
+        let tree = project.module_parses[owner_idx].tree();
         let declaration = tree
             .items()
             .find(|item| match item {
@@ -2027,7 +2035,7 @@ fn check_law_context(
                 _ => false,
             })
             .ok_or_else(|| {
-                invalid("expected a public struct or sum type declared in the target module")
+                invalid("expected a public struct or sum type declared in the selected module")
             })?;
         if declared_names.get(&import.name) != Some(&1) {
             return Err(invalid(
@@ -2039,6 +2047,13 @@ fn check_law_context(
         {
             return Err(invalid("resource and plaintext types are unsupported"));
         }
+        let expected_exports = context
+            .module_exports
+            .entry(owner.name.clone())
+            .or_insert_with(|| ModuleExports {
+                module_name: owner.name.clone(),
+                ..Default::default()
+            });
         let layout = match declaration {
             Item::StructDef(_) => {
                 let def = exports
@@ -2050,6 +2065,9 @@ fn check_law_context(
                     return Err(invalid("expected a non-generic data struct"));
                 }
                 selected
+                    .struct_defs
+                    .insert(import.name.clone(), def.clone());
+                expected_exports
                     .struct_defs
                     .insert(import.name.clone(), def.clone());
                 let fields = def
@@ -2088,14 +2106,18 @@ fn check_law_context(
                 selected
                     .sum_type_defs
                     .insert(import.name.clone(), def.clone());
+                expected_exports
+                    .sum_type_defs
+                    .insert(import.name.clone(), def.clone());
                 serde_json::json!({"kind": "sum", "variants": variants})
             }
             _ => unreachable!("only public nominal declarations passed the filter"),
         };
+        nominal_owners.insert(import.name.clone(), (id, owner.name.clone()));
         bindings.insert(
             import.name.clone(),
             serde_json::json!({
-                "module": &module.name,
+                "module": &owner.name,
                 "name": &import.name,
                 "layout": layout,
             }),
@@ -2109,14 +2131,15 @@ fn check_law_context(
     // Only newly admitted builtins that actually occur in the bound types
     // require a new shadow check. Unrelated declarations must not invalidate
     // the established scalar/tuple proof route.
-    if let Some(name) = ["String", "Bytes", "Result", "Option", "List", "Set", "Map"]
-        .into_iter()
-        .find(|name| {
-            declared_names.contains_key(*name)
-                && (mentions_type(actual_type, name)
-                    || fields.iter().any(|(_, _, ty)| mentions_type(ty, name)))
-        })
-    {
+    if let Some(name) = [
+        "String", "Bytes", "Float", "Result", "Option", "List", "Set", "Map", "Queue",
+    ]
+    .into_iter()
+    .find(|name| {
+        declared_names.contains_key(*name)
+            && (mentions_type(actual_type, name)
+                || fields.iter().any(|(_, _, ty)| mentions_type(ty, name)))
+    }) {
         return Err(binding(
             law.span,
             format!("Contextual law cannot resolve shadowed builtin type `{name}`"),
@@ -2128,10 +2151,33 @@ fn check_law_context(
                 .iter()
                 .find(|import| import.name == name)
                 .map_or(law.span, |import| import.span);
-            return Err(binding(span, format!(
-                "Invalid context import `{}.{name}`: field `{field}` has unbound or inadmissible type {ty}",
-                module.name
-            )));
+            return Err(binding(
+                span,
+                format!(
+                    "Invalid context import `{}.{name}`: field `{field}` has unbound or inadmissible type {ty}",
+                    nominal_owners[name].1
+                ),
+            ));
+        }
+    }
+    // Only the exact owner may contribute a selected layout. In particular
+    // a law context cannot introduce a foreign type that was not visible in
+    // the ordinary target's checked registry.
+    for (name, (id, _)) in &nominal_owners {
+        if *id != target {
+            let registry = &checked.typeck[id.0 as usize].type_registry;
+            verify_proof::model::check_contextual_nominal_layout(name, &selected, registry)
+                .and_then(|()| verify_proof::model::check_contextual_nominal_layout(
+                    name, &selected, &checked.typeck[idx].type_registry,
+                ))
+                .map_err(|error| {
+                    let span = imports.iter().find(|import| import.name == *name)
+                        .map_or(law.span, |import| import.span);
+                    binding(span, format!(
+                        "Context import `{name}` must have the exact checked layout in its declaring and target modules: {}",
+                        error.reason
+                    ))
+                })?;
         }
     }
     // Do not expose the ordinary module's unselected exports, trait impls,
@@ -2153,9 +2199,6 @@ fn check_law_context(
             "Contextual law bodies cannot declare additional imports or types".into(),
         ));
     }
-    context
-        .module_exports
-        .insert(module.name.clone(), selected.clone());
     context.project_modules = project
         .graph
         .modules
@@ -2168,15 +2211,13 @@ fn check_law_context(
                 .map_or(law.span, |import| import.span);
             binding(span, format!("Context import `{nominal}` conflicts with type or constructor name `{conflicting}`"))
         })?;
-    let mut registry = mesh_typeck::TypeRegistry::default();
-    registry.struct_defs = selected.struct_defs;
-    registry.sum_type_defs = selected.sum_type_defs;
     Ok((
         result,
         CheckedLawContext {
             owner: target,
             module: module.name.clone(),
-            selected: registry,
+            selected,
+            nominal_owners,
             digest_bindings: bindings,
         },
     ))
@@ -2207,7 +2248,10 @@ fn contextual_value_type(ty: &Ty, bindings: &BTreeMap<String, serde_json::Value>
     let nominal = |ty: &Ty| matches!(ty, Ty::Con(con) if con.indexed_origin.is_none() && bindings.contains_key(&con.name));
     match ty {
         Ty::Con(con) if con.indexed_origin.is_none() => {
-            matches!(con.name.as_str(), "Int" | "Bool" | "String" | "Bytes") || nominal(ty)
+            matches!(
+                con.name.as_str(),
+                "Int" | "Bool" | "String" | "Bytes" | "Float"
+            ) || nominal(ty)
         }
         Ty::App(head, args) => {
             if args.is_empty() && nominal(head) {
@@ -2218,7 +2262,7 @@ fn contextual_value_type(ty: &Ty, bindings: &BTreeMap<String, serde_json::Value>
             };
             con.indexed_origin.is_none()
                 && match con.name.as_str() {
-                    "Option" | "List" | "Set" => args.len() == 1,
+                    "Option" | "List" | "Set" | "Queue" => args.len() == 1,
                     "Result" | "Map" => args.len() == 2,
                     _ => false,
                 }
@@ -2288,12 +2332,24 @@ fn contextual_model_limitation(law: &BoundLaw, context: &CheckedLawContext) -> O
             "contextual proof model does not support checked signature type `{ty}`"
         ));
     }
-    contextual_fields(&context.selected.struct_defs, &context.selected.sum_type_defs)
-        .into_iter()
-        .find(|(_, _, ty)| !contextual_model_field_type(ty))
-        .map(|(name, field, ty)| format!(
+    if let Some((name, field, ty)) = contextual_fields(
+        &context.selected.struct_defs,
+        &context.selected.sum_type_defs,
+    )
+    .into_iter()
+    .find(|(_, _, ty)| !contextual_model_field_type(ty))
+    {
+        return Some(format!(
             "contextual proof model does not support checked field `{}.{name}.{field}` of type `{ty}`",
-            context.module
+            context.nominal_owners[name].1
+        ));
+    }
+    context
+        .nominal_owners
+        .iter()
+        .find(|(_, (owner, _))| *owner != context.owner)
+        .map(|(name, (_, module))| format!(
+            "contextual proof model does not support checked cross-module nominal `{module}.{name}`"
         ))
 }
 
@@ -2398,6 +2454,75 @@ fn hash_syntax(node: &SyntaxNode, hash: &mut Sha256) {
 enum ContextualAdmission<T> {
     Admitted(T),
     UnsupportedModel(String),
+}
+
+fn contextual_nominal_owners<'a>(
+    context: &'a CheckedLawContext,
+    project: &ProjectData,
+    checked: &'a CheckedProject,
+) -> Result<
+    BTreeMap<String, verify_proof::model::ContextualNominalOwner<'a>>,
+    verify_solver::EncodingError,
+> {
+    context
+        .nominal_owners
+        .iter()
+        .map(|(name, (id, module))| {
+            let owner = project
+                .graph
+                .modules
+                .get(id.0 as usize)
+                .ok_or("missing contextual nominal source owner")?;
+            if owner.name != *module
+                || owner.dependency_root.is_some()
+                || owner.path.is_absolute()
+                || owner.is_entry
+            {
+                return Err(
+                    "contextual nominal source owner disagrees with checked binding".into(),
+                );
+            }
+            if project.graph.resolve(module) != Some(*id) {
+                return Err("contextual nominal module resolution disagrees".into());
+            }
+            let idx = id.0 as usize;
+            let tree = project.module_parses[idx].tree();
+            let mut declarations = tree
+                .items()
+                .filter(|item| nominal_name(item).as_ref() == Some(name));
+            let exports = checked.exports[idx]
+                .as_ref()
+                .ok_or("missing checked contextual nominal owner exports")?;
+            let public = match declarations.next() {
+                Some(Item::StructDef(def)) => {
+                    def.visibility().is_some() && exports.struct_defs.contains_key(name)
+                }
+                Some(Item::SumTypeDef(def)) => {
+                    def.visibility().is_some() && exports.sum_type_defs.contains_key(name)
+                }
+                _ => false,
+            };
+            if !public || declarations.next().is_some() || exports.private_names.contains(name) {
+                return Err(format!(
+                    "contextual nominal `{module}.{name}` has no unique checked public declaration"
+                )
+                .into());
+            }
+            let registry = &checked
+                .typeck
+                .get(idx)
+                .ok_or("missing contextual nominal owner registry")?
+                .type_registry;
+            Ok((
+                name.clone(),
+                verify_proof::model::ContextualNominalOwner {
+                    id: *id,
+                    module,
+                    registry,
+                },
+            ))
+        })
+        .collect()
 }
 
 /// Pair the original checked owner body and signature with an independently
@@ -2566,6 +2691,7 @@ fn with_contextual_law<T>(
         &context.module,
         &law.entry.target.package,
         &context.selected,
+        &contextual_nominal_owners(context, project, checked)?,
         actual,
         expected,
         premise,
@@ -3178,6 +3304,15 @@ mod contextual_admission_tests {
     }
 
     fn fixture(file: &str, implementation: &str, requirement: &str) -> Fixture {
+        fixture_with_sources(file, implementation, requirement, &[])
+    }
+
+    fn fixture_with_sources(
+        file: &str,
+        implementation: &str,
+        requirement: &str,
+        other_sources: &[(&str, &str)],
+    ) -> Fixture {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         fs::write(
@@ -3198,6 +3333,9 @@ mod contextual_admission_tests {
             format!("from Zzz import dependency_value\n{implementation}"),
         )
         .unwrap();
+        for (file, source) in other_sources {
+            fs::write(root.join(file), source).unwrap();
+        }
         let project = load_modules(root, None, &[], false, &read_file).unwrap();
         let mut checked = check_project(&project, false);
         for result in &checked.typeck {
@@ -3305,6 +3443,429 @@ mod contextual_admission_tests {
             .iter()
             .position(|id| *id == fixture.law.module_id)
             .unwrap()
+    }
+
+    const CROSS_TYPES: &str = "pub struct QueueEntry do
+  value :: Int
+end
+pub type QueueLabel do
+  First(Int)
+  Second
+end
+";
+    const CROSS_TARGET: &str = "from Shapes import QueueEntry, QueueLabel
+pub struct CacheState do
+  order :: Queue<QueueEntry>
+  z_label :: QueueLabel
+end
+pub fn keep(cache :: CacheState) -> CacheState = cache
+";
+    const CROSS_LAW: &str = "context from Shapes import QueueEntry
+context from Shapes import QueueLabel
+context from CacheTarget import CacheState
+from CacheTarget import keep
+law keep(cache :: CacheState) -> CacheState do
+  cache
+end
+";
+
+    #[test]
+    fn contextual_queue_requires_real_cross_module_owner_layouts() {
+        let mut fixture = fixture_with_sources(
+            "cache_target.mpl",
+            CROSS_TARGET,
+            CROSS_LAW,
+            &[("shapes.mpl", CROSS_TYPES)],
+        );
+        assert_refused(&fixture, Code::LawUnsupported, "CacheState.order");
+        let target = owner_index(&fixture);
+        let shapes = fixture.project.graph.resolve("Shapes").unwrap();
+        let owner = fixture
+            .project
+            .compilation_order
+            .iter()
+            .position(|id| *id == shapes)
+            .unwrap();
+        assert_ne!(owner, target);
+        let original = fixture.modules[owner].clone();
+
+        // An imported struct need not be re-emitted by the target, but
+        // removing its real definition must never permit V0003.
+        fixture.modules[owner]
+            .structs
+            .retain(|def| def.name != "QueueEntry");
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "native MIR layout disagree for `QueueEntry`",
+        );
+        fixture.modules[owner] = original.clone();
+
+        fixture.modules[owner]
+            .structs
+            .iter_mut()
+            .find(|def| def.name == "QueueEntry")
+            .unwrap()
+            .fields[0]
+            .1 = MirType::Bool;
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "native MIR layout disagree for `QueueEntry`",
+        );
+        fixture.modules[owner] = original.clone();
+
+        fixture.modules[owner]
+            .sum_types
+            .iter_mut()
+            .find(|def| def.name == "QueueLabel")
+            .unwrap()
+            .variants[1]
+            .tag = 0;
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "native MIR layout disagree for `QueueLabel`",
+        );
+        fixture.modules[owner] = original;
+
+        let target_mir = fixture.modules[target].clone();
+        let holder = fixture.modules[target]
+            .structs
+            .iter_mut()
+            .find(|def| def.name == "CacheState")
+            .unwrap();
+        assert_eq!(holder.fields[0].1, MirType::Ptr);
+        holder.fields[0].1 = MirType::Int;
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "native MIR layout disagree for `CacheState`",
+        );
+        fixture.modules[target] = target_mir;
+
+        // A retained selection pointing at an importer rather than the
+        // declaration must fail before the model-domain limitation.
+        let context = fixture.law.context.as_mut().unwrap();
+        context
+            .nominal_owners
+            .insert("QueueEntry".into(), (context.owner, context.module.clone()));
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "no unique checked public declaration",
+        );
+    }
+
+    #[test]
+    fn contextual_queue_requires_exact_expected_layout_and_signature() {
+        let fixture = fixture_with_sources(
+            "cache_target.mpl",
+            CROSS_TARGET,
+            CROSS_LAW,
+            &[("shapes.mpl", CROSS_TYPES)],
+        );
+        let law = &fixture.law;
+        let context = law.context.as_ref().unwrap();
+        let (original, entries) =
+            mesh_codegen::mir::lower::lower_contextual_law_to_mir_with_signatures(
+                &law.expected,
+                &law.expected_types,
+                &context.selected,
+                MirSourceId(fixture.project.module_parses.len()),
+            )
+            .unwrap();
+        let declarations = verify_proof::nominal_declarations(&fixture.project, &fixture.checked);
+        let callees = verify_proof::checked_callees(
+            &fixture.project,
+            &fixture.checked,
+            &fixture.modules,
+            &fixture.signatures,
+        );
+        let actual = callees[law.symbol.as_str()];
+        let session = verify_proof::ModelSession::new(&fixture.modules, &declarations)
+            .with_callees(callees)
+            .with_project_owners(&fixture.project, &law.entry.target.package);
+        let owners =
+            contextual_nominal_owners(context, &fixture.project, &fixture.checked).unwrap();
+        let entry = entries
+            .iter()
+            .find(|entry| entry.source_name == "keep")
+            .unwrap();
+        let check = |module: &MirModule| {
+            let expected = verify_proof::CheckedCallee {
+                function: lowered_function(module, &entry.symbol).unwrap(),
+                signature: &entry.signature,
+                registry: &law.expected_types.type_registry,
+                lowering: Some(entry),
+            };
+            session
+                .check_contextual_result(
+                    context.owner,
+                    &context.module,
+                    &law.entry.target.package,
+                    &context.selected,
+                    &owners,
+                    actual,
+                    expected,
+                    None,
+                    module,
+                )
+                .map(|_| ())
+        };
+        check(&original).unwrap();
+        let mut wrong = original.clone();
+        wrong
+            .structs
+            .iter_mut()
+            .find(|def| def.name == "CacheState")
+            .unwrap()
+            .fields[0]
+            .1 = MirType::Bool;
+        assert!(
+            check(&wrong)
+                .unwrap_err()
+                .reason
+                .contains("native MIR layout disagree for `CacheState`")
+        );
+        let mut wrong = original.clone();
+        wrong
+            .functions
+            .iter_mut()
+            .find(|f| f.name == entry.symbol)
+            .unwrap()
+            .return_type = MirType::Ptr;
+        assert!(
+            check(&wrong)
+                .unwrap_err()
+                .reason
+                .contains("native MIR representation disagree")
+        );
+    }
+
+    #[test]
+    fn contextual_cross_module_keeps_model_and_checked_premise_boundaries() {
+        let source = "from Shapes import QueueEntry
+pub fn keep(value :: QueueEntry) -> QueueEntry = value
+";
+        let law = "context from Shapes import QueueEntry
+from CacheTarget import keep
+law keep(value :: QueueEntry) -> QueueEntry do
+  value
+end
+";
+        let scalar = fixture_with_sources(
+            "cache_target.mpl",
+            source,
+            law,
+            &[("shapes.mpl", CROSS_TYPES)],
+        );
+        assert_refused(
+            &scalar,
+            Code::LawUnsupported,
+            "checked cross-module nominal",
+        );
+
+        let source = "from Shapes import QueueEntry
+pub fn eligible(ready :: Bool) -> Bool = ready
+pub fn keep(ready :: Bool) -> Queue<QueueEntry> do
+  Queue.new()
+end
+";
+        let law = "context from Shapes import QueueEntry
+premise keep from CacheTarget import eligible
+from CacheTarget import keep
+law keep(ready :: Bool) -> Queue<QueueEntry> do
+  Queue.new()
+end
+";
+        let mut fixture = fixture_with_sources(
+            "cache_target.mpl",
+            source,
+            law,
+            &[("shapes.mpl", CROSS_TYPES)],
+        );
+        assert_refused(
+            &fixture,
+            Code::LawUnsupported,
+            "checked signature type `Queue<QueueEntry>`",
+        );
+        let owner = owner_index(&fixture);
+        let predicate = &fixture.law.premise.as_ref().unwrap().symbol;
+        fixture.modules[owner]
+            .functions
+            .iter_mut()
+            .find(|f| &f.name == predicate)
+            .unwrap()
+            .body = mesh_codegen::mir::MirExpr::IntLit(1, MirType::Int);
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "native MIR representation disagree",
+        );
+    }
+
+    #[test]
+    fn contextual_float_is_checked_as_a_native_primitive_not_a_proof_type() {
+        let implementation = "pub type FloatPayload do
+  Integral(Int)
+  Decimal(Float)
+end
+pub fn keep(value :: FloatPayload) -> FloatPayload = value
+";
+        let law = "context from FloatContext import FloatPayload
+from FloatContext import keep
+law keep(value :: FloatPayload) -> FloatPayload do
+  value
+end
+";
+        let mut fixture = fixture("float_context.mpl", implementation, law);
+        assert_refused(
+            &fixture,
+            Code::LawUnsupported,
+            "checked field `FloatContext.FloatPayload.Decimal.0` of type `Float`",
+        );
+        let target = owner_index(&fixture);
+        let def = fixture.modules[target]
+            .sum_types
+            .iter_mut()
+            .find(|def| def.name == "FloatPayload")
+            .unwrap();
+        assert_eq!(def.variants[1].fields[0], MirType::Float);
+        def.variants[1].fields[0] = MirType::Int;
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "native MIR layout disagree for `FloatPayload`",
+        );
+
+        let source = "pub struct Marker do
+  value :: Int
+end
+pub fn float_identity(value :: Float) -> Float = value
+";
+        let requirement = "context from FloatContext import Marker
+from FloatContext import float_identity
+law float_identity(value :: Float) -> Float do
+  value
+end
+";
+        let mut primitive = self::fixture("float_context.mpl", source, requirement);
+        assert_refused(
+            &primitive,
+            Code::LawUnsupported,
+            "checked signature type `Float`",
+        );
+        let owner = owner_index(&primitive);
+        let function = primitive.modules[owner]
+            .functions
+            .iter_mut()
+            .find(|f| f.name == primitive.law.symbol)
+            .unwrap();
+        assert_eq!(function.params[0].1, MirType::Float);
+        function.params[0].1 = MirType::Int;
+        assert_refused(
+            &primitive,
+            Code::LawUnverified,
+            "native MIR representation disagree",
+        );
+
+        // An independent expected MIR body may not substitute a result
+        // layout whose width happens to be the same as the real Float.
+        let fixture = self::fixture("float_context.mpl", implementation, law);
+        let law = &fixture.law;
+        let context = law.context.as_ref().unwrap();
+        let (mut expected_module, entries) =
+            mesh_codegen::mir::lower::lower_contextual_law_to_mir_with_signatures(
+                &law.expected,
+                &law.expected_types,
+                &context.selected,
+                MirSourceId(fixture.project.module_parses.len()),
+            )
+            .unwrap();
+        let declarations = verify_proof::nominal_declarations(&fixture.project, &fixture.checked);
+        let callees = verify_proof::checked_callees(
+            &fixture.project,
+            &fixture.checked,
+            &fixture.modules,
+            &fixture.signatures,
+        );
+        let actual = callees[law.symbol.as_str()];
+        let session = verify_proof::ModelSession::new(&fixture.modules, &declarations)
+            .with_callees(callees)
+            .with_project_owners(&fixture.project, &law.entry.target.package);
+        let owners =
+            contextual_nominal_owners(context, &fixture.project, &fixture.checked).unwrap();
+        let entry = entries
+            .iter()
+            .find(|entry| entry.source_name == "keep")
+            .unwrap();
+        let check = |module: &MirModule| {
+            let expected = verify_proof::CheckedCallee {
+                function: lowered_function(module, &entry.symbol).unwrap(),
+                signature: &entry.signature,
+                registry: &law.expected_types.type_registry,
+                lowering: Some(entry),
+            };
+            session
+                .check_contextual_result(
+                    context.owner,
+                    &context.module,
+                    &law.entry.target.package,
+                    &context.selected,
+                    &owners,
+                    actual,
+                    expected,
+                    None,
+                    module,
+                )
+                .map(|_| ())
+        };
+        check(&expected_module).unwrap();
+        expected_module
+            .sum_types
+            .iter_mut()
+            .find(|def| def.name == "FloatPayload")
+            .unwrap()
+            .variants[1]
+            .fields[0] = MirType::Int;
+        assert!(
+            check(&expected_module)
+                .unwrap_err()
+                .reason
+                .contains("native MIR layout disagree for `FloatPayload`")
+        );
+
+        let selected = BTreeMap::new();
+        assert!(contextual_value_type(&Ty::float(), &selected));
+        assert!(!contextual_value_type(
+            &Ty::App(Box::new(Ty::float()), vec![Ty::int()]),
+            &selected
+        ));
+    }
+
+    #[test]
+    fn contextual_queue_is_not_an_arbitrary_opaque_value_type() {
+        use mesh_typeck::ty::TyCon;
+        let selected = BTreeMap::new();
+        assert!(contextual_value_type(&Ty::queue(Ty::int()), &selected));
+        assert!(contextual_value_type(
+            &Ty::queue(Ty::queue(Ty::bool())),
+            &selected
+        ));
+        let queue = Ty::Con(TyCon::new("Queue"));
+        assert!(!contextual_value_type(&queue, &selected));
+        assert!(!contextual_value_type(
+            &Ty::App(Box::new(queue), vec![Ty::int(), Ty::bool()]),
+            &selected
+        ));
+        for name in ["Unselected", "Ptr", "Regex", "Range"] {
+            let element = Ty::Con(TyCon::new(name));
+            assert!(
+                !contextual_value_type(&Ty::queue(element), &selected),
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -3453,6 +4014,8 @@ mod contextual_admission_tests {
                     &context.module,
                     &law.entry.target.package,
                     &context.selected,
+                    &contextual_nominal_owners(context, &fixture.project, &fixture.checked)
+                        .unwrap(),
                     actual,
                     expected,
                     None,

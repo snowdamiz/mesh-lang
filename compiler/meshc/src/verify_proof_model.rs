@@ -41,6 +41,7 @@ pub(crate) struct AdmittedContextualResult {
 #[derive(Clone, Copy)]
 pub(crate) struct CheckedContextualResult<'a> {
     selected: &'a TypeRegistry,
+    cross_module: bool,
     actual: CheckedCallee<'a>,
     expected: CheckedCallee<'a>,
     premise: Option<CheckedCallee<'a>>,
@@ -99,6 +100,14 @@ pub(super) fn translate_definition(
 /// each source's checked scope before handing its types to the model.
 pub(crate) struct NominalDeclaration<'a> {
     pub name: String,
+    pub registry: &'a TypeRegistry,
+}
+
+/// The source-selected nominal owner, independently checked against the
+/// project's declaration inventory, checked registry, and defining MIR.
+pub(crate) struct ContextualNominalOwner<'a> {
+    pub id: ModuleId,
+    pub module: &'a str,
     pub registry: &'a TypeRegistry,
 }
 
@@ -1081,6 +1090,7 @@ impl<'a> ModelSession<'a> {
         module_name: &str,
         package: &str,
         selected: &'b TypeRegistry,
+        nominal_owners: &BTreeMap<String, ContextualNominalOwner<'_>>,
         actual: CheckedCallee<'b>,
         expected: CheckedCallee<'b>,
         premise: Option<CheckedCallee<'b>>,
@@ -1153,14 +1163,25 @@ impl<'a> ModelSession<'a> {
             premise.is_some(),
         )?;
         let names = contextual_nominal_names(selected);
+        if names.len() != nominal_owners.len() {
+            return Err("contextual nominal owner set disagrees with selection".into());
+        }
+        let mut defining_modules = BTreeMap::new();
         for &name in &names {
-            if owners.nominals.get(name) != Some(&Some(owner_id)) {
+            let binding = nominal_owners
+                .get(name)
+                .ok_or("missing selected contextual nominal owner")?;
+            let source_owner = owners.module(binding.id)?;
+            if source_owner.package != package
+                || source_owner.module != binding.module
+                || owners.nominals.get(name) != Some(&Some(binding.id))
+            {
                 return Err(
                     format!("contextual nominal `{name}` has a different checked owner").into(),
                 );
             }
             let mut declarations = self.declarations.iter().filter(|decl| decl.name == name);
-            if !matches!(declarations.next(), Some(decl) if std::ptr::eq(decl.registry, actual.registry))
+            if !matches!(declarations.next(), Some(decl) if std::ptr::eq(decl.registry, binding.registry))
                 || declarations.next().is_some()
             {
                 return Err(format!(
@@ -1168,6 +1189,13 @@ impl<'a> ModelSession<'a> {
                 )
                 .into());
             }
+            check_contextual_nominal_layout(name, selected, binding.registry)?;
+            let index = owners
+                .lowering_order
+                .iter()
+                .position(|id| *id == binding.id)
+                .ok_or("missing contextual nominal defining module MIR")?;
+            defining_modules.insert(name, &modules[index]);
         }
 
         if let Some(predicate) = premise {
@@ -1204,11 +1232,15 @@ impl<'a> ModelSession<'a> {
             premise,
             modules,
             owner_module,
+            &defining_modules,
             expected_module,
             self.declarations,
         )?;
         Ok(CheckedContextualResult {
             selected,
+            cross_module: nominal_owners
+                .values()
+                .any(|binding| binding.id != owner_id),
             actual,
             expected,
             premise,
@@ -1273,12 +1305,16 @@ impl<'a> ModelSession<'a> {
     ) -> Result<AdmittedContextualResult, EncodingError> {
         let CheckedContextualResult {
             selected,
+            cross_module,
             actual,
             expected,
             premise,
             owner_module,
             expected_module,
         } = checked;
+        if cross_module {
+            return Err("cross-module nominal proof-model admission is unsupported".into());
+        }
         check_contextual_nominal_layouts(
             selected,
             actual.registry,
@@ -2675,19 +2711,26 @@ pub(crate) fn check_contextual_semantic_layouts(
         return Err("missing selected contextual nominal layouts".into());
     }
     for name in names {
-        let checked = CheckedNominal::read_semantic(name, selected)?;
         for registry in [selected, actual, expected] {
-            if registry
-                .struct_defs
-                .get(name)
-                .is_some_and(|def| def.schema.is_some())
-                || CheckedNominal::read_semantic(name, registry)? != checked
-            {
-                return Err(
-                    format!("checked contextual nominal layout disagrees for `{name}`").into(),
-                );
-            }
+            check_contextual_nominal_layout(name, selected, registry)?;
         }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_contextual_nominal_layout(
+    name: &str,
+    selected: &TypeRegistry,
+    registry: &TypeRegistry,
+) -> Result<(), EncodingError> {
+    let checked = CheckedNominal::read_semantic(name, selected)?;
+    if registry
+        .struct_defs
+        .get(name)
+        .is_some_and(|def| def.schema.is_some())
+        || CheckedNominal::read_semantic(name, registry)? != checked
+    {
+        return Err(format!("checked contextual nominal layout disagrees for `{name}`").into());
     }
     Ok(())
 }
@@ -2921,6 +2964,7 @@ fn check_contextual_representations(
     premise: Option<CheckedCallee<'_>>,
     modules: &[MirModule],
     owner: &MirModule,
+    defining_modules: &BTreeMap<&str, &MirModule>,
     expected_module: &MirModule,
     declarations: &[NominalDeclaration<'_>],
 ) -> Result<(), EncodingError> {
@@ -2958,7 +3002,10 @@ fn check_contextual_representations(
             &checked,
             actual.registry,
             modules,
-            owner,
+            defining_modules
+                .get(name)
+                .copied()
+                .ok_or("missing contextual nominal defining module MIR")?,
             expected_module,
         )?;
         // Use the original registry's fields so their references outlive
@@ -2998,6 +3045,7 @@ fn check_contextual_representations(
                     "Bool" => MirType::Bool,
                     "String" => MirType::String,
                     "Bytes" => MirType::Ptr,
+                    "Float" => MirType::Float,
                     name if selected.struct_defs.contains_key(name) => {
                         MirType::Struct(name.to_owned())
                     }
@@ -3014,7 +3062,8 @@ fn check_contextual_representations(
             {
                 pending.extend(args);
                 match (head.con_name(), args.len()) {
-                    (Some("List" | "Set"), 1) | (Some("Map"), 2) if actual_abi == MirType::Ptr => {}
+                    (Some("List" | "Set" | "Queue"), 1) | (Some("Map"), 2)
+                        if actual_abi == MirType::Ptr => {}
                     (Some("Option"), 1) | (Some("Result"), 2) => {}
                     (Some(name), 0)
                         if selected.struct_defs.contains_key(name)

@@ -1,0 +1,61 @@
+context from SdkRetryCache import Confirmation
+context from SdkRetryCache import SdkRetryCache
+from SdkRetryCache import recently_confirmed
+from SdkRetryCache import record_write_result
+from SdkRetryCache import remember_confirmation
+
+# M17: these laws require String, Map, Queue and struct domains.
+
+# A lookup is a hit iff the exact scoped key is present with a valid
+# confirmation in the half-open interval; never refresh on lookup.
+law recently_confirmed(cache :: SdkRetryCache, key :: String, now :: Int) -> Bool do
+  List.any(Map.to_list(cache.entries), fn pair do
+    let (entry_key, stamp) = pair
+    if entry_key != key || stamp < 0 || now < stamp do
+      false
+    else
+      now - stamp < 600000000000
+    end
+  end)
+end
+
+# Specify the post-state on reachable cache states (positive bounded
+# capacity; FIFO length <= limit; map names the latest FIFO entry for each
+# key). Update the map first, then remove the evicted key only if it is
+# another key and the evicted timestamp was its current confirmation.
+law record_write_result(cache :: SdkRetryCache, key :: String, stored :: Bool, now :: Int) -> SdkRetryCache do
+  if !stored || now < 0 || !valid_retry_key(key) do
+    return cache
+  end
+  if List.any(Map.to_list(cache.entries), fn pair do
+    let (entry_key, stamp) = pair
+    entry_key == key && stamp >= now
+  end) do
+    return cache
+  end
+  let entries = Map.put(cache.entries, key, now)
+  let (entries, order) = if Queue.size(cache.order) < cache.limit do
+    (entries, cache.order)
+  else
+    let (discarded, tail) = Queue.pop(cache.order)
+    if discarded.key != key && List.any(Map.to_list(cache.entries), fn pair do
+      let (entry_key, stamp) = pair
+      entry_key == discarded.key && stamp == discarded.confirmed_at
+    end) do
+      (Map.delete(entries, discarded.key), tail)
+    else
+      (entries, tail)
+    end
+  end
+  SdkRetryCache {
+    entries: entries,
+    order: Queue.push(order, Confirmation { key: key, confirmed_at: now }),
+    limit: cache.limit
+  }
+end
+
+# The backwards-compatible entry point is exclusively for the writer's
+# confirmed-append branch, and is the same state transition as stored=true.
+law remember_confirmation(cache :: SdkRetryCache, key :: String, now :: Int) -> SdkRetryCache do
+  record_write_result(cache, key, true, now)
+end

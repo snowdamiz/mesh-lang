@@ -1,0 +1,11 @@
+context from SigV4 import SigningHeader
+from StreamFence import signed_metadata
+
+# The fixed ordered metadata triple has the supplied field values unchanged.
+law signed_metadata(kind :: String, write_id :: String, digest :: String) -> List<SigningHeader> do
+  [
+    SigningHeader { name: "x-amz-meta-bind-slot", value: kind },
+    SigningHeader { name: "x-amz-meta-write-id", value: write_id },
+    SigningHeader { name: "x-amz-meta-bind-sha256", value: digest }
+  ]
+end

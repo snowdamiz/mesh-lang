@@ -1143,7 +1143,7 @@ fn contextual_laws_refuse_wrong_imports_and_wrong_typed_expected_bodies() {
         ),
         (
             "context from Other import OtherLimits",
-            "own same-package nominal declarations",
+            "exact checked layout in its declaring and target modules",
         ),
         (
             "context from IngestQuota import Missing",
@@ -1471,6 +1471,306 @@ fn contextual_actual_email_content_binds_and_refuses_without_evidence() {
             assert!(!evidence.exists());
         }
     }
+}
+
+const OBJECT_PATH_LAW: &str = include_str!("fixtures/context/actual_objectstore/object_path.law");
+const CACHE_LAWS: &str = include_str!("fixtures/context/actual_retry_cache/cache.law");
+
+fn assert_semantic_model_boundary(root: &Path, path: &str, law: &str, target: &str) {
+    write(root, path, law);
+    let listed = list(root);
+    let inventory = read_json(&listed, true);
+    let bound = &inventory["laws"][0];
+    assert_eq!(bound["target"]["function"], target);
+    let baseline = root.join(".semantic-baseline.json");
+    fs::write(&baseline, listed.stdout).unwrap();
+    for backend in ["native", "reference"] {
+        for independent in [false, true] {
+            let evidence = root.join(".semantic-proof");
+            let mut command = Command::new(env!("CARGO_BIN_EXE_meshc"));
+            command
+                .arg("verify")
+                .arg(root)
+                .args(["--backend", backend, "--json", "--preserve"])
+                .arg(&baseline)
+                .arg("--emit-proof")
+                .arg(&evidence)
+                .env("MESH_VERIFY_LEAN", root.join("unavailable-lean"))
+                .env("MESH_VERIFY_Z3", root.join("unavailable-solver"));
+            if independent {
+                command.arg("--verdict");
+            }
+            let output = command.output().unwrap();
+            let report = read_json(&output, false);
+            let refused = &report["laws"][0];
+            assert_eq!(refused["status"], "unverified");
+            for key in ["target", "access", "declaration", "requirement_digest"] {
+                assert_eq!(refused[key], bound[key]);
+            }
+            assert!(
+                refused["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("contextual proof model does not support checked"),
+                "{refused}"
+            );
+            assert_eq!(report["preservation"]["preserved"], true);
+            assert_eq!(diagnostics(&output)[0]["code"], "V0003");
+            assert!(refused.get("assurance").is_none());
+            assert!(!evidence.exists());
+
+            // A proof written against an unsupported domain is not pending
+            // and must never acquire evidence or be reclassified as V0003.
+            write(root, path, &format!("{law}\nproof {target} do refl end\n"));
+            let rejected = command.output().unwrap();
+            let report = read_json(&rejected, false);
+            assert_eq!(
+                report["laws"][0]["requirement_digest"],
+                bound["requirement_digest"]
+            );
+            assert_eq!(diagnostics(&rejected)[0]["code"], "V0002");
+            assert!(!evidence.exists());
+            write(root, path, law);
+        }
+    }
+}
+
+#[test]
+fn contextual_actual_objectstore_requires_exact_cross_module_selections() {
+    let directory = project();
+    let root = directory.path();
+    for (file, source) in [
+        (
+            "listing.mpl",
+            include_str!("fixtures/context/actual_objectstore/listing.mpl"),
+        ),
+        (
+            "object_store.mpl",
+            include_str!("fixtures/context/actual_objectstore/object_store.mpl"),
+        ),
+        (
+            "sig_v4.mpl",
+            include_str!("fixtures/context/actual_objectstore/sig_v4.mpl"),
+        ),
+        (
+            "stream_fence.mpl",
+            include_str!("fixtures/context/actual_objectstore/stream_fence.mpl"),
+        ),
+    ] {
+        write(root, file, source);
+    }
+    let path = "laws/objectstore.law";
+    // The original actual law is missing one explicit selection; it must
+    // remain V0101. Only adding that context line is necessary to try it.
+    write(root, path, OBJECT_PATH_LAW);
+    let output = list(root);
+    fails(
+        &output,
+        "field `scope` has unbound or inadmissible type SigningScope",
+    );
+    assert_eq!(diagnostics(&output)[0]["code"], "V0101");
+    let scope = format!("context from SigV4 import SigningScope\n{OBJECT_PATH_LAW}");
+    assert_semantic_model_boundary(root, path, &scope, "object_path");
+
+    for (law, target) in [
+        (
+            include_str!("fixtures/context/actual_objectstore/requests.law"),
+            "valid_metadata",
+        ),
+        (
+            include_str!("fixtures/context/actual_objectstore/request_conditions.law"),
+            "conditional_header",
+        ),
+        (
+            include_str!("fixtures/context/actual_objectstore/slot_signed_metadata.law"),
+            "signed_metadata",
+        ),
+    ] {
+        assert_semantic_model_boundary(root, path, law, target);
+    }
+
+    // Moving the imported name to the target module is not selecting its
+    // owner, despite the same checked short name being visible there.
+    let wrong = scope.replace(
+        "context from SigV4 import SigningScope",
+        "context from ObjectStore import SigningScope",
+    );
+    write(root, path, &wrong);
+    let output = list(root);
+    fails(&output, "declared in the selected module");
+    assert_eq!(diagnostics(&output)[0]["code"], "V0101");
+
+    write(root, path, &scope);
+    let identity = read_json(&list(root), true);
+    let reordered = format!(
+        "context from ObjectStore import ObjectStore\ncontext from SigV4 import SigningScope\n{}",
+        OBJECT_PATH_LAW.split_once('\n').unwrap().1
+    );
+    write(root, path, &reordered);
+    assert_eq!(
+        read_json(&list(root), true)["laws"][0]["requirement_digest"],
+        identity["laws"][0]["requirement_digest"]
+    );
+
+    // A second declaration of a nominal name is never treated as a
+    // selected owner simply because its layout happens to be identical.
+    write(
+        root,
+        "other_scope.mpl",
+        "pub struct SigningScope do\n  host :: String\n  region :: String\n  access_key :: String\nend\n",
+    );
+    let ambiguous = list(root);
+    assert!(!ambiguous.status.success());
+    assert!(
+        diagnostics(&ambiguous)
+            .iter()
+            .all(|diagnostic| diagnostic["code"] != "V0003")
+    );
+}
+
+#[test]
+fn contextual_actual_retry_cache_checks_queue_without_exposing_helpers() {
+    let directory = project();
+    let root = directory.path();
+    write(
+        root,
+        "sdk_retry_cache.mpl",
+        include_str!("fixtures/context/actual_retry_cache/sdk_retry_cache.mpl"),
+    );
+    let path = "laws/cache.law";
+
+    let lookup = CACHE_LAWS
+        .split_once("# Specify the post-state")
+        .unwrap()
+        .0
+        .replace("from SdkRetryCache import record_write_result\n", "")
+        .replace("from SdkRetryCache import remember_confirmation\n", "");
+    // Exact implementation and unchanged recently_confirmed law body.
+    assert_semantic_model_boundary(root, path, &lookup, "recently_confirmed");
+
+    // Removing a nominal element selection from Queue<Confirmation> is
+    // still a binding error, not an opaque pointer-shaped limitation.
+    write(
+        root,
+        path,
+        &lookup.replace("context from SdkRetryCache import Confirmation\n", ""),
+    );
+    let missing = list(root);
+    fails(&missing, "field `order` has unbound or inadmissible type");
+    assert_eq!(diagnostics(&missing)[0]["code"], "V0101");
+
+    // The production multi-law file also names helpers that the isolated
+    // expected body cannot see. The Queue change cannot conceal these.
+    write(root, path, CACHE_LAWS);
+    let malformed = list(root);
+    fails(&malformed, "Invalid law body");
+    assert!(
+        diagnostics(&malformed)
+            .iter()
+            .all(|diagnostic| diagnostic["code"] != "V0003")
+    );
+
+    let remember = format!(
+        "context from SdkRetryCache import Confirmation\ncontext from SdkRetryCache import SdkRetryCache\nfrom SdkRetryCache import remember_confirmation\nlaw remember_confirmation{}",
+        CACHE_LAWS
+            .split_once("law remember_confirmation")
+            .unwrap()
+            .1
+    );
+    write(root, path, &remember);
+    let malformed = list(root);
+    fails(&malformed, "Invalid law body");
+    assert!(
+        diagnostics(&malformed)
+            .iter()
+            .all(|diagnostic| diagnostic["code"] != "V0003")
+    );
+}
+
+#[test]
+fn contextual_actual_parser_float_is_not_a_helper_or_dependency_context_fix() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    for (path, source) in [
+        (
+            "parser/mesh.toml",
+            include_str!("fixtures/context/actual_parser/parser/mesh.toml"),
+        ),
+        (
+            "parser/main.mpl",
+            include_str!("fixtures/context/actual_parser/parser/main.mpl"),
+        ),
+        (
+            "parser/parser.mpl",
+            include_str!("fixtures/context/actual_parser/parser/parser.mpl"),
+        ),
+        (
+            "parser/parser_runtime/address.mpl",
+            include_str!("fixtures/context/actual_parser/parser/parser_runtime/address.mpl"),
+        ),
+        (
+            "parser/parser_runtime/cursor.mpl",
+            include_str!("fixtures/context/actual_parser/parser/parser_runtime/cursor.mpl"),
+        ),
+        (
+            "parser/parser_runtime/result_json.mpl",
+            include_str!("fixtures/context/actual_parser/parser/parser_runtime/result_json.mpl"),
+        ),
+        (
+            "parser/parser_runtime/scan.mpl",
+            include_str!("fixtures/context/actual_parser/parser/parser_runtime/scan.mpl"),
+        ),
+        (
+            "parser/parser_runtime/timestamp.mpl",
+            include_str!("fixtures/context/actual_parser/parser/parser_runtime/timestamp.mpl"),
+        ),
+        (
+            "parser/parser_runtime/transform.mpl",
+            include_str!("fixtures/context/actual_parser/parser/parser_runtime/transform.mpl"),
+        ),
+        (
+            "parser/parser_runtime/value.mpl",
+            include_str!("fixtures/context/actual_parser/parser/parser_runtime/value.mpl"),
+        ),
+        (
+            "record/mesh.toml",
+            include_str!("fixtures/context/actual_parser/record/mesh.toml"),
+        ),
+        (
+            "record/record.mpl",
+            include_str!("fixtures/context/actual_parser/record/record.mpl"),
+        ),
+        (
+            "record/record_json.mpl",
+            include_str!("fixtures/context/actual_parser/record/record_json.mpl"),
+        ),
+    ] {
+        write(root, path, source);
+    }
+    let parser = root.join("parser");
+    let path = "laws/parser.law";
+    write(
+        &parser,
+        path,
+        include_str!("fixtures/context/actual_parser/pending/unix_integer.law"),
+    );
+    // The real FieldValue's Float field is now checked, but it also holds
+    // an explicitly unselected JsonValue from the record dependency.
+    let unresolved = list(&parser);
+    fails(
+        &unresolved,
+        "field `JsonField.0` has unbound or inadmissible type",
+    );
+    assert_eq!(diagnostics(&unresolved)[0]["code"], "V0101");
+
+    write(
+        &parser,
+        path,
+        include_str!("fixtures/context/actual_parser/pending/seconds_milliseconds.law"),
+    );
+    let unresolved = list(&parser);
+    fails(&unresolved, "undefined variable `decimal_integer`");
+    assert_eq!(diagnostics(&unresolved)[0]["code"], "E0004");
 }
 
 #[test]
