@@ -1102,6 +1102,23 @@ end
 }
 
 #[test]
+fn for_pattern_bindings_shadow_outer_and_builtin_names() {
+    let source = r##"
+fn main() do
+  let value = "outer"
+  for (line, value, tail) in [("19.", "19", "."), ("1e+", "1", "e+")] do
+    println("#{line}:#{value}:#{tail}")
+  end
+  for (line, value, tail) in [("19.", "19", "."), ("1e+", "1", "e+")] when String.length(tail) == 2 && value == "1" do
+    println("#{line}:#{value}:#{tail}")
+  end
+  println(value)
+end
+"##;
+    assert_eq!(run(source), "19.:19:.\n1e+:1:e+\n1e+:1:e+\nouter\n");
+}
+
+#[test]
 fn function_typed_struct_fields_are_callable_with_dot_syntax() {
     let source = r##"
 struct Op do

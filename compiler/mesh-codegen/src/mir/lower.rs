@@ -10459,29 +10459,32 @@ impl<'a> Lowerer<'a> {
                 .unwrap_or(MirExpr::Unit);
             return (filter, body);
         };
-        let destructure = |lowerer: &mut Self, inner: MirExpr| {
+        self.push_scope();
+        // Pattern names must shadow outer/global/builtin names before lowering
+        // either expression, just as they do in a regular match arm.
+        let pattern = self.lower_pattern_with_expected(&pattern, elem_src);
+        let destructure = |inner: MirExpr| {
             let ty = inner.result_ty().clone();
             MirExpr::Match {
                 source_span: None,
                 scrutinee: Box::new(elem.clone()),
                 arms: vec![MirMatchArm {
-                    pattern: lowerer.lower_pattern_with_expected(&pattern, elem_src),
+                    pattern: pattern.clone(),
                     guard: None,
                     body: inner,
                 }],
                 ty,
             }
         };
-        self.push_scope();
         let filter = for_in.filter().map(|f| {
             let filter = self.lower_expr(&f);
-            Box::new(destructure(self, filter))
+            Box::new(destructure(filter))
         });
         let body = for_in
             .body()
             .map(|b| self.lower_block(&b))
             .unwrap_or(MirExpr::Unit);
-        let body = destructure(self, body);
+        let body = destructure(body);
         self.pop_scope();
         (filter, body)
     }
