@@ -33,6 +33,8 @@ use mesh_verify_core::replay::Requirement;
 
 #[path = "verify_logic.rs"]
 mod logic;
+#[path = "verify_private_helpers.rs"]
+mod private_helpers;
 pub(crate) use logic::EntryLogic;
 
 pub(crate) enum BuildProofs<'a> {
@@ -313,6 +315,7 @@ struct BoundLaw {
     expected: mesh_parser::Parse,
     expected_types: mesh_typeck::TypeckResult,
     context: Option<CheckedLawContext>,
+    helpers: Vec<private_helpers::BoundHelper>,
     premise: Option<BoundPremise>,
     proof: Option<BoundProof>,
 }
@@ -1298,6 +1301,22 @@ fn bind_file(
             .or_default()
             .push(import);
     }
+    // A private import without a law declaration is a law-local helper,
+    // never an ordinary Mesh import. Keep this initial slice isolated from
+    // multi-target files, nominal contexts, and conditional proof selection.
+    let helpers: Vec<_> = imports
+        .iter()
+        .filter(|import| import.private && !names.contains(import.name.as_str()))
+        .collect();
+    if !helpers.is_empty()
+        && (laws.len() != 1 || !context_imports.is_empty() || !premises_by_name.is_empty())
+    {
+        return Err(binding(
+            helpers[0].span,
+            "Private helper imports require a single law without context imports or premises"
+                .into(),
+        ));
+    }
     let mut used = BTreeSet::new();
     let mut bound = Vec::new();
     for law in laws {
@@ -1332,6 +1351,7 @@ fn bind_file(
             checked,
             import,
             &context_imports,
+            &helpers,
             premise,
             law,
             proof,
@@ -1347,7 +1367,7 @@ fn bind_file(
     }
     if let Some(unused) = imports
         .iter()
-        .find(|import| !used.contains(import.name.as_str()))
+        .find(|import| !used.contains(import.name.as_str()) && !import.private)
     {
         return Err(binding(
             unused.span,
@@ -1366,6 +1386,7 @@ fn bind_law(
     checked: &CheckedProject,
     import: &LawImport,
     context_imports: &[LawContextImport],
+    helper_imports: &[&LawImport],
     premise: Option<LawPremise>,
     law: LawDeclaration,
     proof: Option<LawProof>,
@@ -1497,7 +1518,7 @@ fn bind_law(
         }
     };
 
-    if contextual {
+    if contextual || !helper_imports.is_empty() {
         // The contextual slice binds exactly one concrete declaration, not
         // the first clause of an overloaded/multi-clause source definition.
         let matches = target_functions
@@ -1523,7 +1544,21 @@ fn bind_law(
                 "Missing checked signature for `{target_name}/{arity}`"
             ))
         })?;
-    let (expected_types, context) = if contextual {
+    let helpers = private_helpers::bind(
+        project,
+        checked,
+        module_id,
+        helper_imports,
+        actual_type,
+        &law,
+        source,
+    )?;
+    let (expected_types, context) = if !helpers.is_empty() {
+        (
+            private_helpers::check_expected(&law, &helpers, source)?,
+            None,
+        )
+    } else if contextual {
         let (types, context) = check_law_context(
             project,
             checked,
@@ -1550,6 +1585,10 @@ fn bind_law(
             format!("Invalid law body for `{target_name}`: {error}"),
         )
         .at(location.span(), ""));
+    }
+    if !helpers.is_empty() {
+        private_helpers::check_references(&law.expected, &expected_types, &helpers)
+            .map_err(|reason| binding(law.span, reason))?;
     }
     let expected_type = expected_types
         .types
@@ -1635,6 +1674,8 @@ fn bind_law(
                 expected_function.syntax(),
                 &context.digest_bindings,
             )
+        } else if !helpers.is_empty() {
+            private_helpers::digest(&target, access, expected_function.syntax(), &helpers)
         } else {
             digest(&target, access, expected_function.syntax())
         },
@@ -1653,6 +1694,7 @@ fn bind_law(
         expected: law.expected,
         expected_types,
         context,
+        helpers,
         premise,
         proof: proof.map(|proof| BoundProof {
             term: proof.term,
@@ -2786,6 +2828,9 @@ fn prove(
     proof_settings: verify_proof::Settings<'_>,
     mode: Mode<'_>,
 ) -> Result<Verdict, verify_solver::EncodingError> {
+    if !law.helpers.is_empty() {
+        return private_helpers::prove(law, project, checked, modules, signatures, mode);
+    }
     if let Some(context) = &law.context {
         // Admission remains ahead of every contextual proof/replay route.
         // Only the explicit type-domain boundary can produce V0003.
@@ -3866,6 +3911,72 @@ end
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn private_helper_unsupported_requires_exact_checked_helper_lowering() {
+        const SOURCE: &str = "fn local(x :: String) -> String = x <> \"a\"\npub fn target(x :: String) -> String = local(x)\n";
+        const LAW: &str = "from Rule import private local\nfrom Rule import target\nlaw target(x :: String) -> String do local(x) end\n";
+        let mut fixture = fixture("rule.mpl", SOURCE, LAW);
+        assert_refused(
+            &fixture,
+            Code::LawUnsupported,
+            "checked signature type `String`",
+        );
+        let index = owner_index(&fixture);
+        let helper = fixture.modules[index]
+            .functions
+            .iter()
+            .position(|f| f.name == "Rule__local")
+            .unwrap();
+        let original = fixture.modules[index].clone();
+        fixture.modules[index].functions[helper].params[0].1 = MirType::Int;
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "native MIR representation disagree",
+        );
+        fixture.modules[index] = original;
+        let entry = fixture.signatures[index]
+            .iter()
+            .position(|entry| entry.symbol == "Rule__local")
+            .unwrap();
+        let original = fixture.signatures[index][entry].clone();
+        fixture.signatures[index][entry].source_file = Some(MirSourceId(usize::MAX));
+        assert_refused(&fixture, Code::LawUnverified, "checked source declaration");
+        fixture.signatures[index][entry] = original.clone();
+        fixture.signatures[index][entry].signature =
+            Ty::Fun(vec![Ty::int()], Box::new(Ty::string()));
+        assert_refused(&fixture, Code::LawUnverified, "checked source declaration");
+        fixture.signatures[index][entry] = original;
+        let reference = fixture
+            .law
+            .expected_types
+            .function_references
+            .values_mut()
+            .find(|reference| matches!(reference, mesh_typeck::FunctionReference::LawHelper(_)))
+            .unwrap();
+        *reference = mesh_typeck::FunctionReference::LawHelper("Zzz__dependency_value".into());
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "unselected checked helper reference",
+        );
+        let reference = fixture
+            .law
+            .expected_types
+            .function_references
+            .values_mut()
+            .find(|reference| matches!(reference, mesh_typeck::FunctionReference::LawHelper(_)))
+            .unwrap();
+        *reference = mesh_typeck::FunctionReference::LawHelper("Rule__local".into());
+        let mut stale = self::fixture("rule.mpl", &SOURCE.replace("\"a\"", "\"b\""), LAW);
+        stale.law = fixture.law;
+        assert_refused(
+            &stale,
+            Code::LawUnverified,
+            "source disagrees with its binding",
+        );
     }
 
     #[test]

@@ -4586,3 +4586,214 @@ end
         assert_eq!(verify(root, true)["laws"][0]["status"], "verified");
     }
 }
+
+#[test]
+fn private_helper_binds_the_unchanged_parser_law_without_proving_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("parser");
+    let record = dir.path().join("record");
+    write(&root, "mesh.toml", "[package]\nname = \"bind-parser\"\nversion = \"0.1.0\"\n[dependencies]\nbind-record = { path = \"../record\" }\n[verify]\nlaw_roots = [\"laws\"]\n");
+    write(
+        &record,
+        "mesh.toml",
+        "[package]\nname = \"bind-record\"\nversion = \"0.1.0\"\n",
+    );
+    write(&root, "main.mpl", "fn main() do nil end\n");
+    write(
+        &root,
+        "parser_runtime/value.mpl",
+        include_str!("fixtures/private_helpers/value.mpl"),
+    );
+    write(
+        &root,
+        "parser_runtime/cursor.mpl",
+        include_str!("fixtures/private_helpers/cursor.mpl"),
+    );
+    write(
+        &record,
+        "record.mpl",
+        include_str!("fixtures/private_helpers/record.mpl"),
+    );
+    write(
+        &record,
+        "record_json.mpl",
+        include_str!("fixtures/private_helpers/record_json.mpl"),
+    );
+    let law = include_str!("fixtures/private_helpers/seconds_milliseconds.law");
+    write(&root, "laws/seconds_milliseconds.law", law);
+    let inventory = read_json(&list(&root), true);
+    assert_eq!(
+        inventory["laws"][0]["target"]["module"],
+        "ParserRuntime.Value"
+    );
+    assert_eq!(
+        inventory["laws"][0]["target"]["function"],
+        "seconds_milliseconds"
+    );
+    assert_eq!(inventory["laws"][0]["access"], "public");
+    for backend in ["native", "reference"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_meshc"))
+            .arg("verify")
+            .arg(&root)
+            .args(["--backend", backend, "--json", "--verdict", "--emit-proof"])
+            .arg(root.join("evidence"))
+            .output()
+            .unwrap();
+        fails(&out, "V0003");
+        assert!(!root.join("evidence").exists());
+    }
+    write(
+        &root,
+        "laws/seconds_milliseconds.law",
+        &format!("{law}\nproof seconds_milliseconds do refl end\n"),
+    );
+    let incomplete = on_cli("verify", &root).arg("--json").output().unwrap();
+    fails(&incomplete, "V0002");
+    assert!(!String::from_utf8_lossy(&incomplete.stderr).contains("V0003"));
+    for (bad, message) in [
+        (
+            law.replace(
+                "from ParserRuntime.Value import private decimal_integer\n",
+                "",
+            ),
+            "E0004",
+        ),
+        (
+            law.replace(
+                "import private decimal_integer",
+                "import private no_such_function",
+            ),
+            "missing ordinary private helper",
+        ),
+        (
+            law.replace(
+                "import private decimal_integer",
+                "import private seconds_milliseconds",
+            ),
+            "Ambiguous target import",
+        ),
+        (
+            law.replace("import private decimal_integer", "import decimal_integer"),
+            "E0004",
+        ),
+        (
+            law.replace(
+                "from ParserRuntime.Value import private decimal_integer",
+                "from ParserRuntime.Cursor import private decimal_integer",
+            ),
+            "same-package module",
+        ),
+        (
+            law.replace(
+                "from ParserRuntime.Value import private decimal_integer",
+                "from RecordJson import private is_number",
+            ),
+            "same-package module",
+        ),
+        (
+            law.replace(
+                "decimal_integer(normalized, 3, true)",
+                "decimal_integer(normalized, false, true)",
+            ),
+            "type mismatch",
+        ),
+        (
+            law.replace("decimal_integer(normalized, 3, true)", "Ok(0)"),
+            "directly used checked function",
+        ),
+    ] {
+        write(&root, "laws/seconds_milliseconds.law", &bad);
+        fails(&list(&root), message);
+    }
+
+    // A helper selection is never an ordinary import or an ordinary export.
+    for (import, code) in [
+        ("from ParserRuntime.Value import decimal_integer", "E0035"),
+        (
+            "from ParserRuntime.Value import private decimal_integer",
+            "P0001",
+        ),
+    ] {
+        write(
+            &root,
+            "main.mpl",
+            &format!("{import}\nfn main() do nil end\n"),
+        );
+        fails(
+            &on_cli("build", &root).arg("--json").output().unwrap(),
+            code,
+        );
+    }
+}
+
+#[test]
+fn private_helper_inventory_binds_exact_source_and_refuses_ambiguity() {
+    let dir = project();
+    let root = dir.path();
+    let implementation = "fn local(text :: String) -> String = text\npub fn target(text :: String) -> String = local(text)\n";
+    let law = "from Rule import private local\nfrom Rule import target\nlaw target(text :: String) -> String do local(text) end\n";
+    write(root, "rule.mpl", implementation);
+    write(root, "law.law", law);
+    let first = read_json(&list(root), true);
+    write(
+        root,
+        "rule.mpl",
+        &implementation.replace("= text", "= text <> \"x\""),
+    );
+    let second = read_json(&list(root), true);
+    assert_ne!(
+        first["laws"][0]["requirement_digest"],
+        second["laws"][0]["requirement_digest"]
+    );
+    write(
+        root,
+        "rule.mpl",
+        &format!("{implementation}fn local() -> String = \"other\"\n"),
+    );
+    fails(
+        &list(root),
+        "one concrete ordinary private helper declaration",
+    );
+    write(root, "rule.mpl", implementation);
+    write(
+        root,
+        "law.law",
+        &format!("from Rule import private local\n{law}"),
+    );
+    fails(&list(root), "duplicate or reserved private helper");
+    write(
+        root,
+        "law.law",
+        &law.replace(
+            "local(text) end",
+            "let local = fn t -> t end\nlocal(text) end",
+        ),
+    );
+    fails(&list(root), "directly used checked function");
+    write(
+        root,
+        "rule.mpl",
+        &implementation.replace("fn local", "pub fn local"),
+    );
+    write(root, "law.law", law);
+    fails(
+        &list(root),
+        "one concrete ordinary private helper declaration",
+    );
+}
+
+#[test]
+fn private_helper_support_does_not_classify_incomplete_proof_as_unsupported() {
+    let dir = project();
+    let root = dir.path();
+    write(
+        root,
+        "rule.mpl",
+        "fn local(n :: Int) -> Int = n\npub fn target(n :: Int) -> Int = local(n)\n",
+    );
+    write(root, "law.law", "from Rule import private local\nfrom Rule import target\nlaw target(n :: Int) -> Int do local(n) end\n");
+    read_json(&list(root), true);
+    let out = on_cli("verify", root).arg("--json").output().unwrap();
+    fails(&out, "V0002");
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("V0003"));
+}

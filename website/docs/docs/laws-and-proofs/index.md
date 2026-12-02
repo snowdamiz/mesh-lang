@@ -92,6 +92,8 @@ end
 
 For a private function in the same package, use `from Policy import private retry`. The function remains private in application imports.
 
+A single result law can also explicitly select a concrete private helper in its target's own package module with `from Policy import private helper`. When no law has the helper's name, that import binds direct calls in the expected body to the checked declaration, without making it an application export. Inventory records the selected helper's source identity. This binding does not add a helper proof calculus: verification reports unsupported only for a checked signature outside the model, and an incomplete proof remains unverified.
+
 List the resolved target without a solver.
 
 ```sh

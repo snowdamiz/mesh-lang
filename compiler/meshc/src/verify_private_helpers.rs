@@ -1,0 +1,613 @@
+//! Law-local private helper admission. No helper binding is published as an
+//! ordinary Mesh export, and this admission does not construct proof evidence.
+use super::*;
+use mesh_codegen::mir::{lower::LoweredSignature, types::resolve_type, MirExpr, MirType};
+use mesh_parser::ast::expr::CallExpr;
+use mesh_typeck::{FunctionReference, TypeRegistry, TypeckResult};
+
+pub(super) struct BoundHelper {
+    owner: ModuleId,
+    module: String,
+    name: String,
+    symbol: String,
+    signature: Ty,
+    declaration: Location,
+    cst_digest: String,
+}
+
+fn helper_declaration(project: &ProjectData, owner: ModuleId, name: &str) -> Result<FnDef, String> {
+    let tree = project.module_parses[owner.0 as usize].tree();
+    let mut declarations = tree
+        .fn_defs()
+        .filter(|f| f.name().and_then(|n| n.text()).as_deref() == Some(name));
+    let function = declarations
+        .next()
+        .ok_or("missing ordinary private helper declaration")?;
+    if declarations.next().is_some()
+        || function.visibility().is_some()
+        || function.native_decl().is_some()
+        || function.export_decl().is_some()
+        || function.clustered_decl().is_some()
+        || function.display_decl().is_some()
+        || function.guard().is_some()
+        || function.return_type().is_none()
+        || function.syntax().children().any(|node| {
+            matches!(
+                node.kind(),
+                SyntaxKind::TYPE_PARAM_LIST | SyntaxKind::GENERIC_PARAM_LIST
+            )
+        })
+        || function.param_list().is_none_or(|params| {
+            params.params().any(|param| {
+                param.name().is_none()
+                    || param.is_self()
+                    || param.pattern().is_some()
+                    || param.type_annotation().is_none()
+                    || param.ownership_modifier().is_some()
+            })
+        })
+        || (function.body().is_none() && function.expr_body().is_none())
+    {
+        return Err("expected one concrete ordinary private helper declaration".into());
+    }
+    Ok(function)
+}
+
+fn cst_digest(function: &FnDef) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"mesh-law-private-helper-cst-v1\0");
+    hash_syntax(function.syntax(), &mut hash);
+    format!("{:x}", hash.finalize())
+}
+
+// Keep this helper admission's source domain independent of extensions to
+// contextual nominal laws. No unselected nominal, resource, or callable
+// value can enter the standalone law context via a helper signature.
+fn helper_value_type(ty: &Ty) -> bool {
+    use mesh_typeck::ty::TyCon;
+    match ty {
+        Ty::Con(TyCon {
+            name,
+            indexed_origin: None,
+            ..
+        }) => matches!(name.as_str(), "Int" | "Bool" | "String" | "Bytes"),
+        Ty::App(head, args) => matches!(head.as_ref(),
+            Ty::Con(TyCon { name, indexed_origin: None, .. })
+            if match name.as_str() {
+                "Option" | "List" | "Set" => args.len() == 1,
+                "Result" | "Map" => args.len() == 2,
+                _ => false,
+            } && args.iter().all(helper_value_type)),
+        Ty::Tuple(parts) => parts.iter().all(helper_value_type),
+        _ => false,
+    }
+}
+
+pub(super) fn bind(
+    project: &ProjectData,
+    checked: &CheckedProject,
+    owner: ModuleId,
+    imports: &[&LawImport],
+    target_signature: &Ty,
+    law: &LawDeclaration,
+    source: &SourceFile,
+) -> Result<Vec<BoundHelper>, Diagnostic> {
+    if imports.is_empty() {
+        return Ok(Vec::new());
+    }
+    let module = project.graph.get(owner);
+    let idx = owner.0 as usize;
+    let mut names = BTreeSet::new();
+    // Restrict this first slice to explicit builtin value signatures.
+    let allowed = |signature: &Ty| {
+        matches!(signature, Ty::Fun(..))
+            && !signature.has_type_vars()
+            && signature.parts().all(helper_value_type)
+    };
+    let mut helpers = Vec::new();
+    let builtin_names = [
+        "Int", "Bool", "String", "Bytes", "Option", "Result", "List", "Set", "Map",
+    ];
+    let shadowed: BTreeSet<_> = project
+        .module_parses
+        .iter()
+        .flat_map(|parse| parse.syntax().descendants().filter_map(Item::cast))
+        .filter_map(|item| nominal_name(&item))
+        .filter(|name| builtin_names.contains(&name.as_str()))
+        .collect();
+    for import in imports {
+        let invalid = |reason: &str| {
+            Diagnostic::in_file(
+                Code::LawBindingUnresolved,
+                source,
+                format!(
+                    "Invalid private helper import `{}.{}`: {reason}",
+                    import.module, import.name
+                ),
+            )
+            .at(import.span, "")
+        };
+        if project.graph.resolve(&import.module) != Some(owner)
+            || import.module != module.name
+            || module.dependency_root.is_some()
+            || module.path.is_absolute()
+            || module.is_entry
+        {
+            return Err(invalid(
+                "expected the target's own importable same-package module",
+            ));
+        }
+        if !names.insert(import.name.clone()) || import.name == "main" {
+            return Err(invalid("duplicate or reserved private helper name"));
+        }
+        let function =
+            helper_declaration(project, owner, &import.name).map_err(|reason| invalid(&reason))?;
+        let range = function.syntax().text_range();
+        let typeck = &checked.typeck[idx];
+        let signature = typeck
+            .types
+            .get(&range)
+            .ok_or_else(|| invalid("missing checked helper signature"))?;
+        if typeck.overloaded_fn_names.contains(&import.name)
+            || checked.exports[idx].as_ref().is_none_or(|exports| {
+                exports.functions.contains_key(&import.name)
+                    || !exports.private_names.contains(&import.name)
+            })
+            || !allowed(signature)
+            || !allowed(target_signature)
+            || shadowed
+                .iter()
+                .any(|name| mentions_type(signature, name) || mentions_type(target_signature, name))
+        {
+            return Err(invalid(
+                "expected a concrete, unshadowed checked builtin value signature",
+            ));
+        }
+        helpers.push(BoundHelper {
+            owner,
+            module: module.name.clone(),
+            name: import.name.clone(),
+            symbol: mesh_codegen::verification_function_symbol(&module.name, &import.name, false),
+            signature: signature.clone(),
+            declaration: Location::new(
+                &portable_path(&module.path).map_err(|reason| invalid(&reason))?,
+                &LineIndex::new(&project.module_sources[idx]),
+                Span::new(range.start().into(), range.end().into()),
+            ),
+            cst_digest: cst_digest(&function),
+        });
+    }
+    // No synthetic imports, extra definitions, or alternate source contexts.
+    if law
+        .expected
+        .syntax()
+        .descendants()
+        .filter_map(Item::cast)
+        .any(|item| !matches!(item, Item::FnDef(_) | Item::LetBinding(_)))
+        || law
+            .expected
+            .syntax()
+            .descendants()
+            .filter_map(FnDef::cast)
+            .count()
+            != 1
+    {
+        return Err(Diagnostic::in_file(
+            Code::LawBindingUnresolved,
+            source,
+            "Private helper laws cannot introduce other declarations",
+        )
+        .at(law.span, ""));
+    }
+    helpers.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(helpers)
+}
+
+pub(super) fn check_expected(
+    law: &LawDeclaration,
+    helpers: &[BoundHelper],
+    source: &SourceFile,
+) -> Result<TypeckResult, Diagnostic> {
+    let bindings = helpers
+        .iter()
+        .map(|h| (h.name.clone(), h.symbol.clone(), h.signature.clone()))
+        .collect::<Vec<_>>();
+    mesh_typeck::check_with_law_helpers(&law.expected, &bindings).map_err(|(name, _)| {
+        Diagnostic::in_file(
+            Code::LawBindingUnresolved,
+            source,
+            format!("Private helper `{name}` conflicts with an existing binding"),
+        )
+        .at(law.span, "")
+    })
+}
+
+// Verify that every explicitly selected helper is used as a direct call,
+// with the checked callable, argument and result types, not as an alias or
+// accidentally shadowed source name. Return the precise expected call spans.
+pub(super) fn check_references(
+    parse: &mesh_parser::Parse,
+    types: &TypeckResult,
+    helpers: &[BoundHelper],
+) -> Result<Vec<(Span, usize)>, String> {
+    let mut calls = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (range, reference) in &types.function_references {
+        let FunctionReference::LawHelper(symbol) = reference else {
+            continue;
+        };
+        let index = helpers
+            .iter()
+            .position(|helper| &helper.symbol == symbol)
+            .ok_or("unselected checked helper reference")?;
+        let helper = &helpers[index];
+        let call = parse.syntax().descendants().filter_map(CallExpr::cast).find(|call|
+            call.callee().is_some_and(|callee| callee.syntax().text_range() == *range
+                && matches!(callee, Expr::NameRef(ref name) if name.text().as_deref() == Some(&helper.name))))
+            .ok_or("private helper must be used as a direct call")?;
+        let Ty::Fun(params, result) = &helper.signature else {
+            return Err("invalid checked helper signature".into());
+        };
+        let call_range = call.syntax().text_range();
+        if types.types.get(range) != Some(&helper.signature)
+            || types.types.get(&call_range) != Some(result.as_ref())
+            || call.args().len() != params.len()
+            || !call
+                .args()
+                .into_iter()
+                .zip(params)
+                .all(|(arg, ty)| types.types.get(&arg.syntax().text_range()) == Some(ty))
+        {
+            return Err("private helper call does not match its checked signature".into());
+        }
+        seen.insert(index);
+        calls.push((
+            Span::new(call_range.start().into(), call_range.end().into()),
+            index,
+        ));
+    }
+    if seen.len() != helpers.len() {
+        return Err(
+            "Every private helper import must select a directly used checked function".into(),
+        );
+    }
+    Ok(calls)
+}
+
+pub(super) fn digest(
+    target: &Target,
+    access: Access,
+    function: &SyntaxNode,
+    helpers: &[BoundHelper],
+) -> String {
+    let identities: Vec<_> = helpers
+        .iter()
+        .map(|h| {
+            (
+                &h.module,
+                &h.name,
+                &h.symbol,
+                h.signature.to_string(),
+                &h.cst_digest,
+            )
+        })
+        .collect();
+    let mut hash = Sha256::new();
+    hash.update(b"mesh-law-private-helpers-v1\0");
+    hash.update(
+        serde_json::to_vec(&(target, access, identities))
+            .expect("helper identities are serializable"),
+    );
+    hash_syntax(function, &mut hash);
+    format!("{:x}", hash.finalize())
+}
+
+fn verify_lowered<'a>(
+    project: &ProjectData,
+    checked: &'a CheckedProject,
+    modules: &'a [MirModule],
+    callees: &BTreeMap<&str, verify_proof::CheckedCallee<'a>>,
+    owner: ModuleId,
+    owner_index: usize,
+    symbol: &str,
+    name: &str,
+    signature: &Ty,
+    declaration: &Location,
+) -> Result<verify_proof::CheckedCallee<'a>, verify_solver::EncodingError> {
+    let idx = owner.0 as usize;
+    let callee = callees
+        .get(symbol)
+        .copied()
+        .ok_or("missing uniquely checked helper/target callee")?;
+    let entry = callee
+        .lowering
+        .ok_or("missing checked helper/target lowering")?;
+    let body = lowered_function(&modules[owner_index], symbol)?;
+    verify_proof::require_unambiguous_definition(modules, body)?;
+    if !std::ptr::eq(body, callee.function)
+        || !std::ptr::eq(callee.registry, &checked.typeck[idx].type_registry)
+        || callee.signature != signature
+        || &entry.signature != signature
+        || entry.symbol != symbol
+        || entry.source_name != name
+        || entry.source_file != Some(MirSourceId(idx))
+        || u32::from(entry.declaration.start()) != declaration.start
+        || u32::from(entry.declaration.end()) != declaration.end
+        || checked.typeck[idx].types.get(&entry.declaration) != Some(signature)
+        || portable_path(&project.graph.get(owner).path)? != declaration.path
+    {
+        return Err("lowered helper/target does not match its checked source declaration".into());
+    }
+    Ok(callee)
+}
+
+fn check_calls(
+    expected: &MirModule,
+    function: &MirFunction,
+    expected_source: MirSourceId,
+    refs: &[(Span, usize)],
+    helpers: &[BoundHelper],
+    actual: &[verify_proof::CheckedCallee<'_>],
+    modules: &[MirModule],
+    registry: &TypeRegistry,
+) -> Result<(), verify_solver::EncodingError> {
+    let symbols: BTreeSet<_> = modules
+        .iter()
+        .chain(std::iter::once(expected))
+        .flat_map(|module| {
+            module.functions.iter().map(|f| f.name.as_str()).chain(
+                module
+                    .native_functions
+                    .iter()
+                    .flat_map(|f| [f.name.as_str(), f.symbol.as_str()]),
+            )
+        })
+        .collect();
+    // Standalone lowering emits its standard derived builtin definitions,
+    // even for one source declaration. It may not refer to another emitted
+    // definition or a project function except at an exact selected call.
+    if !expected.native_functions.is_empty() {
+        return Err("private helper expected MIR contains a native declaration".into());
+    }
+    if helpers.iter().any(|helper| {
+        expected
+            .functions
+            .iter()
+            .any(|function| function.name == helper.symbol)
+    }) {
+        return Err("isolated expected MIR defines a selected project helper".into());
+    }
+    super::verify_proof::require_unambiguous_definition(std::slice::from_ref(expected), function)?;
+    let mut seen = BTreeSet::new();
+    // Record the precise direct callee nodes, so a selected symbol cannot
+    // also escape through a function value or an unchecked generated call.
+    let mut allowed_vars = Vec::new();
+    for expr in function.body.descendants() {
+        let MirExpr::Call {
+            source_span,
+            func,
+            args,
+            ty,
+        } = expr
+        else {
+            continue;
+        };
+        let Some(name) = func.var_name() else {
+            continue;
+        };
+        if !symbols.contains(name) {
+            continue;
+        }
+        let Some((span, index)) = refs.iter().find(|(span, i)| {
+            *source_span
+                == Some(MirSourceSpan {
+                    file: expected_source,
+                    span: *span,
+                })
+                && helpers[*i].symbol == name
+        }) else {
+            return Err(format!("unselected or unbound expected MIR project call `{name}`").into());
+        };
+        let callee = actual[*index];
+        let MirType::Closure(params, result) = resolve_type(callee.signature, registry) else {
+            return Err("invalid checked helper callable ABI".into());
+        };
+        if func.ty() != &MirType::FnPtr(params.clone(), result.clone())
+            || ty != result.as_ref()
+            || args.len() != params.len()
+            || !args
+                .iter()
+                .zip(&params)
+                .all(|(arg, param)| arg.ty() == param)
+            || !seen.insert((span.start, span.end))
+        {
+            return Err("expected MIR helper call signature or multiplicity disagrees".into());
+        }
+        allowed_vars.push(func.as_ref());
+    }
+    for expr in function.body.descendants() {
+        if (matches!(expr, MirExpr::Var(name, MirType::FnPtr(..) | MirType::Closure(..)) if symbols.contains(name.as_str()))
+            && !allowed_vars.iter().any(|var| std::ptr::eq(*var, expr)))
+            || matches!(expr, MirExpr::MakeClosure { fn_name, .. } if symbols.contains(fn_name.as_str()))
+        {
+            return Err("unbound project function reference in expected helper MIR".into());
+        }
+    }
+    if seen.len() != refs.len() {
+        return Err("missing independently lowered checked helper call".into());
+    }
+    Ok(())
+}
+
+pub(super) fn prove(
+    law: &BoundLaw,
+    project: &ProjectData,
+    checked: &CheckedProject,
+    modules: &[MirModule],
+    signatures: &[Vec<LoweredSignature>],
+    mode: Mode<'_>,
+) -> Result<Verdict, verify_solver::EncodingError> {
+    // This slice provides checked binding/representation, not a new proof
+    // calculus. In particular a proof/replay attempt cannot get V0003.
+    let validate = || -> Result<(), verify_solver::EncodingError> {
+        let owner = law.module_id;
+        let module = project.graph.get(owner);
+        if module.name != law.entry.target.module
+            || module.dependency_root.is_some()
+            || module.path.is_absolute()
+            || module.is_entry
+            || project.compilation_order.len() != modules.len()
+            || modules.len() != signatures.len()
+        {
+            return Err("private helper law project owner or lowering order disagrees".into());
+        }
+        let index = project
+            .compilation_order
+            .iter()
+            .position(|id| *id == owner)
+            .ok_or("missing checked helper law owner")?;
+        let callees = verify_proof::checked_callees(project, checked, modules, signatures);
+        if matches!(law.entry.access, Access::Public)
+            && !checked.exports[owner.0 as usize]
+                .as_ref()
+                .and_then(|exports| exports.functions.get(&law.source_symbol))
+                .is_some_and(|scheme| scheme.vars.is_empty() && scheme.ty == law.signature)
+        {
+            return Err("checked helper law target export signature disagrees".into());
+        }
+        let actual = verify_lowered(
+            project,
+            checked,
+            modules,
+            &callees,
+            owner,
+            index,
+            &law.symbol,
+            &law.source_symbol,
+            &law.signature,
+            &law.entry.declaration,
+        )?;
+        let mut actual_helpers = Vec::new();
+        for helper in &law.helpers {
+            if helper.owner != owner
+                || helper.module != module.name
+                || helper.symbol == law.symbol
+                || helper.symbol
+                    != mesh_codegen::verification_function_symbol(&module.name, &helper.name, false)
+            {
+                return Err("checked private helper owner or symbol disagrees".into());
+            }
+            let idx = owner.0 as usize;
+            if checked.typeck[idx]
+                .overloaded_fn_names
+                .contains(&helper.name)
+                || checked.exports[idx].as_ref().is_none_or(|exports| {
+                    exports.functions.contains_key(&helper.name)
+                        || !exports.private_names.contains(&helper.name)
+                })
+            {
+                return Err(
+                    "checked private helper visibility or overload identity disagrees".into(),
+                );
+            }
+            let declaration = helper_declaration(project, owner, &helper.name)?;
+            if cst_digest(&declaration) != helper.cst_digest
+                || u32::from(declaration.syntax().text_range().start()) != helper.declaration.start
+                || u32::from(declaration.syntax().text_range().end()) != helper.declaration.end
+            {
+                return Err("checked private helper source disagrees with its binding".into());
+            }
+            actual_helpers.push(verify_lowered(
+                project,
+                checked,
+                modules,
+                &callees,
+                owner,
+                index,
+                &helper.symbol,
+                &helper.name,
+                &helper.signature,
+                &helper.declaration,
+            )?);
+        }
+        let expected_source = MirSourceId(project.module_parses.len());
+        let (expected_module, entries) =
+            mesh_codegen::mir::lower::lower_module_to_mir_with_signatures(
+                &law.expected,
+                &law.expected_types,
+                "",
+                &Default::default(),
+                &Default::default(),
+                &[],
+                |_| Some(expected_source),
+            )?;
+        let expected_symbol =
+            mesh_codegen::verification_function_symbol("", &law.entry.target.function, false);
+        let expected = lowered_function(&expected_module, &expected_symbol)?;
+        let range = law
+            .expected
+            .tree()
+            .fn_defs()
+            .next()
+            .ok_or("missing expected law declaration")?
+            .syntax()
+            .text_range();
+        let [entry] = entries.as_slice() else {
+            return Err("expected one independently lowered law signature".into());
+        };
+        if entry.symbol != expected_symbol
+            || entry.source_name != law.entry.target.function
+            || entry.source_file != Some(expected_source)
+            || entry.declaration != range
+            || entry.signature != law.signature
+            || law.expected_types.types.get(&range) != Some(&law.signature)
+        {
+            return Err("independent expected helper law signature disagrees".into());
+        }
+        let expected_callee = verify_proof::CheckedCallee {
+            function: expected,
+            signature: &law.signature,
+            registry: &law.expected_types.type_registry,
+            lowering: Some(entry),
+        };
+        let refs = check_references(&law.expected, &law.expected_types, &law.helpers)?;
+        check_calls(
+            &expected_module,
+            expected,
+            expected_source,
+            &refs,
+            &law.helpers,
+            &actual_helpers,
+            modules,
+            expected_callee.registry,
+        )?;
+        verify_proof::model::check_private_helper_representations(
+            actual,
+            expected_callee,
+            &actual_helpers,
+            modules,
+            &modules[index],
+            &expected_module,
+            &verify_proof::nominal_declarations(project, checked),
+        )
+    };
+    validate().map_err(|error| {
+        let mut refusal = verify_solver::EncodingError::new(
+            Code::LawUnverified,
+            format!("Checked private helper admission refused: {}", error.reason),
+        );
+        refusal.location = error.location;
+        refusal
+    })?;
+    let limitation = std::iter::once(&law.signature)
+        .chain(law.helpers.iter().map(|h| &h.signature))
+        .flat_map(Ty::parts)
+        .find(|ty| !contextual_model_field_type(ty));
+    match limitation {
+        Some(ty) if law.proof.is_none() && matches!(mode, Mode::Verify(_)) =>
+            Err(verify_solver::EncodingError::new(Code::LawUnsupported,
+                format!("Private helper law proof model does not support checked signature type `{ty}`"))),
+        _ => Err(verify_solver::EncodingError::new(Code::LawUnverified,
+            "Checked private helper admission succeeded; proof of the selected helper law is not implemented")),
+    }
+}

@@ -4772,7 +4772,7 @@ pub fn infer(parse: &Parse) -> TypeckResult {
 /// symbols from already-type-checked dependency modules, which are
 /// pre-seeded into the type environments before inference begins.
 pub fn infer_with_imports(parse: &Parse, import_ctx: &ImportContext) -> TypeckResult {
-    infer_with_imports_impl(parse, import_ctx, false)
+    infer_with_imports_impl(parse, import_ctx, false, &[])
         .expect("ordinary imports do not use strict nominal context validation")
 }
 
@@ -4780,13 +4780,21 @@ pub(crate) fn infer_with_nominal_context(
     parse: &Parse,
     import_ctx: &ImportContext,
 ) -> Result<TypeckResult, (String, String)> {
-    infer_with_imports_impl(parse, import_ctx, true)
+    infer_with_imports_impl(parse, import_ctx, true, &[])
+}
+
+pub(crate) fn infer_with_law_helpers(
+    parse: &Parse,
+    helpers: &[(String, String, Ty)],
+) -> Result<TypeckResult, (String, String)> {
+    infer_with_imports_impl(parse, &ImportContext::empty(), true, helpers)
 }
 
 fn infer_with_imports_impl(
     parse: &Parse,
     import_ctx: &ImportContext,
     strict_nominal_context: bool,
+    law_helpers: &[(String, String, Ty)],
 ) -> Result<TypeckResult, (String, String)> {
     let mut ctx = InferCtx::new();
     ctx.project_modules = import_ctx.project_modules.clone();
@@ -4932,6 +4940,23 @@ fn infer_with_imports_impl(
                 return Err((nominal.clone(), name.clone()));
             }
         }
+    }
+    for (name, symbol, ty) in law_helpers {
+        if env.lookup(name).is_some()
+            || is_stdlib_module(name)
+            || builtin_types.contains(name)
+            || is_known_type(name, &type_registry)
+            || !matches!(ty, Ty::Fun(..))
+            || ty.has_type_vars()
+        {
+            return Err((name.clone(), name.clone()));
+        }
+        env.insert_binding(
+            name.clone(),
+            Scheme::mono(ty.clone()),
+            Some(crate::FunctionReference::LawHelper(symbol.clone())),
+            None,
+        );
     }
     ctx.builtin_types = builtin_types.clone();
 

@@ -2968,17 +2968,70 @@ fn check_contextual_representations(
     expected_module: &MirModule,
     declarations: &[NominalDeclaration<'_>],
 ) -> Result<(), EncodingError> {
+    check_contextual_representations_with_helpers(
+        selected,
+        actual,
+        expected,
+        premise,
+        &[],
+        modules,
+        owner,
+        expected_module,
+        declarations,
+    )
+}
+
+/// Private helper admission shares the checked native representation gate,
+/// but does not create a contextual proof model or a synthetic predicate.
+pub(crate) fn check_private_helper_representations(
+    actual: CheckedCallee<'_>,
+    expected: CheckedCallee<'_>,
+    helpers: &[CheckedCallee<'_>],
+    modules: &[MirModule],
+    owner: &MirModule,
+    expected_module: &MirModule,
+    declarations: &[NominalDeclaration<'_>],
+) -> Result<(), EncodingError> {
+    check_contextual_representations_with_helpers(
+        &TypeRegistry::default(),
+        actual,
+        expected,
+        None,
+        helpers,
+        modules,
+        owner,
+        expected_module,
+        declarations,
+    )
+}
+
+fn check_contextual_representations_with_helpers(
+    selected: &TypeRegistry,
+    actual: CheckedCallee<'_>,
+    expected: CheckedCallee<'_>,
+    premise: Option<CheckedCallee<'_>>,
+    helpers: &[CheckedCallee<'_>],
+    modules: &[MirModule],
+    owner: &MirModule,
+    expected_module: &MirModule,
+    declarations: &[NominalDeclaration<'_>],
+) -> Result<(), EncodingError> {
     let registries = [actual.registry, expected.registry]
         .into_iter()
         .chain(declarations.iter().map(|decl| decl.registry));
     for callee in [Some(actual), Some(expected), premise]
         .into_iter()
         .flatten()
+        .chain(helpers.iter().copied())
     {
         check_contextual_function_representation(callee)?;
     }
     check_contextual_struct_sizes(selected, actual.registry)?;
-    let mut pending: Vec<_> = actual.signature.parts().collect();
+    let mut pending: Vec<_> = actual
+        .signature
+        .parts()
+        .chain(helpers.iter().flat_map(|helper| helper.signature.parts()))
+        .collect();
     for name in contextual_nominal_names(selected) {
         // The source binding accepts declarations independently of their
         // native tag range. The representation does not: tags are u8.
