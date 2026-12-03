@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use crate::ground_literal::{GroundStringEquality, GroundValue, StringValue};
+use crate::ground_literal::{GroundStringEquality, GroundValue, StringLiteral, StringValue};
 use crate::scalar::{BinaryOp, UnaryOp};
 use serde::{Deserialize, Serialize};
 
@@ -31,6 +31,10 @@ pub enum Sort {
     /// Mathematical naturals; this fragment admits u64 literals, not a
     /// finite-domain interpretation of the sort.
     Nat,
+    /// Exact Unicode scalar sequences, represented by canonical UTF-8.
+    /// In-memory proof syntax only; not in any existing wire domain.
+    #[serde(skip)]
+    String,
 }
 
 // Serde syntax is raw, untrusted syntax, not checked evidence. Recursive
@@ -48,6 +52,9 @@ pub enum Term {
     If(Box<Term>, Box<Term>, Box<Term>),
     Unary(UnaryOp, Box<Term>),
     Binary(BinaryOp, Box<Term>, Box<Term>),
+    /// Bounded untrusted literal, independently validated by both checkers.
+    #[serde(skip)]
+    StringLiteral(StringLiteral),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -61,8 +68,9 @@ pub enum Proposition {
     Implies(Box<Proposition>, Box<Proposition>),
     And(Box<Proposition>, Box<Proposition>),
     Or(Box<Proposition>, Box<Proposition>),
-    /// Closed typed literal equality. Not part of any existing artifact
-    /// format or source/model admission path; no String Sort or Term.
+    /// Closed typed literal equality, excluded from the legacy
+    /// first-order artifact format. The admitted closed source and
+    /// replay fragment is kept distinct from symbolic String syntax.
     #[serde(skip)]
     GroundStringEqual(GroundStringEquality),
 }
@@ -186,7 +194,7 @@ pub enum CheckError {
         expected: Sort,
         actual: Sort,
     },
-    /// Scalar equality/inequality accepts Bool or Int, not Nat.
+    /// Executable scalar equality/inequality accepts only Bool or Int.
     UnsupportedScalarSort(Sort),
     RuleMismatch,
     GoalMismatch,
@@ -463,6 +471,12 @@ fn transform_term(
         Term::Bool(value) => Term::Bool(*value),
         Term::Int(value) => Term::Int(*value),
         Term::Nat(value) => Term::Nat(*value),
+        Term::StringLiteral(value) => {
+            // Normal forms are already validated. Charge literal bytes
+            // before copying because later structural comparison scans them.
+            budget.charge(value.byte_cost())?;
+            Term::StringLiteral(value.clone())
+        }
         Term::Var(level) => match transform {
             Transform::Weaken { at, by } if *level >= at => Term::Var(level + by),
             Transform::Substitute { at, with } if *level == at => {
@@ -549,6 +563,12 @@ impl<'a> Checker<'a> {
             Term::Bool(value) => (Sort::Bool, Term::Bool(*value)),
             Term::Int(value) => (Sort::Int, Term::Int(*value)),
             Term::Nat(value) => (Sort::Nat, Term::Nat(*value)),
+            Term::StringLiteral(value) => {
+                self.budget.charge(value.byte_cost())?;
+                StringValue::from_utf8(value.bytes())
+                    .map_err(|_| CheckError::InvalidGroundString)?;
+                (Sort::String, Term::StringLiteral(value.clone()))
+            }
             Term::Var(level) => (
                 *self
                     .variables
@@ -584,7 +604,7 @@ impl<'a> Checker<'a> {
                 let (lhs_sort, lhs) = self.term(lhs, depth + 1)?;
                 let output = match op {
                     Eq | NotEq => {
-                        if lhs_sort == Sort::Nat {
+                        if !matches!(lhs_sort, Sort::Bool | Sort::Int) {
                             return Err(CheckError::UnsupportedScalarSort(lhs_sort));
                         }
                         Sort::Bool
@@ -1029,3 +1049,6 @@ impl<'a> Checker<'a> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod symbolic_string_tests;

@@ -60,8 +60,13 @@ fn cases(variable: u32, on_false: Evidence, on_true: Evidence) -> Evidence {
 #[test]
 fn scalar_operators_typecheck_exactly() {
     use BinaryOp::*;
-    let literals = [Term::Bool(false), Term::Int(0), Term::Nat(0)];
-    let sorts = [Sort::Bool, Sort::Int, Sort::Nat];
+    let literals = [
+        Term::Bool(false),
+        Term::Int(0),
+        Term::Nat(0),
+        Term::StringLiteral(StringLiteral::from_bytes(b"0").unwrap()),
+    ];
+    let sorts = [Sort::Bool, Sort::Int, Sort::Nat, Sort::String];
     for op in [UnaryOp::Neg, UnaryOp::Not] {
         for (sort, literal) in sorts.iter().zip(&literals) {
             let expected = match op {
@@ -77,7 +82,9 @@ fn scalar_operators_typecheck_exactly() {
         for (lhs_sort, lhs) in sorts.iter().zip(&literals) {
             for (rhs_sort, rhs) in sorts.iter().zip(&literals) {
                 let accepted = match op {
-                    Eq | NotEq => lhs_sort == rhs_sort && *lhs_sort != Sort::Nat,
+                    Eq | NotEq => {
+                        lhs_sort == rhs_sort && matches!(lhs_sort, Sort::Bool | Sort::Int)
+                    }
                     And | Or => *lhs_sort == Sort::Bool && *rhs_sort == Sort::Bool,
                     Add | Sub | Mul | Lt | Gt | LtEq | GtEq => {
                         *lhs_sort == Sort::Int && *rhs_sort == Sort::Int

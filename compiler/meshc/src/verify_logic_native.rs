@@ -79,6 +79,7 @@ fn goal_shape(goal: &P) -> String {
             Term(T::Bool(value)) => (format!("Bool({value})"), vec![]),
             Term(T::Int(value)) => (format!("Int({value})"), vec![]),
             Term(T::Nat(value)) => (format!("Nat({value})"), vec![]),
+            Term(T::StringLiteral(_)) => ("StringLiteral (not source-admitted)".into(), vec![]),
             Term(T::Var(level)) => (format!("Var({level})"), vec![]),
             Term(T::Definition(id)) => (format!("Definition#{}", id.ordinal), vec![]),
             Term(T::If(c, a, b)) => ("If".into(), vec![Term(c), Term(a), Term(b)]),
@@ -499,6 +500,7 @@ impl Elaborator {
                 Sort::Nat => (Sort::Nat, T::Nat(*n)),
                 Sort::Int => (Sort::Int, T::Int(*n as i64)),
                 Sort::Bool => return Err("numeric literal cannot inhabit Bool".into()),
+                Sort::String => return Err("symbolic String sort is not source-admitted".into()),
             },
             Syntax::Bool(value) => (Sort::Bool, T::Bool(*value)),
             Syntax::Name(Reference::Local(id)) => match context.lookup(*id) {
@@ -562,7 +564,7 @@ impl Elaborator {
                                 .hint(a, context, depth + 1)?
                                 .or(self.hint(b, context, depth + 1)?)
                                 .unwrap_or(Sort::Nat);
-                            if sort == Sort::Nat {
+                            if !matches!(sort, Sort::Bool | Sort::Int) {
                                 return Err(
                                     "native scalar equality requires Bool or Int operands".into()
                                 );
@@ -920,6 +922,7 @@ impl Elaborator {
             T::Bool(_) => Ok(Sort::Bool),
             T::Int(_) => Ok(Sort::Int),
             T::Nat(_) => Ok(Sort::Nat),
+            T::StringLiteral(_) => Err("symbolic String term is not source-admitted".into()),
             T::Var(level) => context
                 .values
                 .get(*level as usize)
@@ -965,6 +968,9 @@ impl Elaborator {
                 self.map_term(a, transform, depth + 1)?,
                 self.map_term(b, transform, depth + 1)?,
             ),
+            P::Forall(Sort::String, _) | P::Exists(Sort::String, _) => {
+                return Err("symbolic String sort is not source-admitted".into())
+            }
             P::Forall(sort, body) => P::Forall(*sort, sub(body)?),
             P::Exists(sort, body) => P::Exists(*sort, sub(body)?),
             P::Implies(a, b) => P::Implies(sub(a)?, sub(b)?),
@@ -975,6 +981,9 @@ impl Elaborator {
 
     fn map_term(&self, term: &T, transform: Transform<'_>, depth: usize) -> Result<T> {
         self.visit(depth)?;
+        if matches!(term, T::StringLiteral(_)) {
+            return Err("symbolic String term is not source-admitted".into());
+        }
         if let Transform::Abstract(at, from, found) = transform {
             if term == from {
                 found.set(true);
@@ -1001,6 +1010,7 @@ impl Elaborator {
                 Box::new(self.map_term(a, transform, depth + 1)?),
                 Box::new(self.map_term(b, transform, depth + 1)?),
             ),
+            T::StringLiteral(_) => return Err("symbolic String term is not source-admitted".into()),
             T::Bool(_) | T::Int(_) | T::Nat(_) | T::Definition(_) => term.clone(),
         })
     }

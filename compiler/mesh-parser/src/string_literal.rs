@@ -220,6 +220,65 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_decoder_symbolic_string_instantiation_is_test_only() {
+        use mesh_verify_core::ground_literal::StringLiteral;
+        use mesh_verify_core::proof::{
+            CheckedEnvironment, Declaration, DeclarationId, Evidence, Limits, Proposition, Sort,
+            Term,
+        };
+        let raw = decode_quoted_string(r#""é\0""#).unwrap();
+        let witness =
+            Term::StringLiteral(StringLiteral::from_value(StringValue::from_str(&raw)).unwrap());
+        let body = Proposition::Equal(Term::Var(0), Term::Var(0));
+        let id = DeclarationId {
+            module: [0; 32],
+            ordinal: 0,
+        };
+        let universal = Declaration::Theorem {
+            id,
+            proposition: Proposition::Forall(Sort::String, Box::new(body.clone())),
+            evidence: Evidence::ForallIntro(Box::new(Evidence::Refl)),
+        };
+        for (spelling, expected) in [(r#""\u{e9}\u{0}""#, true), (r#""e\u{301}\0""#, false)] {
+            let decoded = decode_quoted_string(spelling).unwrap();
+            let other = Term::StringLiteral(
+                StringLiteral::from_value(StringValue::from_str(&decoded)).unwrap(),
+            );
+            let instantiated = Declaration::Theorem {
+                id: DeclarationId { ordinal: 1, ..id },
+                proposition: Proposition::Equal(witness.clone(), other),
+                evidence: Evidence::Instantiate {
+                    sort: Sort::String,
+                    body: body.clone(),
+                    universal: Box::new(Evidence::Theorem(id)),
+                    witness: witness.clone(),
+                },
+            };
+            let declarations = [universal.clone(), instantiated];
+            assert_eq!(
+                CheckedEnvironment::check_declarations(&declarations, Limits::default()).is_ok(),
+                expected
+            );
+            assert_eq!(
+                mesh_verify_core::proof_independent::check_declarations(
+                    &declarations,
+                    Limits::default()
+                )
+                .is_ok(),
+                expected
+            );
+        }
+        let source = r#"logic
+theorem symbolic(s :: String) do s == "literal" end
+proof symbolic do refl end
+"#;
+        assert_eq!(
+            crate::logic::parse(source).unwrap_err().code,
+            mesh_diagnostics::Code::LogicSyntax
+        );
+    }
+
+    #[test]
     fn rejects_unadmitted_or_partial_source_instead_of_decoding_a_prefix() {
         for source in [
             "",

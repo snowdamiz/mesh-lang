@@ -5,7 +5,7 @@
 //! stated model; project replay additionally requires a regenerated model.
 
 use crate::proof::{
-    self, CheckedEnvironment, Declaration, DeclarationId, Evidence, Proposition, Term,
+    self, CheckedEnvironment, Declaration, DeclarationId, Evidence, Proposition, Sort, Term,
 };
 use crate::replay::{Requirement, MAX_REQUIREMENT_FIELD_BYTES};
 use serde::{Deserialize, Serialize};
@@ -100,6 +100,7 @@ pub enum ProofReplayError {
     ProjectRequirementMismatch,
     ProjectDeclarationMismatch,
     UnadmittedGroundString,
+    UnadmittedSymbolicString,
     Evidence(proof::CheckError),
 }
 
@@ -143,6 +144,10 @@ impl fmt::Display for ProofReplayError {
             Self::UnadmittedGroundString => write!(
                 f,
                 "closed String equality is not admitted by this proof artifact format"
+            ),
+            Self::UnadmittedSymbolicString => write!(
+                f,
+                "symbolic String syntax is not admitted by this proof artifact format"
             ),
             Self::Evidence(error) => write!(f, "invalid proof replay evidence: {error}"),
         }
@@ -281,6 +286,14 @@ enum Node<'a> {
     Evidence(&'a Evidence),
 }
 
+fn legacy_sort(sort: Sort) -> Result<()> {
+    if sort == Sort::String {
+        Err(ProofReplayError::UnadmittedSymbolicString)
+    } else {
+        Ok(())
+    }
+}
+
 fn bound_ast(declarations: &[Declaration]) -> Result<()> {
     limit("declarations", declarations.len(), MAX_DECLARATIONS)?;
     use Node::{Evidence as E, Proposition as P, Term as T};
@@ -288,7 +301,10 @@ fn bound_ast(declarations: &[Declaration]) -> Result<()> {
     let mut pending = Vec::new();
     for declaration in declarations {
         match declaration {
-            Declaration::Definition { body, .. } => pending.push((T(body), 1)),
+            Declaration::Definition { sort, body, .. } => {
+                legacy_sort(*sort)?;
+                pending.push((T(body), 1));
+            }
             Declaration::Theorem {
                 proposition,
                 evidence,
@@ -314,6 +330,9 @@ fn bound_ast(declarations: &[Declaration]) -> Result<()> {
                     push(T(a));
                     push(T(b));
                 }
+                T(Term::StringLiteral(_)) => {
+                    return Err(ProofReplayError::UnadmittedSymbolicString)
+                }
                 T(
                     Term::Bool(_)
                     | Term::Int(_)
@@ -325,7 +344,10 @@ fn bound_ast(declarations: &[Declaration]) -> Result<()> {
                     push(T(a));
                     push(T(b));
                 }
-                P(Proposition::Forall(_, body) | Proposition::Exists(_, body)) => push(P(body)),
+                P(Proposition::Forall(sort, body) | Proposition::Exists(sort, body)) => {
+                    legacy_sort(*sort)?;
+                    push(P(body));
+                }
                 P(Proposition::Implies(a, b) | Proposition::And(a, b) | Proposition::Or(a, b)) => {
                     push(P(a));
                     push(P(b));
@@ -365,11 +387,12 @@ fn bound_ast(declarations: &[Declaration]) -> Result<()> {
                     push(E(argument));
                 }
                 E(Evidence::Instantiate {
+                    sort,
                     body,
                     universal,
                     witness,
-                    ..
                 }) => {
+                    legacy_sort(*sort)?;
                     push(P(body));
                     push(E(universal));
                     push(T(witness));
@@ -398,13 +421,14 @@ fn bound_ast(declarations: &[Declaration]) -> Result<()> {
                     push(E(right_case));
                 }
                 E(Evidence::Transport {
+                    sort,
                     from,
                     to,
                     predicate,
                     equality,
                     evidence,
-                    ..
                 }) => {
+                    legacy_sort(*sort)?;
                     push(T(from));
                     push(T(to));
                     push(P(predicate));
@@ -853,6 +877,135 @@ mod tests {
             ],
         )
         .unwrap()
+    }
+
+    #[test]
+    fn symbolic_string_syntax_cannot_enter_legacy_artifact_domains() {
+        use crate::ground_literal::StringLiteral;
+        use crate::proof_independent;
+        let literal = Term::StringLiteral(StringLiteral::from_bytes(b"a").unwrap());
+        assert!(serde_json::to_vec(&Sort::String).is_err());
+        assert!(serde_json::from_str::<Sort>(r#""String""#).is_err());
+        assert!(serde_json::to_vec(&literal).is_err());
+        assert!(serde_json::from_str::<Term>(r#"{"StringLiteral":"a"}"#).is_err());
+
+        let same = Proposition::Equal(Term::Var(0), Term::Var(0));
+        let refl = Evidence::ForallIntro(Box::new(Evidence::Refl));
+        let cases = [
+            (
+                Proposition::Forall(Sort::String, Box::new(same.clone())),
+                refl,
+            ),
+            (
+                Proposition::Exists(Sort::String, Box::new(same.clone())),
+                Evidence::ExistsIntro {
+                    witness: literal.clone(),
+                    evidence: Box::new(Evidence::Refl),
+                },
+            ),
+            (
+                Proposition::Equal(literal.clone(), literal.clone()),
+                Evidence::Refl,
+            ),
+            // Even a scalar goal with a valid String-only evidence annotation
+            // is outside the legacy artifact domain.
+            (
+                Proposition::True,
+                Evidence::Instantiate {
+                    sort: Sort::String,
+                    body: Proposition::True,
+                    universal: Box::new(Evidence::ForallIntro(Box::new(Evidence::Truth))),
+                    witness: literal.clone(),
+                },
+            ),
+            (
+                Proposition::True,
+                Evidence::Transport {
+                    sort: Sort::String,
+                    from: literal.clone(),
+                    to: literal.clone(),
+                    predicate: Proposition::True,
+                    equality: Box::new(Evidence::Refl),
+                    evidence: Box::new(Evidence::Truth),
+                },
+            ),
+            (
+                Proposition::True,
+                Evidence::Apply {
+                    premise: Proposition::Equal(literal.clone(), literal.clone()),
+                    implication: Box::new(Evidence::ImpliesIntro(Box::new(Evidence::Truth))),
+                    argument: Box::new(Evidence::Refl),
+                },
+            ),
+        ];
+        for (proposition, evidence) in cases {
+            let declaration = Declaration::Theorem {
+                id: id(0),
+                proposition,
+                evidence,
+            };
+            let declarations = vec![declaration];
+            assert!(CheckedEnvironment::check_declarations(
+                &declarations,
+                proof::Limits::default()
+            )
+            .is_ok());
+            assert!(
+                proof_independent::check_declarations(&declarations, proof::Limits::default())
+                    .is_ok()
+            );
+            assert!(matches!(
+                ProofArtifact::new(vec![requirement("held", 0, 0)], declarations.clone()),
+                Err(ProofReplayError::UnadmittedSymbolicString)
+            ));
+            assert!(matches!(
+                ProofArtifact::new_bound(
+                    vec![requirement("held", 0, 0)],
+                    declarations.clone(),
+                    [1; 32]
+                ),
+                Err(ProofReplayError::UnadmittedSymbolicString)
+            ));
+            assert!(matches!(
+                closed_string::ClosedStringArtifact::new(
+                    requirement("held", 0, 0),
+                    &declarations[0]
+                ),
+                Err(closed_string::ClosedStringReplayError::UnsupportedJudgement)
+            ));
+        }
+        let declaration = Declaration::Definition {
+            id: id(0),
+            sort: Sort::String,
+            body: literal,
+        };
+        assert!(matches!(
+            ProofArtifact::new(vec![], vec![declaration]),
+            Err(ProofReplayError::UnadmittedSymbolicString)
+        ));
+        let old = fixture();
+        let encoded = old.encode().unwrap();
+        // Wire tags cannot be imported through old artifact decoders.
+        let text = String::from_utf8(encoded).unwrap();
+        assert!(ProofArtifact::decode(text.replace("\"Bool\"", "\"String\"").as_bytes()).is_err());
+        // A regenerated symbolic theorem cannot stand in for an old
+        // artifact's scalar proposition, even with the same requirement.
+        let mut changed = old.declarations.clone();
+        let Declaration::Theorem { proposition, .. } = &mut changed[1] else {
+            panic!("expected theorem")
+        };
+        *proposition = Proposition::Forall(Sort::String, Box::new(same));
+        assert!(matches!(
+            old.check_project(&old.requirements, &changed),
+            Err(ProofReplayError::ProjectDeclarationMismatch)
+        ));
+        let bound =
+            ProofArtifact::new_bound(old.requirements.clone(), old.declarations.clone(), [1; 32])
+                .unwrap();
+        assert!(matches!(
+            bound.check_project_bound(&bound.requirements, &changed, [1; 32]),
+            Err(ProofReplayError::ProjectDeclarationMismatch)
+        ));
     }
 
     #[test]

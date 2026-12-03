@@ -8,12 +8,13 @@ set_option warningAsError true
 namespace MeshProof
 
 inductive Ty where
-  | bool | int | nat
+  | bool | int | nat | string
 
 abbrev Ty.denote : Ty → Type
   | .bool => Bool
   | .int => Int64
   | .nat => Nat
+  | .string => String
 
 abbrev Ctx := List Ty
 
@@ -98,6 +99,7 @@ inductive Term : Ctx → Ty → Type where
   | boolean : Bool → Term Γ .bool
   | integer : Int64 → Term Γ .int
   | natural : UInt64 → Term Γ .nat
+  | stringLiteral : String → Term Γ .string
   | var : Var Γ s → Term Γ s
   | cond : Term Γ .bool → Term Γ s → Term Γ s → Term Γ s
   | unary : Unary a b → Term Γ a → Term Γ b
@@ -127,6 +129,7 @@ def Term.eval (ρ : Env Γ) : Term Γ s → s.denote
   | .boolean b => b
   | .integer i => i
   | .natural n => n.toNat
+  | .stringLiteral s => s
   | .var v => ρ v
   | .cond c a b => bif c.eval ρ then a.eval ρ else b.eval ρ
   | .unary op a => op.eval (a.eval ρ)
@@ -153,6 +156,7 @@ def Term.rename (r : Ren Γ Ξ) : Term Γ s → Term Ξ s
   | .boolean b => .boolean b
   | .integer i => .integer i
   | .natural n => .natural n
+  | .stringLiteral s => .stringLiteral s
   | .var v => .var (r v)
   | .cond c a b => .cond (c.rename r) (a.rename r) (b.rename r)
   | .unary op a => .unary op (a.rename r)
@@ -172,7 +176,7 @@ theorem Term.eval_rename (p : Term Γ s) (r : Ren Γ Ξ)
     (ρ : Env Γ) (η : Env Ξ) (h : ∀ {t} (v : Var Γ t), η (r v) = ρ v) :
     (p.rename r).eval η = p.eval ρ := by
   induction p with
-  | boolean | integer | natural => rfl
+  | boolean | integer | natural | stringLiteral => rfl
   | var v => exact h v
   | cond c a b ic ia ib =>
     change (bif (c.rename r).eval η then (a.rename r).eval η else (b.rename r).eval η) =
@@ -243,6 +247,7 @@ def Term.subst (σ : Sub Γ Ξ) : Term Γ s → Term Ξ s
   | .boolean b => .boolean b
   | .integer i => .integer i
   | .natural n => .natural n
+  | .stringLiteral s => .stringLiteral s
   | .var v => σ v
   | .cond c a b => .cond (c.subst σ) (a.subst σ) (b.subst σ)
   | .unary op a => .unary op (a.subst σ)
@@ -262,7 +267,7 @@ theorem Term.eval_subst (p : Term Γ s) (σ : Sub Γ Ξ)
     (ρ : Env Γ) (η : Env Ξ) (h : ∀ {t} (v : Var Γ t), (σ v).eval η = ρ v) :
     (p.subst σ).eval η = p.eval ρ := by
   induction p with
-  | boolean | integer | natural => rfl
+  | boolean | integer | natural | stringLiteral => rfl
   | var v => exact h v
   | cond c a b ic ia ib =>
     change (bif (c.subst σ).eval η then (a.subst σ).eval η else (b.subst σ).eval η) =
@@ -342,6 +347,7 @@ def Term.literalValue : Term Γ s → Option s.denote
   | .boolean b => some b
   | .integer i => some i
   | .natural n => some n.toNat
+  | .stringLiteral s => some s
   | _ => none
 
 theorem Term.eval_of_literalValue (t : Term Γ s) (ρ : Env Γ)
@@ -398,7 +404,7 @@ def Term.normalize : Term Γ s → Term Γ s
 theorem Term.eval_normalize (p : Term Γ s) (ρ : Env Γ) :
     p.normalize.eval ρ = p.eval ρ := by
   induction p with
-  | boolean | integer | natural | var => rfl
+  | boolean | integer | natural | stringLiteral | var => rfl
   | cond c a b ic ia ib =>
     simp only [Term.normalize, eval_foldCond, Term.eval, ic, ia, ib]
   | unary op a ia =>
@@ -647,6 +653,50 @@ theorem closed_sound {p : Formula []} (d : Derives [] p) : p.eval Env.empty :=
 
 theorem no_closed_false : ¬ Derives (Γ := []) [] .bot :=
   fun d => closed_sound d
+
+-- The symbolic String carrier is exact Lean String, not a scalar word or
+-- list surrogate. No Unary/Binary index admits String. The existing
+-- quantified, substitution and equality rules apply unchanged.
+def stringRefl : Formula [] :=
+  .all .string (.equal (.var .zero) (.var .zero))
+
+theorem stringRefl_derives : Derives [] stringRefl :=
+  .forallIntro (.refl rfl)
+
+theorem stringRefl_semantics : ∀ x : String, x = x :=
+  closed_sound stringRefl_derives
+
+-- Same exact scalar construction used by the closed String reference
+-- renderer; the intrinsic term stores the String value, not its spelling.
+def stringWitnessValue : String :=
+  String.ofList [Char.ofNat 233, Char.ofNat 0]
+
+def stringWitness : Formula [] :=
+  .ex .string (.equal (.var .zero) (.stringLiteral stringWitnessValue))
+
+theorem stringWitness_derives : Derives [] stringWitness :=
+  .existsIntro (.stringLiteral stringWitnessValue) (.refl rfl)
+
+def stringOuterWitness : Formula [] :=
+  .all .string (.ex .string (.equal (.var .zero) (.var (.succ .zero))))
+
+theorem stringOuterWitness_derives : Derives [] stringOuterWitness :=
+  .forallIntro (.existsIntro (.var .zero) (.refl rfl))
+
+def stringSymmetry : Formula [] :=
+  .all .string (.all .string
+    (.imp (.equal (.var (.succ .zero)) (.var .zero))
+      (.equal (.var .zero) (.var (.succ .zero)))))
+
+theorem stringSymmetry_derives : Derives [] stringSymmetry :=
+  .forallIntro (.forallIntro (.impliesIntro
+    (.transport
+      (p := .equal (.var .zero) (.var (.succ (.succ .zero))))
+      (a := .var (.succ .zero)) (b := .var .zero)
+      (.assumption (List.Mem.head _)) (.refl rfl))))
+
+theorem stringSymmetry_semantics : ∀ x y : String, x = y → y = x :=
+  closed_sound stringSymmetry_derives
 
 -- Explicit derivations exercise witness substitution and assumption
 -- weakening under further binders (including binders inside assumptions).

@@ -2,7 +2,7 @@
 //! primary checker, its conversion helpers, or its checked environment.
 //! See docs/native-verification/proof-independent-verdict.md.
 
-use crate::ground_literal::GroundStringEquality;
+use crate::ground_literal::{GroundStringEquality, StringLiteral};
 use crate::proof::{
     Declaration, DeclarationId, Evidence, Limits, Proposition, Sort, Term, MAX_DEPTH,
 };
@@ -53,6 +53,7 @@ pub fn check_declarations(decls: &[Declaration], limits: Limits) -> Result<()> {
         terms: Vec::new(),
         props: Vec::new(),
         ground_strings: Vec::new(),
+        string_literals: Vec::new(),
         globals: BTreeMap::new(),
         variables: Vec::new(),
         assumptions: Vec::new(),
@@ -83,6 +84,7 @@ enum Value {
     Bool(bool),
     Word(u64),
     Nat(u64),
+    StringLiteral(usize),
     Variable,
     Select(T, T, T),
     Unary(UnaryOp, T),
@@ -126,6 +128,7 @@ struct Verifier {
     terms: Vec<Typed>,
     props: Vec<(Formula, usize)>,
     ground_strings: Vec<GroundStringEquality>,
+    string_literals: Vec<StringLiteral>,
     globals: BTreeMap<DeclarationId, Global>,
     variables: Vec<T>,
     assumptions: Vec<P>,
@@ -222,7 +225,7 @@ impl Verifier {
         let input = self.t(a).sort;
         self.require(b, input)?;
         let output = match op {
-            Eq | NotEq if input != Sort::Nat => Sort::Bool,
+            Eq | NotEq if matches!(input, Sort::Bool | Sort::Int) => Sort::Bool,
             And | Or if input == Sort::Bool => Sort::Bool,
             Add | Sub | Mul if input == Sort::Int => Sort::Int,
             Lt | Gt | LtEq | GtEq if input == Sort::Int => Sort::Bool,
@@ -262,6 +265,15 @@ impl Verifier {
             Term::Bool(b) => self.alloc_term(Sort::Bool, Value::Bool(*b)),
             Term::Int(n) => self.alloc_term(Sort::Int, Value::Word(*n as u64)),
             Term::Nat(n) => self.alloc_term(Sort::Nat, Value::Nat(*n)),
+            Term::StringLiteral(value) => {
+                let bytes = value.bytes();
+                self.charge(bytes.len() as u64)?;
+                // Independent of the primary StringValue decoder.
+                std::str::from_utf8(bytes).map_err(|_| Error::InvalidGroundString)?;
+                let slot = self.string_literals.len();
+                self.string_literals.push(value.clone());
+                self.alloc_term(Sort::String, Value::StringLiteral(slot))
+            }
             Term::Var(i) => self
                 .variables
                 .get(*i as usize)
@@ -406,6 +418,18 @@ impl Verifier {
         match (self.t(a).value, self.t(b).value) {
             (Value::Bool(x), Value::Bool(y)) if x == y => Ok(()),
             (Value::Word(x), Value::Word(y)) | (Value::Nat(x), Value::Nat(y)) if x == y => Ok(()),
+            (Value::StringLiteral(x), Value::StringLiteral(y)) => {
+                // Valid UTF-8 has unique scalar encoding. Compare scalar
+                // streams, not the primary checker's byte equality. Charge
+                // both validation and traversal before touching the bytes.
+                let cost =
+                    self.string_literals[x].bytes().len() + self.string_literals[y].bytes().len();
+                self.charge((cost as u64) * 2)?;
+                Self::same_ground_string(
+                    self.string_literals[x].bytes(),
+                    self.string_literals[y].bytes(),
+                )
+            }
             (Value::Variable, Value::Variable) => {
                 let mut left = None;
                 let mut right = None;
@@ -818,13 +842,17 @@ mod tests {
             (Sort::Bool, V::Bool(true)),
             (Sort::Int, V::Int(-1)),
             (Sort::Nat, V::Nat(0)),
+            (
+                Sort::String,
+                V::StringLiteral(StringLiteral::from_bytes(b"0").unwrap()),
+            ),
         ];
         for op in [Eq, NotEq, And, Or, Add, Sub, Mul, Lt, Gt, LtEq, GtEq] {
             for (s, a) in &values {
                 for (t, c) in &values {
                     let accepted = s == t
                         && match op {
-                            Eq | NotEq => *s != Sort::Nat,
+                            Eq | NotEq => matches!(s, Sort::Bool | Sort::Int),
                             And | Or => *s == Sort::Bool,
                             _ => *s == Sort::Int,
                         };

@@ -1,12 +1,13 @@
-//! Value-level foundation for a future typed literal admission.
+//! Exact String values and bounded, untrusted literal syntax.
 //!
-//! Only closed, bounded String equality enters the in-memory first-order
-//! proof kernel. Named source, dependent nodes, executable models, and
-//! current proof artifact formats do not admit it.
+//! Closed equality has its own admitted source/artifact fragment. Symbolic
+//! String terms are in-memory first-order proof syntax only; dependent,
+//! executable, named-source and current wire domains do not admit them.
 
 use crate::proof::{Sort, Term};
 
-/// The String carrier is not any of the established scalar sorts.
+/// The String carrier is not any of the established scalar sorts. The
+/// compatibility Scalar wrapper is emitted only for Bool, Int and Nat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GroundSort {
     Scalar(Sort),
@@ -55,14 +56,17 @@ pub struct SortMismatch {
     pub right: GroundSort,
 }
 
-impl TryFrom<&Term> for GroundValue<'_> {
+impl<'a> TryFrom<&'a Term> for GroundValue<'a> {
     type Error = NotGroundLiteral;
 
-    fn try_from(term: &Term) -> Result<Self, Self::Error> {
+    fn try_from(term: &'a Term) -> Result<Self, Self::Error> {
         match term {
             Term::Bool(value) => Ok(Self::Bool(*value)),
             Term::Int(value) => Ok(Self::Int(*value)),
             Term::Nat(value) => Ok(Self::Nat(*value)),
+            Term::StringLiteral(value) => StringValue::from_utf8(value.bytes())
+                .map(Self::String)
+                .map_err(|_| NotGroundLiteral),
             _ => Err(NotGroundLiteral),
         }
     }
@@ -95,9 +99,36 @@ impl GroundValue<'_> {
     }
 }
 
-/// Maximum bytes per closed literal in the in-memory judgement. This
+/// Maximum bytes per String literal in the in-memory judgments. This
 /// is a proof resource limit, not a restriction on Mesh String values.
 pub const MAX_GROUND_STRING_BYTES: usize = 16 * 1024;
+
+/// Untrusted, explicitly String-tagged literal syntax. Bound the bytes
+/// before allocation; both proof checkers independently validate UTF-8
+/// before admitting the term. No generic serialization is provided.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StringLiteral(std::sync::Arc<[u8]>);
+
+impl StringLiteral {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, GroundStringInputError> {
+        if bytes.len() > MAX_GROUND_STRING_BYTES {
+            return Err(GroundStringInputError::TooLarge);
+        }
+        Ok(Self(bytes.into()))
+    }
+
+    pub fn from_value(value: StringValue<'_>) -> Result<Self, GroundStringInputError> {
+        Self::from_bytes(value.as_bytes())
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub(crate) fn byte_cost(&self) -> u64 {
+        self.0.len() as u64
+    }
+}
 
 /// Untrusted closed String-equality syntax. Both checkers independently
 /// validate the UTF-8; private, immutable operands bound allocation before
