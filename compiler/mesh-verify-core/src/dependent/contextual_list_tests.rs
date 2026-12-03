@@ -385,3 +385,125 @@ fn held_list_open_operation_and_obligation_agree_on_checked_conditions() {
         check_declarations(&declarations).unwrap();
     }
 }
+
+#[test]
+fn held_logical_list_universal_definedness() {
+    use crate::held_list_domain::HeldListCondition;
+    use crate::held_list_universal::HeldListUniversal;
+
+    let model = ListDomain::new();
+    let operation = id(244, 0);
+    let refinement = model
+        .domain
+        .refinement(
+            HeldListCondition::LogicalLength,
+            -1,
+            operation,
+            id(244, 1),
+            &mut budget(),
+        )
+        .unwrap();
+    let proof = HeldListUniversal {
+        domain: model.domain,
+        nil: model.nil,
+        cons: model.cons,
+        owner: [245; 32],
+    };
+    let mut declarations = model.declarations.clone();
+    declarations.extend([refinement.operation, refinement.obligation]);
+    declarations.extend(proof.declarations(operation, -1).unwrap());
+    let mut limits = Budget::new(Limits {
+        steps: crate::dependent_replay::CHECK_STEPS,
+        ..Limits::default()
+    })
+    .unwrap();
+    let env = check_environment(&declarations, &mut limits).unwrap();
+    check_declarations(&declarations).unwrap();
+
+    // The quantified result applies to the logical view sequence, not the
+    // parent storage or stored size. Supply actual constructive evidence.
+    let safe = e(Refl(e(Bool), e(BoolLit(true))));
+    let nil = model.list_value(&[]);
+    let rep_nil = global(proof.representable_nil());
+    let one = model.list_value(&[30]);
+    let rep_one = family_app(
+        proof.representable_cons(),
+        [int(30), nil, rep_nil.clone(), safe.clone()],
+    );
+    let view = model.list_value(&[20, 30]);
+    let rep_view = family_app(
+        proof.representable_cons(),
+        [int(20), one, rep_one, safe.clone()],
+    );
+    env.check_term(&rep_view, &proof.rep(view.clone()), &mut budget())
+        .unwrap();
+    assert!(env
+        .check_term(&rep_nil, &proof.rep(view.clone()), &mut budget())
+        .is_err());
+    let guarded = family_app(
+        proof.guarded_theorem(),
+        [view.clone(), rep_view.clone(), int(i64::MAX), int(i64::MIN)],
+    );
+    let target = e(Eq(
+        e(Bool),
+        model.defined(family_app(
+            operation,
+            [view.clone(), int(i64::MAX), int(i64::MIN)],
+        )),
+        e(BoolLit(true)),
+    ));
+    env.check_proof(&target, &guarded, &mut budget()).unwrap();
+    // The premise proof cannot be fabricated for either end of the signed range.
+    let premise = e(Refl(e(Bool), e(BoolLit(false))));
+    let apply = |index| {
+        family_app(
+            proof.guard_premise_theorem(),
+            [view.clone(), rep_view.clone(), int(index), premise.clone()],
+        )
+    };
+    env.infer(&apply(1), &mut budget()).unwrap();
+    for index in [i64::MIN, -1, 2, i64::MAX] {
+        assert!(env.infer(&apply(index), &mut budget()).is_err());
+    }
+
+    // Core format round trip is mathematical replay, not authentic law proof.
+    use crate::dependent_replay::{DependentArtifact, DependentReplayError};
+    let requirements = vec![proof.held_requirement("held-core", "LogicalList", "guarded")];
+    let artifact = DependentArtifact::new(requirements.clone(), declarations.clone()).unwrap();
+    let wire = artifact.encode().unwrap();
+    let recovered = DependentArtifact::decode(&wire).unwrap();
+    recovered
+        .check_project(&requirements, &declarations)
+        .unwrap();
+    check_declarations(&recovered.declarations).unwrap();
+    let mut stale = requirements.clone();
+    stale[0].requirement.signature.push('!');
+    assert!(matches!(
+        recovered.check_project(&stale, &declarations),
+        Err(DependentReplayError::ProjectRequirementMismatch)
+    ));
+
+    // Same typed operation signature, but an independent stored size or eager
+    // evaluation cannot substitute for the checked logical-length guard.
+    for condition in [HeldListCondition::StoredSize, HeldListCondition::Eager] {
+        let wrong = model
+            .domain
+            .refinement(condition, -1, operation, id(244, 1), &mut budget())
+            .unwrap();
+        let mut mismatch = declarations.clone();
+        mismatch[model.declarations.len()] = wrong.operation;
+        mismatch[model.declarations.len() + 1] = wrong.obligation;
+        assert!(matches!(
+            check_environment(&mismatch, &mut Budget::new(Limits { steps: crate::dependent_replay::CHECK_STEPS, ..Limits::default() }).unwrap()),
+            Err(CheckError::InDeclaration(id, _)) if id == proof.guarded_theorem()
+        ));
+        assert!(matches!(
+            check_declarations(&mismatch),
+            Err(IndependentDependentError::InDeclaration(id, _)) if id == proof.guarded_theorem()
+        ));
+        assert!(matches!(
+            recovered.check_project(&requirements, &mismatch),
+            Err(DependentReplayError::ProjectDeclarationMismatch)
+        ));
+    }
+}

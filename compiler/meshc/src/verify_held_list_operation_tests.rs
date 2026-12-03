@@ -5,6 +5,7 @@ use mesh_verify_core::dependent::{
     self, Budget, Declaration, Expr as CoreExpr, GlobalId, Limits, Node,
 };
 use mesh_verify_core::held_list_domain::{HeldListCondition, HeldListDomain};
+use mesh_verify_core::held_list_universal::HeldListUniversal;
 
 const SOURCE: &str = include_str!("../tests/fixtures/context/held_list_operation/projection.mpl");
 const SOURCE_HASH: &str = "ad3e265cb790a88925a2a8a1a8844b403c8d2f3ce90e4cdf6f24ac3d99333631";
@@ -32,6 +33,8 @@ struct CheckedSite {
     field_ordinal: usize,
     declaration: MirSourceSpan,
     get: MirSourceSpan,
+    fallback: MirSourceSpan,
+    guard_span: Option<MirSourceSpan>,
     guard: Guard,
     identity: [u8; 32],
 }
@@ -71,8 +74,7 @@ fn int_literal(expr: &MirExpr, value: i64) -> bool {
     matches!(expr, MirExpr::IntLit(n,MirType::Int) if *n==value)
 }
 fn minus_one(expr: &MirExpr) -> bool {
-    int_literal(expr, -1)
-        || matches!(expr, MirExpr::UnaryOp { op: UnaryOp::Neg, operand, ty: MirType::Int, .. } if int_literal(operand,1))
+    matches!(expr, MirExpr::UnaryOp { op: UnaryOp::Neg, operand, ty: MirType::Int, .. } if int_literal(operand,1))
 }
 
 struct SiteReader<'a> {
@@ -239,12 +241,7 @@ impl SiteReader<'_> {
         }
     }
     fn fallback(&self, src: &Expr, mir: &MirExpr) -> bool {
-        text(src.syntax()) == "-1"
-            && self.checked(src, &Ty::int())
-            && minus_one(mir)
-            && mir
-                .source_span()
-                .is_none_or(|span| span == source_span(self.id, src.syntax()))
+        text(src.syntax()) == "-1" && self.lowered(src, mir, &Ty::int()) && minus_one(mir)
     }
 }
 
@@ -535,7 +532,7 @@ impl Scope<'_> {
         };
         let block = f.body().ok_or("missing block")?;
         let parts = block.syntax().children().collect::<Vec<_>>();
-        let (guard, get) = match (parts.as_slice(), &mir.body) {
+        let (guard, get, fallback, guard_span) = match (parts.as_slice(), &mir.body) {
             (
                 [node],
                 MirExpr::If {
@@ -554,8 +551,8 @@ impl Scope<'_> {
                     reader.lowered(&branch_expr, &mir.body, &Ty::int()),
                     "stale conditional span/type"
                 );
-                let guard =
-                    reader.guard(&branch.condition().ok_or("missing checked guard")?, cond)?;
+                let condition = branch.condition().ok_or("missing checked guard")?;
+                let guard = reader.guard(&condition, cond)?;
                 let yes = single(&branch.then_branch().ok_or("missing then")?)?;
                 require!(reader.fallback(&yes, then_body), "wrong selected fallback");
                 let no = single(
@@ -565,7 +562,12 @@ impl Scope<'_> {
                         .ok_or("missing else")?,
                 )?;
                 reader.operation(&no, else_body, true)?;
-                (guard, source_span(owner, no.syntax()))
+                (
+                    guard,
+                    source_span(owner, no.syntax()),
+                    source_span(owner, yes.syntax()),
+                    Some(source_span(owner, condition.syntax())),
+                )
             }
             (
                 [binding, tail],
@@ -587,27 +589,63 @@ impl Scope<'_> {
                 reader.operation(&init, value, true)?;
                 let tail = Expr::cast(tail.clone()).ok_or("wrong eager source tail")?;
                 require!(reader.fallback(&tail, body), "wrong eager fallback");
-                (Guard::Eager, source_span(owner, init.syntax()))
+                (
+                    Guard::Eager,
+                    source_span(owner, init.syntax()),
+                    source_span(owner, tail.syntax()),
+                    None,
+                )
             }
             _ => return Err("unsupported checked execution shape"),
         };
+        // Opaque frontend identity, not a certificate. Derive only after the
+        // exact graph, declared and checked field order/types, native layout,
+        // parameter names/types and source/MIR operation checks above succeed.
+        // The fixed scope versions the checked builtin, ABI and guard rules.
+        let declaration = source_span(owner, f.syntax());
+        let nominal_declaration = source_span(owner, def.syntax());
         let mut hash = Sha256::new();
-        hash.update(b"mesh-held-list-operation-v1\0");
-        hash.update(module.name.as_bytes());
-        hash.update([0]);
-        hash.update(self.project.module_sources[id].as_bytes());
-        hash.update([0]);
-        hash.update(nominal.as_bytes());
-        hash.update([0]);
+        hash.update(b"mesh-held-list-operation-v2\0");
+        for part in [
+            module.name.as_str(),
+            self.project.module_sources[id].as_str(),
+            nominal,
+            name,
+            field,
+        ] {
+            hash.update((part.len() as u64).to_le_bytes());
+            hash.update(part.as_bytes());
+        }
         hash.update((ordinal as u64).to_le_bytes());
-        hash.update(get.span.start.to_le_bytes());
-        hash.update(get.span.end.to_le_bytes());
+        hash.update([match guard {
+            Guard::LogicalLength => 0,
+            Guard::StoredSize => 1,
+            Guard::Eager => 2,
+        }]);
+        for span in [
+            Some(nominal_declaration),
+            Some(declaration),
+            Some(get),
+            Some(fallback),
+            guard_span,
+        ] {
+            match span {
+                Some(span) => {
+                    hash.update([1]);
+                    hash.update(span.span.start.to_le_bytes());
+                    hash.update(span.span.end.to_le_bytes());
+                }
+                None => hash.update([0]),
+            }
+        }
         Ok(CheckedSite {
             owner,
             nominal: nominal.into(),
             field_ordinal: ordinal,
-            declaration: source_span(owner, f.syntax()),
+            declaration,
             get,
+            fallback,
+            guard_span,
             guard,
             identity: hash.finalize().into(),
         })
@@ -682,6 +720,24 @@ impl Refinement {
             declarations,
             operation,
             obligation,
+        }
+    }
+    fn universal(&self) -> HeldListUniversal {
+        use verify_proof::dependent_builtins as builtin;
+        // Keep theorem declarations associated with the exact checked site,
+        // but disjoint from the held operation and its obligation.
+        let mut hash = Sha256::new();
+        hash.update(b"mesh-held-list-universal-v1\0");
+        hash.update(self.operation.owner);
+        let owner = hash.finalize().into();
+        assert_ne!(owner, self.operation.owner);
+        assert_ne!(owner, [242; 32]);
+        assert_ne!(owner, builtin::OWNER);
+        HeldListUniversal {
+            domain: self.domain,
+            nil: builtin::LIST_NIL,
+            cons: builtin::LIST_CONS,
+            owner,
         }
     }
     fn logical_list(items: &[i64]) -> CoreExpr {
@@ -956,4 +1012,127 @@ fn checked_boundary_rejects_stale_owner_type_layout_source_and_index() {
         .scope()
         .bind(owner, "CheckedList", "guarded", "bytes")
         .is_ok());
+}
+
+#[test]
+fn held_universal_logical_guard_rebinds_exact_checked_source_for_versioned_replay() {
+    use mesh_verify_core::dependent_independent::check_declarations;
+    use mesh_verify_core::dependent_replay::{
+        DependentArtifact, DependentReplayError, CHECK_STEPS,
+    };
+
+    let regenerate = |fixture: &SourceFixture| {
+        let site = fixture
+            .scope()
+            .bind(fixture.owner(), "CheckedList", "guarded", "bytes")
+            .unwrap();
+        assert_eq!(site.guard, Guard::LogicalLength);
+        let model = Refinement::new(&site);
+        let proof = model.universal();
+        let mut declarations = model.declarations;
+        declarations.extend(proof.declarations(model.operation, -1).unwrap());
+        let requirements =
+            vec![proof.held_requirement("held-list-fixture", "Projection", "guarded")];
+        (site, requirements, declarations)
+    };
+
+    // Both source bindings are independently extracted from freshly parsed,
+    // checked and lowered fixtures. The opaque digest alone proves nothing:
+    // versioned replay compares the full regenerated theorem/model.
+    let (site, requirements, declarations) = regenerate(&SourceFixture::new());
+    let artifact = DependentArtifact::new_bound(requirements, declarations, site.identity).unwrap();
+    let recovered = DependentArtifact::decode(&artifact.encode().unwrap()).unwrap();
+    let (rebound, requirements, declarations) = regenerate(&SourceFixture::new());
+    assert_eq!(site, rebound);
+    recovered
+        .check_project_bound(&requirements, &declarations, rebound.identity)
+        .unwrap();
+    check_declarations(&declarations).unwrap();
+    check_declarations(&recovered.declarations).unwrap();
+
+    // A copied correct digest does not make a different model acceptable.
+    let mut altered = declarations.clone();
+    altered.pop();
+    assert!(matches!(
+        recovered.check_project_bound(&requirements, &altered, rebound.identity),
+        Err(DependentReplayError::ProjectDeclarationMismatch)
+    ));
+
+    // The authentic stored-size operation and the eager helper are both
+    // checked source sites, but neither receives the selected logical guard
+    // theorem, even over representable logical lists.
+    let authentic = parser_fixture("law-candidates-t213/hex-end.law", HEX);
+    assert!(authentic.law.premise.is_none() && authentic.law.proof.is_none());
+    let owner = authentic.law.context.as_ref().unwrap().nominal_owners["ScanInput"].id;
+    let byte = authentic_scope(&authentic)
+        .bind(owner, "ScanInput", "byte", "bytes")
+        .unwrap();
+    let fixture = SourceFixture::new();
+    let eager = fixture
+        .scope()
+        .bind(fixture.owner(), "CheckedList", "eager", "bytes")
+        .unwrap();
+    assert_eq!(byte.guard, Guard::StoredSize);
+    assert_eq!(eager.guard, Guard::Eager);
+    for wrong in [byte, eager] {
+        assert!(matches!(
+            recovered.check_project_bound(&requirements, &declarations, wrong.identity),
+            Err(DependentReplayError::ProjectSourceModelMismatch)
+        ));
+        let model = Refinement::new(&wrong);
+        let proof = model.universal();
+        let mut wrong_model = model.declarations;
+        wrong_model.extend(proof.declarations(model.operation, -1).unwrap());
+        assert!(matches!(
+            recovered.check_project_bound(&requirements, &wrong_model, rebound.identity),
+            Err(DependentReplayError::ProjectDeclarationMismatch)
+        ));
+        let mut budget = Budget::new(Limits {
+            steps: CHECK_STEPS,
+            ..Limits::default()
+        })
+        .unwrap();
+        assert!(matches!(
+            dependent::check_environment(&wrong_model, &mut budget),
+            Err(dependent::CheckError::InDeclaration(id, _)) if id == proof.guarded_theorem()
+        ));
+        assert!(matches!(
+            check_declarations(&wrong_model),
+            Err(mesh_verify_core::dependent_independent::IndependentDependentError::InDeclaration(id, _)) if id == proof.guarded_theorem()
+        ));
+    }
+}
+
+#[test]
+fn checked_fallback_requires_exact_span_bearing_unary_operation() {
+    let mut fixture = SourceFixture::new();
+    let owner = fixture.owner();
+    let index = fixture
+        .project
+        .compilation_order
+        .iter()
+        .position(|id| *id == owner)
+        .unwrap();
+    let entry = fixture.signatures[index]
+        .iter()
+        .find(|e| e.source_name == "guarded")
+        .unwrap();
+    let function = fixture.modules[index]
+        .functions
+        .iter_mut()
+        .find(|f| f.name == entry.symbol)
+        .unwrap();
+    let MirExpr::If { then_body, .. } = &mut function.body else {
+        panic!("expected checked conditional");
+    };
+    let MirExpr::UnaryOp { source_span, .. } = then_body.as_mut() else {
+        panic!("expected span-bearing fallback");
+    };
+    assert!(source_span.take().is_some());
+    assert_eq!(
+        fixture
+            .scope()
+            .bind(owner, "CheckedList", "guarded", "bytes"),
+        Err("wrong selected fallback")
+    );
 }
