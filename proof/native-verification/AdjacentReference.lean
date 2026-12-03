@@ -101,7 +101,7 @@ theorem adjacent_products (n d q r p s : Int)
         have hm := scaled_le (p + 1 + 1) q d step hd0
         simp only [Int.add_mul, Int.one_mul] at hm
         omega
-    rw [if_pos zero]
+    rw [ite_eq_left zero]
     omega
   · have lower : q ≤ p := by
       by_cases h : q ≤ p
@@ -110,7 +110,7 @@ theorem adjacent_products (n d q r p s : Int)
         have hm := scaled_le (p + 1) q d step hd0
         rw [Int.add_mul, Int.one_mul] at hm
         omega
-    rw [if_neg zero]
+    rw [ite_eq_right zero]
     omega
 
 -- Instantiate the preceding theorem at actual Lean Euclidean operations.
@@ -122,18 +122,10 @@ theorem selected (n d : Int) (hn : 0 < n) (hd : 0 < d) :
     0 ≤ n % d ∧ n % d < d ∧
     (n - 1) / d = if n % d = 0 then n / d - 1 else n / d := by
   have hdne : d ≠ 0 := by omega
-  have hq : n / d * d + n % d = n := by
-    have identity := Int.ediv_add_emod n d
-    first
-    | omega
-    | rw [Int.mul_comm d (n / d)] at identity
-      omega
-  have hp : (n - 1) / d * d + (n - 1) % d = n - 1 := by
-    have identity := Int.ediv_add_emod (n - 1) d
-    first
-    | omega
-    | rw [Int.mul_comm d ((n - 1) / d)] at identity
-      omega
+  have hq : n / d * d + n % d = n :=
+    Int.ediv_mul_add_emod n d
+  have hp : (n - 1) / d * d + (n - 1) % d = n - 1 :=
+    Int.ediv_mul_add_emod (n - 1) d
   have hr0 : 0 ≤ n % d := Int.emod_nonneg n hdne
   have hrd : n % d < d := Int.emod_lt_of_pos n hd
   have hs0 : 0 ≤ (n - 1) % d := Int.emod_nonneg (n - 1) hdne
@@ -189,14 +181,14 @@ theorem guarded (n d : Int) (hn : signed n) (hd : signed d) :
     have hresult : 1 + (n - 1) / d =
         (if n % d = 0 then n / d else n / d + 1) := by
       by_cases zero : n % d = 0
-      · rw [if_pos zero] at hrel ⊢
+      · rw [ite_eq_left zero] at hrel ⊢
         omega
-      · rw [if_neg zero] at hrel ⊢
+      · rw [ite_eq_right zero] at hrel ⊢
         omega
     have heq : actual n d = expected n d := by
-      simpa only [actual, expected, if_neg h] using hresult
+      simpa only [actual, expected, ite_eq_right h] using hresult
     have ha : signed (actual n d) := by
-      simpa only [actual, if_neg h] using hAdd
+      simpa only [actual, ite_eq_right h] using hAdd
     have he : signed (expected n d) := by
       rw [← heq]
       exact ha
