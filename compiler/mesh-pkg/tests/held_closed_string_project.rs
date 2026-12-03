@@ -11,3 +11,6 @@ mod inventory;
 mod model;
 #[path = "../../meshc/src/verify_logic_project_string.rs"]
 mod project_string;
+
+#[path = "../../meshc/src/verify_logic_string_render.rs"]
+mod string_render;

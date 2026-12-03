@@ -7,6 +7,7 @@
 
 use mesh_common::span::Span;
 use mesh_parser::logic::{self, Binary, Declaration, Pattern, Proof, Term};
+use mesh_verify_core::ground_literal::{GroundStringEquality, GroundValue, StringValue};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 
@@ -145,6 +146,13 @@ pub(crate) enum BoundDeclarationKind {
     Definition {
         result: BoundTerm,
         body: BoundTerm,
+    },
+    /// Held closed theorem: no value-level String term or general proof
+    /// operation is added to the bound calculus.
+    ClosedStringTheorem {
+        equality: GroundStringEquality,
+        proof_index: usize,
+        proof_span: Span,
     },
     Theorem {
         public: bool,
@@ -289,20 +297,60 @@ pub(super) fn bind(
                 proposition,
                 ..
             } => {
-                let proposition = binder
-                    .term(proposition, &scope)
-                    .map_err(|error| at(span, error))?;
                 let &(proof_index, proof, proof_span) = proof.expect("theorem proof association");
-                let proof = binder
-                    .proof(proof, &scope)
-                    .map_err(|error| at(proof_span, error))?;
-                binder.globals.insert(name, Reference::Decl(id));
-                BoundDeclarationKind::Theorem {
-                    public: *public,
-                    proposition,
-                    proof_index,
-                    proof_span,
-                    proof,
+                if let Term::ClosedStringEqual(equality) = proposition {
+                    // Only the entire singleton private theorem may use this
+                    // syntax. Refuse even manually assembled mixed/nested ASTs.
+                    if *public
+                        || !params.is_empty()
+                        || declarations.len() != 2
+                        || !import_aliases.is_empty()
+                    {
+                        return Err(at(
+                            span,
+                            "closed String equality requires an isolated private theorem",
+                        ));
+                    }
+                    let proof = binder
+                        .proof(proof, &scope)
+                        .map_err(|error| at(proof_span, error))?;
+                    if !matches!(proof, BoundProof::Refl) {
+                        return Err(at(
+                            proof_span,
+                            "held closed String equality admits only a resolved refl proof",
+                        ));
+                    }
+                    let (left, right) = equality.operands();
+                    let equality = GroundStringEquality::from_values(
+                        GroundValue::String(StringValue::from_str(left.decoded())),
+                        GroundValue::String(StringValue::from_str(right.decoded())),
+                    )
+                    .map_err(|error| {
+                        at(
+                            span,
+                            format_args!("invalid held closed String operands: {error:?}"),
+                        )
+                    })?;
+                    BoundDeclarationKind::ClosedStringTheorem {
+                        equality,
+                        proof_index,
+                        proof_span,
+                    }
+                } else {
+                    let proposition = binder
+                        .term(proposition, &scope)
+                        .map_err(|error| at(span, error))?;
+                    let proof = binder
+                        .proof(proof, &scope)
+                        .map_err(|error| at(proof_span, error))?;
+                    binder.globals.insert(name, Reference::Decl(id));
+                    BoundDeclarationKind::Theorem {
+                        public: *public,
+                        proposition,
+                        proof_index,
+                        proof_span,
+                        proof,
+                    }
                 }
             }
             Declaration::Proof { .. } => unreachable!(),
@@ -333,37 +381,6 @@ fn check_proof_target(name: &str, span: Span, known: bool) -> Result<(), String>
 
 pub(super) fn declaration_symbol(id: DeclId) -> String {
     format!("mesh_logic_decl_{}", id.0)
-}
-
-/// Closed String source has no imports, parameters or other declarations.
-/// Resolve its actual proof in the ordinary empty binding scope, retaining
-/// the parser's source and declaration identity. This held seam has no
-/// Program inventory or checked project authority.
-#[cfg(test)]
-pub(crate) struct BoundClosedStringTheorem<'a, 'src> {
-    pub id: DeclId,
-    pub source: &'a logic::closed_string::ClosedStringFile<'src>,
-    pub proof_span: Span,
-    pub proof: BoundProof,
-}
-
-#[cfg(test)]
-pub(crate) fn bind_closed_string<'a, 'src>(
-    source: &'a logic::closed_string::ClosedStringFile<'src>,
-) -> Result<BoundClosedStringTheorem<'a, 'src>, String> {
-    let Declaration::Proof { name, term, span } = source.proof() else {
-        return Err("expected an ordinary named proof declaration".into());
-    };
-    check_proof_target(name, *span, name == source.name())?;
-    let proof = Binding::default()
-        .proof(term, &Scope::new())
-        .map_err(|error| at(*span, error))?;
-    Ok(BoundClosedStringTheorem {
-        id: DeclId(0),
-        source,
-        proof_span: *span,
-        proof,
-    })
 }
 
 fn at(span: Span, message: impl Display) -> String {
@@ -547,6 +564,9 @@ impl<'a> Binding<'a> {
             Term::Name(parts) => B::Name(self.resolve(parts, scope)?),
             Term::Nat(value) => B::Nat(*value),
             Term::Bool(value) => B::Bool(*value),
+            Term::ClosedStringEqual(_) => {
+                return Err("closed String equality is not a general logic term".into())
+            }
             Term::Call(function, arguments) => B::Call(
                 boxed(function)?,
                 arguments

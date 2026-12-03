@@ -15,7 +15,10 @@ use std::path::Path;
 
 // The actual existing inventory types and row builder. The lightweight test
 // crate includes this same module, not a mock inventory.
-use super::inventory::{portable_path, InventoryEntry, Location, Target, ROOT_LOGIC_MODULE};
+use super::inventory::{
+    closed_string_requirement_digest, portable_path, InventoryEntry, Location, Target,
+    ROOT_LOGIC_MODULE,
+};
 
 struct Subject {
     requirement: ProofRequirement,
@@ -77,16 +80,11 @@ fn prepare_project(root: &Path) -> Result<Subject, String> {
     // Requirement identity excludes spelling and proof body, as the ordinary
     // named inventory does. This held typed statement has its own domain;
     // do not serialize it as an existing ordinary Term or Scalar.
-    let mut statement = Sha256::new();
-    statement.update(b"mesh-held-closed-string-specification-v1\0");
-    field(&mut statement, target.function.as_bytes());
-    field(&mut statement, b"String.eq:Prop");
-    field(&mut statement, left);
-    field(&mut statement, right);
+    let requirement_digest = closed_string_requirement_digest(&target.function, left, right);
     let entry = InventoryEntry::named_theorem(
         target,
         None,
-        format!("{:x}", statement.finalize()),
+        requirement_digest,
         Location::new(&path, &LineIndex::new(owner.text()), parsed.theorem_span()),
     );
     let requirement = ProofRequirement {
@@ -132,7 +130,7 @@ fn prepare_project(root: &Path) -> Result<Subject, String> {
     })
 }
 
-fn export(root: &Path) -> Result<Vec<u8>, String> {
+pub(super) fn export(root: &Path) -> Result<Vec<u8>, String> {
     let subject = prepare_project(root)?;
     ClosedStringArtifact::new_bound(
         subject.requirement,
@@ -143,7 +141,7 @@ fn export(root: &Path) -> Result<Vec<u8>, String> {
     .map_err(|error| error.to_string())
 }
 
-fn replay(root: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(super) fn replay(root: &Path, bytes: &[u8]) -> Result<(), String> {
     let subject = prepare_project(root)?;
     ClosedStringArtifact::decode(bytes)
         .and_then(|artifact| {

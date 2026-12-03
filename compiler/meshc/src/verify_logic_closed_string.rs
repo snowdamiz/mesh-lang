@@ -4,21 +4,19 @@
 //! No caller-labeled requirement, project owner or source-model digest is
 //! invented here. Production inventory and backend admission remain closed.
 
-use super::model::{bind_closed_string, declaration_symbol, BoundClosedStringTheorem, BoundProof};
+use super::model::{bind, BoundDeclarationKind, DeclId, ImportBindings};
+use super::string_render;
 use mesh_parser::logic::closed_string;
 use mesh_verify_core::{
-    ground_literal::{GroundStringEquality, GroundValue, StringValue},
     proof::{CheckedEnvironment, Declaration, DeclarationId, Evidence, Limits, Proposition},
     proof_independent,
 };
-use std::fmt::Write as _;
-
-/// Conservative rendering budget for the held reference encoding. Lean
-/// expands the list of character terms; this is not a Mesh String limit.
-const MAX_REFERENCE_SCALARS: usize = 256;
+use std::collections::BTreeSet;
 
 pub(super) struct PreparedClosedString<'a, 'src> {
-    bound: BoundClosedStringTheorem<'a, 'src>,
+    source: &'a closed_string::ClosedStringFile<'src>,
+    id: DeclId,
+    proof_span: mesh_common::span::Span,
     declaration: Declaration,
 }
 
@@ -37,32 +35,41 @@ pub(super) fn prepare_in_module<'a, 'src>(
     source: &'a closed_string::ClosedStringFile<'src>,
     module: [u8; 32],
 ) -> Result<PreparedClosedString<'a, 'src>, String> {
-    let bound = bind_closed_string(source)?;
-    if !matches!(bound.proof, BoundProof::Refl) {
-        return Err("held closed String equality admits only a resolved refl proof".into());
-    }
-    let (left, right) = bound.source.operands();
-    let eq = GroundStringEquality::from_values(
-        GroundValue::String(StringValue::from_str(left.decoded())),
-        GroundValue::String(StringValue::from_str(right.decoded())),
-    )
-    .map_err(|error| format!("invalid held closed String operands: {error:?}"))?;
+    let plan = bind(&source.logic().declarations, &BTreeSet::new(), || {
+        Ok(ImportBindings::default())
+    })?;
+    let [bound] = plan.declarations.as_slice() else {
+        return Err("expected one bound closed String theorem".into());
+    };
+    let BoundDeclarationKind::ClosedStringTheorem {
+        equality,
+        proof_span,
+        ..
+    } = &bound.kind
+    else {
+        return Err("expected a typed closed String Refl theorem".into());
+    };
     let ordinal = u32::try_from(bound.id.0).map_err(|_| "too many bound declarations")?;
     let declaration = Declaration::Theorem {
         id: DeclarationId { module, ordinal },
-        proposition: Proposition::GroundStringEqual(eq),
+        proposition: Proposition::GroundStringEqual(equality.clone()),
         evidence: Evidence::Refl,
     };
-    Ok(PreparedClosedString { bound, declaration })
+    Ok(PreparedClosedString {
+        source,
+        id: bound.id,
+        proof_span: *proof_span,
+        declaration,
+    })
 }
 
 impl<'a, 'src> PreparedClosedString<'a, 'src> {
     pub(super) fn source(&self) -> &'a closed_string::ClosedStringFile<'src> {
-        self.bound.source
+        self.source
     }
 
     pub(super) fn proof_span(&self) -> mesh_common::span::Span {
-        self.bound.proof_span
+        self.proof_span
     }
 
     pub(super) fn declaration(&self) -> &Declaration {
@@ -93,35 +100,6 @@ impl<'a, 'src> PreparedClosedString<'a, 'src> {
         else {
             return Err("held reference renderer requires closed String equality and Refl".into());
         };
-        let (left, right) = eq.operands();
-        let left = lean_string(left)?;
-        let right = lean_string(right)?;
-        let symbol = declaration_symbol(self.bound.id);
-        Ok((
-            format!("theorem {symbol} : ({left} = {right}) := by\n  rfl\n"),
-            symbol,
-        ))
+        string_render::render(self.id, eq)
     }
-}
-
-/// Emit typed Lean String values using only decimal Unicode scalar numerals
-/// and fixed, fully qualified library names. No raw user text reaches Lean
-/// syntax. Pinned Lean 4.36's Char.ofNat maps invalid scalars to NUL; valid
-/// UTF-8 and Rust char iteration exclude that fallback. String.ofList maps
-/// the exact scalar list to its UTF-8 String value.
-fn lean_string(bytes: &[u8]) -> Result<String, String> {
-    let value = StringValue::from_utf8(bytes).map_err(|_| "invalid UTF-8 String operand")?;
-    let chars = value.as_str().chars();
-    if chars.clone().take(MAX_REFERENCE_SCALARS + 1).count() > MAX_REFERENCE_SCALARS {
-        return Err("held reference String scalar limit exceeded".into());
-    }
-    let mut result = String::from("(_root_.String.ofList [");
-    for (index, scalar) in chars.enumerate() {
-        if index != 0 {
-            result.push_str(", ");
-        }
-        write!(result, "_root_.Char.ofNat {}", u32::from(scalar)).unwrap();
-    }
-    result.push_str("])");
-    Ok(result)
 }

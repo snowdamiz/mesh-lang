@@ -80,6 +80,9 @@ pub enum Term {
     Name(Vec<String>),
     Nat(u64),
     Bool(bool),
+    /// Held closed proposition, not a general String term. Only the explicit
+    /// standalone held entry may produce it as the entire theorem statement.
+    ClosedStringEqual(closed_string::Equality),
     Call(Box<Term>, Vec<Term>),
     Binary(Binary, Box<Term>, Box<Term>),
     Forall(Box<Binder>, Box<Term>),
@@ -224,6 +227,7 @@ struct Parser<'src> {
     source: &'src str,
     current: Token,
     previous_end: u32,
+    held_closed_string: bool,
 }
 
 impl<'src> Parser<'src> {
@@ -242,6 +246,7 @@ impl<'src> Parser<'src> {
             source,
             current,
             previous_end: 0,
+            held_closed_string: false,
         })
     }
 
@@ -467,6 +472,12 @@ impl<'src> Parser<'src> {
                 proposition,
                 span,
             } = self.theorem(start, public, |parser| {
+                if parser.held_closed_string {
+                    parser.newlines();
+                    if parser.at(TokenKind::StringStart) {
+                        return closed_string::equality(parser).map(Term::ClosedStringEqual);
+                    }
+                }
                 Ok(parser.term(0, 0, TermContext::Value)?.term)
             })?;
             Ok(Declaration::Theorem {

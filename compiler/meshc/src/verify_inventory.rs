@@ -144,3 +144,16 @@ pub(super) fn portable_path(path: &Path) -> Result<String, String> {
         .ok_or_else(|| format!("Law path '{}' is not UTF-8", path.display()))?;
     Ok(path.replace(std::path::MAIN_SEPARATOR, "/"))
 }
+
+// The held typed statement's domain is independent of ordinary Debug syntax
+// and source spans. Both the Program inventory and held replay use it.
+pub(super) fn closed_string_requirement_digest(name: &str, left: &[u8], right: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"mesh-held-closed-string-specification-v1\0");
+    for field in [name.as_bytes(), b"String.eq:Prop", left, right] {
+        hash.update((field.len() as u64).to_le_bytes());
+        hash.update(field);
+    }
+    format!("{:x}", hash.finalize())
+}

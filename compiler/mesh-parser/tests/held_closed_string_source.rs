@@ -287,3 +287,102 @@ fn source_operand_and_reference_limits_fail_closed() {
     prepared.check_native().unwrap();
     assert!(prepared.render_reference().is_err());
 }
+
+#[path = "../../meshc/src/verify_logic_string_render.rs"]
+mod string_render;
+
+#[test]
+fn actual_logic_ast_and_binder_hold_closed_proposition_outside_general_terms() {
+    use logic::{Binary, Binder, Declaration as SyntaxDecl, Proof, Term};
+    use std::collections::BTreeSet;
+    let source = file(r#""é\0""#, r#""\u{e9}\u{0}""#, "refl");
+    let parsed = logic::closed_string::parse(&source).unwrap();
+    let [SyntaxDecl::Theorem {
+        proposition: Term::ClosedStringEqual(eq),
+        ..
+    }, SyntaxDecl::Proof {
+        term: Proof::Refl, ..
+    }] = parsed.logic().declarations.as_slice()
+    else {
+        panic!("expected actual named theorem and proof AST")
+    };
+    assert_eq!(eq.operands().0.decoded(), "é\0");
+    let plan = model::bind(&parsed.logic().declarations, &BTreeSet::new(), || {
+        Ok(model::ImportBindings::default())
+    })
+    .unwrap();
+    let [bound] = plan.declarations.as_slice() else {
+        panic!("expected one typed theorem")
+    };
+    let model::BoundDeclarationKind::ClosedStringTheorem {
+        equality,
+        proof_index,
+        proof_span,
+    } = &bound.kind
+    else {
+        panic!("expected actual bound closed String proposition")
+    };
+    assert_eq!(*proof_index, 1);
+    assert_eq!(*proof_span, model_span(parsed.proof()));
+    assert_eq!(equality.operands(), ("é\0".as_bytes(), "é\0".as_bytes()));
+
+    // Even manually assembled ASTs cannot turn the special proposition
+    // into a general logic expression or exported proof value.
+    let rejects = |declarations: &[SyntaxDecl]| {
+        assert!(model::bind(declarations, &BTreeSet::new(), || Ok(
+            model::ImportBindings::default()
+        ))
+        .is_err());
+    };
+    for mutation in 0..4 {
+        let mut declarations = parsed.logic().declarations.clone();
+        let SyntaxDecl::Theorem {
+            public,
+            params,
+            proposition,
+            ..
+        } = &mut declarations[0]
+        else {
+            unreachable!()
+        };
+        match mutation {
+            0 => *public = true,
+            1 => params.push(Binder {
+                name: "n".into(),
+                ty: Term::Name(vec!["Nat".into()]),
+            }),
+            2 => {
+                *proposition = Term::Binary(
+                    Binary::And,
+                    Box::new(proposition.clone()),
+                    Box::new(Term::Bool(true)),
+                )
+            }
+            _ => {
+                let statement = proposition.clone();
+                declarations[1] = SyntaxDecl::Proof {
+                    name: parsed.name().into(),
+                    term: Proof::Exact(statement),
+                    span: model_span(parsed.proof()),
+                };
+            }
+        }
+        rejects(&declarations);
+    }
+    let mut declarations = parsed.logic().declarations.clone();
+    declarations.extend(
+        logic::parse("logic\ntheorem other() do 1 == 1 end\nproof other do refl end")
+            .unwrap()
+            .declarations,
+    );
+    rejects(&declarations);
+    assert!(logic::parse(&source).is_err());
+    assert!(logic::parse_body(source.strip_prefix("logic\n").unwrap()).is_err());
+}
+
+fn model_span(proof: &logic::Declaration) -> Span {
+    let logic::Declaration::Proof { span, .. } = proof else {
+        panic!("expected proof")
+    };
+    *span
+}

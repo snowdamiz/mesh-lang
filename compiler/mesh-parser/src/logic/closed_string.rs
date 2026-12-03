@@ -26,16 +26,27 @@ impl Literal {
     }
 }
 
-/// One explicitly held private theorem and one ordinary proof declaration.
-/// Preserve the exact borrowed source for future checked source authority.
+/// A typed proposition with exactly two decoded, ordinary String literals.
+/// Construction is private to the held theorem parser. It cannot represent
+/// String variables, operations, or arbitrary terms.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Equality {
+    left: Literal,
+    right: Literal,
+}
+
+impl Equality {
+    pub fn operands(&self) -> (&Literal, &Literal) {
+        (&self.left, &self.right)
+    }
+}
+
+/// The actual named AST, with the exact source retained for checked replay.
+/// The restricted shape is validated after the common declaration parser.
 #[derive(Debug)]
 pub struct ClosedStringFile<'src> {
     source: &'src str,
-    name: String,
-    theorem_span: Span,
-    left: Literal,
-    right: Literal,
-    proof: Declaration,
+    logic: LogicFile,
 }
 
 impl<'src> ClosedStringFile<'src> {
@@ -43,29 +54,44 @@ impl<'src> ClosedStringFile<'src> {
         self.source
     }
 
+    pub fn logic(&self) -> &LogicFile {
+        &self.logic
+    }
+
+    fn theorem(&self) -> (&str, Span, &Equality) {
+        let Declaration::Theorem {
+            name,
+            span,
+            proposition: Term::ClosedStringEqual(eq),
+            ..
+        } = &self.logic.declarations[0]
+        else {
+            unreachable!("validated held theorem shape")
+        };
+        (name, *span, eq)
+    }
+
     pub fn name(&self) -> &str {
-        &self.name
+        self.theorem().0
     }
 
     pub fn theorem_span(&self) -> Span {
-        self.theorem_span
+        self.theorem().1
     }
 
     pub fn operands(&self) -> (&Literal, &Literal) {
-        (&self.left, &self.right)
+        self.theorem().2.operands()
     }
 
-    /// The actual ordinary named-logic proof syntax, not a synthesized Refl.
     pub fn proof(&self) -> &Declaration {
-        &self.proof
+        &self.logic.declarations[1]
     }
 }
 
-/// Parse only a standalone `logic` file carrying one unparameterized private
-/// theorem followed by one proof. The proposition must be bare equality of
-/// two ordinary quoted literals. No imports, extra declarations, String
-/// variables/sorts/operators, or embedded/public theorem export are admitted.
-/// The ordinary name binder must still associate and check the proof.
+/// Parse a single private unparameterized closed literal equality theorem
+/// followed by its ordinary proof syntax. Use the common LogicFile parser,
+/// including ordinary declaration boundaries and proof grammar. Production
+/// parse()/parse_body() never enable the closed theorem proposition.
 pub fn parse(source: &str) -> Result<ClosedStringFile<'_>, ParseError> {
     if source.len() > MAX_HELD_SOURCE_BYTES {
         return Err(ParseError::new(
@@ -76,43 +102,28 @@ pub fn parse(source: &str) -> Result<ClosedStringFile<'_>, ParseError> {
     }
     let mut parser = Parser::new(source)?;
     parser.marker()?;
-    parser.separators();
-    if !parser.at_word("theorem") {
-        return Err(parser.error("expected a private closed String theorem"));
-    }
-
-    let start = parser.current.span.start;
-    let theorem = parser.theorem(start, false, |parser| {
-        let left = quoted_literal(parser)?;
-        parser.expect(TokenKind::EqEq, "==")?;
-        let right = quoted_literal(parser)?;
-        Ok((left, right))
-    })?;
-    if !theorem.params.is_empty() {
+    parser.held_closed_string = true;
+    let logic = parse_declarations(parser)?;
+    if !logic.imports.is_empty()
+        || !matches!(logic.declarations.as_slice(),
+            [Declaration::Theorem {
+                public: false, params, proposition: Term::ClosedStringEqual(_), ..
+            }, Declaration::Proof { .. }] if params.is_empty())
+    {
         return Err(ParseError::new(
             Code::LogicSyntax,
-            "held closed String theorem must have no parameters",
-            theorem.span,
+            "expected exactly one private closed String equality theorem and proof",
+            Span::new(0, 0),
         ));
     }
-    parser.statement_end(TokenKind::Eof)?;
-    if !parser.at_word("proof") {
-        return Err(parser.error("expected the closed String theorem proof"));
-    }
-    let proof = parser.declaration()?;
-    parser.statement_end(TokenKind::Eof)?;
-    if !parser.at(TokenKind::Eof) {
-        return Err(parser.error("expected the end of the closed String file"));
-    }
+    Ok(ClosedStringFile { source, logic })
+}
 
-    Ok(ClosedStringFile {
-        source,
-        name: theorem.name,
-        theorem_span: theorem.span,
-        left: theorem.proposition.0,
-        right: theorem.proposition.1,
-        proof,
-    })
+pub(super) fn equality(parser: &mut Parser<'_>) -> Result<Equality, ParseError> {
+    let left = quoted_literal(parser)?;
+    parser.expect(TokenKind::EqEq, "==")?;
+    let right = quoted_literal(parser)?;
+    Ok(Equality { left, right })
 }
 
 fn quoted_literal(parser: &mut Parser<'_>) -> Result<Literal, ParseError> {

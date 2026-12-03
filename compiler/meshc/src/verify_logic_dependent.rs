@@ -643,6 +643,7 @@ fn uses_extension(decl: &BoundDeclaration) -> bool {
     }
     decl.params.iter().any(|b| term(&b.ty))
         || match &decl.kind {
+            Kind::ClosedStringTheorem { .. } => false,
             Kind::Definition { result, body } => term(result) || term(body),
             Kind::Theorem {
                 proposition,
@@ -1294,6 +1295,9 @@ impl Elaborator<'_> {
                     ty: close(&ctx.domains, ty, false)?,
                     body: close(&ctx.domains, value, true)?,
                 })
+            }
+            Kind::ClosedStringTheorem { .. } => {
+                Err("closed String equality is not admitted to the dependent kernel".into())
             }
             Kind::Theorem {
                 proposition, proof, ..

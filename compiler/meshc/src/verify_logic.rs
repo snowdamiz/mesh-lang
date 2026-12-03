@@ -359,6 +359,34 @@ impl Program {
         package: &str,
         dependency: Option<&Path>,
     ) -> Result<Vec<Theorem>, String> {
+        // The explicitly held AST can use the real Program inventory, but
+        // only in its isolated standalone scope. Ordinary parser entry
+        // points still refuse it, and dependent/native legacy routes remain
+        // closed. Verify the actual bound shape before assigning identity.
+        if self.specifications.values().any(|(declaration, _)| {
+            matches!(
+                declaration,
+                Declaration::Theorem {
+                    proposition: Term::ClosedStringEqual(_),
+                    ..
+                }
+            )
+        }) {
+            if dependency.is_some()
+                || !self.embedded_theorem_modules.is_empty()
+                || !self.imports.is_empty()
+                || self.specifications.len() != 1
+                || self.proofs.len() != 1
+                || self.entry_model.is_some()
+                || self.entry_dependent_model.is_some()
+            {
+                return Err(
+                    "closed String equality requires an isolated standalone logic owner".into(),
+                );
+            }
+            let declarations = self.ordered_declarations()?;
+            render::binding_plan(&declarations, &render::NativeImports::default())?;
+        }
         let scope = self.dependency_scope();
         if self.specifications.values().any(|(declaration, _)| {
             matches!(declaration, Declaration::Theorem { public: true, .. })
@@ -460,7 +488,7 @@ impl Program {
                     dependent_term(&binder.ty) || dependent_term(value) || dependent_term(body)
                 }
                 Term::If(c, a, b) => dependent_term(c) || dependent_term(a) || dependent_term(b),
-                Term::Nat(_) | Term::Bool(_) => false,
+                Term::Nat(_) | Term::Bool(_) | Term::ClosedStringEqual(_) => false,
             }
         }
         fn dependent_proof(proof: &Proof, scope: &SortHints) -> bool {
@@ -1148,6 +1176,21 @@ impl Program {
     }
 
     fn requirement_digest(&self, name: &str, scope: &DependencyScope<'_>) -> String {
+        if let Some((
+            Declaration::Theorem {
+                proposition: Term::ClosedStringEqual(eq),
+                ..
+            },
+            _,
+        )) = self.specifications.get(name)
+        {
+            let (left, right) = eq.operands();
+            return closed_string_requirement_digest(
+                name,
+                left.decoded().as_bytes(),
+                right.decoded().as_bytes(),
+            );
+        }
         // A statement includes every specification definition and concrete
         // import it depends on. Proof bodies and source locations are excluded.
         let mut dependencies = BTreeSet::new();
@@ -1853,7 +1896,7 @@ impl<'a> References<'a, '_> {
     fn term(&mut self, term: &'a Term) {
         match term {
             Term::Name(name) => self.name(name),
-            Term::Nat(_) | Term::Bool(_) => {}
+            Term::Nat(_) | Term::Bool(_) | Term::ClosedStringEqual(_) => {}
             Term::Call(function, args) => {
                 self.term(function);
                 for arg in args {
