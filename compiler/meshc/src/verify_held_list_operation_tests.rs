@@ -1136,3 +1136,6 @@ fn checked_fallback_requires_exact_span_bearing_unary_operation() {
         Err("wrong selected fallback")
     );
 }
+
+#[path = "verify_held_runtime_view_tests.rs"]
+mod runtime_view;

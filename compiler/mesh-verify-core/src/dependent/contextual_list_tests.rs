@@ -507,3 +507,258 @@ fn held_logical_list_universal_definedness() {
         ));
     }
 }
+
+#[test]
+fn held_native_view_window_arithmetic() {
+    use crate::dependent_replay::{
+        DependentArtifact, DependentReplayError, DependentRequirement, CHECK_STEPS,
+    };
+    use crate::held_list_universal::view::{inline_bounds, window_arithmetic};
+    use crate::replay::{Artifact, Requirement};
+    use sha2::{Digest, Sha256};
+
+    let declarations = vec![
+        window_arithmetic(id(246, 0)).unwrap(),
+        inline_bounds(id(246, 1)).unwrap(),
+    ];
+    let mut limits = Budget::new(Limits {
+        steps: CHECK_STEPS,
+        ..Limits::default()
+    })
+    .unwrap();
+    check_environment(&declarations, &mut limits).unwrap();
+    check_declarations(&declarations).unwrap();
+
+    for (n, declaration) in declarations.into_iter().enumerate() {
+        let Declaration::Theorem {
+            id,
+            proposition,
+            evidence,
+        } = &declaration
+        else {
+            panic!("arithmetic theorem")
+        };
+        let Node::ScalarProof { certificate, .. } = evidence.node() else {
+            panic!("scalar evidence")
+        };
+        let signature = if n == 0 {
+            "forall offset,length,skip within native window premises. drop preserves end and bounds; strict skip maps to an in-range slot"
+        } else {
+            "forall length,index with native length bound. unsigned inline get decision equals signed nonnegative index < length"
+        };
+        let requirement = Requirement {
+            package: "held-core".into(),
+            module: "NativeViewArithmetic".into(),
+            function: format!("held_window_theorem_{n}"),
+            arity: if n == 0 { 3 } else { 2 },
+            signature: signature.into(),
+            access: "public".into(),
+            requirement_digest: format!("{:x}", Sha256::digest(signature.as_bytes())),
+        };
+        let env = check_environment(&[], &mut budget()).unwrap();
+        let model = env.scalar_obligation(proposition, &mut budget()).unwrap();
+        // Scalar mathematical replay is its own existing wire format; the
+        // full wide arithmetic certificate may exceed dependent JSON tokens.
+        // Do not relax that transport bound or conflate scalar replay with
+        // the later source-bound structural list artifact.
+        let saved =
+            Artifact::new(requirement.clone(), model.clone(), (**certificate).clone()).unwrap();
+        let replayed = Artifact::decode(&saved.encode().unwrap()).unwrap();
+        replayed.check_project(&requirement, &model).unwrap();
+        crate::scalar_independent::check(&model, &replayed.certificate).unwrap();
+
+        let mut dependent_requirement = requirement;
+        dependent_requirement.access = "theorem".into();
+        dependent_requirement.arity += 1; // explicit premise binder in the dependent proposition
+        let dep_target = DependentRequirement {
+            theorem: *id,
+            requirement: dependent_requirement,
+        };
+        match DependentArtifact::new(vec![dep_target.clone()], vec![declaration.clone()]) {
+            Ok(artifact) => {
+                let replayed = DependentArtifact::decode(&artifact.encode().unwrap()).unwrap();
+                replayed
+                    .check_project(&[dep_target], &[declaration])
+                    .unwrap();
+                check_declarations(&replayed.declarations).unwrap();
+            }
+            Err(DependentReplayError::LimitExceeded {
+                resource: "JSON tokens",
+                ..
+            }) if n == 0 => {
+                eprintln!("wide window arithmetic exceeds dependent replay JSON token ceiling; scalar replay passed");
+            }
+            Err(error) => panic!("unexpected dependent arithmetic replay failure: {error:?}"),
+        }
+    }
+}
+
+#[test]
+fn held_native_view_reifies_exact_initialized_window_and_observations() {
+    use crate::held_list_domain::HeldListCondition;
+    use crate::held_list_universal::{
+        view::{LogicalWindow, NATIVE_MAX_CAPACITY},
+        HeldListUniversal,
+    };
+
+    let model = ListDomain::new();
+    let operation = id(247, 0);
+    let refinement = model
+        .domain
+        .refinement(
+            HeldListCondition::LogicalLength,
+            -1,
+            operation,
+            id(247, 1),
+            &mut budget(),
+        )
+        .unwrap();
+    let proof = HeldListUniversal {
+        domain: model.domain,
+        nil: model.nil,
+        cons: model.cons,
+        owner: [248; 32],
+    };
+    let mut declarations = model.declarations.clone();
+    declarations.extend([refinement.operation, refinement.obligation]);
+    declarations.extend(proof.declarations(operation, -1).unwrap());
+
+    let written = [91, i64::MIN, -7, i64::MAX, 97];
+    let root = LogicalWindow::owned(&written).unwrap();
+    let view = root.drop(1).tail().unwrap();
+    assert_eq!(
+        (view.offset(), view.length(), view.values()),
+        (2, 3, &written[2..])
+    );
+    let clipped = view.take(2);
+    assert_eq!(
+        (clipped.offset(), clipped.length(), clipped.values()),
+        (0, 2, &written[2..4])
+    );
+    let empty = view.drop(i64::MAX);
+    assert_eq!((empty.offset(), empty.length()), (5, 0));
+    assert!(empty.tail().is_none());
+    assert_eq!(view.drop(i64::MIN), view);
+    assert!(view.take(i64::MIN).values().is_empty());
+    assert!(LogicalWindow::checked(&written, 4, 0, 1).is_none());
+    assert!(LogicalWindow::checked(&written, NATIVE_MAX_CAPACITY + 1, 0, 1).is_none());
+    assert!(LogicalWindow::checked(&written, 5, u64::MAX, 0).is_none());
+    assert!(LogicalWindow::checked(&written, 5, 4, 2).is_none());
+    assert!(LogicalWindow::checked(&written, 5, 1, u64::MAX).is_none());
+    // Written prefix, NOT the owned parent's logical length, is the bound:
+    // a later extension can have initialized slots beyond that length.
+    let extended = LogicalWindow::checked(&written, 8, 2, 3).unwrap();
+    assert_eq!(extended.values(), view.values());
+
+    let observed = [
+        (i64::MIN, None),
+        (-1, None),
+        (0, Some(-7)),
+        (1, Some(i64::MAX)),
+        (2, Some(97)),
+        (3, None),
+        (i64::MAX, None),
+    ];
+    let ds = view
+        .observation_declarations(proof, [249; 32], 3, &observed)
+        .unwrap();
+    let mut exact = declarations.clone();
+    exact.extend(ds);
+    let limits = || {
+        Budget::new(Limits {
+            steps: crate::dependent_replay::CHECK_STEPS,
+            ..Limits::default()
+        })
+        .unwrap()
+    };
+    check_environment(&exact, &mut limits()).unwrap();
+    check_declarations(&exact).unwrap();
+    use crate::dependent_replay::{DependentArtifact, DependentReplayError};
+    let requirements = vec![proof.held_requirement("held-core", "LogicalWindow", "guarded")];
+    let artifact = DependentArtifact::new(requirements.clone(), exact.clone()).unwrap();
+    let wire = artifact.encode().unwrap();
+    let recovered = DependentArtifact::decode(&wire).unwrap();
+    recovered.check_project(&requirements, &exact).unwrap();
+    check_declarations(&recovered.declarations).unwrap();
+    // The same logical sequence in a fresh owned allocation has different
+    // written-prefix/offset provenance. Its mathematical proofs also check,
+    // but it cannot be substituted into the original ordered replay model.
+    let mut changed = declarations.clone();
+    changed.extend(
+        LogicalWindow::owned(view.values())
+            .unwrap()
+            .observation_declarations(proof, [249; 32], 3, &observed)
+            .unwrap(),
+    );
+    check_environment(&changed, &mut limits()).unwrap();
+    check_declarations(&changed).unwrap();
+    assert!(matches!(
+        recovered.check_project(&requirements, &changed),
+        Err(DependentReplayError::ProjectDeclarationMismatch)
+    ));
+
+    // Exercise the complete bound of the planned source-side observation
+    // trace under the existing dependent replay limits. These observations
+    // come from known Rust slices, not native runtime execution.
+    let windows = [
+        root,
+        root.drop(1),
+        view,
+        view.drop(1),
+        clipped,
+        view.take(i64::MAX),
+        empty,
+        view.drop(i64::MIN),
+        view.take(i64::MIN),
+    ];
+    let mut trace = declarations.clone();
+    for (n, window) in windows.into_iter().enumerate() {
+        let values = window.values();
+        let observations = [i64::MIN, -1]
+            .into_iter()
+            .chain(0..window.length())
+            .chain([window.length(), i64::MAX])
+            .map(|index| {
+                (
+                    index,
+                    usize::try_from(index)
+                        .ok()
+                        .and_then(|i| values.get(i).copied()),
+                )
+            })
+            .collect::<Vec<_>>();
+        trace.extend(
+            window
+                .observation_declarations(
+                    proof,
+                    [200 + n as u8; 32],
+                    window.length(),
+                    &observations,
+                )
+                .unwrap(),
+        );
+    }
+    check_environment(&trace, &mut limits()).unwrap();
+    check_declarations(&trace).unwrap();
+    let complete = DependentArtifact::new(requirements.clone(), trace.clone()).unwrap();
+    let replayed = DependentArtifact::decode(&complete.encode().unwrap()).unwrap();
+    replayed.check_project(&requirements, &trace).unwrap();
+    check_declarations(&replayed.declarations).unwrap();
+
+    // Wrong signed value, wrong length, and wrong missing observation fail
+    // actual dependent proof checking, not only a separate Rust predicate.
+    for (length, observations) in [
+        (2, observed.to_vec()),
+        (3, vec![(0, Some(91))]),
+        (3, vec![(1, None)]),
+        (3, vec![(i64::MIN, Some(0))]),
+    ] {
+        let mut wrong = declarations.clone();
+        wrong.extend(
+            view.observation_declarations(proof, [249; 32], length, &observations)
+                .unwrap(),
+        );
+        assert!(check_environment(&wrong, &mut limits()).is_err());
+        assert!(check_declarations(&wrong).is_err());
+    }
+}

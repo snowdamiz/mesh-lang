@@ -1018,6 +1018,71 @@ mod tests {
         }
     }
 
+    // Inspect only live objects from ordinary constructors, never a
+    // fabricated header. This is the runtime-side establishment of the
+    // held logical window's written-prefix and offset premises.
+    #[test]
+    fn ordinary_list_view_construction_preserves_initialized_window() {
+        mesh_rt_init();
+        let words = [91i64, i64::MIN, -7, i64::MAX, 97].map(|n| n as u64);
+        let owned = mesh_list_from_array(words.as_ptr(), words.len() as i64);
+        let suffix = mesh_list_tail(mesh_list_drop(owned, 1));
+        let copied = mesh_list_take(suffix, 2);
+        let empty = mesh_list_drop(suffix, i64::MAX);
+        let assert_window = |list: *mut u8,
+                             parent: *mut u8,
+                             offset: u64,
+                             length: u64,
+                             written: u64,
+                             capacity: u64| {
+            // SAFETY: all objects and their parents are live, returned by
+            // these ordinary constructors in this test. The reads inspect
+            // the existing header; no pointer is accepted from elsewhere.
+            unsafe {
+                assert_eq!(list_cap(parent), capacity);
+                assert_eq!(list_written(parent), written);
+                assert_eq!(list_cap(list), VIEW);
+                assert_eq!(*((list as *const u64).add(2)), parent as u64);
+                assert_eq!(*((list as *const u64).add(3)), offset);
+                assert!(offset + length <= written && written <= capacity && capacity <= MAX_CAP);
+                let (len, data) = list_slots(list);
+                assert_eq!(len, length as usize);
+                assert_eq!(data, list_data(parent).add(offset as usize));
+            }
+            assert_eq!(mesh_list_length(list), length as i64);
+        };
+        assert_window(suffix, owned, 2, 3, 5, 5);
+        assert_window(empty, owned, 5, 0, 5, 5);
+        unsafe {
+            assert_eq!(list_cap(copied), 2);
+            assert_eq!(list_written(copied), 2);
+        }
+        assert_eq!(mesh_list_get(copied, 0) as i64, -7);
+        assert_eq!(mesh_list_get(copied, 1) as i64, i64::MAX);
+        assert_eq!(mesh_list_length(owned), 5);
+        assert_eq!(mesh_list_get(owned, 1) as i64, i64::MIN);
+
+        // Unit tests permit append-in-place on an off-actor heap. The
+        // owner's original logical length is one, yet later views can cover
+        // newly initialized slots beyond it. It is the written prefix, not
+        // the owner's logical length, that bounds those views.
+        let parent = mesh_list_append(mesh_list_new(), 10);
+        let extended = mesh_list_append(parent, 20);
+        let shifted = mesh_list_tail(extended);
+        let later = mesh_list_append(shifted, 30);
+        assert_eq!(mesh_list_length(parent), 1);
+        assert_window(extended, parent, 0, 2, 3, 4);
+        assert_window(shifted, parent, 1, 1, 3, 4);
+        assert_window(later, parent, 1, 2, 3, 4);
+        assert_eq!(mesh_list_get(extended, 1), 20);
+        assert_eq!(mesh_list_get(shifted, 0), 20);
+        assert_eq!(mesh_list_get(later, 1), 30);
+        let error = panic_of(|| {
+            mesh_list_get(shifted, 1);
+        });
+        assert!(error.contains("List.get: index 1 is out of bounds for a list of length 1"));
+    }
+
     #[test]
     fn test_list_get() {
         mesh_rt_init();
