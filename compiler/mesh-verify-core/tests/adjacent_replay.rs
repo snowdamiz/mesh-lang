@@ -289,4 +289,25 @@ fn standalone_cli_reports_detached_identity_and_actual_independent_verdict() {
         .unwrap();
     assert!(!out.status.success());
     assert!(out.stdout.is_empty());
+    // Corrupt the certificate while retaining the full obligation identity.
+    // Re-serialize the typed artifact so the wire remains canonical.
+    let mut wire = serde_json::to_value(&artifact).unwrap();
+    wire["evidence"]["certificate"]["gate_roots"][0] = (u32::MAX).into();
+    let bad: AdjacentArtifact = serde_json::from_value(wire).unwrap();
+    fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
+    for independent in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_mesh-proof-replay"));
+        cmd.arg(&path);
+        if independent {
+            cmd.arg("--verdict");
+        }
+        let out = cmd.output().unwrap();
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("certificate"),
+            "{:?}",
+            out
+        );
+    }
 }

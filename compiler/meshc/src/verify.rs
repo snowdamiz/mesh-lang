@@ -316,6 +316,10 @@ struct BoundLaw {
     signature: Ty,
     expected: mesh_parser::Parse,
     expected_types: mesh_typeck::TypeckResult,
+    // Original law-file bytes shared with diagnostics, and the uniquely
+    // selected target import. Neither enters the legacy requirement digest.
+    law_source: SourceFile,
+    target_import_span: Span,
     context: Option<CheckedLawContext>,
     helpers: Vec<private_helpers::BoundHelper>,
     premise: Option<BoundPremise>,
@@ -401,6 +405,7 @@ pub(crate) fn run(
         proof_settings,
         Mode::Verify(backend),
         reporter,
+        &mut |report| println!("{report}"),
     )
 }
 
@@ -411,6 +416,28 @@ pub(crate) fn replay(
     json: bool,
     independent: bool,
     reporter: &mut Reporter,
+) -> Result<(), Failed> {
+    replay_with_report(
+        path,
+        project,
+        preserve,
+        json,
+        independent,
+        reporter,
+        &mut |report| println!("{report}"),
+    )
+}
+
+/// Capture the same replay JSON report at its emission boundary. The CLI
+/// emits it to stdout; tests inspect the actual report from checked replay.
+fn replay_with_report(
+    path: &Path,
+    project: Option<&Path>,
+    preserve: Option<&Path>,
+    json: bool,
+    independent: bool,
+    reporter: &mut Reporter,
+    emit_report: &mut dyn FnMut(serde_json::Value),
 ) -> Result<(), Failed> {
     let artifact = verify_native::load_artifact(path)
         .map_err(|error| reporter.fail(Diagnostic::new(error.code, error.reason)))?;
@@ -430,13 +457,17 @@ pub(crate) fn replay(
             },
             Mode::Replay(&artifact),
             reporter,
+            emit_report,
         )
     } else {
         if json {
-            println!(
-                "{}",
-                replay_report(&artifact, "not_checked", "verified", None, independent)
-            );
+            emit_report(replay_report(
+                &artifact,
+                "not_checked",
+                "verified",
+                None,
+                independent,
+            ));
         } else {
             println!(
                 "Native evidence replayed ({}); current project not checked; {}.",
@@ -497,6 +528,7 @@ fn run_mode(
     proof_settings: verify_proof::Settings<'_>,
     mode: Mode<'_>,
     reporter: &mut Reporter,
+    emit_report: &mut dyn FnMut(serde_json::Value),
 ) -> Result<(), Failed> {
     let project_dir = project_dir
         .canonicalize()
@@ -526,6 +558,7 @@ fn run_mode(
         proof_settings,
         mode,
         reporter,
+        emit_report,
     )
 }
 
@@ -691,6 +724,7 @@ fn verify_laws(
     proof_settings: verify_proof::Settings<'_>,
     mode: Mode<'_>,
     reporter: &mut Reporter,
+    emit_report: &mut dyn FnMut(serde_json::Value),
 ) -> Result<(), Failed> {
     let mesh_pkg::frontend::Analysis {
         manifest,
@@ -830,16 +864,13 @@ fn verify_laws(
         };
         if !found {
             if json {
-                println!(
-                    "{}",
-                    replay_report(
-                        artifact,
-                        "not_matched",
-                        "unverified",
-                        changes.as_ref().map(|changes| serde_json::json!({"preserved": changes.is_empty(), "changes": changes})),
-                        proof_settings.verdict
-                    )
-                );
+                emit_report(replay_report(
+                    artifact,
+                    "not_matched",
+                    "unverified",
+                    changes.as_ref().map(|changes| serde_json::json!({"preserved": changes.is_empty(), "changes": changes})),
+                    proof_settings.verdict
+                ));
             }
             return Err(reporter.fail(Diagnostic::new(
                 Code::ProofReplayMismatch,
@@ -1047,16 +1078,13 @@ fn verify_laws(
         );
         let success = matched && changes.as_ref().is_none_or(Vec::is_empty);
         if json {
-            println!(
-                "{}",
-                replay_report(
-                    artifact,
-                    if matched { "matched" } else { "not_matched" },
-                    if success { "verified" } else { "unverified" },
-                    preserved,
-                    proof_settings.verdict,
-                )
-            );
+            emit_report(replay_report(
+                artifact,
+                if matched { "matched" } else { "not_matched" },
+                if success { "verified" } else { "unverified" },
+                preserved,
+                proof_settings.verdict,
+            ));
         } else {
             println!(
                 "Native evidence replay: {}; current project {}; {}.",
@@ -1718,6 +1746,8 @@ fn bind_law(
         signature: actual_type.clone(),
         expected: law.expected,
         expected_types,
+        law_source: source.clone(),
+        target_import_span: import.span,
         context,
         helpers,
         premise,
@@ -7155,15 +7185,15 @@ end
         // source; selection is by checked scalar DAG eligibility only.
         const SOURCE: &str = "pub fn cover(width :: Int, step :: Int) -> Int do\n  if width <= 0 || step <= 0 do\n    0\n  else\n    1 + (width - 1) / step\n  end\nend\n";
         const LAW: &str = "from GuardedProbe import cover\nlaw cover(width :: Int, step :: Int) -> Int do\n  if width <= 0 || step <= 0 do\n    0\n  else if width % step == 0 do\n    width / step\n  else\n    width / step + 1\n  end\nend\n";
-        let make = |source: &str| {
-            let f = fixture("guarded_probe.mpl", source, LAW);
+        let make = |source: &str, law: &str| {
+            let f = fixture("guarded_probe.mpl", source, law);
             let root = f._directory.path();
             fs::create_dir_all(root.join("laws")).unwrap();
-            fs::write(root.join("laws/context_admission.law"), LAW).unwrap();
+            fs::write(root.join("laws/context_admission.law"), law).unwrap();
             fs::write(root.join("mesh.toml"),"[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n[verify]\nlaw_roots = [\"laws\"]\n").unwrap();
             f
         };
-        let f = make(SOURCE);
+        let f = make(SOURCE, LAW);
         let obligation = adjacent_checkpoint::checked_obligation(
             &f.law,
             &f.project,
@@ -7181,59 +7211,189 @@ end
         .unwrap();
         let directory = tempfile::tempdir().unwrap();
         let path = verify_native::emit_adjacent_artifact(directory.path(), &artifact).unwrap();
-        let fresh = make(SOURCE);
+        let replay_report_for = |project: Option<&Path>, independent, success| {
+            let mut reports = Vec::new();
+            let result = replay_with_report(
+                &path,
+                project,
+                None,
+                true,
+                independent,
+                &mut Reporter::stderr(mesh_diagnostics::Format::Json),
+                &mut |report| reports.push(report),
+            );
+            assert_eq!(result.is_ok(), success);
+            assert_eq!(reports.len(), 1);
+            let report = reports.pop().unwrap();
+            assert_eq!(report["format"], "mesh-native-replay-report");
+            assert_eq!(report["schema_version"], 1);
+            assert_eq!(
+                report["status"],
+                if success { "verified" } else { "unverified" }
+            );
+            assert_eq!(
+                report["project_match"],
+                if project.is_none() {
+                    "not_checked"
+                } else if success {
+                    "matched"
+                } else {
+                    "not_matched"
+                }
+            );
+            assert_eq!(report["independent_verdict"], independent && success);
+            assert_eq!(
+                report["assurance"],
+                if independent && success {
+                    "native_second_checker"
+                } else {
+                    "native_replay"
+                }
+            );
+            assert_eq!(
+                report["requirement"],
+                serde_json::to_value(&artifact.requirement).unwrap()
+            );
+            assert_eq!(report["obligation_digest"], artifact.obligation_digest);
+            assert!(report["preservation"].is_null());
+        };
+        let fresh = make(SOURCE, LAW);
         for independent in [false, true] {
-            assert!(replay(
-                &path,
-                None,
-                None,
-                true,
-                independent,
-                &mut Reporter::stderr(mesh_diagnostics::Format::Json)
-            )
-            .is_ok());
-            assert!(replay(
-                &path,
-                Some(fresh._directory.path()),
-                None,
-                true,
-                independent,
-                &mut Reporter::stderr(mesh_diagnostics::Format::Json)
-            )
-            .is_ok());
+            replay_report_for(None, independent, true);
+            replay_report_for(Some(fresh._directory.path()), independent, true);
         }
-        let changed = make(&SOURCE.replace("1 + (width - 1) / step", "2 + (width - 1) / step"));
-        assert!(replay(
-            &path,
-            Some(changed._directory.path()),
-            None,
-            true,
-            true,
-            &mut Reporter::stderr(mesh_diagnostics::Format::Json)
-        )
-        .is_err());
-        let changed_law = make(SOURCE);
-        fs::write(
-            changed_law
-                ._directory
-                .path()
-                .join("laws/context_admission.law"),
-            LAW.replace("width / step + 1", "width / step + 2"),
+        let changed = make(
+            &SOURCE.replace("1 + (width - 1) / step", "2 + (width - 1) / step"),
+            LAW,
+        );
+        replay_report_for(Some(changed._directory.path()), true, false);
+        let changed_law = make(SOURCE, &LAW.replace("width / step + 1", "width / step + 2"));
+        replay_report_for(Some(changed_law._directory.path()), true, false);
+
+        // The selected import bytes change, but length, law declaration,
+        // target, model and bindings are otherwise exactly unchanged.
+        let changed_import = make(
+            SOURCE,
+            &LAW.replace("GuardedProbe import", "GuardedProbe\timport"),
+        );
+        let rebound = adjacent_checkpoint::checked_obligation(
+            &changed_import.law,
+            &changed_import.project,
+            &changed_import.checked,
+            &changed_import.modules,
+            &changed_import.signatures,
         )
         .unwrap();
-        assert!(replay(
-            &path,
-            Some(changed_law._directory.path()),
-            None,
-            true,
-            true,
-            &mut Reporter::stderr(mesh_diagnostics::Format::Json)
+        assert_eq!(rebound.requirement, artifact.requirement);
+        assert_eq!(rebound.model, artifact.model);
+        assert_eq!(rebound.bindings, artifact.bindings);
+        assert_eq!(
+            changed_import.law.entry.location.start,
+            f.law.entry.location.start
+        );
+        assert_eq!(
+            changed_import.law.target_import_span,
+            f.law.target_import_span
+        );
+        assert_ne!(rebound.source_digest, artifact.source_digest);
+        assert!(matches!(
+            artifact.check_project_bound(
+                &rebound.requirement,
+                &rebound.model,
+                &rebound.bindings,
+                &rebound.source_digest
+            ),
+            Err(mesh_verify_core::adjacent_replay::Error::ProjectSourceMismatch)
+        ));
+        replay_report_for(Some(changed_import._directory.path()), true, false);
+
+        // Move the same checked function into a real public inline owner.
+        // The graph links the inline module to the carrier's path; reject the
+        // synthesized owner before treating its blanked view as source bytes.
+        let inline = make(SOURCE, LAW);
+        let root = inline._directory.path();
+        fs::remove_file(root.join("guarded_probe.mpl")).unwrap();
+        fs::write(
+            root.join("carrier.mpl"),
+            format!("pub module GuardedProbe do\n{SOURCE}end\n"),
         )
-        .is_err());
+        .unwrap();
+        let project = load_modules(root, None, &[], false, &read_file).unwrap();
+        let mut checked = check_project(&project, false);
+        assert!(checked.typeck.iter().all(|result| result.errors.is_empty()));
+        let mut laws = bind_file(
+            "fixture",
+            "laws/context_admission.law",
+            &SourceFile::new(root.join("laws/context_admission.law"), LAW),
+            mesh_parser::law::parse(LAW).unwrap(),
+            &project,
+            &checked,
+        )
+        .unwrap();
+        assert_eq!(laws.len(), 1);
+        let law = laws.pop().unwrap();
+        assert_eq!(law.entry.native_requirement(), artifact.requirement);
+        let owner = project.graph.get(law.module_id);
+        let carrier = project.graph.get(project.graph.resolve("Carrier").unwrap());
+        assert_ne!(owner.id, carrier.id);
+        assert_eq!(owner.path, carrier.path);
+        let ids = source_ids(&project);
+        let mut lowering = crate::VerificationLowering::default();
+        let modules = crate::lower_checked_modules(
+            &project,
+            &mut checked,
+            |parse| ids.get(&std::ptr::from_ref(parse)).copied(),
+            &[],
+            Some(&mut lowering),
+            &mut Reporter::stderr(mesh_diagnostics::Format::Json),
+        )
+        .unwrap();
+        // Actual direct scalar extraction remains possible; the adjacent
+        // source identity subset alone excludes the synthesized owner.
+        let owner_index = project
+            .compilation_order
+            .iter()
+            .position(|id| *id == law.module_id)
+            .unwrap();
+        let actual = lowered_function(&modules[owner_index], &law.symbol).unwrap();
+        let (expected_module, _) = mesh_codegen::mir::lower::lower_module_to_mir_with_signatures(
+            &law.expected,
+            &law.expected_types,
+            "",
+            &Default::default(),
+            &Default::default(),
+            &[],
+            |_| Some(MirSourceId(project.module_parses.len())),
+        )
+        .unwrap();
+        let expected_symbol =
+            mesh_codegen::verification_function_symbol("", &law.entry.target.function, false);
+        let expected = lowered_function(&expected_module, &expected_symbol).unwrap();
+        let (model, _, bindings) =
+            verify_solver::extract_bound(&modules, actual, expected).unwrap();
+        assert_eq!(model, artifact.model);
+        assert_eq!(bindings, artifact.bindings);
+        let error = adjacent_checkpoint::checked_obligation(
+            &law,
+            &project,
+            &checked,
+            &modules,
+            &lowering.signatures,
+        )
+        .err()
+        .expect("inline owner must refuse adjacent source identity");
+        assert_eq!(error.code, Code::ProofReplayMismatch);
+        assert_eq!(
+            error.reason,
+            "adjacent replay does not support synthesized inline module owners"
+        );
+        replay_report_for(Some(root), true, false);
         // Preserve the eager-erasure gate for new issuance: an ignored eager
         // division never becomes a positive checkpoint merely by its shape.
-        let eager =
-            make(&SOURCE.replace("  if width <= 0", "  let ignored = 1 / 0\n  if width <= 0"));
+        let eager = make(
+            &SOURCE.replace("  if width <= 0", "  let ignored = 1 / 0\n  if width <= 0"),
+            LAW,
+        );
         let error = adjacent_checkpoint::checked_obligation(
             &eager.law,
             &eager.project,

@@ -63,6 +63,18 @@ pub(super) fn checked_obligation(
     {
         return Err(refuse("adjacent replay target module owner disagrees"));
     }
+    // link() appends every synthesized inline module after its carrier,
+    // copying that carrier's path and dependency root. An earlier module
+    // with the same carrier identity makes this owner ineligible. This
+    // deliberately does not authenticate a whitespace-blanked source view.
+    if project.graph.modules[..owner]
+        .iter()
+        .any(|carrier| carrier.path == info.path && carrier.dependency_root == info.dependency_root)
+    {
+        return Err(refuse(
+            "adjacent replay does not support synthesized inline module owners",
+        ));
+    }
     let index = project
         .compilation_order
         .iter()
@@ -144,15 +156,29 @@ pub(super) fn checked_obligation(
         ));
     }
     // There are no helper frames to authenticate. Bind the exact checked
-    // owner module bytes and exact bound law parse (not an absolute path),
-    // relative law path/spans, and owner/target declaration coordinates.
+    // owner module bytes, exact selected original import and law declaration
+    // bytes, relative paths and coordinates. The parse substitutes 'fn'
+    // for 'law'; use original bound source instead of the synthesized text.
     let actual_source = project.module_sources[owner].as_bytes();
-    let law_text = law.expected.syntax().text().to_string();
+    let law_file = law
+        .law_source
+        .text()
+        .ok_or_else(|| refuse("missing checked law source"))?;
+    let import = law.target_import_span;
+    let import_text = law_file
+        .get(import.start as usize..import.end as usize)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| refuse("invalid checked target import span"))?;
+    let law_text = law_file
+        .get(law.entry.location.start as usize..law.entry.location.end as usize)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| refuse("invalid checked law declaration span"))?;
     let parts = [
         info.name.as_bytes(),
         law.entry.declaration.path.as_bytes(),
         actual_source,
         law.entry.location.path.as_bytes(),
+        import_text.as_bytes(),
         law_text.as_bytes(),
     ];
     let total = parts
@@ -163,7 +189,7 @@ pub(super) fn checked_obligation(
         return Err(refuse("adjacent source identity bytes exceed limit"));
     }
     let mut hash = Sha256::new();
-    hash.update(b"mesh-checked-adjacent-source-v1\0");
+    hash.update(b"mesh-checked-adjacent-source-v2\0");
     for part in parts {
         hash.update((part.len() as u64).to_le_bytes());
         hash.update(part);
@@ -173,6 +199,8 @@ pub(super) fn checked_obligation(
         law.entry.declaration.end,
         law.entry.location.start,
         law.entry.location.end,
+        import.start,
+        import.end,
     ] {
         hash.update(span.to_le_bytes());
     }

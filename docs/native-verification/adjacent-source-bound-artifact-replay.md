@@ -1,5 +1,9 @@
 # Source-bound adjacent-divmod artifact: held replay prerequisite
 
+Historical initial candidate; rejected by protected source review. See
+[the source-identity successor](adjacent-source-bound-artifact-source-identity.md)
+for the correction and current held scope.
+
 ## Authority and scope
 
 Direct parent `78b42a417a0c4134b9fe099861f8a329208a3561`, tree
@@ -77,7 +81,9 @@ Executed locally, locked offline, with the dependency-light core package:
 5. `standalone_cli_reports_detached_identity_and_actual_independent_verdict`
 
 The fifth control executes the actual `mesh-proof-replay` binary, with and
-without the second checker, and rejects corrupted evidence. The local
+without the second checker, and rejects a corrupted source-digest identity.
+Certificate corruption was tested through the core APIs in the second
+control, not through the original standalone negative. The local
 synthetic artifact is not from authentic Mesh source and is only detached
 mathematical evidence. Its exact 1,946,901 bytes are retained in the local
 receipt directory as `synthetic-adjacent-standalone.mesh-proof.json`;
