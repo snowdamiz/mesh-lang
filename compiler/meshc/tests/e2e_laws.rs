@@ -2,7 +2,7 @@
 mod artifacts;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use serde_json::{json, Value};
@@ -5619,4 +5619,120 @@ fn mixed_helper_signatures_cover_cross_module_nominals_and_concrete_queues() {
     let output = list(root);
     fails(&output, "checked builtin value signature");
     assert_eq!(diagnostics(&output)[0]["code"], "V0101");
+}
+
+#[test]
+fn closed_string_cli_reference_verdict_and_export_replay_when_pinned() {
+    let Some(lean) = std::env::var_os("MESH_VERIFY_LEAN") else {
+        // This binary is selected by the authoritative pinned-reference job.
+        // A missing tool configuration in that job is a failure, not a
+        // successful no-op. Retain optional local execution without Lean.
+        assert_ne!(
+            std::env::var("GITHUB_JOB").as_deref(),
+            Ok("reference-compiler-audits"),
+            "authoritative reference CLI test requires MESH_VERIFY_LEAN"
+        );
+        eprintln!("SKIP standalone closed String reference CLI: MESH_VERIFY_LEAN is not set");
+        return;
+    };
+    eprintln!("RUN standalone closed String reference CLI with pinned Lean and ConLeche");
+
+    const CLOSED_STRING_MANIFEST: &str =
+        "[package]\nname = \"native-law-fixture\"\nversion = \"0.1.0\"\n";
+    const CLOSED_STRING_LAW: &str = r#"logic
+theorem identity() do "é\0" == "\u{e9}\u{0}" end
+proof identity do refl end
+"#;
+    // Preserve the original standalone fixture, without e2e_laws' policy module.
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "mesh.toml", CLOSED_STRING_MANIFEST);
+    write(dir.path(), "main.mpl", "fn main() do nil end\n");
+    let root = dir.path();
+    let path = "laws/strings.law";
+    write(root, path, CLOSED_STRING_LAW);
+    let reference = || {
+        let mut command = on_cli("verify", root);
+        command
+            .arg("--json")
+            .env_remove("MESH_VERIFY_BUILD_BACKEND")
+            .env("MESH_VERIFY_Z3", root.join("missing-z3"))
+            .env("MESH_VERIFY_LEAN", &lean);
+        command
+    };
+    fn only_law(result: &Value) -> &Value {
+        let laws = result["laws"].as_array().unwrap();
+        assert_eq!(laws.len(), 1, "{result}");
+        &laws[0]
+    }
+
+    assert_eq!(
+        only_law(&read_json(&reference().output().unwrap(), true))["status"],
+        "verified"
+    );
+    let emit = root.join(".reference-closed-string");
+    let result = read_json(
+        &reference()
+            .arg("--verdict")
+            .arg("--emit-proof")
+            .arg(&emit)
+            .output()
+            .unwrap(),
+        true,
+    );
+    assert_eq!(only_law(&result)["status"], "verified");
+    let outputs: Vec<_> = fs::read_dir(&emit)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    let lean_file = outputs
+        .iter()
+        .find(|p| p.extension().is_some_and(|e| e == "lean"))
+        .unwrap();
+    let ndjson = outputs
+        .iter()
+        .find(|p| p.extension().is_some_and(|e| e == "ndjson"))
+        .unwrap();
+    let checked = Command::new(&lean)
+        .current_dir(&emit)
+        .arg("--trust=0")
+        .arg(lean_file.file_name().unwrap())
+        .output()
+        .unwrap();
+    assert!(
+        checked.status.success(),
+        "{}",
+        artifacts::command_output_text(&checked)
+    );
+    assert!(String::from_utf8_lossy(&checked.stdout).contains("does not depend on any axioms"));
+    let prefix = Command::new(&lean).arg("--print-prefix").output().unwrap();
+    assert!(prefix.status.success());
+    let bin = PathBuf::from(String::from_utf8(prefix.stdout).unwrap().trim()).join("bin");
+    let checked = Command::new(bin.join(format!("con-leche{}", std::env::consts::EXE_SUFFIX)))
+        .args(["--verified", "--jobs=1"])
+        .arg(ndjson)
+        .output()
+        .unwrap();
+    assert!(
+        checked.status.success(),
+        "{}",
+        artifacts::command_output_text(&checked)
+    );
+    assert!(String::from_utf8_lossy(&checked.stdout).contains("con-leche: accepted"));
+    write(
+        root,
+        path,
+        &CLOSED_STRING_LAW.replace(r#""\u{e9}\u{0}""#, r#""e\u{301}\0""#),
+    );
+    let output = reference().output().unwrap();
+    assert!(
+        !output.status.success() && diagnostics(&output).iter().any(|d| d["code"] == "V0301"),
+        "{}",
+        artifacts::command_output_text(&output)
+    );
+    let result = read_json(&output, false);
+    let reason = only_law(&result)["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("rfl") && reason.contains("not definitionally equal"),
+        "{result}"
+    );
 }
