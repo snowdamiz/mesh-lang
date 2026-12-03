@@ -136,14 +136,38 @@ fn walk(
 /// outside the isolated fragment, rather than silently omitted. Like ordinary
 /// verification, loading assumes the project is not concurrently rewritten.
 pub struct CheckedStandaloneLogicSource {
+    root: PathBuf,
     package: crate::manifest::SourcePackageIdentity,
     roots: Vec<PathBuf>,
     path: PathBuf,
     text: String,
 }
 
+/// Minted together from one checked project load. Callers cannot assemble
+/// a source owner and a different frontend snapshot into this authority.
+pub struct CheckedStandaloneLogicProject {
+    owner: CheckedStandaloneLogicSource,
+    analysis: crate::frontend::Analysis,
+}
+
+impl CheckedStandaloneLogicProject {
+    pub fn owner(&self) -> &CheckedStandaloneLogicSource {
+        &self.owner
+    }
+
+    pub fn into_parts(self) -> (CheckedStandaloneLogicSource, crate::frontend::Analysis) {
+        (self.owner, self.analysis)
+    }
+}
+
 impl CheckedStandaloneLogicSource {
     pub fn load(root: &Path) -> Result<Self, String> {
+        Self::load_with_analysis(root).map(|checked| checked.owner)
+    }
+
+    /// Return the actual checked analysis alongside the minted source owner.
+    /// The compiler must use this snapshot to build the owning Program.
+    pub fn load_with_analysis(root: &Path) -> Result<CheckedStandaloneLogicProject, String> {
         use crate::frontend::{check, CheckOptions, Target};
         use std::io::Read;
 
@@ -219,12 +243,20 @@ impl CheckedStandaloneLogicSource {
         if !mesh_parser::logic::is_logic_file(&text) {
             return Err("standalone owner does not contain a logic file".into());
         }
-        Ok(Self {
-            package,
-            roots,
-            path: path.clone(),
-            text,
+        Ok(CheckedStandaloneLogicProject {
+            owner: Self {
+                root,
+                package,
+                roots,
+                path: path.clone(),
+                text,
+            },
+            analysis,
         })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     pub fn package(&self) -> &str {

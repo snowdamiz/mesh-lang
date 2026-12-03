@@ -2,13 +2,15 @@
 //!
 //! The actual named-syntax parser and binder supply source and proof identity.
 //! No caller-labeled requirement, project owner or source-model digest is
-//! invented here. Production inventory and backend admission remain closed.
+//! invented here. Project admission supplies the discovered owner identity.
 
 use super::model::{bind, BoundDeclarationKind, DeclId, ImportBindings};
 use super::string_render;
 use mesh_parser::logic::closed_string;
+use mesh_verify_core::proof::{Declaration, DeclarationId, Evidence, Proposition};
+#[cfg(test)]
 use mesh_verify_core::{
-    proof::{CheckedEnvironment, Declaration, DeclarationId, Evidence, Limits, Proposition},
+    proof::{CheckedEnvironment, Limits},
     proof_independent,
 };
 use std::collections::BTreeSet;
@@ -23,6 +25,7 @@ pub(super) struct PreparedClosedString<'a, 'src> {
 /// Elaborate the actual binder's one private closed String theorem. The
 /// declaration ID is local to this one-file plan, just as the existing
 /// no-import first-order adapter uses local ordinals. It is not a project ID.
+#[cfg(test)]
 pub(super) fn prepare<'a, 'src>(
     source: &'a closed_string::ClosedStringFile<'src>,
 ) -> Result<PreparedClosedString<'a, 'src>, String> {
@@ -78,6 +81,7 @@ impl<'a, 'src> PreparedClosedString<'a, 'src> {
 
     /// Reuse the two actual proof checkers; syntax and name binding alone
     /// are not proof evidence. Always recompute both judgments.
+    #[cfg(test)]
     pub(super) fn check_native(&self) -> Result<(), String> {
         let declarations = std::slice::from_ref(&self.declaration);
         let primary = CheckedEnvironment::check_declarations(declarations, Limits::default());

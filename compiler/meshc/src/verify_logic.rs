@@ -1,6 +1,7 @@
 //! Binds Mesh logic files to checked program declarations and their proofs.
 
 use mesh_diagnostics::{Code, Diagnostic, SourceFile};
+use mesh_pkg::project::laws::{CheckedStandaloneLogicProject, CheckedStandaloneLogicSource};
 use std::{collections::HashSet, fmt::Write as _};
 
 #[path = "verify_logic_dependent.rs"]
@@ -23,6 +24,7 @@ pub(super) struct Program {
     specifications: BTreeMap<String, (Declaration, Location)>,
     proofs: BTreeMap<String, (Declaration, Location)>,
     embedded_theorem_modules: BTreeMap<String, String>,
+    closed_string_owner: Option<CheckedStandaloneLogicSource>,
     entry_model: Option<std::sync::Arc<NativeModel>>,
     entry_dependent_model: Option<std::sync::Arc<entry_logic::DependentEntryModel>>,
 }
@@ -149,6 +151,151 @@ impl Program {
     }
 }
 
+impl Program {
+    /// Admit only a freshly discovered, checked singleton source owner.
+    /// The actual Program and its own inventory are constructed before
+    /// the ordinary parser's refusal may be retired. No proof truth is
+    /// checked here; the selected verifier owns the verdict.
+    pub(super) fn from_closed_string_project(
+        checked: CheckedStandaloneLogicProject,
+    ) -> Result<(Self, mesh_pkg::frontend::Analysis), String> {
+        let (owner, analysis) = checked.into_parts();
+        let manifest = analysis
+            .manifest
+            .as_ref()
+            .ok_or("missing checked manifest")?;
+        if manifest.package.name != owner.package()
+            || manifest.package.version != owner.version()
+            || !manifest.dependencies.is_empty()
+            || manifest.native.is_some()
+            || analysis
+                .project
+                .graph
+                .modules
+                .iter()
+                .any(|module| module.dependency_root.is_some())
+            || analysis
+                .project
+                .module_parses
+                .iter()
+                .any(|parse| parse.tree().logic_blocks().next().is_some())
+        {
+            return Err("closed String owner does not match the checked project scope".into());
+        }
+        let parsed = logic::closed_string::parse(owner.text()).map_err(|error| error.message)?;
+        let path = portable_path(owner.path())?;
+        let file = SourceFile::new(owner.root().join(owner.path()), owner.text());
+        let mut program = Self::default();
+        program
+            .add_file(
+                &analysis.project,
+                &analysis.checked,
+                &path,
+                &file,
+                parsed.logic().clone(),
+            )
+            .map_err(|error| error.message().to_owned())?;
+        program.closed_string_owner = Some(owner);
+        let owner = program
+            .closed_string_owner
+            .as_ref()
+            .expect("attached owner");
+        let inventory = program.inventory_for_package(owner.package(), None)?;
+        // Validate the actual inventory subject, canonical wire field
+        // bounds, and shared reference rendering before source admission.
+        program.closed_string_subject(&inventory)?;
+        Ok((program, analysis))
+    }
+
+    pub(super) fn has_closed_string_owner(&self) -> bool {
+        self.closed_string_owner.is_some()
+    }
+
+    fn has_closed_string_syntax(&self) -> bool {
+        self.specifications.values().any(|(declaration, _)| {
+            matches!(
+                declaration,
+                Declaration::Theorem {
+                    proposition: Term::ClosedStringEqual(_),
+                    ..
+                }
+            )
+        })
+    }
+
+    pub(super) fn closed_string_subject(
+        &self,
+        theorems: &[Theorem],
+    ) -> Result<render::project_string::Subject, String> {
+        let owner = self
+            .closed_string_owner
+            .as_ref()
+            .ok_or("missing discovered closed String source owner")?;
+        self.validate_closed_string_owner(owner.package(), None)?;
+        let [theorem] = theorems else {
+            return Err("closed String inventory must contain exactly one theorem".into());
+        };
+        let proof = theorem
+            .proof_location
+            .as_ref()
+            .ok_or("missing closed String proof location")?;
+        render::project_string::Subject::from_inventory(owner, &theorem.entry, proof)
+    }
+
+    fn validate_closed_string_owner(
+        &self,
+        package: &str,
+        dependency: Option<&Path>,
+    ) -> Result<(), String> {
+        let owner = self
+            .closed_string_owner
+            .as_ref()
+            .ok_or("missing discovered closed String source owner")?;
+        if package != owner.package()
+            || dependency.is_some()
+            || !self.embedded_theorem_modules.is_empty()
+            || !self.imports.is_empty()
+            || self.specifications.len() != 1
+            || self.proofs.len() != 1
+            || self.entry_model.is_some()
+            || self.entry_dependent_model.is_some()
+        {
+            return Err(
+                "closed String equality requires its discovered isolated standalone logic owner"
+                    .into(),
+            );
+        }
+        let parsed = logic::closed_string::parse(owner.text()).map_err(|error| error.message)?;
+        let path = portable_path(owner.path())?;
+        let lines = LineIndex::new(owner.text());
+        let [specification, proof] = parsed.logic().declarations.as_slice() else {
+            return Err("invalid discovered closed String declarations".into());
+        };
+        let (name, span) = name_and_span(specification);
+        let (proof_name, proof_span) = name_and_span(proof);
+        if name != proof_name
+            || !self
+                .specifications
+                .get(name)
+                .is_some_and(|(actual, location)| {
+                    actual == specification && *location == Location::new(&path, &lines, span)
+                })
+            || !self.proofs.get(name).is_some_and(|(actual, location)| {
+                actual == proof && *location == Location::new(&path, &lines, proof_span)
+            })
+        {
+            return Err(
+                "closed String Program declarations do not match the exact discovered source"
+                    .into(),
+            );
+        }
+        // Claiming a source owner never substitutes for the ordinary binder.
+        let declarations = self.ordered_declarations()?;
+        render::binding_plan(&declarations, &render::NativeImports::default())?;
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct PackagePrograms {
     pub(super) root: Program,
@@ -161,6 +308,25 @@ pub(super) struct PackageTheorems<'a> {
 }
 
 impl PackagePrograms {
+    pub(super) fn install_closed_string(&mut self, program: Program) -> Result<(), String> {
+        if !program.has_closed_string_owner()
+            || !self.dependencies.is_empty()
+            || !self.root.specifications.is_empty()
+            || !self.root.proofs.is_empty()
+            || !self.root.imports.is_empty()
+            || !self.root.embedded_theorem_modules.is_empty()
+            || self.root.entry_model.is_some()
+            || self.root.entry_dependent_model.is_some()
+            || self.root.has_closed_string_owner()
+        {
+            return Err(
+                "closed String Program cannot replace another checked logic program".into(),
+            );
+        }
+        self.root = program;
+        Ok(())
+    }
+
     pub(super) fn inventory(&self, package: &str) -> Result<Vec<PackageTheorems<'_>>, String> {
         let mut groups = Vec::new();
         for (owner, program) in std::iter::once((None, &self.root)).chain(
@@ -359,33 +525,8 @@ impl Program {
         package: &str,
         dependency: Option<&Path>,
     ) -> Result<Vec<Theorem>, String> {
-        // The explicitly held AST can use the real Program inventory, but
-        // only in its isolated standalone scope. Ordinary parser entry
-        // points still refuse it, and dependent/native legacy routes remain
-        // closed. Verify the actual bound shape before assigning identity.
-        if self.specifications.values().any(|(declaration, _)| {
-            matches!(
-                declaration,
-                Declaration::Theorem {
-                    proposition: Term::ClosedStringEqual(_),
-                    ..
-                }
-            )
-        }) {
-            if dependency.is_some()
-                || !self.embedded_theorem_modules.is_empty()
-                || !self.imports.is_empty()
-                || self.specifications.len() != 1
-                || self.proofs.len() != 1
-                || self.entry_model.is_some()
-                || self.entry_dependent_model.is_some()
-            {
-                return Err(
-                    "closed String equality requires an isolated standalone logic owner".into(),
-                );
-            }
-            let declarations = self.ordered_declarations()?;
-            render::binding_plan(&declarations, &render::NativeImports::default())?;
+        if self.has_closed_string_owner() || self.has_closed_string_syntax() {
+            self.validate_closed_string_owner(package, dependency)?;
         }
         let scope = self.dependency_scope();
         if self.specifications.values().any(|(declaration, _)| {
@@ -758,6 +899,19 @@ impl Program {
         signatures: &[Vec<LoweredSignature>],
         settings: verify_proof::Settings<'_>,
     ) -> Result<(), ProofFailure> {
+        if self.has_closed_string_owner() || self.has_closed_string_syntax() {
+            let package = self
+                .closed_string_owner
+                .as_ref()
+                .map(CheckedStandaloneLogicSource::package)
+                .unwrap_or("");
+            self.validate_closed_string_owner(package, None)
+                .map_err(|reason| ProofFailure {
+                    code: Code::LawBindingUnresolved,
+                    reason,
+                    location: None,
+                })?;
+        }
         let native = Self::native_model(
             project,
             checked,

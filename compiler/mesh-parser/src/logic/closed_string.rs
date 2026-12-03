@@ -1,7 +1,8 @@
 //! Explicitly held, restricted named-source String equality syntax.
 //!
 //! Uses the actual named-logic parser's marker, theorem envelope, declaration
-//! boundaries and proof grammar. It never changes production Term admission.
+//! boundaries and proof grammar. Ordinary parser entry points remain closed;
+//! the compiler separately establishes the exact discovered owner.
 //! A successful parse is syntax only, not a resolved theorem or requirement.
 
 use super::*;

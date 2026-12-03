@@ -297,3 +297,98 @@ fn ordinary_named_inventory_row_contract_is_preserved() {
         r#"{"package":"sample","module":"<logic>","function":"ordinary","arity":1,"signature":"Prop","access":"theorem","requirement_digest":"ordinary-digest"}"#
     );
 }
+
+#[test]
+fn discovered_subject_requires_exact_inventory_and_proof_locations() {
+    let f = Fixture::new("literal_owner");
+    let checked = CheckedStandaloneLogicSource::load_with_analysis(f.root()).unwrap();
+    let (owner, analysis) = checked.into_parts();
+    assert_eq!(
+        analysis.manifest.as_ref().unwrap().package.name,
+        owner.package()
+    );
+    let parsed = mesh_parser::logic::closed_string::parse(owner.text()).unwrap();
+    let make_entry = || {
+        let (left, right) = parsed.operands();
+        InventoryEntry::named_theorem(
+            Target::named_theorem(
+                owner.package(),
+                ROOT_LOGIC_MODULE.to_owned(),
+                parsed.name(),
+                0,
+            ),
+            None,
+            closed_string_requirement_digest(
+                parsed.name(),
+                left.decoded().as_bytes(),
+                right.decoded().as_bytes(),
+            ),
+            Location::new(
+                "laws/held.law",
+                &LineIndex::new(owner.text()),
+                parsed.theorem_span(),
+            ),
+        )
+    };
+    let proof = Location::new(
+        "laws/held.law",
+        &LineIndex::new(owner.text()),
+        Span::new(52, 74),
+    );
+    let correct = Subject::from_inventory(&owner, &make_entry(), &proof).unwrap();
+    correct.artifact().unwrap();
+    for mutation in 0..6 {
+        let mut entry = make_entry();
+        let mut proof = proof.clone();
+        match mutation {
+            0 => entry.target.package = "other".into(),
+            1 => entry.target.module = "Other".into(),
+            2 => entry.location.path = "laws/moved.law".into(),
+            3 => entry.declaration.start += 1,
+            4 => entry.requirement_digest = "0".repeat(64),
+            _ => proof.end -= 1,
+        }
+        assert!(Subject::from_inventory(&owner, &entry, &proof).is_err());
+    }
+}
+
+#[test]
+fn false_but_eligible_inventory_subject_reaches_proof_check() {
+    let f = Fixture::new("literal_owner");
+    let source = SOURCE.replace(r#""\u{e9}\u{0}""#, r#""e\u{301}\0""#);
+    f.write("laws/held.law", &source);
+    let owner = CheckedStandaloneLogicSource::load(f.root()).unwrap();
+    let parsed = mesh_parser::logic::closed_string::parse(owner.text()).unwrap();
+    let (left, right) = parsed.operands();
+    let entry = InventoryEntry::named_theorem(
+        Target::named_theorem(
+            owner.package(),
+            ROOT_LOGIC_MODULE.to_owned(),
+            parsed.name(),
+            0,
+        ),
+        None,
+        closed_string_requirement_digest(
+            parsed.name(),
+            left.decoded().as_bytes(),
+            right.decoded().as_bytes(),
+        ),
+        Location::new(
+            "laws/held.law",
+            &LineIndex::new(owner.text()),
+            parsed.theorem_span(),
+        ),
+    );
+    let mesh_parser::logic::Declaration::Proof { span, .. } = parsed.proof() else {
+        panic!("expected actual proof")
+    };
+    let proof = Location::new("laws/held.law", &LineIndex::new(owner.text()), *span);
+    let admitted = Subject::from_inventory(&owner, &entry, &proof).unwrap();
+    let error = admitted.artifact().unwrap_err();
+    assert!(matches!(
+        error,
+        wire::ClosedStringReplayError::Replay(
+            mesh_verify_core::proof_replay::ProofReplayError::Evidence(_)
+        )
+    ));
+}

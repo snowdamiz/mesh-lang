@@ -11,14 +11,11 @@ use model::*;
 #[path = "verify_logic_string_render.rs"]
 mod string_render;
 
-#[cfg(test)]
 #[path = "verify_logic_closed_string.rs"]
 mod closed_string;
-#[cfg(test)]
 use super::super::inventory;
-#[cfg(test)]
 #[path = "verify_logic_project_string.rs"]
-mod project_string;
+pub(super) mod project_string;
 
 const SIGNED_INT_ORDER: &str = "
 local instance (priority := high) : LT (BitVec 64) where
@@ -605,8 +602,7 @@ mod tests {
 
     #[test]
     fn held_ast_reaches_real_checked_program_inventory_and_reference_route() {
-        use super::super::PackagePrograms;
-        use mesh_pkg::frontend::{check, CheckOptions, Target};
+        use super::super::{PackagePrograms, Program};
         use mesh_pkg::project::laws::CheckedStandaloneLogicSource;
         use mesh_verify_core::proof_replay::closed_string::ClosedStringArtifact;
         use std::fs;
@@ -622,38 +618,42 @@ theorem held() do "é\0" == "\u{e9}\u{0}" end
 proof held do refl end
 "#;
         fs::write(&path, source).unwrap();
-        let owner = CheckedStandaloneLogicSource::load(root).unwrap();
-        let checked = check(Target::Project { root }, &CheckOptions::cli());
-        assert!(!checked.has_errors());
-        let analysis = checked.analysis.unwrap();
+        let checked = CheckedStandaloneLogicSource::load_with_analysis(root).unwrap();
+        let package = checked.owner().package().to_owned();
+        let (program, analysis) = Program::from_closed_string_project(checked).unwrap();
+        // Directly injected held syntax is not an owning Program.
+        let injected = mesh_parser::logic::closed_string::parse(source).unwrap();
+        let mut unowned = PackagePrograms::default();
+        unowned
+            .root
+            .add_file(
+                &analysis.project,
+                &analysis.checked,
+                "laws/held.law",
+                &mesh_diagnostics::SourceFile::new(&path, source),
+                injected.logic().clone(),
+            )
+            .unwrap();
+        assert!(unowned
+            .inventory(&package)
+            .err()
+            .unwrap()
+            .contains("missing discovered"));
 
-        let bind_program = |source: &str| {
-            let parsed = mesh_parser::logic::closed_string::parse(source).unwrap();
-            let mut programs = PackagePrograms::default();
-            programs
-                .add_project_blocks(&analysis.project, &analysis.checked, &analysis.files)
-                .unwrap();
-            programs
-                .root
-                .add_file(
-                    &analysis.project,
-                    &analysis.checked,
-                    "laws/held.law",
-                    &mesh_diagnostics::SourceFile::new(&path, source),
-                    parsed.logic().clone(),
-                )
-                .unwrap();
-            programs
-        };
-        let programs = bind_program(owner.text());
-        let groups = programs.inventory(owner.package()).unwrap();
+        let mut programs = PackagePrograms::default();
+        programs.install_closed_string(program).unwrap();
+        let groups = programs.inventory(&package).unwrap();
         let [group] = groups.as_slice() else {
             panic!("one actual Program inventory group")
         };
         let [theorem] = group.theorems.as_slice() else {
             panic!("one actual theorem row")
         };
-        let bytes = project_string::export(root).unwrap();
+        let subject = programs
+            .root
+            .closed_string_subject(&group.theorems)
+            .unwrap();
+        let bytes = subject.artifact().unwrap().encode().unwrap();
         let artifact = ClosedStringArtifact::decode(&bytes).unwrap();
         assert_eq!(
             theorem.entry.native_requirement(),
@@ -668,54 +668,22 @@ proof held do refl end
             theorem.proof_location.as_ref().unwrap().span(),
             mesh_common::span::Span::new(52, 74)
         );
-        project_string::replay(root, &bytes).unwrap();
+        subject.replay(&artifact).unwrap();
         assert!(!programs.root.requires_dependent_native());
-        let error = programs
+        assert!(programs
             .root
             .native_evidence()
             .err()
-            .expect("legacy native route must refuse");
-        assert_eq!(error.code, mesh_diagnostics::Code::LawUnsupported);
-        assert!(error.reason.contains("legacy native logic is not admitted"));
-        let error = super::super::dependent::evidence(&programs.root)
+            .unwrap()
+            .reason
+            .contains("legacy native logic is not admitted"));
+        assert!(super::super::dependent::evidence(&programs.root)
             .err()
-            .expect("dependent route must refuse");
-        assert!(error
+            .unwrap()
             .reason
             .contains("not admitted to the dependent kernel"));
-        assert!(mesh_parser::logic::parse(source).is_err());
-        let wrong_proof = bind_program(&source.replace("do refl end", "do goal end"));
-        assert!(wrong_proof.inventory(owner.package()).is_err());
-        let mut mixed = bind_program(source);
-        let ordinary = "logic\ntheorem other() do 1 == 1 end\nproof other do refl end";
-        mixed
-            .root
-            .add_file(
-                &analysis.project,
-                &analysis.checked,
-                "laws/other.law",
-                &mesh_diagnostics::SourceFile::new(root.join("laws/other.law"), ordinary),
-                parse(ordinary).unwrap(),
-            )
-            .unwrap();
-        assert!(mixed
-            .inventory(owner.package())
-            .err()
-            .expect("mixed Program must refuse")
-            .contains("isolated standalone logic owner"));
 
-        let unequal = source.replace(r#""\u{e9}\u{0}""#, r#""e\u{301}\0""#);
-        let unequal_program = bind_program(&unequal);
-        assert_eq!(
-            unequal_program.inventory(owner.package()).unwrap()[0]
-                .theorems
-                .len(),
-            1
-        );
         if std::env::var_os("MESH_VERIFY_LEAN").is_some() {
-            // No imports or runtime definitions participate in this closed
-            // statement. Use the actual Program reference route and the
-            // pinned reference export/independent checker, not a mock.
             let settings = Settings {
                 emit: None,
                 verdict: false,
@@ -726,15 +694,6 @@ proof held do refl end
                 .unwrap_or_else(|error| {
                     panic!("reference proof: {:?}: {}", error.code, error.reason)
                 });
-            let error = unequal_program
-                .root
-                .verify(&analysis.project, &analysis.checked, &[], &[], settings)
-                .err()
-                .expect("unequal proof must fail");
-            assert_eq!(error.code, mesh_diagnostics::Code::ProofRejected);
-            assert!(
-                error.reason.contains("not definitionally equal") && error.reason.contains("rfl")
-            );
             let emitted = tempfile::tempdir().unwrap();
             programs
                 .root
@@ -754,21 +713,62 @@ proof held do refl end
                         error.code, error.reason
                     )
                 });
-            let entries: Vec<_> = fs::read_dir(emitted.path())
-                .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .collect();
-            assert!(entries
-                .iter()
-                .any(|path| path.extension().is_some_and(|ext| ext == "lean")
-                    && fs::metadata(path).unwrap().len() > 0));
-            assert!(entries
-                .iter()
-                .any(|path| path.extension().is_some_and(|ext| ext == "ndjson")
-                    && fs::metadata(path).unwrap().len() > 0));
+            for extension in ["lean", "ndjson"] {
+                assert!(fs::read_dir(emitted.path()).unwrap().any(|entry| {
+                    let path = entry.unwrap().path();
+                    path.extension().is_some_and(|ext| ext == extension)
+                        && fs::metadata(path).unwrap().len() > 0
+                }));
+            }
         }
+        let unequal = source.replace(r#""\u{e9}\u{0}""#, r#""e\u{301}\0""#);
         fs::write(&path, unequal).unwrap();
-        assert!(project_string::replay(root, &bytes).is_err());
+        let (program, analysis) = Program::from_closed_string_project(
+            CheckedStandaloneLogicSource::load_with_analysis(root).unwrap(),
+        )
+        .unwrap();
+        let mut unequal_program = PackagePrograms::default();
+        unequal_program.install_closed_string(program).unwrap();
+        let inventory = unequal_program.inventory(&package).unwrap();
+        let current = unequal_program
+            .root
+            .closed_string_subject(&inventory[0].theorems)
+            .unwrap();
+        assert!(current.artifact().is_err());
+        assert!(current.replay(&artifact).is_err());
+        if std::env::var_os("MESH_VERIFY_LEAN").is_some() {
+            let error = unequal_program
+                .root
+                .verify(
+                    &analysis.project,
+                    &analysis.checked,
+                    &[],
+                    &[],
+                    Settings {
+                        emit: None,
+                        verdict: false,
+                    },
+                )
+                .err()
+                .expect("unequal proof must fail");
+            assert_eq!(error.code, mesh_diagnostics::Code::ProofRejected);
+            assert!(
+                error.reason.contains("not definitionally equal") && error.reason.contains("rfl")
+            );
+        }
+        // The noneligible shapes never mint an admitted Program.
+        fs::write(&path, source.replace("do refl end", "do goal end")).unwrap();
+        assert!(Program::from_closed_string_project(
+            CheckedStandaloneLogicSource::load_with_analysis(root).unwrap()
+        )
+        .is_err());
+        fs::write(&path, source).unwrap();
+        fs::write(
+            root.join("laws/other.law"),
+            "logic\ntheorem other() do 1 == 1 end\nproof other do refl end",
+        )
+        .unwrap();
+        assert!(CheckedStandaloneLogicSource::load(root).is_err());
     }
 
     #[test]

@@ -9,7 +9,11 @@ use mesh_verify_core::dependent_replay::{self, CheckedDependentBytes, DependentA
 use mesh_verify_core::list_replay::{self, ListArtifact};
 use mesh_verify_core::proof::{Declaration as ProofDeclaration, Limits as ProofLimits};
 use mesh_verify_core::proof_independent;
-use mesh_verify_core::proof_replay::{self, ProofArtifact};
+use mesh_verify_core::proof_replay::{
+    self,
+    closed_string::{self, ClosedStringArtifact},
+    ProofArtifact,
+};
 use mesh_verify_core::replay::{Artifact, BindingTrace, Requirement, MAX_ARTIFACT_BYTES};
 use mesh_verify_core::scalar::{Model, Value};
 use mesh_verify_core::scalar_decision::{self, Decision};
@@ -25,6 +29,7 @@ pub(crate) enum NativeArtifact {
     Proof(ProofArtifact),
     List(ListArtifact),
     Dependent(DependentArtifact),
+    ClosedString(ClosedStringArtifact),
 }
 
 impl NativeArtifact {
@@ -34,6 +39,7 @@ impl NativeArtifact {
             Self::Proof(artifact) => &artifact.obligation_digest,
             Self::List(artifact) => &artifact.obligation_digest,
             Self::Dependent(artifact) => &artifact.obligation_digest,
+            Self::ClosedString(artifact) => artifact.obligation_digest(),
         }
     }
 
@@ -41,6 +47,7 @@ impl NativeArtifact {
     /// theorem batch. Mixed batches are not produced by the compiler.
     pub(crate) fn bound_requirement(&self) -> Option<&Requirement> {
         match self {
+            Self::ClosedString(_) => None,
             Self::Scalar(artifact) => Some(&artifact.requirement),
             Self::List(artifact) => Some(&artifact.requirement),
             Self::Dependent(artifact) => match artifact.requirements.as_slice() {
@@ -74,6 +81,7 @@ impl NativeArtifact {
                         .iter()
                         .all(|request| request.requirement.access == "theorem")
             }
+            Self::ClosedString(_) => true,
             _ => false,
         }
     }
@@ -186,6 +194,7 @@ pub(crate) fn check_independent(artifact: &NativeArtifact) -> Result<(), Encodin
             check_independent_list(&artifact.definitions, &artifact.goal, &artifact.evidence)
         }
         NativeArtifact::Dependent(artifact) => check_independent_dependent(&artifact.declarations),
+        NativeArtifact::ClosedString(artifact) => artifact.check().map_err(replay_error),
     }
 }
 
@@ -226,6 +235,39 @@ pub(crate) fn emit_artifact(
     directory: &Path,
     artifact: &Artifact,
 ) -> Result<PathBuf, EncodingError> {
+    let bytes = artifact.encode().map_err(replay_error)?;
+    save_artifact(directory, &bytes).map_err(|error| {
+        EncodingError::new(
+            Code::PathNotFound,
+            format!(
+                "could not export checked native proof to {}: {error}",
+                directory.display()
+            ),
+        )
+    })
+}
+
+fn require_closed_string_cli_binding(artifact: &ClosedStringArtifact) -> Result<(), EncodingError> {
+    // The detached boundary establishes only proof truth. Even so, exclude
+    // the historical unbound/local-ID fragment and any non-singleton carrier.
+    let requirement = artifact.requirement();
+    if !artifact.is_source_bound()
+        || requirement.theorem.module == [0; 32]
+        || requirement.theorem.ordinal != 0
+        || requirement.requirement.module != crate::verify::ROOT_LOGIC_MODULE
+    {
+        return Err(replay_error(
+            "closed String CLI artifact requires a bound standalone theorem identity",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn emit_closed_string_artifact(
+    directory: &Path,
+    artifact: &ClosedStringArtifact,
+) -> Result<PathBuf, EncodingError> {
+    require_closed_string_cli_binding(artifact)?;
     let bytes = artifact.encode().map_err(replay_error)?;
     save_artifact(directory, &bytes).map_err(|error| {
         EncodingError::new(
@@ -347,6 +389,11 @@ pub(crate) fn load_artifact(path: &Path) -> Result<NativeArtifact, EncodingError
         dependent_replay::FORMAT => DependentArtifact::decode(&bytes)
             .map(NativeArtifact::Dependent)
             .map_err(replay_error),
+        closed_string::FORMAT => {
+            let artifact = ClosedStringArtifact::decode(&bytes).map_err(replay_error)?;
+            require_closed_string_cli_binding(&artifact)?;
+            Ok(NativeArtifact::ClosedString(artifact))
+        }
         _ => Err(replay_error("unsupported native proof artifact format")),
     }
 }

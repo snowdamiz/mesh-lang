@@ -428,7 +428,7 @@ impl Elaborator {
                 })
             }
             Kind::ClosedStringTheorem { .. } => Err(statement(
-                "closed String equality requires the held owner-bound artifact route; legacy native logic is not admitted".into(),
+                "closed String equality requires the discovered owner-bound artifact route; legacy native logic is not admitted".into(),
             )),
             Kind::Inductive { .. } => Err(statement(
                 "native logic does not yet admit inductive declarations".into(),

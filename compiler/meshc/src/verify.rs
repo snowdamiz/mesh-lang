@@ -32,6 +32,7 @@ use mesh_verify_core::replay::Requirement;
 
 #[path = "verify_inventory.rs"]
 mod inventory;
+pub(crate) use inventory::ROOT_LOGIC_MODULE;
 use inventory::*;
 #[path = "verify_logic.rs"]
 mod logic;
@@ -380,6 +381,9 @@ fn replay_report(
         NativeArtifact::Dependent(artifact) => {
             report["requirements"] = serde_json::json!(artifact.requirements)
         }
+        NativeArtifact::ClosedString(artifact) => {
+            report["requirements"] = serde_json::json!([artifact.requirement()])
+        }
     }
     report
 }
@@ -402,14 +406,14 @@ fn run_mode(
             )
         })
         .reported_as(Code::PathNotFound, reporter)?;
-    let analysis = mesh_pkg::frontend::check(
+    let mut analysis = mesh_pkg::frontend::check(
         mesh_pkg::frontend::Target::Project { root: &project_dir },
         &mesh_pkg::frontend::CheckOptions::cli(),
     )
     .report(reporter)?;
     let files = laws::discover(&project_dir, analysis.manifest.as_ref())
         .reported_as(Code::PathNotFound, reporter)?;
-    let sources = parse_law_files(&project_dir, &files.paths, reporter)?;
+    let sources = parse_law_files(&project_dir, &files, &mut analysis, reporter)?;
     verify_laws(
         &project_dir,
         analysis,
@@ -435,23 +439,62 @@ struct LawSource {
 enum Parsed {
     Laws(LawFile),
     Logic(mesh_parser::logic::LogicFile),
+    ClosedString(logic::Program),
 }
 
 /// Read and parse each law file. A syntax error is reported where it is in
 /// its file (`P02xx`, or `P03xx` in a `logic` file).
 fn parse_law_files(
     project_dir: &Path,
-    paths: &[PathBuf],
+    files: &laws::LawFiles,
+    analysis: &mut mesh_pkg::frontend::Analysis,
     reporter: &mut Reporter,
 ) -> Result<Vec<LawSource>, Failed> {
-    paths
+    files
+        .paths
         .iter()
         .map(|path| {
             let display = portable_path(path).reported_as(Code::PathNotFound, reporter)?;
             let full = project_dir.join(path);
             let text = mesh_pkg::project::read_file(&full).reported(reporter)?;
             let parsed = if mesh_parser::logic::is_logic_file(&text) {
-                mesh_parser::logic::parse(&text).map(Parsed::Logic)
+                match mesh_parser::logic::parse(&text) {
+                    Ok(file) => Ok(Parsed::Logic(file)),
+                    Err(error) => {
+                        // Retire only this exact syntax refusal after the
+                        // restricted common AST parser, fresh checked owner,
+                        // actual Program inventory and typed limits admit it.
+                        // Never retry a rejected proof using another backend.
+                        let admitted = if error.code == Code::LogicSyntax
+                            && files.paths.len() == 1
+                            && mesh_parser::logic::closed_string::parse(&text).is_ok()
+                        {
+                            laws::CheckedStandaloneLogicSource::load_with_analysis(project_dir)
+                                .ok()
+                                .and_then(|checked| {
+                                    let owner = checked.owner();
+                                    if owner.root() != project_dir
+                                        || owner.path() != path
+                                        || owner.law_roots() != files.roots.as_slice()
+                                        || owner.text() != text
+                                    {
+                                        return None;
+                                    }
+                                    logic::Program::from_closed_string_project(checked).ok()
+                                })
+                        } else {
+                            None
+                        };
+                        if let Some((program, fresh)) = admitted {
+                            // Use the exact frontend snapshot that minted the
+                            // source owner, not an independently supplied one.
+                            *analysis = fresh;
+                            Ok(Parsed::ClosedString(program))
+                        } else {
+                            Err(error)
+                        }
+                    }
+                }
             } else {
                 mesh_parser::law::parse(&text).map(Parsed::Laws)
             };
@@ -614,6 +657,12 @@ fn verify_laws(
     }
     for source in sources {
         let laws = match source.parsed {
+            Parsed::ClosedString(program) => {
+                logic
+                    .install_closed_string(program)
+                    .reported_as(Code::LawBindingUnresolved, reporter)?;
+                continue;
+            }
             Parsed::Logic(file) => {
                 logic
                     .root
@@ -693,10 +742,13 @@ fn verify_laws(
                 .iter()
                 .map(|item| &item.requirement)
                 .collect(),
+            NativeArtifact::ClosedString(artifact) => vec![&artifact.requirement().requirement],
             _ => unreachable!("named artifact kind checked above"),
         };
         let mut matching = groups.iter().enumerate().filter(|(_, group)| {
-            group.theorems.len() == requests.len()
+            group.program.has_closed_string_owner()
+                == matches!(replay_artifact, Some(NativeArtifact::ClosedString(_)))
+                && group.theorems.len() == requests.len()
                 && requests.iter().all(|request| {
                     group
                         .theorems
@@ -826,6 +878,29 @@ fn verify_laws(
             continue;
         }
         let logic_result = program.as_ref().map(|program| match program {
+            Ok(_) if group.program.has_closed_string_owner() && (replay_named || native_backend.is_some()) => (|| {
+                let deadline = verify_native::deadline_for(30_000)?;
+                verify_native::remaining(deadline)?;
+                let subject = group.program.closed_string_subject(&group.theorems)
+                    .map_err(verify_native::replay_error)?;
+                if let Some(NativeArtifact::ClosedString(artifact)) = replay_artifact {
+                    subject.replay(artifact).map_err(verify_native::replay_error)?;
+                } else if replay_artifact.is_some() {
+                    return Err(verify_native::replay_error("closed String replay calculus does not match the named theorem").into());
+                } else {
+                    // Constructor checks both existing kernels, even for an
+                    // ordinary native verdict without --verdict or export.
+                    let artifact = subject.artifact().map_err(|error| {
+                        verify_solver::EncodingError::new(Code::ProofRejected, error.to_string())
+                    })?;
+                    verify_native::remaining(deadline)?;
+                    if let Some(directory) = proof_settings.emit {
+                        verify_native::emit_closed_string_artifact(directory, &artifact)?;
+                    }
+                }
+                verify_native::remaining(deadline)?;
+                Ok(())
+            })(),
             Ok(modules) if replay_named => (|| {
                 match (replay_artifact, group.program.native_selected_evidence(&project, &checked, modules, &lowering.signatures, package)?) {
                     (Some(NativeArtifact::Proof(artifact)), logic::SelectedNativeEvidence::FirstOrder((declarations, ids))) => {

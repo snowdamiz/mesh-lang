@@ -2824,3 +2824,282 @@ fn native_verify_and_project_replay_preserve_full_inventory() {
         .status
         .success());
 }
+
+const CLOSED_STRING_LAW: &str = r#"logic
+theorem identity() do "é\0" == "\u{e9}\u{0}" end
+proof identity do refl end
+"#;
+
+#[test]
+fn native_discovered_closed_string_cli_inventory_and_replay() {
+    use mesh_verify_core::ground_literal::GroundStringEquality;
+    use mesh_verify_core::proof::{Proposition, Term};
+    use mesh_verify_core::proof_replay::closed_string::ClosedStringArtifact;
+
+    let dir = project();
+    let root = dir.path();
+    let source = "laws/strings.law";
+    write(root, source, CLOSED_STRING_LAW);
+    let inventory = report(&run(verify(root).arg("--list")), true);
+    assert_eq!(
+        inventory,
+        report(
+            &run(verify_default(root).args(["--backend", "reference", "--list"])),
+            true
+        )
+    );
+    let law = only_law(&inventory);
+    assert_eq!(law["target"]["module"], "<logic>");
+    assert_eq!(law["target"]["function"], "identity");
+    assert_eq!(law["access"], "theorem");
+    assert_eq!(law["location"]["path"], source);
+    assert_eq!(law["proof_location"]["path"], source);
+
+    checked(only_law(&report(&run(&mut verify_default(root)), true)));
+    let emit = root.join(".closed-string-artifacts");
+    let path = emit_checked(root, &emit, 1);
+    let bytes = fs::read(&path).unwrap();
+    let artifact = ClosedStringArtifact::decode(&bytes).unwrap();
+    assert!(artifact.is_source_bound());
+    assert_eq!(artifact.encode().unwrap(), bytes);
+    assert_ne!(artifact.requirement().theorem.module, [0; 32]);
+    assert_eq!(
+        artifact.requirement().requirement.requirement_digest,
+        law["requirement_digest"].as_str().unwrap()
+    );
+    assert_eq!(
+        path.file_name().unwrap().to_str().unwrap(),
+        format!("Proof_{:x}.mesh-proof.json", Sha256::digest(&bytes))
+    );
+    assert_eq!(emit_checked(root, &emit, 1), path);
+    assert_fresh_native_verdict(root, &path, 1);
+    assert_native_replay_independent(root, &path);
+    for (current, expected_match) in [(None, "not_checked"), (Some(root), "matched")] {
+        let mut command = replay(root, &path);
+        if let Some(current) = current {
+            command.arg("--project").arg(current);
+        }
+        let result = report(&run(&mut command), true);
+        replay_status(&result, expected_match, "verified");
+        assert_eq!(result["requirements"], json!([artifact.requirement()]));
+    }
+
+    // Detached replay checks proof truth, not source ownership. Fresh project
+    // replay binds even a respelling with exactly the same decoded statement.
+    let mismatch = || run(replay(root, &path).arg("--project").arg(root));
+    write(root, source, &CLOSED_STRING_LAW.replace("é", "\\u{e9}"));
+    assert_eq!(
+        only_law(&report(&run(verify(root).arg("--list")), true))["requirement_digest"],
+        law["requirement_digest"]
+    );
+    replay_status(&report(&mismatch(), false), "not_matched", "unverified");
+    write(root, source, CLOSED_STRING_LAW);
+    fs::rename(root.join(source), root.join("laws/moved.law")).unwrap();
+    replay_status(&report(&mismatch(), false), "not_matched", "unverified");
+    fs::rename(root.join("laws/moved.law"), root.join(source)).unwrap();
+    write(
+        root,
+        "mesh.toml",
+        &MANIFEST.replace("native-law-fixture", "other-owner"),
+    );
+    replay_status(&report(&mismatch(), false), "not_matched", "unverified");
+    write(root, "mesh.toml", MANIFEST);
+    replay_status(&report(&mismatch(), true), "matched", "verified");
+
+    let wire = String::from_utf8(bytes.clone()).unwrap();
+    let corrupt_path = root.join(".corrupt-closed-string.json");
+    for changed in [
+        wire.replace("\"Refl\"", "\"Truth\""),
+        wire.replace("\"artifact_version\":1", "\"artifact_version\":2"),
+    ] {
+        assert_ne!(changed, wire);
+        fs::write(&corrupt_path, changed).unwrap();
+        diagnostic(&run(&mut replay(root, &corrupt_path)), "V0302");
+    }
+    let req = artifact.requirement().clone();
+    let declaration = Declaration::Theorem {
+        id: req.theorem,
+        proposition: Proposition::GroundStringEqual(
+            GroundStringEquality::from_byte_literals("é\0".as_bytes(), "é\0".as_bytes()).unwrap(),
+        ),
+        evidence: Evidence::Refl,
+    };
+    let wrong = ClosedStringArtifact::new_bound(req.clone(), &declaration, [42; 32]).unwrap();
+    let wrong_path = root.join(".wrong-model.json");
+    fs::write(&wrong_path, wrong.encode().unwrap()).unwrap();
+    replay_status(
+        &report(
+            &run(replay(root, &wrong_path).arg("--project").arg(root)),
+            false,
+        ),
+        "not_matched",
+        "unverified",
+    );
+    let unbound = ClosedStringArtifact::new(req.clone(), &declaration).unwrap();
+    fs::write(&wrong_path, unbound.encode().unwrap()).unwrap();
+    diagnostic(&run(&mut replay(root, &wrong_path)), "V0302");
+
+    let mut local_req = req.clone();
+    local_req.theorem.module = [0; 32];
+    let local = Declaration::Theorem {
+        id: local_req.theorem,
+        proposition: Proposition::GroundStringEqual(
+            GroundStringEquality::from_byte_literals("é\0".as_bytes(), "é\0".as_bytes()).unwrap(),
+        ),
+        evidence: Evidence::Refl,
+    };
+    let historical = ClosedStringArtifact::new_bound(local_req, &local, [42; 32]).unwrap();
+    fs::write(&wrong_path, historical.encode().unwrap()).unwrap();
+    diagnostic(&run(&mut replay(root, &wrong_path)), "V0302");
+
+    // A valid legacy scalar theorem artifact with the same target cannot
+    // substitute for the new typed subject.
+    let old = ProofArtifact::new(
+        vec![req.clone()],
+        vec![Declaration::Theorem {
+            id: req.theorem,
+            proposition: Proposition::Equal(Term::Nat(1), Term::Nat(1)),
+            evidence: Evidence::Refl,
+        }],
+    )
+    .unwrap();
+    fs::write(&wrong_path, old.encode().unwrap()).unwrap();
+    replay_status(
+        &report(
+            &run(replay(root, &wrong_path).arg("--project").arg(root)),
+            false,
+        ),
+        "not_matched",
+        "unverified",
+    );
+    assert!(ProofArtifact::new(vec![req], vec![declaration]).is_err());
+}
+
+#[test]
+fn closed_string_cli_refuses_noneligible_source_and_rejects_false_refl() {
+    let dir = project();
+    let root = dir.path();
+    let path = "laws/strings.law";
+    let unequal = CLOSED_STRING_LAW.replace(r#""\u{e9}\u{0}""#, r#""e\u{301}\0""#);
+    write(root, path, &unequal);
+    assert_eq!(
+        only_law(&report(&run(verify(root).arg("--list")), true))["access"],
+        "theorem"
+    );
+    let emit = root.join(".false-proof");
+    let output = run(verify(root).arg("--verdict").arg("--emit-proof").arg(&emit));
+    proof_rejected(&output, "GoalMismatch", path);
+    assert!(!emit.exists());
+
+    for source in [
+        CLOSED_STRING_LAW.replace(r#""\u{e9}\u{0}""#, "1"),
+        CLOSED_STRING_LAW.replace(r#""\u{e9}\u{0}""#, r#"Err("literal missing")"#),
+        CLOSED_STRING_LAW.replace("theorem identity()", "pub theorem identity()"),
+        CLOSED_STRING_LAW.replace("theorem identity()", "theorem identity(n :: Nat)"),
+        CLOSED_STRING_LAW.replace("do refl end", "do goal end"),
+        CLOSED_STRING_LAW.replace("proof identity", "proof other"),
+        CLOSED_STRING_LAW.replace(r#""\u{e9}\u{0}""#, r#""\q""#),
+        format!("{CLOSED_STRING_LAW}theorem other() do 1 == 1 end\nproof other do refl end\n"),
+        format!(
+            "logic\ntheorem identity() do \"{}\" == \"{}\" end\nproof identity do refl end\n",
+            "a".repeat(257),
+            "a".repeat(257)
+        ),
+    ] {
+        write(root, path, &source);
+        for args in [vec!["--list"], vec!["--verdict"]] {
+            let output = run(verify(root).args(args));
+            diagnostic(&output, "P0301");
+            assert!(output.stdout.is_empty());
+        }
+    }
+    write(root, path, CLOSED_STRING_LAW);
+    fs::remove_file(root.join("mesh.toml")).unwrap();
+    diagnostic(&run(verify(root).arg("--list")), "P0301");
+    write(root, "mesh.toml", MANIFEST);
+    write(root, "laws/other.law", REFLEXIVITY);
+    diagnostic(&run(verify(root).arg("--list")), "P0301");
+    fs::remove_file(root.join("laws/other.law")).unwrap();
+    fs::remove_file(root.join(path)).unwrap();
+    write(root, "main.mpl", "logic do\ntheorem identity() do \"x\" == \"x\" end\nproof identity do refl end\nend\nfn main() do nil end\n");
+    diagnostic(&run(verify(root).arg("--list")), "P0301");
+}
+
+#[test]
+fn closed_string_cli_reference_verdict_and_export_replay_when_pinned() {
+    let Some(lean) = std::env::var_os("MESH_VERIFY_LEAN") else {
+        return;
+    };
+    let dir = project();
+    let root = dir.path();
+    let path = "laws/strings.law";
+    write(root, path, CLOSED_STRING_LAW);
+    let reference = || {
+        let mut command = verify_default(root);
+        command
+            .env("MESH_VERIFY_LEAN", &lean)
+            .args(["--backend", "reference"]);
+        command
+    };
+    assert_eq!(
+        only_law(&report(&run(&mut reference()), true))["status"],
+        "verified"
+    );
+    let emit = root.join(".reference-closed-string");
+    let result = report(
+        &run(reference().arg("--verdict").arg("--emit-proof").arg(&emit)),
+        true,
+    );
+    assert_eq!(only_law(&result)["status"], "verified");
+    let outputs: Vec<_> = fs::read_dir(&emit)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    let lean_file = outputs
+        .iter()
+        .find(|p| p.extension().is_some_and(|e| e == "lean"))
+        .unwrap();
+    let ndjson = outputs
+        .iter()
+        .find(|p| p.extension().is_some_and(|e| e == "ndjson"))
+        .unwrap();
+    let checked = Command::new(&lean)
+        .current_dir(&emit)
+        .arg("--trust=0")
+        .arg(lean_file.file_name().unwrap())
+        .output()
+        .unwrap();
+    assert!(
+        checked.status.success(),
+        "{}",
+        artifacts::command_output_text(&checked)
+    );
+    assert!(String::from_utf8_lossy(&checked.stdout).contains("does not depend on any axioms"));
+    let prefix = Command::new(&lean).arg("--print-prefix").output().unwrap();
+    assert!(prefix.status.success());
+    let bin = PathBuf::from(String::from_utf8(prefix.stdout).unwrap().trim()).join("bin");
+    let checked = Command::new(bin.join(format!("con-leche{}", std::env::consts::EXE_SUFFIX)))
+        .args(["--verified", "--jobs=1"])
+        .arg(ndjson)
+        .output()
+        .unwrap();
+    assert!(
+        checked.status.success(),
+        "{}",
+        artifacts::command_output_text(&checked)
+    );
+    assert!(String::from_utf8_lossy(&checked.stdout).contains("con-leche: accepted"));
+    write(
+        root,
+        path,
+        &CLOSED_STRING_LAW.replace(r#""\u{e9}\u{0}""#, r#""e\u{301}\0""#),
+    );
+    let output = run(&mut reference());
+    diagnostic(&output, "V0301");
+    let result = report(&output, false);
+    let reason = only_law(&result)["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("rfl") && reason.contains("not definitionally equal"),
+        "{result}"
+    );
+}

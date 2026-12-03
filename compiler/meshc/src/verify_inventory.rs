@@ -27,7 +27,7 @@ impl Target {
     }
 }
 
-pub(super) const ROOT_LOGIC_MODULE: &str = "<logic>";
+pub(crate) const ROOT_LOGIC_MODULE: &str = "<logic>";
 
 impl fmt::Display for Target {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -39,7 +39,7 @@ impl fmt::Display for Target {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Location {
     pub(super) path: String,
     pub(super) line: u32,

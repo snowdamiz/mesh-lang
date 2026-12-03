@@ -1,8 +1,8 @@
-//! Held replay format for one closed String equality proved by Refl.
+//! Replay format for one closed String equality proved by Refl.
 //!
-//! This explicitly selected library format is not routed by meshc or the
-//! detached production replay CLI. It authenticates neither source extraction
-//! nor named-theorem admission. Its model-bound checks compare the exact
+//! The library format does not authenticate source extraction or named-theorem
+//! admission. The compiler must establish its own discovered-source authority.
+//! Its model-bound checks compare the exact
 //! caller-supplied requirement and regenerated declaration, optionally bound
 //! to a caller-supplied source-model identity. Both existing proof checkers
 //! must accept the reconstructed declaration on every successful replay.
@@ -121,23 +121,29 @@ pub struct ClosedStringArtifact {
     wire: WireArtifact,
 }
 
-fn requirement_fields(r: &ProofRequirement) -> Result<()> {
-    let bytes = validate_requirement_fields(&r.requirement)?;
+/// Preflight the exact requirement shape and wire field bounds without
+/// establishing proof truth. Used before admitting discovered source syntax.
+pub fn validate_requirement(r: &crate::replay::Requirement) -> Result<()> {
+    let bytes = validate_requirement_fields(r)?;
     limit(
         "closed String requirement bytes",
         bytes,
         MAX_REQUIREMENT_BYTES,
     )?;
-    if r.requirement.access != "theorem" {
+    if r.access != "theorem" {
         return Err(ProofReplayError::InvalidRequirement("access").into());
     }
-    if r.requirement.signature != "Prop" {
+    if r.signature != "Prop" {
         return Err(ProofReplayError::InvalidRequirement("signature").into());
     }
-    if r.requirement.arity != 0 {
+    if r.arity != 0 {
         return Err(ProofReplayError::InvalidRequirement("arity").into());
     }
     Ok(())
+}
+
+fn requirement_fields(r: &ProofRequirement) -> Result<()> {
+    validate_requirement(&r.requirement)
 }
 
 fn operand_bytes(left: &[u8], right: &[u8]) -> Result<()> {
@@ -378,6 +384,12 @@ impl ClosedStringArtifact {
 
     pub fn requirement(&self) -> &ProofRequirement {
         &self.wire.requirement
+    }
+
+    /// This flag does not authenticate the model digest. Detached callers
+    /// cannot establish source provenance; fresh project replay must do so.
+    pub fn is_source_bound(&self) -> bool {
+        self.wire.source_model_digest.is_some()
     }
 
     pub fn obligation_digest(&self) -> &str {
