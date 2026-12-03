@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 // Backend-neutral models and the evidence checkers live in separate modules.
+pub mod adjacent_replay;
 pub mod dependent;
 pub mod dependent_independent;
 pub mod dependent_replay;

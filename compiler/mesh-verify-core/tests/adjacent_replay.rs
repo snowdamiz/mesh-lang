@@ -1,0 +1,292 @@
+use mesh_verify_core::adjacent_replay::{AdjacentArtifact, Error};
+use mesh_verify_core::replay::{
+    self, BindingFrame, BindingRole, BindingSort, BindingTrace, ReplayError, Requirement,
+};
+use mesh_verify_core::scalar::{BinaryOp, DivisionOp, Model, Node, Sort};
+use mesh_verify_core::scalar_divmod_checkpoint as checkpoint;
+
+// Synthetic direct-root model for the wire/API tests only. The compiler
+// source control separately extracts the genuine checked source obligation.
+fn fixture() -> (Requirement, Model, BindingTrace, [u8; 32]) {
+    use BinaryOp::*;
+    use DivisionOp::*;
+    let b = |op, lhs, rhs| Node::Binary { op, lhs, rhs };
+    let d = |op, lhs, rhs| Node::Division { op, lhs, rhs };
+    let s = |condition, yes, no| Node::Select { condition, yes, no };
+    let model = Model {
+        inputs: vec![Sort::Int, Sort::Int],
+        nodes: vec![
+            Node::Input { index: 0 },
+            Node::Input { index: 1 },
+            Node::Int(0),
+            Node::Int(1),
+            b(LtEq, 0, 2),
+            b(LtEq, 1, 2),
+            b(Or, 4, 5),
+            b(Sub, 0, 3),
+            d(Quotient, 7, 1),
+            b(Add, 3, 8),
+            s(6, 2, 9),
+            Node::Int(0),
+            Node::Int(1),
+            b(LtEq, 0, 11),
+            b(LtEq, 1, 11),
+            b(Or, 13, 14),
+            d(Remainder, 0, 1),
+            b(Eq, 16, 11),
+            d(Quotient, 0, 1),
+            d(Quotient, 0, 1),
+            b(Add, 19, 12),
+            s(17, 18, 20),
+            s(15, 11, 21),
+        ],
+        actual: 10,
+        expected: 22,
+    };
+    let frame = |role, symbol: &str, start, end, result_node| BindingFrame {
+        role,
+        parent: None,
+        symbol: symbol.into(),
+        source_name: symbol.into(),
+        parameters: vec![BindingSort::Int, BindingSort::Int],
+        result: BindingSort::Int,
+        arguments: vec![Some(0), Some(1)],
+        result_node: Some(result_node),
+        start,
+        end,
+    };
+    let bindings = BindingTrace {
+        frames: vec![
+            frame(BindingRole::Actual, "Meter.cover", 2, 11, 10),
+            frame(BindingRole::Expected, "cover", 11, 23, 22),
+        ],
+    };
+    let req = Requirement {
+        package: "example".into(),
+        module: "Meter".into(),
+        function: "cover".into(),
+        arity: 2,
+        signature: "(Int, Int) -> Int".into(),
+        access: "public".into(),
+        requirement_digest: "a".repeat(64),
+    };
+    bindings.validate(&model).unwrap();
+    (req, model, bindings, [17; 32])
+}
+fn issued() -> AdjacentArtifact {
+    let (r, m, b, s) = fixture();
+    AdjacentArtifact::prove_bound(r, m, b, s).unwrap()
+}
+
+#[test]
+fn canonical_bound_adjacent_artifact_and_both_validators() {
+    let (r, m, b, s) = fixture();
+    let artifact = issued();
+    let bytes = artifact.encode().unwrap();
+    assert!(bytes.len() <= replay::MAX_ARTIFACT_BYTES);
+    let decoded = AdjacentArtifact::decode(&bytes).unwrap();
+    assert_eq!(decoded, artifact);
+    assert_eq!(decoded.encode().unwrap(), bytes);
+    decoded.check_project_bound(&r, &m, &b, &s).unwrap();
+    decoded.check_independent().unwrap();
+    assert!(replay::Artifact::decode(&bytes).is_err());
+    let mut noncanonical = bytes.clone();
+    noncanonical.push(b'\n');
+    assert!(matches!(
+        AdjacentArtifact::decode(&noncanonical),
+        Err(Error::Replay(ReplayError::NonCanonical))
+    ));
+    let mut wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    wire["artifact_version"] = 2.into();
+    let bad: AdjacentArtifact = serde_json::from_value(wire.clone()).unwrap();
+    assert!(matches!(
+        AdjacentArtifact::decode(&serde_json::to_vec(&bad).unwrap()),
+        Err(Error::Replay(ReplayError::UnsupportedHeader(
+            "artifact_version"
+        )))
+    ));
+    wire["unknown_field"] = true.into();
+    assert!(serde_json::from_value::<AdjacentArtifact>(wire).is_err());
+}
+
+#[test]
+fn fresh_identity_and_corrupted_evidence_fail_closed() {
+    let (mut r, mut m, mut b, mut s) = fixture();
+    let artifact = issued();
+    s[0] ^= 1;
+    assert!(matches!(
+        artifact.check_project_bound(&r, &m, &b, &s),
+        Err(Error::ProjectSourceMismatch)
+    ));
+    s[0] ^= 1;
+    b.frames[0].source_name = "Different.cover".into();
+    assert!(matches!(
+        artifact.check_project_bound(&r, &m, &b, &s),
+        Err(Error::Replay(ReplayError::ProjectBindingMismatch))
+    ));
+    b = artifact.bindings.clone();
+    m.nodes[9] = Node::Binary {
+        op: BinaryOp::Sub,
+        lhs: 3,
+        rhs: 8,
+    };
+    assert!(matches!(
+        artifact.check_project_bound(&r, &m, &b, &s),
+        Err(Error::Replay(ReplayError::ProjectModelMismatch))
+    ));
+    m = artifact.model.clone();
+    r.requirement_digest = "b".repeat(64);
+    assert!(matches!(
+        artifact.check_project_bound(&r, &m, &b, &s),
+        Err(Error::Replay(ReplayError::ProjectRequirementMismatch))
+    ));
+    let mut changed = artifact.clone();
+    changed.source_digest[0] ^= 1;
+    assert!(matches!(
+        changed.check(),
+        Err(Error::Replay(ReplayError::ObligationDigestMismatch))
+    ));
+    assert!(matches!(
+        changed.check_independent(),
+        Err(Error::Replay(ReplayError::ObligationDigestMismatch))
+    ));
+    let mut wire = serde_json::to_value(&artifact).unwrap();
+    wire["evidence"]["certificate"]["gate_roots"][0] = (u32::MAX).into();
+    let bad: AdjacentArtifact = serde_json::from_value(wire).unwrap();
+    assert!(matches!(
+        bad.check(),
+        Err(Error::Checkpoint(checkpoint::Error::Certificate(_)))
+    ));
+    assert!(matches!(
+        bad.check_independent(),
+        Err(Error::Checkpoint(checkpoint::Error::Independent(_)))
+    ));
+    assert!(AdjacentArtifact::decode(&serde_json::to_vec(&bad).unwrap()).is_err());
+}
+
+#[test]
+fn issuance_refuses_non_equivalence_undefinedness_and_invalid_bindings() {
+    let (r, mut m, b, s) = fixture();
+    m.nodes[9] = Node::Binary {
+        op: BinaryOp::Sub,
+        lhs: 3,
+        rhs: 8,
+    };
+    assert!(matches!(
+        AdjacentArtifact::prove_bound(r.clone(), m, b.clone(), s),
+        Err(Error::Checkpoint(checkpoint::Error::Unverified))
+    ));
+    let (_, mut m, _, _) = fixture();
+    m.nodes[5] = Node::Binary {
+        op: BinaryOp::Lt,
+        lhs: 1,
+        rhs: 2,
+    };
+    assert!(matches!(
+        AdjacentArtifact::prove_bound(r.clone(), m, b.clone(), s),
+        Err(Error::Checkpoint(checkpoint::Error::Ineligible(_)))
+    ));
+    let (_, m, mut b, _) = fixture();
+    b.frames[0].result_node = Some(1);
+    assert!(matches!(
+        AdjacentArtifact::prove_bound(r, m, b, s),
+        Err(Error::Replay(ReplayError::InvalidBinding(_)))
+    ));
+}
+
+#[test]
+fn adjacent_wire_rejects_over_limit_before_parsing() {
+    let oversized = vec![0; replay::MAX_ARTIFACT_BYTES + 1];
+    assert!(matches!(
+        AdjacentArtifact::decode(&oversized),
+        Err(Error::Replay(ReplayError::LimitExceeded {
+            resource: "artifact bytes",
+            ..
+        }))
+    ));
+}
+
+#[test]
+fn standalone_cli_reports_detached_identity_and_actual_independent_verdict() {
+    use std::{fs, process::Command};
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "mesh-adjacent-replay-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir(&dir).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
+    let artifact = issued();
+    let path = dir.join("proof.mesh-proof.json");
+    let bytes = artifact.encode().unwrap();
+    fs::write(&path, &bytes).unwrap();
+    // Optional local receipt of this synthetic test artifact, never a
+    // source-qualified production proof or an ordinary compiler emission.
+    if let Some(receipt) = std::env::var_os("MESH_ADJACENT_REPLAY_TEST_RECEIPT_DIR") {
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+        let receipt =
+            std::path::PathBuf::from(receipt).join("synthetic-adjacent-standalone.mesh-proof.json");
+        let mut out = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(receipt)
+            .unwrap();
+        out.write_all(&bytes).unwrap();
+        eprintln!(
+            "synthetic adjacent artifact: obligation={} bytes={} sha256={:x}",
+            artifact.obligation_digest,
+            bytes.len(),
+            Sha256::digest(&bytes)
+        );
+    }
+    for independent in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_mesh-proof-replay"));
+        cmd.arg(&path);
+        if independent {
+            cmd.arg("--verdict");
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["status"], "verified");
+        assert_eq!(report["project_match"], "not_checked");
+        assert_eq!(report["independent_verdict"], independent);
+        assert_eq!(
+            report["assurance"],
+            if independent {
+                "native_second_checker"
+            } else {
+                "native_replay"
+            }
+        );
+        assert_eq!(report["obligation_digest"], artifact.obligation_digest);
+        assert_eq!(
+            report["requirement"],
+            serde_json::to_value(&artifact.requirement).unwrap()
+        );
+    }
+    let mut bad = artifact.clone();
+    bad.source_digest[0] ^= 1;
+    fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_mesh-proof-replay"))
+        .arg(&path)
+        .arg("--verdict")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+}

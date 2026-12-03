@@ -1,5 +1,6 @@
 //! Minimal detached replay tool for reviewers; no compiler or LLVM dependency.
 
+use mesh_verify_core::adjacent_replay::{self, AdjacentArtifact};
 use mesh_verify_core::dependent_replay::{self, DependentArtifact};
 use mesh_verify_core::list_replay::{self, ListArtifact};
 use mesh_verify_core::proof_replay::{self, ProofArtifact};
@@ -56,6 +57,14 @@ fn run() -> Result<(), String> {
                     artifact.evidence_mode().map_err(|e| e.to_string())?,
                 )
                 .map_err(|e| e.to_string())?;
+            }
+            report["requirement"] = serde_json::json!(artifact.requirement);
+            report["obligation_digest"] = serde_json::json!(artifact.obligation_digest);
+        }
+        adjacent_replay::FORMAT => {
+            let artifact = AdjacentArtifact::decode(&bytes).map_err(|e| e.to_string())?;
+            if verdict {
+                artifact.check_independent().map_err(|e| e.to_string())?;
             }
             report["requirement"] = serde_json::json!(artifact.requirement);
             report["obligation_digest"] = serde_json::json!(artifact.obligation_digest);

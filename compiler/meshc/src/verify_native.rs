@@ -5,6 +5,7 @@
 use crate::verify_process;
 use crate::verify_solver::{EncodingError, Verdict};
 use mesh_diagnostics::Code;
+use mesh_verify_core::adjacent_replay::{self, AdjacentArtifact};
 use mesh_verify_core::dependent_replay::{self, CheckedDependentBytes, DependentArtifact};
 use mesh_verify_core::list_replay::{self, ListArtifact};
 use mesh_verify_core::proof::{Declaration as ProofDeclaration, Limits as ProofLimits};
@@ -22,6 +23,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) enum NativeArtifact {
     Scalar(Artifact),
+    Adjacent(AdjacentArtifact),
     Proof(ProofArtifact),
     List(ListArtifact),
     Dependent(DependentArtifact),
@@ -31,6 +33,7 @@ impl NativeArtifact {
     pub(crate) fn obligation_digest(&self) -> &str {
         match self {
             Self::Scalar(artifact) => &artifact.obligation_digest,
+            Self::Adjacent(artifact) => &artifact.obligation_digest,
             Self::Proof(artifact) => &artifact.obligation_digest,
             Self::List(artifact) => &artifact.obligation_digest,
             Self::Dependent(artifact) => &artifact.obligation_digest,
@@ -42,6 +45,7 @@ impl NativeArtifact {
     pub(crate) fn bound_requirement(&self) -> Option<&Requirement> {
         match self {
             Self::Scalar(artifact) => Some(&artifact.requirement),
+            Self::Adjacent(artifact) => Some(&artifact.requirement),
             Self::List(artifact) => Some(&artifact.requirement),
             Self::Dependent(artifact) => match artifact.requirements.as_slice() {
                 [request]
@@ -190,6 +194,7 @@ pub(crate) fn check_independent(artifact: &NativeArtifact) -> Result<(), Encodin
             artifact.evidence_mode().map_err(replay_error)?,
         )
         .map_err(replay_error),
+        NativeArtifact::Adjacent(artifact) => artifact.check_independent().map_err(replay_error),
         NativeArtifact::Proof(artifact) => check_independent_proof(&artifact.declarations),
         NativeArtifact::List(artifact) => {
             check_independent_list(&artifact.definitions, &artifact.goal, &artifact.evidence)
@@ -234,6 +239,23 @@ pub(crate) fn check_independent_list(
 pub(crate) fn emit_artifact(
     directory: &Path,
     artifact: &Artifact,
+) -> Result<PathBuf, EncodingError> {
+    let bytes = artifact.encode().map_err(replay_error)?;
+    save_artifact(directory, &bytes).map_err(|error| {
+        EncodingError::new(
+            Code::PathNotFound,
+            format!(
+                "could not export checked native proof to {}: {error}",
+                directory.display()
+            ),
+        )
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn emit_adjacent_artifact(
+    directory: &Path,
+    artifact: &AdjacentArtifact,
 ) -> Result<PathBuf, EncodingError> {
     let bytes = artifact.encode().map_err(replay_error)?;
     save_artifact(directory, &bytes).map_err(|error| {
@@ -346,6 +368,9 @@ pub(crate) fn load_artifact(path: &Path) -> Result<NativeArtifact, EncodingError
     match header.format.as_str() {
         mesh_verify_core::replay::FORMAT => Artifact::decode(&bytes)
             .map(NativeArtifact::Scalar)
+            .map_err(replay_error),
+        adjacent_replay::FORMAT => AdjacentArtifact::decode(&bytes)
+            .map(NativeArtifact::Adjacent)
             .map_err(replay_error),
         proof_replay::FORMAT => ProofArtifact::decode(&bytes)
             .map(NativeArtifact::Proof)

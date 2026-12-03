@@ -520,7 +520,7 @@ impl BindingTrace {
 /// canonical JSON of the optional binding trace (null if detached).
 /// All lengths/arity fit in u32 by the requirement and scalar model limits.
 /// Evidence/verifier versions are separate from obligation identity.
-fn obligation_digest(
+pub(crate) fn obligation_digest(
     requirement: &Requirement,
     model: &Model,
     bindings: Option<&BindingTrace>,

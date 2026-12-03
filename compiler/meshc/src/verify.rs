@@ -31,6 +31,8 @@ use mesh_verify_core::proof::{
 use mesh_verify_core::proof_replay::{ProofArtifact, ProofRequirement};
 use mesh_verify_core::replay::Requirement;
 
+#[path = "verify_adjacent.rs"]
+mod adjacent_checkpoint;
 #[path = "verify_logic.rs"]
 mod logic;
 #[path = "verify_private_helpers.rs"]
@@ -469,6 +471,9 @@ fn replay_report(
     });
     match artifact {
         NativeArtifact::Scalar(artifact) => {
+            report["requirement"] = serde_json::json!(artifact.requirement)
+        }
+        NativeArtifact::Adjacent(artifact) => {
             report["requirement"] = serde_json::json!(artifact.requirement)
         }
         NativeArtifact::Proof(artifact) => {
@@ -2959,6 +2964,21 @@ fn prove(
     proof_settings: verify_proof::Settings<'_>,
     mode: Mode<'_>,
 ) -> Result<Verdict, verify_solver::EncodingError> {
+    // A distinct positive artifact can replay only through its own exact
+    // source and model gate, before any contextual/authored/helper route.
+    if let Mode::Replay(NativeArtifact::Adjacent(artifact)) = mode {
+        let bound =
+            adjacent_checkpoint::checked_obligation(law, project, checked, modules, signatures)?;
+        artifact
+            .check_project_bound(
+                &bound.requirement,
+                &bound.model,
+                &bound.bindings,
+                &bound.source_digest,
+            )
+            .map_err(verify_native::replay_error)?;
+        return Ok(Verdict::Verified);
+    }
     if law.context.is_none()
         && !law
             .expected_types
@@ -7126,5 +7146,109 @@ end
         let old = guarded_tuple_flow_model(&simple.law, &simple).unwrap();
         let new = guarded_sum_flow_model(&simple.law, &simple).unwrap();
         assert_ne!(old.identity().model, new.identity().model);
+    }
+
+    #[test]
+    fn adjacent_artifact_generic_active_law_uses_actual_project_replay_api() {
+        use mesh_verify_core::adjacent_replay::AdjacentArtifact;
+        // Different module/function/parameter names from the archived quota
+        // source; selection is by checked scalar DAG eligibility only.
+        const SOURCE: &str = "pub fn cover(width :: Int, step :: Int) -> Int do\n  if width <= 0 || step <= 0 do\n    0\n  else\n    1 + (width - 1) / step\n  end\nend\n";
+        const LAW: &str = "from GuardedProbe import cover\nlaw cover(width :: Int, step :: Int) -> Int do\n  if width <= 0 || step <= 0 do\n    0\n  else if width % step == 0 do\n    width / step\n  else\n    width / step + 1\n  end\nend\n";
+        let make = |source: &str| {
+            let f = fixture("guarded_probe.mpl", source, LAW);
+            let root = f._directory.path();
+            fs::create_dir_all(root.join("laws")).unwrap();
+            fs::write(root.join("laws/context_admission.law"), LAW).unwrap();
+            fs::write(root.join("mesh.toml"),"[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n[verify]\nlaw_roots = [\"laws\"]\n").unwrap();
+            f
+        };
+        let f = make(SOURCE);
+        let obligation = adjacent_checkpoint::checked_obligation(
+            &f.law,
+            &f.project,
+            &f.checked,
+            &f.modules,
+            &f.signatures,
+        )
+        .unwrap();
+        let artifact = AdjacentArtifact::prove_bound(
+            obligation.requirement,
+            obligation.model,
+            obligation.bindings,
+            obligation.source_digest,
+        )
+        .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = verify_native::emit_adjacent_artifact(directory.path(), &artifact).unwrap();
+        let fresh = make(SOURCE);
+        for independent in [false, true] {
+            assert!(replay(
+                &path,
+                None,
+                None,
+                true,
+                independent,
+                &mut Reporter::stderr(mesh_diagnostics::Format::Json)
+            )
+            .is_ok());
+            assert!(replay(
+                &path,
+                Some(fresh._directory.path()),
+                None,
+                true,
+                independent,
+                &mut Reporter::stderr(mesh_diagnostics::Format::Json)
+            )
+            .is_ok());
+        }
+        let changed = make(&SOURCE.replace("1 + (width - 1) / step", "2 + (width - 1) / step"));
+        assert!(replay(
+            &path,
+            Some(changed._directory.path()),
+            None,
+            true,
+            true,
+            &mut Reporter::stderr(mesh_diagnostics::Format::Json)
+        )
+        .is_err());
+        let changed_law = make(SOURCE);
+        fs::write(
+            changed_law
+                ._directory
+                .path()
+                .join("laws/context_admission.law"),
+            LAW.replace("width / step + 1", "width / step + 2"),
+        )
+        .unwrap();
+        assert!(replay(
+            &path,
+            Some(changed_law._directory.path()),
+            None,
+            true,
+            true,
+            &mut Reporter::stderr(mesh_diagnostics::Format::Json)
+        )
+        .is_err());
+        // Preserve the eager-erasure gate for new issuance: an ignored eager
+        // division never becomes a positive checkpoint merely by its shape.
+        let eager =
+            make(&SOURCE.replace("  if width <= 0", "  let ignored = 1 / 0\n  if width <= 0"));
+        let error = adjacent_checkpoint::checked_obligation(
+            &eager.law,
+            &eager.project,
+            &eager.checked,
+            &eager.modules,
+            &eager.signatures,
+        )
+        .err()
+        .expect("ordinary extraction must refuse eager partial arithmetic");
+        assert!(
+            error
+                .reason
+                .contains("unsupported integer division or remainder with eager bindings"),
+            "{}",
+            error.reason
+        );
     }
 }

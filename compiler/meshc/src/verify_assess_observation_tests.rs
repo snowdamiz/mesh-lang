@@ -1526,3 +1526,103 @@ fn authentic_round_up_universal_checkpoint_refuses_actual_result_and_definedness
         Err(adjacent::Error::Ineligible(_))
     ));
 }
+
+#[test]
+fn authentic_round_up_adjacent_artifact_issues_and_replays_fresh_checked_source() {
+    use mesh_verify_core::adjacent_replay::AdjacentArtifact;
+    let original = Fixture::new(None);
+    let previously_checked = CheckedRoundUpObligation::from_checked_fixture(&original);
+    let bound = adjacent_checkpoint::checked_obligation(
+        &original.laws["round_up"],
+        &original.project,
+        &original.checked,
+        &original.modules,
+        &original.signatures,
+    )
+    .unwrap();
+    assert_eq!(bound.requirement, previously_checked.requirement);
+    assert_eq!(bound.model, previously_checked.model);
+    assert_eq!(bound.bindings, previously_checked.bindings);
+    let artifact = AdjacentArtifact::prove_bound(
+        bound.requirement,
+        bound.model,
+        bound.bindings,
+        bound.source_digest,
+    )
+    .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let path = verify_native::emit_adjacent_artifact(directory.path(), &artifact).unwrap();
+    assert_eq!(
+        verify_native::emit_adjacent_artifact(directory.path(), &artifact).unwrap(),
+        path
+    );
+    let loaded = verify_native::load_artifact(&path).unwrap();
+    verify_native::check_independent(&loaded).unwrap();
+    let NativeArtifact::Adjacent(decoded) = &loaded else {
+        panic!("new adjacent artifact variant required")
+    };
+    assert_eq!(decoded, &artifact);
+    let replay = |fixture: &Fixture| {
+        prove(
+            &fixture.laws["round_up"],
+            &fixture.project,
+            &fixture.checked,
+            &fixture.modules,
+            &fixture.signatures,
+            verify_proof::Settings {
+                emit: None,
+                verdict: true,
+            },
+            Mode::Replay(&loaded),
+        )
+    };
+    assert!(matches!(replay(&Fixture::new(None)), Ok(Verdict::Verified)));
+    // The archived law remains pending; use its separately bound actual law
+    // in the production project replay branch, never add it to active roots.
+    let changed = Fixture::new(Some(("1 + (value - 1) / unit", "1 + (value - 1)/ unit ")));
+    let error = replay(&changed)
+        .err()
+        .expect("whitespace-only checked source change must refuse replay");
+    assert_eq!(error.code, Code::ProofReplayMismatch);
+    assert!(
+        error
+            .reason
+            .contains("adjacent replay source does not match"),
+        "{}",
+        error.reason
+    );
+    for (before, after) in [
+        ("1 + (value - 1) / unit", "2 + (value - 1) / unit"),
+        (
+            "if value <= 0 || unit <= 0 do",
+            "if value <= 0 || unit <  0 do",
+        ),
+    ] {
+        let changed = Fixture::new(Some((before, after)));
+        let law = &changed.laws["round_up"];
+        let error = replay(&changed)
+            .err()
+            .expect("actual changed model must refuse replay");
+        assert_eq!(error.code, Code::ProofReplayMismatch);
+        assert!(
+            error.reason.contains("replay model does not match"),
+            "{}",
+            error.reason
+        );
+        let bound = adjacent_checkpoint::checked_obligation(
+            law,
+            &changed.project,
+            &changed.checked,
+            &changed.modules,
+            &changed.signatures,
+        )
+        .unwrap();
+        assert!(AdjacentArtifact::prove_bound(
+            bound.requirement,
+            bound.model,
+            bound.bindings,
+            bound.source_digest
+        )
+        .is_err());
+    }
+}
