@@ -18,3 +18,6 @@ pub mod scalar_certificate;
 pub mod scalar_circuit;
 pub mod scalar_decision;
 pub mod scalar_independent;
+
+#[cfg(any(test, feature = "held-list-domain"))]
+pub mod held_list_domain;

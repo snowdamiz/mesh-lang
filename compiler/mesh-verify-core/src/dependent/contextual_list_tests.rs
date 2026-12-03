@@ -13,6 +13,7 @@
 
 use super::*;
 use crate::dependent_independent::{check_declarations, IndependentDependentError};
+use crate::held_list_domain::HeldListDomain;
 
 fn int(value: i64) -> Expr {
     e(IntLit(value as u64))
@@ -23,9 +24,7 @@ struct ListDomain {
     list: GlobalId,
     nil: GlobalId,
     cons: GlobalId,
-    outcome: GlobalId,
-    missing: GlobalId,
-    present: GlobalId,
+    domain: HeldListDomain,
     carrier: GlobalId,
     construct: GlobalId,
     other: GlobalId,
@@ -48,28 +47,14 @@ impl ListDomain {
         let (other, other_construct) = (id(241, 3), id(241, 4));
         let (project, length, get) = (id(240, 5), id(240, 6), id(240, 7));
         let li = family_app(list, [e(Int)]);
-        let result = family_app(outcome, [e(Int)]);
-        let absent = family_app(missing, [e(Int)]);
-        let present_int = |v| family_app(present, [e(Int), v]);
-        let lookup = pi(e(Int), result.clone());
-        let outcome_decl = Declaration::Inductive(InductiveFamily {
-            id: outcome,
-            parameters: vec![sort(1)],
-            indices: vec![],
-            sort: 1,
-            constructors: vec![
-                Constructor {
-                    id: missing,
-                    fields: vec![],
-                    result: family_app(outcome, [local(0)]),
-                },
-                Constructor {
-                    id: present,
-                    fields: vec![local(0)],
-                    result: family_app(outcome, [local(1)]),
-                },
-            ],
-        });
+        let domain = HeldListDomain {
+            list,
+            outcome,
+            missing,
+            present,
+            length,
+            get,
+        };
         // Synthetic two-field carrier: the size field is independent of the
         // structural list. This is not a projection of a fabricated ScanInput.
         let carrier_decl = |family, constructor| {
@@ -100,80 +85,21 @@ impl ListDomain {
                 ),
             ),
         };
-        let length_decl = Declaration::Definition {
-            id: length,
-            ty: pi(li.clone(), e(Int)),
-            body: lam(
-                li.clone(),
-                eliminate(
-                    list,
-                    Elimination::Induction,
-                    1,
-                    lam(li.clone(), e(Int)),
-                    local(0),
-                    vec![
-                        int(0),
-                        lam(
-                            e(Int),
-                            lam(
-                                li.clone(),
-                                lam(e(Int), prim(Primitive::IntAdd, vec![local(0), int(1)])),
-                            ),
-                        ),
-                    ],
-                ),
-            ),
-        };
-        // Structural induction produces a function of the signed index.
-        // In the cons body: index, recursive function, tail, head (innermost
-        // first). Negative indices never enter the decrement branch.
-        let step = bool_eliminate(
-            1,
-            lam(e(Bool), result.clone()),
-            prim(Primitive::IntLt, vec![local(0), int(0)]),
-            bool_eliminate(
-                1,
-                lam(e(Bool), result.clone()),
-                prim(Primitive::IntEq, vec![local(0), int(0)]),
-                app(local(1), prim(Primitive::IntSub, vec![local(0), int(1)])),
-                present_int(local(3)),
-            ),
-            absent.clone(),
-        );
-        let get_decl = Declaration::Definition {
-            id: get,
-            ty: pi(li.clone(), lookup.clone()),
-            body: lam(
-                li.clone(),
-                eliminate(
-                    list,
-                    Elimination::Induction,
-                    1,
-                    lam(li.clone(), lookup.clone()),
-                    local(0),
-                    vec![
-                        lam(e(Int), absent),
-                        lam(e(Int), lam(li.clone(), lam(lookup, lam(e(Int), step)))),
-                    ],
-                ),
-            ),
-        };
         Self {
-            declarations: vec![
-                Declaration::Inductive(lists),
-                outcome_decl,
-                carrier_decl(carrier, construct),
-                carrier_decl(other, other_construct),
-                projection,
-                length_decl,
-                get_decl,
-            ],
+            declarations: [
+                vec![Declaration::Inductive(lists)],
+                domain.declarations().unwrap(),
+                vec![
+                    carrier_decl(carrier, construct),
+                    carrier_decl(other, other_construct),
+                    projection,
+                ],
+            ]
+            .concat(),
             list,
             nil,
             cons,
-            outcome,
-            missing,
-            present,
+            domain,
             carrier,
             construct,
             other,
@@ -198,15 +124,13 @@ impl ListDomain {
     }
 
     fn outcome_type(&self, element: Expr) -> Expr {
-        family_app(self.outcome, [element])
+        self.domain.outcome_type(element).unwrap()
     }
-
     fn missing(&self, element: Expr) -> Expr {
-        family_app(self.missing, [element])
+        self.domain.missing(element).unwrap()
     }
-
     fn present(&self, element: Expr, value: Expr) -> Expr {
-        family_app(self.present, [element, value])
+        self.domain.present(element, value).unwrap()
     }
 
     fn projection(&self, items: &[i64], size: i64) -> Expr {
@@ -215,62 +139,21 @@ impl ListDomain {
     }
 
     fn lookup(&self, list: Expr, index: i64) -> Expr {
-        apps(global(self.get), [list, int(index)])
+        self.domain.lookup(list, int(index)).unwrap()
     }
-
     fn defined(&self, value: Expr) -> Expr {
-        eliminate(
-            self.outcome,
-            Elimination::Case,
-            1,
-            lam(self.outcome_type(e(Int)), e(Bool)),
-            value,
-            vec![bool_lit(false), lam(e(Int), bool_lit(true))],
-        )
+        self.domain.defined(value).unwrap()
     }
-
     fn index_domain(&self, list: Expr, index: i64) -> Expr {
-        let length = app(global(self.length), list);
-        prim(
-            Primitive::BoolAnd,
-            vec![
-                prim(Primitive::IntLe, vec![int(0), int(index)]),
-                prim(Primitive::IntLt, vec![int(index), length]),
-            ],
-        )
+        self.domain.index_domain(list, int(index)).unwrap()
     }
-
-    // These helpers take closed outcome terms. Explicit case analysis, rather
-    // than an ordinary core let/application that could erase an unused value,
-    // represents which source computations must be defined.
     fn required_then(&self, first: Expr, second: Expr) -> Expr {
-        let ty = self.outcome_type(e(Int));
-        eliminate(
-            self.outcome,
-            Elimination::Case,
-            1,
-            lam(ty.clone(), ty),
-            first,
-            vec![self.missing(e(Int)), lam(e(Int), second)],
-        )
+        self.domain
+            .required_then(first, second, &mut budget())
+            .unwrap()
     }
-
     fn selected(&self, guard: Expr, yes: Expr, no: Expr) -> Expr {
-        let ty = self.outcome_type(e(Int));
-        eliminate(
-            self.outcome,
-            Elimination::Case,
-            1,
-            lam(self.outcome_type(e(Bool)), ty.clone()),
-            guard,
-            vec![
-                self.missing(e(Int)),
-                lam(
-                    e(Bool),
-                    bool_eliminate(1, lam(e(Bool), ty), local(0), no, yes),
-                ),
-            ],
-        )
+        self.domain.selected(guard, yes, no, &mut budget()).unwrap()
     }
 
     fn expect(&self, ty: Expr, actual: Expr, expected: Expr) {
@@ -437,4 +320,68 @@ fn contextual_list_rejects_wrong_owner_element_and_default() {
         ),
         evidence: refl(ty, fabricated),
     });
+}
+
+#[test]
+fn held_list_open_operation_and_obligation_agree_on_checked_conditions() {
+    use crate::held_list_domain::HeldListCondition;
+    let model = ListDomain::new();
+    for (condition, items, index, size, result) in [
+        (
+            HeldListCondition::LogicalLength,
+            &[20, 30][..],
+            1,
+            0,
+            Some(30),
+        ),
+        (
+            HeldListCondition::LogicalLength,
+            &[20, 30][..],
+            2,
+            4,
+            Some(-1),
+        ),
+        (
+            HeldListCondition::LogicalLength,
+            &[][..],
+            i64::MIN,
+            4,
+            Some(-1),
+        ),
+        (HeldListCondition::StoredSize, &[][..], 0, 2, None),
+        (HeldListCondition::StoredSize, &[20, 30][..], 2, 4, None),
+        (HeldListCondition::StoredSize, &[20, 30][..], 0, 4, Some(20)),
+        (HeldListCondition::Eager, &[20, 30][..], 2, 4, None),
+        (HeldListCondition::Eager, &[20, 30][..], -1, 4, None),
+        (HeldListCondition::Eager, &[20, 30][..], 1, 0, Some(-1)),
+    ] {
+        let op = id(243, 0);
+        let domain = id(243, 1);
+        let generated = model
+            .domain
+            .refinement(condition, -1, op, domain, &mut budget())
+            .unwrap();
+        let mut declarations = model.declarations.clone();
+        declarations.extend([generated.operation, generated.obligation]);
+        let args = [model.list_value(items), int(index), int(size)];
+        let outcome = apps(global(op), args.clone());
+        let obligation = apps(global(domain), args);
+        let expected = match result {
+            Some(n) => model.present(e(Int), int(n)),
+            None => model.missing(e(Int)),
+        };
+        for (ordinal, ty, actual, expected) in [
+            (2, model.outcome_type(e(Int)), outcome.clone(), expected),
+            (3, e(Bool), obligation.clone(), bool_lit(result.is_some())),
+            (4, e(Bool), model.defined(outcome), obligation),
+        ] {
+            declarations.push(Declaration::Theorem {
+                id: id(243, ordinal),
+                proposition: eq(ty.clone(), actual, expected.clone()),
+                evidence: refl(ty, expected),
+            });
+        }
+        check_environment(&declarations, &mut budget()).unwrap();
+        check_declarations(&declarations).unwrap();
+    }
 }

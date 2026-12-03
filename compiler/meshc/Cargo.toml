@@ -36,6 +36,7 @@ mimalloc = { workspace = true }
 mesh-pkg = { path = "../mesh-pkg", features = ["vendored-openssl"] }
 
 [dev-dependencies]
+mesh-verify-core = { path = "../mesh-verify-core", features = ["held-list-domain"] }
 base64 = "0.22"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tempfile = "3"

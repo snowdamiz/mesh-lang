@@ -5,6 +5,9 @@ edition = "2021"
 description = "Bounded, verification-only models and evidence checking for Mesh"
 license = "MIT"
 
+[features]
+held-list-domain = []
+
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }

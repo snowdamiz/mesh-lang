@@ -656,3 +656,7 @@ fn authentic_number_end_same_module_control_keeps_list_field_refusal() {
     assert_eq!(assert_scan_input(&fixture), owner_index(&fixture));
     assert_refused(&fixture, Code::LawUnsupported, REASON);
 }
+
+mod held_list_operation {
+    include!("verify_held_list_operation_tests.rs");
+}
