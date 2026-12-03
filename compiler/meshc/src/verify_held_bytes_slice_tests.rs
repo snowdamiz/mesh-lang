@@ -886,3 +886,6 @@ fn authentic_cursor_slice_rejects_stale_projection_count_result_and_span() {
     fixture.checked.typeck[owner].types.insert(range, old);
     assert!(bind_cursor(&fixture).is_ok());
 }
+
+#[path = "verify_held_bytes_utf8_tests.rs"]
+mod utf8;

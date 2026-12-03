@@ -1158,3 +1158,6 @@ impl HeldSlice {
         Ok(ds)
     }
 }
+
+#[path = "held_bytes_utf8.rs"]
+pub mod utf8;

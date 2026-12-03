@@ -1223,3 +1223,188 @@ fn held_bytes_slice_native_arithmetic() {
         }
     }
 }
+
+#[test]
+fn held_utf8_typed_result_and_exact_image_replay() {
+    use crate::dependent_replay::{
+        DependentArtifact, DependentReplayError, DependentRequirement, CHECK_STEPS,
+    };
+    use crate::held_list_universal::{
+        bytes::{
+            slice::utf8::{HeldUtf8, StringValue, INVALID_UTF8},
+            HeldBytes,
+        },
+        HeldListUniversal,
+    };
+    use crate::replay::Requirement;
+    use sha2::{Digest, Sha256};
+    let list = ListDomain::new();
+    let utf8 = HeldUtf8 {
+        bytes: HeldBytes {
+            list: HeldListUniversal {
+                domain: list.domain,
+                nil: list.nil,
+                cons: list.cons,
+                owner: [245; 32],
+            },
+            owner: [246; 32],
+        },
+        owner: [248; 32],
+    };
+    let base = utf8.declarations();
+    let limits = || {
+        Budget::new(Limits {
+            steps: CHECK_STEPS,
+            ..Limits::default()
+        })
+        .unwrap()
+    };
+    check_environment(&base, &mut limits()).unwrap();
+    check_declarations(&base).unwrap();
+    let mut wrong_type = list.declarations.clone();
+    wrong_type.extend(base.clone());
+    let env = check_environment(&wrong_type, &mut limits()).unwrap();
+    let wrong_call = utf8.operation(list.list_value(&[65]));
+    assert!(matches!(
+        env.infer(&wrong_call, &mut budget()),
+        Err(CheckError::TypeMismatch)
+    ));
+    wrong_type.push(Declaration::Definition {
+        id: id(90, 0),
+        ty: utf8.result_ty(),
+        body: wrong_call,
+    });
+    assert!(check_declarations(&wrong_type).is_err());
+    let mut forged_validity = base.clone();
+    forged_validity.push(Declaration::Theorem {
+        id: id(90, 0),
+        proposition: e(Eq(
+            e(Bool),
+            utf8.valid(utf8.reify(&[0xa9]).unwrap()),
+            e(BoolLit(true)),
+        )),
+        evidence: e(Refl(e(Bool), e(BoolLit(true)))),
+    });
+    assert!(check_environment(&forged_validity, &mut limits()).is_err());
+    assert!(check_declarations(&forged_validity).is_err());
+    let valid: &[&str] = &[
+        "",
+        "a\0b",
+        "\u{7f}\u{80}",
+        "\u{7ff}\u{800}",
+        "\u{d7ff}\u{e000}",
+        "\u{ffff}\u{10000}",
+        "\u{10ffff}",
+        "e\u{301}",
+        "é",
+    ];
+    let invalid: &[&[u8]] = &[
+        &[0x80],
+        &[0xc0, 0x80],
+        &[0xe0, 0x80, 0x80],
+        &[0xf0, 0x80, 0x80, 0x80],
+        &[0xed, 0xa0, 0x80],
+        &[0xf4, 0x90, 0x80, 0x80],
+        &[0xf5, 0x80, 0x80, 0x80],
+        &[0xff],
+        &[0xc2],
+        &[0xe2, 0x82],
+        &[0xf0, 0x9f, 0x92],
+        &[0xc3, b'a'],
+        &[b'a', 0, 0xff],
+        &[0xa9],
+    ];
+    let mut ds = base.clone();
+    for (ordinal, text) in valid.iter().enumerate() {
+        ds.extend(
+            utf8.observation_declarations(
+                [ordinal as u8; 32],
+                text.as_bytes(),
+                Ok(StringValue::from_str(text)),
+            )
+            .unwrap(),
+        );
+    }
+    for (ordinal, input) in invalid.iter().enumerate() {
+        assert!(StringValue::from_utf8(input).is_err());
+        ds.extend(
+            utf8.observation_declarations(
+                [50 + ordinal as u8; 32],
+                input,
+                Err(StringValue::from_str(INVALID_UTF8)),
+            )
+            .unwrap(),
+        );
+    }
+    check_environment(&ds, &mut limits()).unwrap();
+    check_declarations(&ds).unwrap();
+    let requirements = [
+        (
+            "operation_image", 1, utf8.operation_image_theorem(),
+            "forall Bytes. actual decode Result image is exact input on valid UTF8 or exact invalid utf-8 on invalid input",
+        ),
+        (
+            "classify",
+            1,
+            utf8.classification_theorem(),
+            "forall Bytes. Ok iff canonical UTF8 grammar accepts",
+        ),
+        (
+            "roundtrip",
+            2,
+            utf8.roundtrip_theorem(),
+            "forall Bytes and validity witness. encode(validated image)=input",
+        ),
+        (
+            "success",
+            2,
+            utf8.success_theorem(),
+            "forall Bytes and true witness. selected Result is Ok exact image",
+        ),
+        (
+            "failure",
+            2,
+            utf8.failure_theorem(),
+            "forall Bytes and false witness. selected Result is Err exact invalid utf-8",
+        ),
+    ]
+    .into_iter()
+    .map(|(name, arity, theorem, statement)| DependentRequirement {
+        theorem,
+        requirement: Requirement {
+            package: "held-core".into(),
+            module: "BytesUtf8".into(),
+            function: name.into(),
+            arity,
+            signature: statement.into(),
+            access: "theorem".into(),
+            requirement_digest: format!("{:x}", Sha256::digest(statement.as_bytes())),
+        },
+    })
+    .collect::<Vec<_>>();
+    let saved = DependentArtifact::new(requirements.clone(), ds.clone()).unwrap();
+    let recovered = DependentArtifact::decode(&saved.encode().unwrap()).unwrap();
+    recovered.check_project(&requirements, &ds).unwrap();
+    check_declarations(&recovered.declarations).unwrap();
+    for (input, observation) in [
+        ("é".as_bytes(), Ok(StringValue::from_str("e\u{301}"))),
+        ("é".as_bytes(), Err(StringValue::from_str(INVALID_UTF8))),
+        (&[0xa9][..], Ok(StringValue::from_str(""))),
+        (
+            &[0xa9][..],
+            Err(StringValue::from_str("byte slice out of bounds")),
+        ),
+    ] {
+        let mut wrong = base.clone();
+        wrong.extend(
+            utf8.observation_declarations([90; 32], input, observation)
+                .unwrap(),
+        );
+        assert!(check_environment(&wrong, &mut limits()).is_err());
+        assert!(check_declarations(&wrong).is_err());
+        assert!(matches!(
+            recovered.check_project(&requirements, &wrong),
+            Err(DependentReplayError::ProjectDeclarationMismatch)
+        ));
+    }
+}
