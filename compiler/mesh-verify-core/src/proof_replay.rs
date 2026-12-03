@@ -97,6 +97,7 @@ pub enum ProofReplayError {
     ProjectSourceModelMismatch,
     ProjectRequirementMismatch,
     ProjectDeclarationMismatch,
+    UnadmittedGroundString,
     Evidence(proof::CheckError),
 }
 
@@ -136,6 +137,10 @@ impl fmt::Display for ProofReplayError {
             Self::ProjectDeclarationMismatch => write!(
                 f,
                 "proof replay declarations do not match the checked project"
+            ),
+            Self::UnadmittedGroundString => write!(
+                f,
+                "closed String equality is not admitted by this proof artifact format"
             ),
             Self::Evidence(error) => write!(f, "invalid proof replay evidence: {error}"),
         }
@@ -322,6 +327,9 @@ fn bound_ast(declarations: &[Declaration]) -> Result<()> {
                 P(Proposition::Implies(a, b) | Proposition::And(a, b) | Proposition::Or(a, b)) => {
                     push(P(a));
                     push(P(b));
+                }
+                P(Proposition::GroundStringEqual(_)) => {
+                    return Err(ProofReplayError::UnadmittedGroundString)
                 }
                 P(Proposition::True | Proposition::False) => {}
                 E(
@@ -843,6 +851,79 @@ mod tests {
             ],
         )
         .unwrap()
+    }
+
+    #[test]
+    fn closed_string_equality_cannot_enter_existing_artifact_formats() {
+        let ground = Proposition::GroundStringEqual(
+            crate::ground_literal::GroundStringEquality::from_byte_literals(b"a", b"a").unwrap(),
+        );
+        assert!(serde_json::to_vec(&ground).is_err());
+        assert!(serde_json::from_str::<Proposition>(r#"{"GroundStringEqual":["a","a"]}"#).is_err());
+        assert!(serde_json::from_str::<proof::Sort>(r#""String""#).is_err());
+        assert!(serde_json::from_str::<Term>(r#"{"String":"a"}"#).is_err());
+
+        for (proposition, evidence) in [
+            (ground.clone(), Evidence::Refl),
+            (
+                Proposition::And(Box::new(Proposition::True), Box::new(ground.clone())),
+                Evidence::AndIntro(Box::new(Evidence::Truth), Box::new(Evidence::Refl)),
+            ),
+            (
+                Proposition::True,
+                Evidence::Apply {
+                    premise: ground.clone(),
+                    implication: Box::new(Evidence::ImpliesIntro(Box::new(Evidence::Truth))),
+                    argument: Box::new(Evidence::Refl),
+                },
+            ),
+        ] {
+            let declarations = vec![Declaration::Theorem {
+                id: id(0),
+                proposition,
+                evidence,
+            }];
+            assert!(CheckedEnvironment::check_declarations(
+                &declarations,
+                proof::Limits::default()
+            )
+            .is_ok());
+            assert!(matches!(
+                ProofArtifact::new(vec![requirement("held", 0, 0)], declarations.clone()),
+                Err(ProofReplayError::UnadmittedGroundString)
+            ));
+            assert!(matches!(
+                ProofArtifact::new_bound(vec![requirement("held", 0, 0)], declarations, [1; 32]),
+                Err(ProofReplayError::UnadmittedGroundString)
+            ));
+        }
+
+        let old = ProofArtifact::new(
+            vec![requirement("held", 0, 0)],
+            vec![Declaration::Theorem {
+                id: id(0),
+                proposition: Proposition::True,
+                evidence: Evidence::Truth,
+            }],
+        )
+        .unwrap();
+        let mut replaced = old.declarations.clone();
+        let Declaration::Theorem { proposition, .. } = &mut replaced[0] else {
+            unreachable!()
+        };
+        *proposition = ground;
+        assert!(matches!(
+            old.check_project(&old.requirements, &replaced),
+            Err(ProofReplayError::ProjectDeclarationMismatch)
+        ));
+        let wire = String::from_utf8(old.encode().unwrap()).unwrap().replace(
+            r#""proposition":"True""#,
+            r#""proposition":{"GroundStringEqual":["a","a"]}"#,
+        );
+        assert!(matches!(
+            ProofArtifact::decode(wire.as_bytes()),
+            Err(ProofReplayError::Json(_))
+        ));
     }
 
     // Golden vector fixes the compact externally tagged wire syntax and the

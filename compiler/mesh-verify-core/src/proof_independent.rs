@@ -2,6 +2,7 @@
 //! primary checker, its conversion helpers, or its checked environment.
 //! See docs/native-verification/proof-independent-verdict.md.
 
+use crate::ground_literal::GroundStringEquality;
 use crate::proof::{
     Declaration, DeclarationId, Evidence, Limits, Proposition, Sort, Term, MAX_DEPTH,
 };
@@ -20,6 +21,7 @@ pub enum IndependentProofError {
     UnboundVariable(u32),
     UnboundAssumption(u32),
     TypeMismatch,
+    InvalidGroundString,
     RuleMismatch,
     GoalMismatch,
     InDeclaration {
@@ -50,6 +52,7 @@ pub fn check_declarations(decls: &[Declaration], limits: Limits) -> Result<()> {
         max_depth: limits.depth,
         terms: Vec::new(),
         props: Vec::new(),
+        ground_strings: Vec::new(),
         globals: BTreeMap::new(),
         variables: Vec::new(),
         assumptions: Vec::new(),
@@ -105,6 +108,7 @@ enum Formula {
     True,
     False,
     Equal(T, T),
+    GroundStringEqual(usize),
     // true = universal, false = existential
     Quantified(bool, T, P),
     Connect(Connective, P, P),
@@ -121,6 +125,7 @@ struct Verifier {
     max_depth: usize,
     terms: Vec<Typed>,
     props: Vec<(Formula, usize)>,
+    ground_strings: Vec<GroundStringEquality>,
     globals: BTreeMap<DeclarationId, Global>,
     variables: Vec<T>,
     assumptions: Vec<P>,
@@ -131,7 +136,11 @@ impl Verifier {
         if depth > self.max_depth {
             return Err(Error::DepthLimit);
         }
-        self.fuel = self.fuel.checked_sub(1).ok_or(Error::StepLimit)?;
+        self.charge(1)
+    }
+
+    fn charge(&mut self, cost: u64) -> Result<()> {
+        self.fuel = self.fuel.checked_sub(cost).ok_or(Error::StepLimit)?;
         Ok(())
     }
 
@@ -166,6 +175,7 @@ impl Verifier {
         let height = match shape {
             Formula::True | Formula::False => 0,
             Formula::Equal(a, b) => 1 + self.t(a).height.max(self.t(b).height),
+            Formula::GroundStringEqual(_) => 1,
             Formula::Quantified(_, _, body) => 1 + self.props[body.0].1,
             Formula::Connect(_, a, b) => 1 + self.props[a.0].1.max(self.props[b.0].1),
         };
@@ -293,6 +303,19 @@ impl Verifier {
         let shape = match raw {
             Proposition::True => Formula::True,
             Proposition::False => Formula::False,
+            Proposition::GroundStringEqual(eq) => {
+                self.visit(depth + 1)?;
+                self.visit(depth + 1)?;
+                let (left, right) = eq.operands();
+                self.charge((left.len() + right.len()) as u64)?;
+                // Independent checker does not call the value-level decoder
+                // or primary equality decision.
+                std::str::from_utf8(left).map_err(|_| Error::InvalidGroundString)?;
+                std::str::from_utf8(right).map_err(|_| Error::InvalidGroundString)?;
+                let slot = self.ground_strings.len();
+                self.ground_strings.push(eq.clone());
+                Formula::GroundStringEqual(slot)
+            }
             Proposition::Equal(a, b) => {
                 let a = self.term(a, depth + 1)?;
                 let b = self.term(b, depth + 1)?;
@@ -354,7 +377,7 @@ impl Verifier {
     fn substitute(&mut self, p: P, variable: T, replacement: T, depth: usize) -> Result<P> {
         self.visit(depth)?;
         let shape = match self.p(p) {
-            Formula::True | Formula::False => return Ok(p),
+            Formula::True | Formula::False | Formula::GroundStringEqual(_) => return Ok(p),
             Formula::Equal(a, b) => Formula::Equal(
                 self.substitute_term(a, variable, replacement, depth + 1)?,
                 self.substitute_term(b, variable, replacement, depth + 1)?,
@@ -419,10 +442,41 @@ impl Verifier {
         }
     }
 
+    // Compare independently decoded scalar streams, not the primary checker's
+    // byte equality. Charge both operands before validating or comparing.
+    fn same_ground_string(a: &[u8], b: &[u8]) -> Result<()> {
+        let a = std::str::from_utf8(a).map_err(|_| Error::InvalidGroundString)?;
+        let b = std::str::from_utf8(b).map_err(|_| Error::InvalidGroundString)?;
+        if a.chars().eq(b.chars()) {
+            Ok(())
+        } else {
+            Err(Error::GoalMismatch)
+        }
+    }
+
+    fn ground_reflexive(&mut self, slot: usize) -> Result<()> {
+        let cost = self.ground_strings[slot].byte_cost();
+        self.charge(cost * 2)?;
+        let (left, right) = self.ground_strings[slot].operands();
+        Self::same_ground_string(left, right)
+    }
+
+    fn same_ground_prop(&mut self, a: usize, b: usize) -> Result<()> {
+        let cost = self.ground_strings[a].byte_cost() + self.ground_strings[b].byte_cost();
+        self.charge(cost * 2)?;
+        let (left, right) = self.ground_strings[a].operands();
+        let (other_left, other_right) = self.ground_strings[b].operands();
+        Self::same_ground_string(left, other_left)?;
+        Self::same_ground_string(right, other_right)
+    }
+
     fn same_prop(&mut self, a: P, b: P, binders: &mut Vec<(T, T)>, depth: usize) -> Result<()> {
         self.visit(depth)?;
         match (self.p(a), self.p(b)) {
             (Formula::True, Formula::True) | (Formula::False, Formula::False) => Ok(()),
+            (Formula::GroundStringEqual(a), Formula::GroundStringEqual(b)) => {
+                self.same_ground_prop(a, b)
+            }
             (Formula::Equal(a, b), Formula::Equal(x, y)) => {
                 self.same_term(a, x, binders, depth + 1)?;
                 self.same_term(b, y, binders, depth + 1)
@@ -494,6 +548,7 @@ impl Verifier {
         match (proof, self.p(goal)) {
             (Evidence::Truth, Formula::True) => Ok(()),
             (Evidence::Refl, Formula::Equal(a, b)) => self.same_term(a, b, &[], 0),
+            (Evidence::Refl, Formula::GroundStringEqual(slot)) => self.ground_reflexive(slot),
             (Evidence::Assumption(i), _) => {
                 let premise = self
                     .assumptions

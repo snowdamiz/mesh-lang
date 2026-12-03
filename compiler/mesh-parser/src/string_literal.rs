@@ -171,6 +171,55 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_decoded_literals_reach_both_closed_proof_checkers_only_in_tests() {
+        use mesh_verify_core::ground_literal::GroundStringEquality;
+        use mesh_verify_core::proof::{
+            CheckedEnvironment, Declaration, DeclarationId, Evidence, Limits, Proposition,
+        };
+
+        for (left, right, expected) in [
+            (r#""é""#, r#""\u{e9}""#, true),
+            (r#""é""#, r#""e\u{301}""#, false),
+            (r#""a\0b""#, r#""a\u{0}b""#, true),
+            (r#""a\0b""#, r#""a""#, false),
+        ] {
+            let a = decode_quoted_string(left).unwrap();
+            let b = decode_quoted_string(right).unwrap();
+            let proposition = Proposition::GroundStringEqual(
+                GroundStringEquality::from_values(
+                    GroundValue::String(StringValue::from_str(&a)),
+                    GroundValue::String(StringValue::from_str(&b)),
+                )
+                .unwrap(),
+            );
+            let declaration = Declaration::Theorem {
+                id: DeclarationId {
+                    module: [0; 32],
+                    ordinal: 0,
+                },
+                proposition,
+                evidence: Evidence::Refl,
+            };
+            assert_eq!(
+                CheckedEnvironment::check_declarations(
+                    std::slice::from_ref(&declaration),
+                    Limits::default()
+                )
+                .is_ok(),
+                expected
+            );
+            assert_eq!(
+                mesh_verify_core::proof_independent::check_declarations(
+                    &[declaration],
+                    Limits::default()
+                )
+                .is_ok(),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn rejects_unadmitted_or_partial_source_instead_of_decoding_a_prefix() {
         for source in [
             "",

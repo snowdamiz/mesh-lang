@@ -68,6 +68,9 @@ fn goal_shape(goal: &P) -> String {
             Prop(P::True) => ("True".into(), vec![]),
             Prop(P::False) => ("False".into(), vec![]),
             Prop(P::Equal(a, b)) => ("Equal".into(), vec![Term(a), Term(b)]),
+            Prop(P::GroundStringEqual(_)) => {
+                ("GroundStringEqual (not source-admitted)".into(), vec![])
+            }
             Prop(P::Forall(sort, body)) => (format!("Forall[{sort:?}]"), vec![Prop(body)]),
             Prop(P::Exists(sort, body)) => (format!("Exists[{sort:?}]"), vec![Prop(body)]),
             Prop(P::Implies(a, b)) => ("Implies".into(), vec![Prop(a), Prop(b)]),
@@ -952,6 +955,9 @@ impl Elaborator {
         Ok(match prop {
             P::True => P::True,
             P::False => P::False,
+            P::GroundStringEqual(_) => {
+                return Err("closed String equality is not source-admitted".into())
+            }
             P::Equal(a, b) => P::Equal(
                 self.map_term(a, transform, depth + 1)?,
                 self.map_term(b, transform, depth + 1)?,

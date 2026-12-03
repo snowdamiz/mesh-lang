@@ -1341,3 +1341,196 @@ fn continuations_restore_entered_scopes_on_error() {
     assert_eq!(checker.variables, vec![Sort::Nat]);
     assert_eq!(checker.assumptions, vec![(1, Proposition::True)]);
 }
+
+fn closed_strings(left: &[u8], right: &[u8]) -> Proposition {
+    Proposition::GroundStringEqual(GroundStringEquality::from_byte_literals(left, right).unwrap())
+}
+
+fn check_both_ground_string_proofs(decls: &[Declaration], limits: Limits, expected: bool) {
+    let primary = CheckedEnvironment::check_declarations(decls, limits);
+    let independent = crate::proof_independent::check_declarations(decls, limits);
+    assert_eq!(primary.is_ok(), expected, "primary: {:?}", primary.err());
+    assert_eq!(
+        independent.is_ok(),
+        expected,
+        "independent: {independent:?}"
+    );
+}
+
+#[test]
+fn ground_string_refl_is_a_typed_in_memory_proof_judgement() {
+    for (left, right, equal) in [
+        (&[][..], &[][..], true),
+        (&[0, 0x61][..], &[0, 0x61][..], true),
+        ("é".as_bytes(), &[0xc3, 0xa9][..], true),
+        ("é".as_bytes(), "e\u{301}".as_bytes(), false),
+        ("😀".as_bytes(), "😃".as_bytes(), false),
+        (b"a\0", b"a", false),
+        (b"A", b"a", false),
+        (b"abc", b"ab", false),
+        (b"abc", b"abd", false),
+    ] {
+        let goal = closed_strings(left, right);
+        let decl = theorem(id(0), goal.clone(), Evidence::Refl);
+        check_both_ground_string_proofs(&[decl], Limits::default(), equal);
+        assert_eq!(
+            check(goal.clone(), Evidence::Refl),
+            if equal {
+                Ok(())
+            } else {
+                Err(CheckError::GoalMismatch)
+            }
+        );
+        check_both_ground_string_proofs(
+            &[theorem(id(0), goal, Evidence::Truth)],
+            Limits::default(),
+            false,
+        );
+    }
+}
+
+#[test]
+fn ground_string_refuses_malformed_and_mixed_carriers() {
+    use crate::ground_literal::{GroundStringInputError, MAX_GROUND_STRING_BYTES};
+    use crate::proof_independent::IndependentProofError as I;
+
+    for invalid in [
+        &[0xff][..],
+        &[0xc0, 0x80],
+        &[0xed, 0xa0, 0x80],
+        &[0xf0, 0x9f, 0x8e],
+        &[0xf4, 0x90, 0x80, 0x80],
+    ] {
+        for (left, right) in [(invalid, &[][..]), (&[][..], invalid), (invalid, invalid)] {
+            let goal = closed_strings(left, right);
+            assert_eq!(
+                check(goal.clone(), Evidence::Refl),
+                Err(CheckError::InvalidGroundString)
+            );
+            assert_eq!(
+                crate::proof_independent::check_declarations(
+                    &[theorem(id(0), goal.clone(), Evidence::Refl)],
+                    Limits::default()
+                ),
+                Err(I::InDeclaration {
+                    id: id(0),
+                    cause: Box::new(I::InvalidGroundString)
+                })
+            );
+            // Even a branch not needed by evidence must be well typed.
+            check_both_ground_string_proofs(
+                &[theorem(
+                    id(0),
+                    or(Proposition::True, goal),
+                    Evidence::OrLeft(b(Evidence::Truth)),
+                )],
+                Limits::default(),
+                false,
+            );
+        }
+    }
+    let text = GroundValue::String(StringValue::from_str("1"));
+    for wrong in [
+        GroundValue::Bool(true),
+        GroundValue::Int(1),
+        GroundValue::Nat(1),
+    ] {
+        for (a, b) in [(text, wrong), (wrong, text), (wrong, wrong)] {
+            assert_eq!(
+                GroundStringEquality::from_values(a, b),
+                Err(GroundStringInputError::ExpectedStrings {
+                    left: a.sort(),
+                    right: b.sort()
+                })
+            );
+        }
+    }
+    let long = vec![b'a'; MAX_GROUND_STRING_BYTES + 1];
+    assert_eq!(
+        GroundStringEquality::from_byte_literals(&long, b""),
+        Err(GroundStringInputError::TooLarge)
+    );
+    assert_eq!(
+        GroundStringEquality::from_byte_literals(b"", &long),
+        Err(GroundStringInputError::TooLarge)
+    );
+}
+
+#[test]
+fn ground_string_composes_in_existing_proof_contexts_without_sort_admission() {
+    let s = closed_strings("é".as_bytes(), "é".as_bytes());
+    let other = closed_strings(b"b", b"b");
+    let quantified = forall(Sort::Bool, s.clone());
+    let proof = Evidence::Instantiate {
+        sort: Sort::Bool,
+        body: s.clone(),
+        universal: b(Evidence::Theorem(id(0))),
+        witness: Term::Bool(true),
+    };
+    check_both_ground_string_proofs(
+        &[
+            theorem(id(0), quantified, Evidence::ForallIntro(b(Evidence::Refl))),
+            theorem(id(1), s.clone(), proof),
+            theorem(
+                id(2),
+                imp(s.clone(), s.clone()),
+                Evidence::ImpliesIntro(b(Evidence::Assumption(0))),
+            ),
+            theorem(id(3), s.clone(), Evidence::Theorem(id(1))),
+        ],
+        Limits::default(),
+        true,
+    );
+    // Do not collapse two different true equalities to one fact.
+    check_both_ground_string_proofs(
+        &[
+            theorem(id(0), s.clone(), Evidence::Refl),
+            theorem(id(1), other, Evidence::Theorem(id(0))),
+        ],
+        Limits::default(),
+        false,
+    );
+    check_both_ground_string_proofs(
+        &[
+            theorem(id(0), eq(Term::Int(1), Term::Int(1)), Evidence::Refl),
+            theorem(id(1), s, Evidence::Theorem(id(0))),
+        ],
+        Limits::default(),
+        false,
+    );
+}
+
+#[test]
+fn ground_string_proof_work_is_bounded_and_cumulative() {
+    use crate::ground_literal::MAX_GROUND_STRING_BYTES;
+    let a = vec![b'x'; MAX_GROUND_STRING_BYTES];
+    let goal = closed_strings(&a, &a);
+    let one = [theorem(id(0), goal.clone(), Evidence::Refl)];
+    check_both_ground_string_proofs(&one, Limits::default(), true);
+    check_both_ground_string_proofs(
+        &one,
+        Limits {
+            steps: 10,
+            depth: MAX_DEPTH,
+        },
+        false,
+    );
+    check_both_ground_string_proofs(
+        &one,
+        Limits {
+            steps: 40_000,
+            depth: MAX_DEPTH,
+        },
+        false,
+    );
+    check_both_ground_string_proofs(
+        &one,
+        Limits {
+            steps: 100_000,
+            depth: 0,
+        },
+        false,
+    );
+    let pair = [one[0].clone(), theorem(id(1), goal, Evidence::Refl)];
+    check_both_ground_string_proofs(&pair, Limits::default(), false);
+}

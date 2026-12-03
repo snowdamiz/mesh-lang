@@ -1,8 +1,8 @@
 //! Value-level foundation for a future typed literal admission.
 //!
-//! No proof syntax, evidence rule, serialization or executable model is
-//! extended here. A caller must still establish the value's source identity
-//! and account for its bytes in the verification budget before admission.
+//! Only closed, bounded String equality enters the in-memory first-order
+//! proof kernel. Named source, dependent nodes, executable models, and
+//! current proof artifact formats do not admit it.
 
 use crate::proof::{Sort, Term};
 
@@ -92,6 +92,64 @@ impl GroundValue<'_> {
                 right: other.sort(),
             }),
         }
+    }
+}
+
+/// Maximum bytes per closed literal in the in-memory judgement. This
+/// is a proof resource limit, not a restriction on Mesh String values.
+pub const MAX_GROUND_STRING_BYTES: usize = 16 * 1024;
+
+/// Untrusted closed String-equality syntax. Both checkers independently
+/// validate the UTF-8; private, immutable operands bound allocation before
+/// admission and cannot be confused with scalar terms or variables.
+/// Deliberately not serializable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroundStringEquality {
+    left: std::sync::Arc<[u8]>,
+    right: std::sync::Arc<[u8]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroundStringInputError {
+    TooLarge,
+    ExpectedStrings { left: GroundSort, right: GroundSort },
+}
+
+impl GroundStringEquality {
+    /// Raw bytes carry an explicit String tag, not a claim of valid UTF-8.
+    /// Reject excessive size before allocating. Neither this constructor
+    /// nor the value constructor confers checked evidence.
+    pub fn from_byte_literals(left: &[u8], right: &[u8]) -> Result<Self, GroundStringInputError> {
+        if left.len() > MAX_GROUND_STRING_BYTES || right.len() > MAX_GROUND_STRING_BYTES {
+            return Err(GroundStringInputError::TooLarge);
+        }
+        Ok(Self {
+            left: left.into(),
+            right: right.into(),
+        })
+    }
+
+    pub fn from_values(
+        left: GroundValue<'_>,
+        right: GroundValue<'_>,
+    ) -> Result<Self, GroundStringInputError> {
+        match (left, right) {
+            (GroundValue::String(a), GroundValue::String(b)) => {
+                Self::from_byte_literals(a.as_bytes(), b.as_bytes())
+            }
+            _ => Err(GroundStringInputError::ExpectedStrings {
+                left: left.sort(),
+                right: right.sort(),
+            }),
+        }
+    }
+
+    pub fn operands(&self) -> (&[u8], &[u8]) {
+        (&self.left, &self.right)
+    }
+
+    pub(crate) fn byte_cost(&self) -> u64 {
+        (self.left.len() + self.right.len()) as u64
     }
 }
 

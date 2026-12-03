@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use crate::ground_literal::{GroundStringEquality, GroundValue, StringValue};
 use crate::scalar::{BinaryOp, UnaryOp};
 use serde::{Deserialize, Serialize};
 
@@ -60,6 +61,10 @@ pub enum Proposition {
     Implies(Box<Proposition>, Box<Proposition>),
     And(Box<Proposition>, Box<Proposition>),
     Or(Box<Proposition>, Box<Proposition>),
+    /// Closed typed literal equality. Not part of any existing artifact
+    /// format or source/model admission path; no String Sort or Term.
+    #[serde(skip)]
+    GroundStringEqual(GroundStringEquality),
 }
 
 /// Evidence is checked against a requested proposition. Annotations in
@@ -185,6 +190,7 @@ pub enum CheckError {
     UnsupportedScalarSort(Sort),
     RuleMismatch,
     GoalMismatch,
+    InvalidGroundString,
     InDeclaration {
         id: DeclarationId,
         cause: Box<CheckError>,
@@ -221,7 +227,14 @@ impl Budget {
         if depth > self.depth {
             return Err(CheckError::DepthLimit);
         }
-        self.remaining = self.remaining.checked_sub(1).ok_or(CheckError::StepLimit)?;
+        self.charge(1)
+    }
+
+    fn charge(&mut self, cost: u64) -> Result<()> {
+        self.remaining = self
+            .remaining
+            .checked_sub(cost)
+            .ok_or(CheckError::StepLimit)?;
         Ok(())
     }
 }
@@ -476,6 +489,20 @@ fn transform_term(
     })
 }
 
+// Closed literals are unaffected by weakening/substitution. Charge bytes
+// even for shallow copies because same_prop compares the resulting normal
+// form. Keep literal work out of the recursive proposition frames.
+fn copy_ground_string(
+    budget: &mut Budget,
+    eq: &GroundStringEquality,
+    depth: usize,
+) -> Result<Proposition> {
+    budget.visit(depth + 1)?;
+    budget.visit(depth + 1)?;
+    budget.charge(eq.byte_cost())?;
+    Ok(Proposition::GroundStringEqual(eq.clone()))
+}
+
 fn transform_prop(
     budget: &mut Budget,
     proposition: &Proposition,
@@ -487,6 +514,7 @@ fn transform_prop(
     Ok(match proposition {
         Proposition::True => Proposition::True,
         Proposition::False => Proposition::False,
+        Proposition::GroundStringEqual(eq) => return copy_ground_string(budget, eq, depth),
         Proposition::Equal(a, b) => Proposition::Equal(
             transform_term(budget, a, transform, depth + 1)?,
             transform_term(budget, b, transform, depth + 1)?,
@@ -592,11 +620,42 @@ impl<'a> Checker<'a> {
         result
     }
 
+    fn ground_string_proposition(
+        &mut self,
+        eq: &GroundStringEquality,
+        depth: usize,
+    ) -> Result<Proposition> {
+        self.budget.visit(depth + 1)?;
+        self.budget.visit(depth + 1)?;
+        self.budget.charge(eq.byte_cost())?;
+        let (a, b) = eq.operands();
+        StringValue::from_utf8(a).map_err(|_| CheckError::InvalidGroundString)?;
+        StringValue::from_utf8(b).map_err(|_| CheckError::InvalidGroundString)?;
+        Ok(Proposition::GroundStringEqual(eq.clone()))
+    }
+
+    fn ground_string_refl(&mut self, eq: &GroundStringEquality) -> Result<()> {
+        // Revalidate and compare; charge both traversals before doing work.
+        self.budget.charge(eq.byte_cost() * 2)?;
+        let (a, b) = eq.operands();
+        let a = GroundValue::String(
+            StringValue::from_utf8(a).map_err(|_| CheckError::InvalidGroundString)?,
+        );
+        let b = GroundValue::String(
+            StringValue::from_utf8(b).map_err(|_| CheckError::InvalidGroundString)?,
+        );
+        match a.checked_eq(b) {
+            Ok(true) => Ok(()),
+            _ => Err(CheckError::GoalMismatch),
+        }
+    }
+
     fn proposition(&mut self, prop: &Proposition, depth: usize) -> Result<Proposition> {
         self.budget.visit(depth)?;
         Ok(match prop {
             Proposition::True => Proposition::True,
             Proposition::False => Proposition::False,
+            Proposition::GroundStringEqual(eq) => return self.ground_string_proposition(eq, depth),
             Proposition::Equal(a, b) => {
                 let (sort, a) = self.term(a, depth + 1)?;
                 Proposition::Equal(a, self.typed_term(b, sort, depth + 1)?)
@@ -758,6 +817,7 @@ impl<'a> Checker<'a> {
         let next = depth + 1;
         match (proof, goal.get()) {
             (Evidence::Truth, Proposition::True) => Ok(()),
+            (Evidence::Refl, Proposition::GroundStringEqual(eq)) => self.ground_string_refl(eq),
             (Evidence::Refl, Proposition::Equal(a, b)) => {
                 let _ = transform_term(self.budget, a, Transform::Copy, 0)?;
                 if a == b {
