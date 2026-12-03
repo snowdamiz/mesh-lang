@@ -341,3 +341,168 @@ fn adjacent_dispatch_shape_is_not_a_positive_decision() {
         Err(checkpoint::Error::Model(_))
     ));
 }
+
+#[test]
+fn reference_adjacent_request_binds_exact_original_source_model_and_queries() {
+    use mesh_verify_core::adjacent_reference::{Error as ReferenceError, Request};
+    let (requirement, model, bindings, source) = fixture();
+    let bind = |requirement, model, bindings, source| {
+        Request::new(requirement, model, bindings, source).unwrap()
+    };
+    let request = bind(requirement.clone(), model.clone(), bindings.clone(), source);
+    let fresh = bind(requirement.clone(), model.clone(), bindings.clone(), source);
+    request.check_fresh(&fresh).unwrap();
+    assert_eq!(request.identity(), fresh.identity());
+    assert_eq!(request.identity().len(), 64);
+    let [product, signed] = request.queries();
+    // Optional receipt of the actual generated synthetic obligations,
+    // not an accepted solver result or source-bound compiler artifact.
+    if let Some(directory) = std::env::var_os("MESH_REFERENCE_ADJACENT_QUERY_RECEIPT_DIR") {
+        use std::io::Write as _;
+        let directory = std::path::PathBuf::from(directory);
+        for (name, text) in [
+            ("product-bounds.smt2", product.as_str()),
+            ("signed-adjacent.smt2", signed.as_str()),
+            ("synthetic-request-identity.txt", request.identity()),
+        ] {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(directory.join(name))
+                .unwrap();
+            file.write_all(text.as_bytes()).unwrap();
+        }
+    }
+    assert!(product.starts_with("(set-logic QF_NRA)\n"));
+    assert!(signed.starts_with("(set-logic QF_LIA)\n"));
+    assert!(product.contains("(define-fun w () Real (* q d))"));
+    assert!(signed.contains("(define-fun n () Int arg0)"));
+    assert!(signed.contains("(define-fun d () Int arg1)"));
+    // Ensure the *same* product implications proved over Reals appear
+    // in the guarded linear integer overapproximation.
+    let bridge = product
+        .split_once("(assert (not ")
+        .unwrap()
+        .1
+        .strip_suffix("))\n(check-sat)\n")
+        .unwrap();
+    assert!(signed.contains(bridge));
+    assert!(signed.contains("(assert (or (not actual_defined) (not expected_defined)"));
+    assert!(signed.contains("(and (not inactive) (distinct p (ite (= r 0) (- q 1) q)))"));
+    for query in request.queries() {
+        let mut depth = 0;
+        for byte in query.bytes() {
+            match byte {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    assert!(depth >= 0);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(depth, 0);
+        assert!(query.ends_with("(check-sat)\n"));
+    }
+    let mut changed_source = source;
+    changed_source[0] ^= 1;
+    let source_mutant = bind(
+        requirement.clone(),
+        model.clone(),
+        bindings.clone(),
+        changed_source,
+    );
+    let mut changed_req = requirement.clone();
+    changed_req.requirement_digest = "c".repeat(64);
+    let req_mutant = bind(changed_req, model.clone(), bindings.clone(), source);
+    let mut changed_bindings = bindings.clone();
+    changed_bindings.frames[0].source_name.push_str("_changed");
+    let binding_mutant = bind(requirement.clone(), model.clone(), changed_bindings, source);
+    for mutant in [source_mutant, req_mutant, binding_mutant] {
+        assert_ne!(mutant.identity(), request.identity());
+        assert!(matches!(
+            request.check_fresh(&mutant),
+            Err(ReferenceError::ProjectMismatch)
+        ));
+    }
+
+    // Parameter identities are structural, not names or fixed positions.
+    let mut swapped = model.clone();
+    let swap = |id: &mut u32| {
+        if *id < 2 {
+            *id = 1 - *id;
+        }
+    };
+    for node in swapped.nodes.iter_mut().skip(2) {
+        match node {
+            Node::Unary { arg, .. } => swap(arg),
+            Node::Binary { lhs, rhs, .. } | Node::Division { lhs, rhs, .. } => {
+                swap(lhs);
+                swap(rhs);
+            }
+            Node::Select { condition, yes, no } => {
+                swap(condition);
+                swap(yes);
+                swap(no);
+            }
+            _ => {}
+        }
+    }
+    let swapped = bind(requirement, swapped, bindings, source);
+    assert!(swapped.queries()[1].contains("(define-fun n () Int arg1)"));
+    assert_ne!(swapped.identity(), request.identity());
+    assert!(matches!(
+        request.check_fresh(&swapped),
+        Err(ReferenceError::ProjectMismatch)
+    ));
+}
+
+#[test]
+fn reference_adjacent_exact_shape_refuses_mutated_or_unaccounted_nodes() {
+    use mesh_verify_core::adjacent_reference::{Error as ReferenceError, Request};
+    let (requirement, model, bindings, source) = fixture();
+    for (index, replacement) in [
+        (
+            9,
+            Node::Binary {
+                op: BinaryOp::Sub,
+                lhs: 3,
+                rhs: 8,
+            },
+        ),
+        (
+            5,
+            Node::Binary {
+                op: BinaryOp::Lt,
+                lhs: 1,
+                rhs: 2,
+            },
+        ),
+        (
+            20,
+            Node::Binary {
+                op: BinaryOp::Sub,
+                lhs: 19,
+                rhs: 12,
+            },
+        ),
+    ] {
+        let mut mutant = model.clone();
+        mutant.nodes[index] = replacement;
+        assert!(mutant.validate().is_ok());
+        assert!(matches!(
+            Request::new(requirement.clone(), mutant, bindings.clone(), source),
+            Err(ReferenceError::Ineligible)
+        ));
+    }
+    let mut extra = model;
+    extra.nodes.push(Node::Int(7));
+    let mut trace = bindings;
+    trace.frames[1].end += 1;
+    assert!(extra.validate().is_ok());
+    trace.validate(&extra).unwrap();
+    assert!(matches!(
+        Request::new(requirement, extra, trace, source),
+        Err(ReferenceError::Ineligible)
+    ));
+}

@@ -103,6 +103,13 @@ pub(crate) fn check_reference_model(
     reference::check(model, names)
 }
 
+#[cfg(test)]
+pub(crate) fn check_reference_adjacent_request(
+    request: &mesh_verify_core::adjacent_reference::Request,
+) -> Result<(), EncodingError> {
+    reference::Solver::configured()?.prove_adjacent_queries(request.queries())
+}
+
 fn scalar_sort(ty: &MirType) -> Result<Sort, String> {
     match ty {
         MirType::Int => Ok(Sort::Int),
@@ -1707,6 +1714,44 @@ end
     fn kills_and_reaps_a_solver_that_exceeds_its_deadline() {
         let solver = Solver::new("/bin/sleep".into(), 30);
         assert_eq!(solver.run(&["10"], ""), Err(solver_timeout()));
+    }
+
+    #[test]
+    #[ignore = "requires pinned Z3; selected by the authoritative pinned_z3 filter"]
+    fn pinned_z3_adjacent_reference_exact_checked_sources_and_false_obligations() {
+        assert!(
+            std::env::var_os("MESH_VERIFY_Z3").is_some(),
+            "explicit pinned reference lane required"
+        );
+        // Both actual checked projects rebuild their exact source identity
+        // and run both mathematics queries on the fresh request.
+        let request = crate::verify::pinned_adjacent_reference_sources();
+        let mut false_product = (*request.queries()).clone();
+        false_product[0] = false_product[0].replace("(<= q w)", "(< q w)");
+        assert_ne!(&false_product[0], &request.queries()[0]);
+        let error = Solver::configured()
+            .unwrap()
+            .prove_adjacent_queries(&false_product)
+            .unwrap_err();
+        assert_eq!(error.code, Code::LawUnverified);
+        assert_eq!(
+            error.reason,
+            "reference adjacent mathematical obligation is satisfiable"
+        );
+
+        let mut false_result = (*request.queries()).clone();
+        false_result[1] =
+            false_result[1].replace("(ite (= r 0) q (+ q 1))", "(ite (= r 0) q (+ q 2))");
+        assert_ne!(&false_result[1], &request.queries()[1]);
+        let error = Solver::configured()
+            .unwrap()
+            .prove_adjacent_queries(&false_result)
+            .unwrap_err();
+        assert_eq!(error.code, Code::LawUnverified);
+        assert_eq!(
+            error.reason,
+            "reference adjacent mathematical obligation is satisfiable"
+        );
     }
 
     #[test]

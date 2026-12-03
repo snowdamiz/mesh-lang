@@ -3563,6 +3563,12 @@ mod native_named_identity_tests {
 mod assess_observation_tests;
 
 #[cfg(test)]
+pub(crate) fn pinned_adjacent_reference_sources() -> mesh_verify_core::adjacent_reference::Request {
+    contextual_admission_tests::prove_reference_adjacent_generic();
+    assess_observation_tests::prove_reference_adjacent_archived()
+}
+
+#[cfg(test)]
 mod contextual_admission_tests {
     use super::*;
     use mesh_codegen::mir::lower::LoweredSignature;
@@ -7434,5 +7440,63 @@ end
             "{}",
             error.reason
         );
+    }
+
+    pub(super) fn prove_reference_adjacent_generic() {
+        use mesh_verify_core::adjacent_reference::{Error, Request};
+        // Deliberately use different source/module/parameter spellings.
+        const SOURCE: &str = "pub fn cover(width :: Int, step :: Int) -> Int do\n  if width <= 0 || step <= 0 do\n    0\n  else\n    1 + (width - 1) / step\n  end\nend\n";
+        const LAW: &str = "from GuardedProbe import cover\nlaw cover(width :: Int, step :: Int) -> Int do\n  if width <= 0 || step <= 0 do\n    0\n  else if width % step == 0 do\n    width / step\n  else\n    width / step + 1\n  end\nend\n";
+        let bind = |source: &str, law: &str| {
+            let fixture = fixture("guarded_probe.mpl", source, law);
+            let bound = adjacent_checkpoint::checked_obligation(
+                &fixture.law,
+                &fixture.project,
+                &fixture.checked,
+                &fixture.modules,
+                &fixture.signatures,
+            )
+            .unwrap();
+            Request::new(
+                bound.requirement,
+                bound.model,
+                bound.bindings,
+                bound.source_digest,
+            )
+        };
+        let original = bind(SOURCE, LAW).unwrap();
+        verify_solver::check_reference_adjacent_request(&original).unwrap();
+        let fresh = bind(SOURCE, LAW).unwrap();
+        original.check_fresh(&fresh).unwrap();
+        verify_solver::check_reference_adjacent_request(&fresh).unwrap();
+        let changed_import = bind(
+            SOURCE,
+            &LAW.replace("GuardedProbe import", "GuardedProbe\timport"),
+        )
+        .unwrap();
+        assert!(matches!(
+            original.check_fresh(&changed_import),
+            Err(Error::ProjectMismatch)
+        ));
+        let changed = bind(&SOURCE.replace("1 + (width - 1)", "2 + (width - 1)"), LAW);
+        assert!(matches!(changed, Err(Error::Ineligible)));
+        let eager = fixture(
+            "guarded_probe.mpl",
+            &SOURCE.replace("  if width <= 0", "  let ignored = 1 / 0\n  if width <= 0"),
+            LAW,
+        );
+        let error = adjacent_checkpoint::checked_obligation(
+            &eager.law,
+            &eager.project,
+            &eager.checked,
+            &eager.modules,
+            &eager.signatures,
+        )
+        .err()
+        .expect("eager partial arithmetic must not reach the reference query");
+        assert_eq!(error.code, Code::LawUnsupported);
+        assert!(error
+            .reason
+            .contains("unsupported integer division or remainder with eager bindings"));
     }
 }

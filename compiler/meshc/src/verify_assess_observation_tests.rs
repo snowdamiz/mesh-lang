@@ -1626,3 +1626,55 @@ fn authentic_round_up_adjacent_artifact_issues_and_replays_fresh_checked_source(
         .is_err());
     }
 }
+
+/// Executed only from the explicitly selected pinned Z3 compiler lane.
+/// This is a fresh reference proof request, not a native artifact or an
+/// assumption of the previously issued BDD evidence.
+pub(super) fn prove_reference_adjacent_archived() -> mesh_verify_core::adjacent_reference::Request {
+    use mesh_verify_core::adjacent_reference::{Error, Request};
+    let bind = |fixture: &Fixture| {
+        let bound = adjacent_checkpoint::checked_obligation(
+            &fixture.laws["round_up"],
+            &fixture.project,
+            &fixture.checked,
+            &fixture.modules,
+            &fixture.signatures,
+        )
+        .unwrap();
+        assert_eq!(bound.requirement.requirement_digest, ROUND_UP_REQUIREMENT);
+        Request::new(
+            bound.requirement,
+            bound.model,
+            bound.bindings,
+            bound.source_digest,
+        )
+    };
+    let fixture = Fixture::new(None);
+    let original = bind(&fixture).unwrap();
+    verify_solver::check_reference_adjacent_request(&original).unwrap();
+    let fresh = bind(&Fixture::new(None)).unwrap();
+    original.check_fresh(&fresh).unwrap();
+    verify_solver::check_reference_adjacent_request(&fresh).unwrap();
+    let whitespace = bind(&Fixture::new(Some((
+        "1 + (value - 1) / unit",
+        "1 + (value - 1)/ unit ",
+    ))))
+    .unwrap();
+    assert!(matches!(
+        original.check_fresh(&whitespace),
+        Err(Error::ProjectMismatch)
+    ));
+    for (before, after) in [
+        ("1 + (value - 1) / unit", "2 + (value - 1) / unit"),
+        (
+            "if value <= 0 || unit <= 0 do",
+            "if value <= 0 || unit <  0 do",
+        ),
+    ] {
+        assert!(matches!(
+            bind(&Fixture::new(Some((before, after)))),
+            Err(Error::Ineligible)
+        ));
+    }
+    original
+}

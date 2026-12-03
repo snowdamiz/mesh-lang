@@ -274,7 +274,7 @@ impl Solver {
             .ok_or_else(solver_timeout)
     }
 
-    pub(super) fn solve(&self, query: &Query) -> Result<Verdict, EncodingError> {
+    fn check_version(&self) -> Result<(), EncodingError> {
         let version = self.run(&["--version"], "")?;
         let mut words = version.split_whitespace();
         if (words.next(), words.next(), words.next())
@@ -288,7 +288,11 @@ impl Solver {
                 ),
             ));
         }
+        Ok(())
+    }
 
+    pub(super) fn solve(&self, query: &Query) -> Result<Verdict, EncodingError> {
+        self.check_version()?;
         let status = self.run_query(query, "(get-info :reason-unknown)\n")?;
         match solver_response(&status) {
             Some(("unsat", reason)) if reason.trim() == "(:reason-unknown \"\")" => {
@@ -331,6 +335,26 @@ impl Solver {
                 "unexpected Z3 check-sat response",
             )),
         }
+    }
+
+    /// Held positive mathematical reference prerequisite. Both queries
+    /// share one existing configured deadline and the exact pinned version.
+    /// No native verifier, fallback, witness or stored answer participates.
+    #[cfg(test)]
+    pub(super) fn prove_adjacent_queries(
+        &self,
+        queries: &[String; 2],
+    ) -> Result<(), EncodingError> {
+        self.check_version()?;
+        for query in queries {
+            let timeout_ms = self.remaining()?.as_millis().max(1);
+            let input =
+                format!("(set-option :timeout {timeout_ms})\n{query}(get-info :reason-unknown)\n");
+            let response = self.run(&["-in", "-smt2"], &input)?;
+            positive_response(&response)?;
+            self.remaining()?;
+        }
+        Ok(())
     }
 
     fn run_query(&self, query: &Query, follow_up: &str) -> Result<String, EncodingError> {
@@ -381,6 +405,26 @@ pub(super) fn solver_timeout() -> EncodingError {
 fn solver_response(output: &str) -> Option<(&str, &str)> {
     let (status, remainder) = output.split_once('\n')?;
     Some((status.trim_end_matches('\r'), remainder))
+}
+
+#[cfg(test)]
+fn positive_response(response: &str) -> Result<(), EncodingError> {
+    match solver_response(response) {
+        Some(("unsat", reason)) if reason.trim() == "(:reason-unknown \"\")" => Ok(()),
+        Some(("unknown", reason)) if reason.trim() == "(:reason-unknown \"timeout\")" => {
+            Err(solver_timeout())
+        }
+        Some(("sat", reason)) if reason.trim() == "(:reason-unknown \"\")" => {
+            Err(EncodingError::new(
+                Code::LawUnverified,
+                "reference adjacent mathematical obligation is satisfiable",
+            ))
+        }
+        _ => Err(EncodingError::new(
+            Code::LawUnverified,
+            "reference adjacent mathematical obligation was not proved unsatisfiable",
+        )),
+    }
 }
 
 fn executable_error(executable: &OsStr, error: std::io::Error) -> String {
@@ -465,5 +509,36 @@ pub(super) fn parse_scalar(value: &str, sort: Sort) -> Option<Json> {
             let bits = u64::from_str_radix(digits, radix).ok()?;
             Some(Json::from(bits as i64))
         }
+    }
+}
+
+#[cfg(test)]
+mod adjacent_response_tests {
+    use super::*;
+
+    #[test]
+    fn adjacent_positive_reference_requires_exact_unsat_and_one_live_deadline() {
+        assert!(positive_response("unsat\n(:reason-unknown \"\")\n").is_ok());
+        for response in [
+            "sat\n(:reason-unknown \"\")\n",
+            "unknown\n(:reason-unknown \"incomplete\")\n",
+            "unsat\n(:reason-unknown \"\")\nsat\n",
+            "unsat\n",
+        ] {
+            assert_eq!(
+                positive_response(response).unwrap_err().code,
+                Code::LawUnverified
+            );
+        }
+        assert_eq!(
+            positive_response("unknown\n(:reason-unknown \"timeout\")\n"),
+            Err(solver_timeout())
+        );
+        let absent = tempfile::tempdir().unwrap();
+        let solver = Solver::new(absent.path().join("missing-z3").into_os_string(), 0);
+        assert_eq!(
+            solver.prove_adjacent_queries(&[String::new(), String::new()]),
+            Err(solver_timeout())
+        );
     }
 }
