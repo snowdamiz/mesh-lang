@@ -1,8 +1,9 @@
 //! Exact String values and bounded, untrusted literal syntax.
 //!
 //! Closed equality has its own admitted source/artifact fragment. Symbolic
-//! String terms are in-memory first-order proof syntax only; dependent,
-//! executable, named-source and current wire domains do not admit them.
+//! String terms are first-order proof syntax with a separate held replay
+//! domain; dependent, executable, named-source and legacy wire domains do
+//! not admit them.
 
 use crate::proof::{Sort, Term};
 

@@ -16,6 +16,7 @@ use std::{
 };
 
 pub mod closed_string;
+pub mod symbolic_string;
 
 pub const FORMAT: &str = "mesh-native-proof-replay";
 pub const ARTIFACT_VERSION: u32 = 2;
@@ -101,6 +102,7 @@ pub enum ProofReplayError {
     ProjectDeclarationMismatch,
     UnadmittedGroundString,
     UnadmittedSymbolicString,
+    MissingSymbolicString,
     Evidence(proof::CheckError),
 }
 
@@ -149,6 +151,10 @@ impl fmt::Display for ProofReplayError {
                 f,
                 "symbolic String syntax is not admitted by this proof artifact format"
             ),
+            Self::MissingSymbolicString => write!(
+                f,
+                "symbolic String proof artifact requires symbolic String syntax"
+            ),
             Self::Evidence(error) => write!(f, "invalid proof replay evidence: {error}"),
         }
     }
@@ -182,7 +188,11 @@ fn limit(resource: &'static str, length: usize, bound: usize) -> Result<()> {
 // Serde subsequently checks grammar, types and EOF, and canonical reencoding
 // checks the exact wire representation. No recursion or allocations here.
 fn preflight(bytes: &[u8]) -> Result<()> {
-    limit("artifact bytes", bytes.len(), MAX_ARTIFACT_BYTES)?;
+    preflight_bounded(bytes, MAX_ARTIFACT_BYTES, MAX_JSON_DEPTH)
+}
+
+fn preflight_bounded(bytes: &[u8], max_bytes: usize, max_depth: usize) -> Result<()> {
+    limit("artifact bytes", bytes.len(), max_bytes)?;
     let mut depth = 0usize;
     let mut tokens = 0usize;
     let mut i = 0usize;
@@ -190,7 +200,7 @@ fn preflight(bytes: &[u8]) -> Result<()> {
         match bytes[i] {
             b'{' | b'[' => {
                 depth += 1;
-                limit("JSON depth", depth, MAX_JSON_DEPTH)?;
+                limit("JSON depth", depth, max_depth)?;
                 tokens += 1;
                 i += 1;
             }
@@ -246,15 +256,17 @@ fn preflight(bytes: &[u8]) -> Result<()> {
 
 // Bound output allocation even for mutated in-memory artifacts. AST limits
 // additionally bound serializer recursion before this writer is used.
-#[derive(Default)]
-struct BoundedWriter(Vec<u8>);
+struct BoundedWriter {
+    bytes: Vec<u8>,
+    limit: usize,
+}
 
 impl io::Write for BoundedWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > MAX_ARTIFACT_BYTES - self.0.len() {
+        if bytes.len() > self.limit - self.bytes.len() {
             return Err(io::Error::other("proof replay bytes limit exceeded"));
         }
-        self.0.extend_from_slice(bytes);
+        self.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -263,18 +275,25 @@ impl io::Write for BoundedWriter {
 }
 
 fn bounded_json(value: &impl Serialize) -> Result<Vec<u8>> {
-    let mut output = BoundedWriter::default();
+    bounded_json_with_limit(value, MAX_ARTIFACT_BYTES)
+}
+
+fn bounded_json_with_limit(value: &impl Serialize, max_bytes: usize) -> Result<Vec<u8>> {
+    let mut output = BoundedWriter {
+        bytes: Vec::new(),
+        limit: max_bytes,
+    };
     serde_json::to_writer(&mut output, value).map_err(|error| {
         if error.is_io() {
             ProofReplayError::LimitExceeded {
                 resource: "artifact bytes",
-                limit: MAX_ARTIFACT_BYTES,
+                limit: max_bytes,
             }
         } else {
             ProofReplayError::Json(error)
         }
     })?;
-    Ok(output.0)
+    Ok(output.bytes)
 }
 
 // All recursive AST positions, including evidence annotations, share one
@@ -286,15 +305,55 @@ enum Node<'a> {
     Evidence(&'a Evidence),
 }
 
-fn legacy_sort(sort: Sort) -> Result<()> {
-    if sort == Sort::String {
-        Err(ProofReplayError::UnadmittedSymbolicString)
-    } else {
+// The explicit legacy gate stays independent of the Serde representation.
+// The symbolic domain visits exactly the same AST positions, including proof
+// annotations, and imposes a cumulative budget on literal bytes.
+enum AstDomain {
+    Legacy,
+    SymbolicString { found: bool, literal_bytes: usize },
+}
+
+impl AstDomain {
+    fn sort(&mut self, sort: Sort) -> Result<()> {
+        if sort == Sort::String {
+            self.symbolic(0)?;
+        }
         Ok(())
+    }
+
+    fn symbolic(&mut self, bytes: usize) -> Result<()> {
+        match self {
+            Self::Legacy => Err(ProofReplayError::UnadmittedSymbolicString),
+            Self::SymbolicString {
+                found,
+                literal_bytes,
+            } => {
+                *found = true;
+                *literal_bytes += bytes;
+                limit(
+                    "symbolic String literal bytes",
+                    *literal_bytes,
+                    symbolic_string::MAX_TOTAL_LITERAL_BYTES,
+                )
+            }
+        }
+    }
+
+    fn finish(self) -> Result<()> {
+        match self {
+            Self::SymbolicString { found: false, .. } => {
+                Err(ProofReplayError::MissingSymbolicString)
+            }
+            _ => Ok(()),
+        }
     }
 }
 
 fn bound_ast(declarations: &[Declaration]) -> Result<()> {
+    bound_ast_in_domain(declarations, AstDomain::Legacy)
+}
+
+fn bound_ast_in_domain(declarations: &[Declaration], mut domain: AstDomain) -> Result<()> {
     limit("declarations", declarations.len(), MAX_DECLARATIONS)?;
     use Node::{Evidence as E, Proposition as P, Term as T};
     let mut nodes = 0;
@@ -302,7 +361,7 @@ fn bound_ast(declarations: &[Declaration]) -> Result<()> {
     for declaration in declarations {
         match declaration {
             Declaration::Definition { sort, body, .. } => {
-                legacy_sort(*sort)?;
+                domain.sort(*sort)?;
                 pending.push((T(body), 1));
             }
             Declaration::Theorem {
@@ -330,9 +389,7 @@ fn bound_ast(declarations: &[Declaration]) -> Result<()> {
                     push(T(a));
                     push(T(b));
                 }
-                T(Term::StringLiteral(_)) => {
-                    return Err(ProofReplayError::UnadmittedSymbolicString)
-                }
+                T(Term::StringLiteral(value)) => domain.symbolic(value.bytes().len())?,
                 T(
                     Term::Bool(_)
                     | Term::Int(_)
@@ -345,7 +402,7 @@ fn bound_ast(declarations: &[Declaration]) -> Result<()> {
                     push(T(b));
                 }
                 P(Proposition::Forall(sort, body) | Proposition::Exists(sort, body)) => {
-                    legacy_sort(*sort)?;
+                    domain.sort(*sort)?;
                     push(P(body));
                 }
                 P(Proposition::Implies(a, b) | Proposition::And(a, b) | Proposition::Or(a, b)) => {
@@ -392,7 +449,7 @@ fn bound_ast(declarations: &[Declaration]) -> Result<()> {
                     universal,
                     witness,
                 }) => {
-                    legacy_sort(*sort)?;
+                    domain.sort(*sort)?;
                     push(P(body));
                     push(E(universal));
                     push(T(witness));
@@ -428,7 +485,7 @@ fn bound_ast(declarations: &[Declaration]) -> Result<()> {
                     equality,
                     evidence,
                 }) => {
-                    legacy_sort(*sort)?;
+                    domain.sort(*sort)?;
                     push(T(from));
                     push(T(to));
                     push(P(predicate));
@@ -444,7 +501,7 @@ fn bound_ast(declarations: &[Declaration]) -> Result<()> {
             }
         }
     }
-    Ok(())
+    domain.finish()
 }
 
 fn target(r: &ProofRequirement) -> (&str, &str, &str, usize, &str) {
@@ -618,6 +675,37 @@ fn obligation_digest(
     Ok(format!("{:x}", hash.finalize()))
 }
 
+// Compare against a freshly supplied semantic context, never trust a digest
+// alone. The saved side has already been structurally bounded and checked.
+fn match_expected_semantics(
+    saved_requirements: &[ProofRequirement],
+    saved_declarations: &[Declaration],
+    requirements: &[ProofRequirement],
+    declarations: &[Declaration],
+) -> Result<()> {
+    if requirements.len() != saved_requirements.len() {
+        return Err(ProofReplayError::ProjectRequirementMismatch);
+    }
+    validate_requirement_fields_all(requirements)
+        .map_err(|_| ProofReplayError::ProjectRequirementMismatch)?;
+    let mut ordered: Vec<_> = requirements.iter().collect();
+    ordered.sort_by(|a, b| target(a).cmp(&target(b)));
+    if !saved_requirements.iter().eq(ordered) {
+        return Err(ProofReplayError::ProjectRequirementMismatch);
+    }
+    // The artifact side is already depth/size bounded. Structural
+    // comparison visits only matching prefixes of the regenerated trees.
+    if declarations.len() != saved_declarations.len()
+        || !saved_declarations
+            .iter()
+            .map(SemanticDeclaration::from)
+            .eq(declarations.iter().map(SemanticDeclaration::from))
+    {
+        return Err(ProofReplayError::ProjectDeclarationMismatch);
+    }
+    Ok(())
+}
+
 impl ProofArtifact {
     /// Construct an unbound artifact for a pure logic model.
     pub fn new(
@@ -731,28 +819,12 @@ impl ProofArtifact {
         declarations: &[Declaration],
     ) -> Result<()> {
         self.check()?;
-        if requirements.len() != self.requirements.len() {
-            return Err(ProofReplayError::ProjectRequirementMismatch);
-        }
-        validate_requirement_fields_all(requirements)
-            .map_err(|_| ProofReplayError::ProjectRequirementMismatch)?;
-        let mut ordered: Vec<_> = requirements.iter().collect();
-        ordered.sort_by(|a, b| target(a).cmp(&target(b)));
-        if !self.requirements.iter().eq(ordered) {
-            return Err(ProofReplayError::ProjectRequirementMismatch);
-        }
-        // The artifact side is already depth/size bounded. Structural
-        // comparison visits only matching prefixes of the regenerated trees.
-        if declarations.len() != self.declarations.len()
-            || !self
-                .declarations
-                .iter()
-                .map(SemanticDeclaration::from)
-                .eq(declarations.iter().map(SemanticDeclaration::from))
-        {
-            return Err(ProofReplayError::ProjectDeclarationMismatch);
-        }
-        Ok(())
+        match_expected_semantics(
+            &self.requirements,
+            &self.declarations,
+            requirements,
+            declarations,
+        )
     }
 
     fn check_structure(&self) -> Result<()> {

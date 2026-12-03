@@ -3,8 +3,8 @@
 //!
 //! This module does not elaborate Mesh programs or certify model extraction.
 //! Serde implementations describe raw, untrusted syntax, not checked facts.
-//! Use the bounded `crate::proof_replay::ProofArtifact::decode` entry point
-//! for external recursive syntax, not direct generic deserialization.
+//! Use the bounded replay decoder for the corresponding wire domain
+//! (legacy or held symbolic String), not direct generic deserialization.
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -32,7 +32,7 @@ pub enum Sort {
     /// finite-domain interpretation of the sort.
     Nat,
     /// Exact Unicode scalar sequences, represented by canonical UTF-8.
-    /// In-memory proof syntax only; not in any existing wire domain.
+    /// Legacy Serde excludes it; only the held symbolic replay domain encodes it.
     #[serde(skip)]
     String,
 }
