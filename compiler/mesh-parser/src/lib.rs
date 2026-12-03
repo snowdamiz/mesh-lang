@@ -10,8 +10,8 @@ pub mod cst;
 pub mod error;
 pub mod law;
 pub mod logic;
-pub mod string_literal;
 mod parser;
+pub mod string_literal;
 pub mod syntax_kind;
 pub mod test_harness;
 
