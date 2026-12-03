@@ -4,11 +4,11 @@ mod publish;
 mod registry;
 mod search;
 
+use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::process;
 
 use clap::{Parser, Subcommand};
-use colored::Colorize;
 use mesh_diagnostics::{Code, Diagnostic, Format, Reporter};
 
 const DEFAULT_REGISTRY: &str = "https://api.packages.meshlang.dev";
@@ -106,18 +106,22 @@ enum Commands {
 
 fn main() {
     let cli = Cli::parse_or_report();
-    if cli.no_color || cli.json {
-        colored::control::set_override(false);
-    }
+    let marker = success_marker(cli.no_color || cli.json);
     let mut reporter = Reporter::stderr(Format::for_cli(cli.json, cli.no_color));
     let json_mode = cli.json;
 
     let result = match cli.command {
-        Commands::Login { token } => run_login(token, json_mode),
-        Commands::Publish { registry } => publish::run(&PathBuf::from("."), &registry, json_mode),
-        Commands::Install { name, registry } => {
-            install::run(&PathBuf::from("."), name.as_deref(), &registry, json_mode)
+        Commands::Login { token } => run_login(token, json_mode, &marker),
+        Commands::Publish { registry } => {
+            publish::run(&PathBuf::from("."), &registry, json_mode, &marker)
         }
+        Commands::Install { name, registry } => install::run(
+            &PathBuf::from("."),
+            name.as_deref(),
+            &registry,
+            json_mode,
+            &marker,
+        ),
         Commands::Search { query, registry } => search::run(&query, &registry, json_mode),
         Commands::Update => run_update(json_mode),
     };
@@ -126,6 +130,21 @@ fn main() {
         reporter.emit(error);
     }
     process::exit(reporter.finish().exit_code());
+}
+
+// Keep the package status lines' stdout color policy separate from diagnostics
+// on stderr. Explicit CLI flags override even CLICOLOR_FORCE.
+fn success_marker(no_color: bool) -> String {
+    let force = std::env::var("CLICOLOR_FORCE").is_ok_and(|value| value != "0");
+    let automatic = std::env::var("NO_COLOR").is_err()
+        && !std::env::var("CLICOLOR").is_ok_and(|value| value == "0")
+        && io::stdout().is_terminal();
+    let style = if !no_color && (force || automatic) {
+        anstyle::AnsiColor::Green.on_default().bold()
+    } else {
+        anstyle::Style::new()
+    };
+    format!("{style}✓{style:#}")
 }
 
 fn run_update(json_mode: bool) -> Result<(), Diagnostic> {
@@ -142,7 +161,7 @@ fn run_update(json_mode: bool) -> Result<(), Diagnostic> {
     Ok(())
 }
 
-fn run_login(token: Option<String>, json_mode: bool) -> Result<(), Diagnostic> {
+fn run_login(token: Option<String>, json_mode: bool, marker: &str) -> Result<(), Diagnostic> {
     let token = match token {
         Some(t) => t,
         None => {
@@ -178,7 +197,7 @@ fn run_login(token: Option<String>, json_mode: bool) -> Result<(), Diagnostic> {
     } else {
         println!(
             "{} Token saved to {}",
-            "✓".green().bold(),
+            marker,
             auth::credentials_path().display()
         );
     }

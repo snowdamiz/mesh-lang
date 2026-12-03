@@ -4,7 +4,6 @@ use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use colored::Colorize;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use indicatif::{ProgressBar, ProgressStyle};
@@ -13,7 +12,12 @@ use tar::Builder;
 
 use mesh_pkg::Manifest;
 
-pub fn run(project_dir: &Path, registry: &str, json_mode: bool) -> Result<(), Diagnostic> {
+pub fn run(
+    project_dir: &Path,
+    registry: &str,
+    json_mode: bool,
+    marker: &str,
+) -> Result<(), Diagnostic> {
     // Read manifest
     let manifest_path = project_dir.join("mesh.toml");
     let manifest = Manifest::from_file(&manifest_path)?;
@@ -44,7 +48,7 @@ pub fn run(project_dir: &Path, registry: &str, json_mode: bool) -> Result<(), Di
             serde_json::json!({ "status": "ok", "name": name, "version": version, "sha256": sha256 })
         );
     } else {
-        println!("{} Published {}@{}", "✓".green().bold(), name, version);
+        println!("{} Published {}@{}", marker, name, version);
         println!("  SHA-256: {}", sha256);
     }
 
