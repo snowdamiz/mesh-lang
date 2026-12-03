@@ -33,6 +33,9 @@ use mesh_verify_core::replay::Requirement;
 
 #[path = "verify_adjacent.rs"]
 mod adjacent_checkpoint;
+#[cfg(test)]
+#[path = "verify_adjacent_lean.rs"]
+mod adjacent_lean;
 #[path = "verify_logic.rs"]
 mod logic;
 #[path = "verify_private_helpers.rs"]
@@ -3659,6 +3662,12 @@ pub(crate) fn pinned_adjacent_reference_sources() -> mesh_verify_core::adjacent_
 #[cfg(test)]
 pub(crate) fn pinned_adjacent_reference_wire_reproof() {
     assess_observation_tests::reference_request_wire_reproof();
+}
+
+#[cfg(test)]
+pub(crate) fn pinned_adjacent_lean_reference() {
+    contextual_admission_tests::prove_lean_adjacent_generic();
+    assess_observation_tests::prove_lean_adjacent_archived();
 }
 
 #[cfg(test)]
@@ -7591,5 +7600,52 @@ end
         assert!(error
             .reason
             .contains("unsupported integer division or remainder with eager bindings"));
+    }
+
+    pub(super) fn prove_lean_adjacent_generic() {
+        use mesh_verify_core::adjacent_reference::{Error, Request};
+        // Reverse the parameter order relative to the archived function:
+        // the same shape theorem must bind the actual checked input slots.
+        const SOURCE: &str = "pub fn cover(step :: Int, width :: Int) -> Int do\n  if width <= 0 || step <= 0 do\n    0\n  else\n    1 + (width - 1) / step\n  end\nend\n";
+        const LAW: &str = "from GuardedProbe import cover\nlaw cover(step :: Int, width :: Int) -> Int do\n  if width <= 0 || step <= 0 do\n    0\n  else if width % step == 0 do\n    width / step\n  else\n    width / step + 1\n  end\nend\n";
+        let bind = |source: &str, law: &str| {
+            let fixture = fixture("guarded_probe.mpl", source, law);
+            let bound = adjacent_checkpoint::checked_obligation(
+                &fixture.law,
+                &fixture.project,
+                &fixture.checked,
+                &fixture.modules,
+                &fixture.signatures,
+            )
+            .unwrap();
+            Request::new(
+                bound.requirement,
+                bound.model,
+                bound.bindings,
+                bound.source_digest,
+            )
+            .map(adjacent_lean::LeanRequest::new)
+        };
+        let original = bind(SOURCE, LAW).unwrap();
+        assert!(original
+            .source()
+            .contains("MeshAdjacentReference.guarded arg1 arg0 h1 h0"));
+        original.check_and_export().unwrap();
+        let fresh = bind(SOURCE, LAW).unwrap();
+        original.check_fresh(&fresh).unwrap();
+        fresh.check_and_export().unwrap();
+        let changed = bind(
+            SOURCE,
+            &LAW.replace("GuardedProbe import", "GuardedProbe\timport"),
+        )
+        .unwrap();
+        assert_eq!(
+            original.check_fresh(&changed).unwrap_err().code,
+            Code::ProofReplayMismatch
+        );
+        assert!(matches!(
+            bind(&SOURCE.replace("1 + (width - 1)", "2 + (width - 1)"), LAW),
+            Err(Error::Ineligible)
+        ));
     }
 }

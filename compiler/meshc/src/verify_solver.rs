@@ -1785,6 +1785,18 @@ end
     }
 
     #[test]
+    #[ignore = "requires pinned Lean and ConLeche; selected by the authoritative pinned_z3 filter"]
+    fn pinned_z3_adjacent_lean_independent_mathematical_export_and_fresh_source() {
+        // This test name follows the existing selected reference lane;
+        // it actually uses Lean + independent ConLeche, not Z3.
+        assert!(
+            std::env::var_os("MESH_VERIFY_LEAN").is_some(),
+            "explicit pinned reference lane required"
+        );
+        crate::verify::pinned_adjacent_lean_reference();
+    }
+
+    #[test]
     #[ignore = "requires optional pinned Z3; set MESH_VERIFY_Z3 or put it on PATH"]
     fn pinned_z3_verifies_and_finds_a_witness_beyond_the_finite_sweep() {
         let law = lower(LAW, "");

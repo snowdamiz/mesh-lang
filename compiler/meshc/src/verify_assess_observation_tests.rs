@@ -1739,3 +1739,56 @@ pub(super) fn reference_request_wire_reproof() {
         .is_err());
     }
 }
+
+/// No Z3 query or native proof is used to check this formal prerequisite.
+pub(super) fn prove_lean_adjacent_archived() {
+    use mesh_verify_core::adjacent_reference::{Error, Request};
+    let bind = |fixture: &Fixture| {
+        let bound = adjacent_checkpoint::checked_obligation(
+            &fixture.laws["round_up"],
+            &fixture.project,
+            &fixture.checked,
+            &fixture.modules,
+            &fixture.signatures,
+        )
+        .unwrap();
+        assert_eq!(bound.requirement.requirement_digest, ROUND_UP_REQUIREMENT);
+        Request::new(
+            bound.requirement,
+            bound.model,
+            bound.bindings,
+            bound.source_digest,
+        )
+        .map(adjacent_lean::LeanRequest::new)
+    };
+    let original = bind(&Fixture::new(None)).unwrap();
+    assert!(original
+        .source()
+        .contains("MeshAdjacentReference.guarded arg0 arg1 h0 h1"));
+    original.check_and_export().unwrap();
+    let fresh = bind(&Fixture::new(None)).unwrap();
+    original.check_fresh(&fresh).unwrap();
+    fresh.check_and_export().unwrap();
+    let stale = bind(&Fixture::new(Some((
+        "1 + (value - 1) / unit",
+        "1 + (value - 1)/ unit ",
+    ))))
+    .unwrap();
+    assert_eq!(
+        original.check_fresh(&stale).unwrap_err().code,
+        Code::ProofReplayMismatch
+    );
+    for (before, after) in [
+        ("1 + (value - 1) / unit", "2 + (value - 1) / unit"),
+        (
+            "if value <= 0 || unit <= 0 do",
+            "if value <= 0 || unit <  0 do",
+        ),
+    ] {
+        assert!(matches!(
+            bind(&Fixture::new(Some((before, after)))),
+            Err(Error::Ineligible)
+        ));
+    }
+    original.reject_false_theorem();
+}

@@ -257,6 +257,14 @@ impl Request {
         &self.identity
     }
 
+    /// The numerator and divisor positions in the independently matched
+    /// original DAG, for another typed reference renderer. No name-based
+    /// or SMT-text inference is used.
+    pub fn parameter_order(&self) -> [u32; 2] {
+        let numerator = numerator_slot(&self.model).expect("validated reference request");
+        [numerator, 1 - numerator]
+    }
+
     /// Informational identity, not a solver result, proof, or verdict.
     pub fn report(&self) -> Result<RequestReport, Error> {
         Ok(RequestReport {
