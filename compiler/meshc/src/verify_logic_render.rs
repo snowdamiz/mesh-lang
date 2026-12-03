@@ -9,6 +9,10 @@ pub(super) mod model;
 pub(super) use model::builtin_constructor;
 use model::*;
 
+#[cfg(test)]
+#[path = "verify_logic_closed_string.rs"]
+mod closed_string;
+
 const SIGNED_INT_ORDER: &str = "
 local instance (priority := high) : LT (BitVec 64) where
   lt left right := _root_.BitVec.slt left right = true
@@ -139,10 +143,6 @@ fn is_lean_identifier(part: &str) -> bool {
     matches!(bytes.next(), Some(b'a'..=b'z' | b'A'..=b'Z' | b'_'))
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'\''))
         && part != "_"
-}
-
-fn declaration_symbol(id: DeclId) -> String {
-    format!("mesh_logic_decl_{}", id.0)
 }
 
 fn local_symbol(id: LocalId) -> String {
@@ -543,6 +543,36 @@ mod tests {
     use super::*;
     use crate::verify_proof::{check_artifact, Settings, PRELUDE};
     use mesh_parser::logic::parse;
+
+    #[test]
+    fn held_closed_string_uses_existing_reference_checker_when_available() {
+        if std::env::var_os("MESH_VERIFY_LEAN").is_none() {
+            return;
+        }
+        for (right, expected) in [(r#""\u{e9}\0""#, true), (r#""e\u{301}\0""#, false)] {
+            let source =
+                format!("logic\ntheorem held() do \"é\\0\" == {right} end\nproof held do refl end");
+            let parsed = mesh_parser::logic::closed_string::parse(&source).unwrap();
+            let prepared = closed_string::prepare(&parsed).unwrap();
+            assert_eq!(prepared.source().source(), source);
+            assert!(prepared.proof_span().start < prepared.proof_span().end);
+            assert!(matches!(
+                prepared.declaration(),
+                mesh_verify_core::proof::Declaration::Theorem { .. }
+            ));
+            assert_eq!(prepared.check_native().is_ok(), expected);
+            let (source, symbol) = prepared.render_reference().unwrap();
+            let checked = check_artifact(
+                format!("{PRELUDE}{source}"),
+                &[symbol],
+                Settings {
+                    emit: None,
+                    verdict: false,
+                },
+            );
+            assert_eq!(checked.is_ok(), expected);
+        }
+    }
 
     #[test]
     fn renders_and_checks_recursive_and_dependent_logic() {

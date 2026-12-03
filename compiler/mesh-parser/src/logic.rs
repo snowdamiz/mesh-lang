@@ -141,6 +141,8 @@ pub enum Proof {
     Right(Box<Proof>),
 }
 
+pub mod closed_string;
+
 const MAX_NESTING: usize = 64;
 const ARROW_PRECEDENCE: u8 = 1;
 
@@ -207,6 +209,14 @@ impl ParsedTerm {
             height: child_height + 1,
         }
     }
+}
+
+struct ParsedTheorem<P> {
+    name: String,
+    public: bool,
+    params: Vec<Binder>,
+    proposition: P,
+    span: Span,
 }
 
 struct Parser<'src> {
@@ -450,18 +460,21 @@ impl<'src> Parser<'src> {
                 span: Span::new(start, self.previous_end),
             })
         } else if self.at_word("theorem") {
-            self.advance();
-            let name = self.ident()?;
-            let params = self.binders()?;
-            let opened = self.open_block()?;
-            let proposition = self.term(0, 0, TermContext::Value)?.term;
-            self.close_block(opened)?;
+            let ParsedTheorem {
+                name,
+                public,
+                params,
+                proposition,
+                span,
+            } = self.theorem(start, public, |parser| {
+                Ok(parser.term(0, 0, TermContext::Value)?.term)
+            })?;
             Ok(Declaration::Theorem {
                 name,
                 public,
                 params,
                 proposition,
-                span: Span::new(start, self.previous_end),
+                span,
             })
         } else if self.at_word("proof") {
             self.advance();
@@ -477,6 +490,29 @@ impl<'src> Parser<'src> {
         } else {
             Err(self.error("expected an `inductive`, `fn`, `theorem`, or `proof` declaration"))
         }
+    }
+
+    // The theorem envelope is shared with the explicitly held closed-String
+    // syntax entry point. The ordinary proposition parser remains unchanged.
+    fn theorem<P>(
+        &mut self,
+        start: u32,
+        public: bool,
+        proposition: impl FnOnce(&mut Self) -> Result<P, ParseError>,
+    ) -> Result<ParsedTheorem<P>, ParseError> {
+        self.advance();
+        let name = self.ident()?;
+        let params = self.binders()?;
+        let opened = self.open_block()?;
+        let proposition = proposition(self)?;
+        self.close_block(opened)?;
+        Ok(ParsedTheorem {
+            name,
+            public,
+            params,
+            proposition,
+            span: Span::new(start, self.previous_end),
+        })
     }
 
     fn constructor(&mut self) -> Result<Constructor, ParseError> {
