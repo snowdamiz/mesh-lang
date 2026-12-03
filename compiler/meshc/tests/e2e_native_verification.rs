@@ -439,7 +439,7 @@ fn native_bind_round_up_exact_law_admits_arithmetic_but_does_not_waive_budget() 
         .expect("direct variable divisor decision must retain its budget refusal");
     assert_eq!(
         error.to_string(),
-        "scalar decision BDD nodes limit exceeded"
+        "scalar decision BDD nodes limit exceeded (500000)"
     );
     let refused = root.join(".proof-zero-budget");
     let output = run(verify(root)
