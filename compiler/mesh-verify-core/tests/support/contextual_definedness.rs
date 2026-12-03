@@ -10,11 +10,45 @@ pub struct Record {
     pub fields: Vec<(String, Sort)>,
 }
 
+/// Concrete, non-generic nominal sum descriptor. Variant ordinal is its
+/// checked declaration/native tag position; every payload slot is scalar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sum {
+    pub package: String,
+    pub module: String,
+    pub name: String,
+    pub variants: Vec<Variant>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Variant {
+    pub name: String,
+    pub fields: Vec<(Option<String>, Sort)>,
+}
+
+impl Sum {
+    fn valid(&self) -> bool {
+        let mut names = std::collections::BTreeSet::new();
+        !self.variants.is_empty()
+            && self.variants.len() <= 256
+            && self.variants.iter().all(|variant| {
+                let mut fields = std::collections::BTreeSet::new();
+                !variant.name.is_empty()
+                    && names.insert(&variant.name)
+                    && variant.fields.iter().all(|(name, _)| {
+                        name.as_ref()
+                            .is_none_or(|name| !name.is_empty() && fields.insert(name))
+                    })
+            })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Shape {
     Scalar(Sort),
     Record(Record),
-    // Only flat products of the existing scalar/concrete-record slice.
+    Sum(Sum),
+    // Only flat products of the supported scalar/record/sum value slice.
     Tuple(Vec<Shape>),
 }
 
@@ -22,8 +56,12 @@ impl Shape {
     fn valid(&self) -> bool {
         match self {
             Self::Tuple(fields) => {
-                fields.len() >= 2 && fields.iter().all(|field| !matches!(field, Self::Tuple(_)))
+                fields.len() >= 2
+                    && fields
+                        .iter()
+                        .all(|field| !matches!(field, Self::Tuple(_)) && field.valid())
             }
+            Self::Sum(sum) => sum.valid(),
             _ => true,
         }
     }
@@ -33,6 +71,7 @@ impl Shape {
 pub enum Value {
     Scalar(scalar::Value),
     Record(Record, Vec<scalar::Value>),
+    Sum(Sum, usize, Vec<scalar::Value>),
     Tuple(Vec<Value>),
 }
 
@@ -49,6 +88,19 @@ impl Value {
                         .all(|((_, s), v)| *s == v.sort()) =>
             {
                 Some(Shape::Record(record.clone()))
+            }
+            Self::Sum(sum, ordinal, payload) if sum.valid() => {
+                let variant = sum.variants.get(*ordinal)?;
+                if variant.fields.len() != payload.len()
+                    || variant
+                        .fields
+                        .iter()
+                        .zip(payload)
+                        .any(|((_, sort), value)| *sort != value.sort())
+                {
+                    return None;
+                }
+                Some(Shape::Sum(sum.clone()))
             }
             Self::Tuple(fields)
                 if fields.len() >= 2
@@ -86,6 +138,8 @@ pub enum Expr {
     Call(usize, Vec<Expr>),
     Record(Record, Vec<Expr>),
     Field(Record, usize, Box<Expr>),
+    #[allow(dead_code)] // shared with the earlier probe tests
+    ConstructSum(Sum, usize, Vec<Expr>),
     #[allow(dead_code)] // shared with the earlier probe tests
     Tuple(Vec<Expr>),
     #[allow(dead_code)]
@@ -350,6 +404,21 @@ impl Model {
                 }
                 definition.result.clone()
             }
+            Expr::ConstructSum(sum, ordinal, payload) => {
+                if !sum.valid() {
+                    return Err(Error::InvalidModel);
+                }
+                let variant = sum.variants.get(*ordinal).ok_or(Error::InvalidModel)?;
+                if variant.fields.len() != payload.len() {
+                    return Err(Error::InvalidModel);
+                }
+                for (field, (_, sort)) in payload.iter().zip(&variant.fields) {
+                    if self.shape(field, index, locals, budget, next)? != Shape::Scalar(*sort) {
+                        return Err(Error::InvalidModel);
+                    }
+                }
+                Shape::Sum(sum.clone())
+            }
             Expr::Tuple(fields) => {
                 let shape = Shape::Tuple(
                     fields
@@ -608,6 +677,13 @@ impl Model {
                     values.push(self.eval(arg, locals, root, budget, next)?);
                 }
                 self.evaluate(*id, &values, root, budget, next)?
+            }
+            Expr::ConstructSum(sum, ordinal, payload) => {
+                let mut values = Vec::new();
+                for field in payload {
+                    values.push(scalar_value(self.eval(field, locals, root, budget, next)?)?);
+                }
+                Value::Sum(sum.clone(), *ordinal, values)
             }
             Expr::Tuple(fields) => {
                 let mut values = Vec::new();

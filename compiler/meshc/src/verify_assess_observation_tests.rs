@@ -987,3 +987,170 @@ fn authentic_assess_checked_tuple_flow_stops_at_sum_value_boundary() {
             Ok(())
         }).unwrap();
 }
+
+fn authentic_decision(tag: usize, payload: Vec<Value>) -> probe::Value {
+    let retry = vec![(Some("retry_after_seconds".into()), Sort::Int)];
+    probe::Value::Sum(
+        probe::Sum {
+            package: "bind-ingestquota".into(),
+            module: "IngestQuota".into(),
+            name: "QuotaDecision".into(),
+            variants: vec![
+                probe::Variant {
+                    name: "Admitted".into(),
+                    fields: vec![],
+                },
+                probe::Variant {
+                    name: "RateLimited".into(),
+                    fields: retry.clone(),
+                },
+                probe::Variant {
+                    name: "DailyQuotaExceeded".into(),
+                    fields: retry,
+                },
+            ],
+        },
+        tag,
+        payload,
+    )
+}
+
+fn authentic_assess_sum_model(fixture: &Fixture) -> probe::Model {
+    let law = fixture.assess();
+    assert_eq!(law.entry.requirement_digest, ASSESS);
+    with_checked_contextual_law(
+        law,
+        law.context.as_ref().unwrap(),
+        &fixture.project,
+        &fixture.checked,
+        &fixture.modules,
+        &fixture.signatures,
+        |session, binding, _| {
+            let model = guarded_probe::extract_sum_flow(session, binding, ASSESS)?;
+            use verify_proof::model::{DefinitionScope, TermKind};
+            let actual = session
+                .definitions()
+                .iter()
+                .find(|def| {
+                    def.scope == DefinitionScope::Project
+                        && def
+                            .checked_source
+                            .as_ref()
+                            .is_some_and(|s| s.name == "assess")
+                })
+                .expect("actual checked assess root");
+            let reference = session
+                .definitions()
+                .iter()
+                .find(|def| def.scope == DefinitionScope::StandaloneLaw)
+                .expect("independent checked assess root");
+            assert!(actual.result == reference.result && actual.params == reference.params);
+            assert!(matches!(&actual.body.kind, TermKind::ProbeFunctionFlow(_)));
+            assert!(matches!(
+                &reference.body.kind,
+                TermKind::ProbeFunctionFlow(_)
+            ));
+            assert!(session.canonical_digest(&[]).is_err());
+            assert!(session.project_model_digest(&[]).is_err());
+            assert!(session.admit_contextual_result(binding).is_err());
+            Ok(model)
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn authentic_assess_checked_sum_flow_observes_selected_constructor_and_state() {
+    // The original fixture and all bound requirements are reauthenticated.
+    // These are finite concrete observations, never a transition proof.
+    let fixture = Fixture::new(None);
+    let model = authentic_assess_sum_model(&fixture);
+    let state = |credit, stamp, day, used| {
+        record(
+            "ProjectState",
+            &["credit", "monotonic_ns", "utc_day", "used_bytes"],
+            &[credit, stamp, day, used],
+        )
+    };
+    let args = |rate, credit, used, unix_ms, stamp, bytes| {
+        [
+            record(
+                "ProjectLimits",
+                &["bytes_per_second", "burst_bytes", "daily_bytes"],
+                &[rate, 2, 10],
+            ),
+            state(credit, 0, 0, used),
+            record("QuotaTime", &["unix_ms", "monotonic_ns"], &[unix_ms, stamp]),
+            probe::Value::Scalar(Value::Int(bytes)),
+        ]
+    };
+    for (input, expected) in [
+        (
+            args(4, 1_000_000_000, 0, 0, 0, 1),
+            probe::Value::Tuple(vec![state(0, 0, 0, 1), authentic_decision(0, vec![])]),
+        ),
+        (
+            args(4, 0, 0, 0, 0, 1),
+            probe::Value::Tuple(vec![
+                state(0, 0, 0, 0),
+                authentic_decision(1, vec![Value::Int(1)]),
+            ]),
+        ),
+        (
+            args(4, 1_000_000_000, 10, 0, 0, 1),
+            probe::Value::Tuple(vec![
+                state(1_000_000_000, 0, 0, 10),
+                authentic_decision(2, vec![Value::Int(86_400)]),
+            ]),
+        ),
+        (
+            args(4, 0, 10, 86_400_000, 250_000_000, 1),
+            probe::Value::Tuple(vec![
+                state(0, 250_000_000, 1, 1),
+                authentic_decision(0, vec![]),
+            ]),
+        ),
+    ] {
+        assert_eq!(
+            model.observe(model.identity(), &input),
+            Ok(probe::Observation::Compared {
+                actual: expected.clone(),
+                expected
+            })
+        );
+    }
+    // Zero rate is outside the actual bound premise, not an invented value.
+    assert_eq!(
+        model.observe(model.identity(), &args(0, 0, 0, 0, 0, 1)),
+        Ok(probe::Observation::OutsideDomain)
+    );
+
+    // Change only the implementation's actual selected constructor, not the
+    // required reference or its payload. Both variants have identical ABI.
+    let edited = Fixture::new(Some((
+        "DailyQuotaExceeded(max_value(round_up(until_midnight_ms, 1_000), rate_wait_seconds)))",
+        "RateLimited(max_value(round_up(until_midnight_ms, 1_000), rate_wait_seconds)))",
+    )));
+    let changed = authentic_assess_sum_model(&edited);
+    assert_eq!(model.identity().requirement, changed.identity().requirement);
+    assert_ne!(model.identity().model, changed.identity().model);
+    let input = args(4, 1_000_000_000, 10, 0, 0, 1);
+    assert_eq!(
+        changed.observe(model.identity(), &input),
+        Err(probe::Error::StaleIdentity)
+    );
+    let observed = state(1_000_000_000, 0, 0, 10);
+    assert_eq!(
+        changed.observe(changed.identity(), &input),
+        Ok(probe::Observation::Compared {
+            actual: probe::Value::Tuple(vec![
+                observed.clone(),
+                authentic_decision(1, vec![Value::Int(86_400)])
+            ]),
+            expected: probe::Value::Tuple(vec![
+                observed,
+                authentic_decision(2, vec![Value::Int(86_400)])
+            ]),
+        })
+    );
+}

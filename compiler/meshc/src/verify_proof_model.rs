@@ -387,6 +387,8 @@ pub(crate) struct ModelSession<'a> {
     guarded_flow_probe: bool,
     #[cfg(test)]
     guarded_tuple_probe: bool,
+    #[cfg(test)]
+    guarded_sum_probe: bool,
     modules: &'a [MirModule],
     declarations: &'a [NominalDeclaration<'a>],
     nominals: BTreeMap<String, NominalDef>,
@@ -417,6 +419,8 @@ impl<'a> ModelSession<'a> {
             guarded_flow_probe: false,
             #[cfg(test)]
             guarded_tuple_probe: false,
+            #[cfg(test)]
+            guarded_sum_probe: false,
             modules,
             declarations,
             nominals: BTreeMap::new(),
@@ -1555,7 +1559,18 @@ impl<'a> ModelSession<'a> {
         let mut roots = vec![model.actual, model.expected];
         roots.extend(premise);
         #[cfg(test)]
-        let digest = if self.guarded_tuple_probe {
+        let digest = if self.guarded_sum_probe {
+            self.project_model_digest_in_domain(
+                b"mesh-project-contextual-sum-flow-probe-v1\0",
+                || {
+                    ir::sum_flow_probe_model_digest(
+                        self.family_definitions(),
+                        self.definitions(),
+                        &roots,
+                    )
+                },
+            )?
+        } else if self.guarded_tuple_probe {
             self.project_model_digest_in_domain(
                 b"mesh-project-contextual-tuple-flow-probe-v1\0",
                 || {

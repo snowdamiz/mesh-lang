@@ -668,6 +668,24 @@ const PROBE_DOMAIN: &[u8] = b"mesh-contextual-definedness-probe-v1\0";
 const FLOW_PROBE_DOMAIN: &[u8] = b"mesh-contextual-checked-flow-probe-v1\0";
 #[cfg(test)]
 const TUPLE_FLOW_PROBE_DOMAIN: &[u8] = b"mesh-contextual-tuple-flow-probe-v1\0";
+#[cfg(test)]
+const SUM_FLOW_PROBE_DOMAIN: &[u8] = b"mesh-contextual-sum-flow-probe-v1\0";
+
+#[cfg(test)]
+pub(super) fn sum_flow_probe_model_digest(
+    families: &[FamilyDefinition],
+    definitions: &[Definition],
+    roots: &[DefinitionId],
+) -> IdentityResult<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    Ok(Sha256::digest(canonical_model_bytes_in_domain(
+        families,
+        definitions,
+        roots,
+        SUM_FLOW_PROBE_DOMAIN,
+    )?)
+    .into())
+}
 
 #[cfg(test)]
 pub(super) fn tuple_flow_probe_model_digest(
@@ -727,9 +745,12 @@ fn canonical_model_bytes_in_domain(
         #[cfg(test)]
         probe: domain == PROBE_DOMAIN
             || domain == FLOW_PROBE_DOMAIN
-            || domain == TUPLE_FLOW_PROBE_DOMAIN,
+            || domain == TUPLE_FLOW_PROBE_DOMAIN
+            || domain == SUM_FLOW_PROBE_DOMAIN,
         #[cfg(test)]
-        flow_probe: domain == FLOW_PROBE_DOMAIN || domain == TUPLE_FLOW_PROBE_DOMAIN,
+        flow_probe: domain == FLOW_PROBE_DOMAIN
+            || domain == TUPLE_FLOW_PROBE_DOMAIN
+            || domain == SUM_FLOW_PROBE_DOMAIN,
         bytes: Vec::new(),
         remaining: MAX_IDENTITY_NODES,
         families: BTreeMap::new(),

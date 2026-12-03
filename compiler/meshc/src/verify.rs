@@ -6758,4 +6758,373 @@ end
         let new = guarded_tuple_flow_model(&simple.law, &simple).unwrap();
         assert_ne!(old.identity().model, new.identity().model);
     }
+
+    const GUARDED_SUM_DECLARATION: &str = "pub type Decision do\n  Accepted\n  Delayed(seconds :: Int, positive :: Bool)\n  Other(seconds :: Int, positive :: Bool)\nend\n";
+
+    fn guarded_sum_descriptor() -> probe::Sum {
+        use mesh_verify_core::scalar::Sort;
+        let payload = vec![
+            (Some("seconds".into()), Sort::Int),
+            (Some("positive".into()), Sort::Bool),
+        ];
+        probe::Sum {
+            package: "fixture".into(),
+            module: "GuardedProbe".into(),
+            name: "Decision".into(),
+            variants: vec![
+                probe::Variant {
+                    name: "Accepted".into(),
+                    fields: vec![],
+                },
+                probe::Variant {
+                    name: "Delayed".into(),
+                    fields: payload.clone(),
+                },
+                probe::Variant {
+                    name: "Other".into(),
+                    fields: payload,
+                },
+            ],
+        }
+    }
+
+    fn guarded_sum_value(
+        tag: usize,
+        payload: Vec<mesh_verify_core::scalar::Value>,
+    ) -> probe::Value {
+        probe::Value::Sum(guarded_sum_descriptor(), tag, payload)
+    }
+
+    fn guarded_sum_fixture(body: &str, expected: &str) -> Fixture {
+        let source = format!("pub struct Reading do\n  numerator :: Int\n  denominator :: Int\nend\n{GUARDED_SUM_DECLARATION}fn ignored(value :: Decision) -> Int = 7\npub fn calc(input :: Reading) -> Decision do\n{body}\nend\n");
+        let law = format!("context from GuardedProbe import Reading\ncontext from GuardedProbe import Decision\nfrom GuardedProbe import calc\nlaw calc(input :: Reading) -> Decision do\n{expected}\nend\n");
+        fixture("guarded_probe.mpl", &source, &law)
+    }
+
+    fn guarded_sum_flow_model(
+        law: &BoundLaw,
+        fixture: &Fixture,
+    ) -> Result<probe::Model, verify_solver::EncodingError> {
+        let context = law.context.as_ref().unwrap();
+        with_checked_contextual_law(
+            law,
+            context,
+            &fixture.project,
+            &fixture.checked,
+            &fixture.modules,
+            &fixture.signatures,
+            |session, binding, _| {
+                assert!(contextual_model_limitation(law, context).is_none());
+                let model = verify_proof::model::guarded_probe::extract_sum_flow(
+                    session,
+                    binding,
+                    &law.entry.requirement_digest,
+                )?;
+                assert!(session.canonical_digest(&[]).is_err());
+                assert!(session.project_model_digest(&[]).is_err());
+                assert!(session.admit_contextual_result(binding).is_err());
+                Ok(model)
+            },
+        )
+    }
+
+    #[test]
+    fn guarded_sum_flow_checked_selected_constructor_and_payload() {
+        use mesh_verify_core::scalar::Value;
+        let fixture = guarded_sum_fixture("if input.numerator > 0 do\n  return Accepted\nend\nDelayed(7 / input.denominator, true)", "if input.numerator > 0 do\n  Accepted\nelse\n  Delayed(7 / input.denominator, true)\nend");
+        let model = guarded_sum_flow_model(&fixture.law, &fixture).unwrap();
+        for (n, d, expected) in [
+            (1, 0, guarded_sum_value(0, vec![])),
+            (
+                -1,
+                2,
+                guarded_sum_value(1, vec![Value::Int(3), Value::Bool(true)]),
+            ),
+        ] {
+            assert_eq!(
+                model.observe(model.identity(), &guarded_args(n, d)),
+                Ok(probe::Observation::Compared {
+                    actual: expected.clone(),
+                    expected
+                })
+            );
+        }
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(-1, 0)),
+            Err(probe::Error::Undefined(probe::Root::Actual))
+        );
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "Checked contextual nominal proof-model admission refused",
+        );
+        let old = guarded_tuple_flow_model(&fixture.law, &fixture)
+            .err()
+            .expect("old tuple probe still refuses sum");
+        assert_eq!(
+            old.reason,
+            "guarded tuple flow has no concrete sum value for `Decision`"
+        );
+        let fixture = guarded_sum_fixture(
+            "if input.numerator > 0 do\n  return Delayed(7, true)\nend\nOther(7, true)",
+            "Delayed(7, true)",
+        );
+        let model = guarded_sum_flow_model(&fixture.law, &fixture).unwrap();
+        let delayed = guarded_sum_value(1, vec![Value::Int(7), Value::Bool(true)]);
+        let other = guarded_sum_value(2, vec![Value::Int(7), Value::Bool(true)]);
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(1, 0)),
+            Ok(probe::Observation::Compared {
+                actual: delayed.clone(),
+                expected: delayed.clone()
+            })
+        );
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(-1, 0)),
+            Ok(probe::Observation::Compared {
+                actual: other,
+                expected: delayed
+            })
+        );
+    }
+
+    #[test]
+    fn guarded_sum_flow_checked_eager_partial_payload_and_ignored_argument() {
+        for body in [
+            "let unused = Delayed(7 / input.denominator, true)\nreturn Accepted",
+            "ignored(Delayed(7 / input.denominator, true))\nreturn Accepted",
+            "Delayed(7 / input.denominator, true)\nreturn Accepted",
+        ] {
+            let fixture = guarded_sum_fixture(body, "Accepted");
+            let model = guarded_sum_flow_model(&fixture.law, &fixture).unwrap();
+            assert_eq!(
+                model.observe(model.identity(), &guarded_args(1, 0)),
+                Err(probe::Error::Undefined(probe::Root::Actual))
+            );
+            let value = guarded_sum_value(0, vec![]);
+            assert_eq!(
+                model.observe(model.identity(), &guarded_args(1, 2)),
+                Ok(probe::Observation::Compared {
+                    actual: value.clone(),
+                    expected: value
+                })
+            );
+        }
+        let fixture = guarded_sum_fixture(
+            "return Accepted\nDelayed(7 / input.denominator, true)",
+            "Accepted",
+        );
+        let model = guarded_sum_flow_model(&fixture.law, &fixture).unwrap();
+        let value = guarded_sum_value(0, vec![]);
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(1, 0)),
+            Ok(probe::Observation::Compared {
+                actual: value.clone(),
+                expected: value
+            })
+        );
+        let fixture = guarded_sum_fixture(
+            "Accepted",
+            "let unused = Delayed(7 / input.denominator, true)\nAccepted",
+        );
+        let model = guarded_sum_flow_model(&fixture.law, &fixture).unwrap();
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(1, 0)),
+            Err(probe::Error::Undefined(probe::Root::Expected))
+        );
+    }
+
+    #[test]
+    fn guarded_sum_flow_checked_input_and_native_layout_negatives() {
+        use mesh_verify_core::scalar::Value;
+        let source = format!(
+            "{GUARDED_SUM_DECLARATION}pub fn calc(input :: Decision) -> Decision = input\n"
+        );
+        const LAW: &str = "context from GuardedProbe import Decision\nfrom GuardedProbe import calc\nlaw calc(input :: Decision) -> Decision do input end\n";
+        let mut fixture = fixture("guarded_probe.mpl", &source, LAW);
+        let model = guarded_sum_flow_model(&fixture.law, &fixture).unwrap();
+        let input = guarded_sum_value(2, vec![Value::Int(21), Value::Bool(false)]);
+        assert_eq!(
+            model.observe(model.identity(), &[input.clone()]),
+            Ok(probe::Observation::Compared {
+                actual: input.clone(),
+                expected: input
+            })
+        );
+        let mut owner = guarded_sum_descriptor();
+        owner.module = "Shapes".into();
+        let mut layout = guarded_sum_descriptor();
+        layout.variants[1].fields.swap(0, 1);
+        let mut order = guarded_sum_descriptor();
+        order.variants.swap(1, 2);
+        for input in [
+            probe::Value::Sum(owner, 0, vec![]),
+            probe::Value::Sum(layout, 0, vec![]),
+            probe::Value::Sum(order, 0, vec![]),
+            guarded_sum_value(3, vec![]),
+            guarded_sum_value(1, vec![Value::Int(21)]),
+            guarded_sum_value(1, vec![Value::Bool(false), Value::Int(21)]),
+        ] {
+            assert_eq!(
+                model.observe(model.identity(), &[input]),
+                Err(probe::Error::InvalidModel)
+            );
+        }
+        let index = owner_index(&fixture);
+        let layout = fixture.modules[index]
+            .sum_types
+            .iter_mut()
+            .find(|def| def.name == "Decision")
+            .unwrap();
+        layout.variants[1].tag = 0;
+        let err = guarded_sum_flow_model(&fixture.law, &fixture)
+            .err()
+            .expect("checked native tag mutation must refuse");
+        assert!(
+            err.reason
+                .contains("native MIR layout disagree for `Decision`"),
+            "{}",
+            err.reason
+        );
+        let layout = fixture.modules[index]
+            .sum_types
+            .iter_mut()
+            .find(|def| def.name == "Decision")
+            .unwrap();
+        layout.variants[1].tag = 1;
+        layout.variants[1].fields.swap(0, 1);
+        let err = guarded_sum_flow_model(&fixture.law, &fixture)
+            .err()
+            .expect("checked native payload storage order must refuse");
+        assert!(
+            err.reason
+                .contains("native MIR layout disagree for `Decision`"),
+            "{}",
+            err.reason
+        );
+    }
+
+    #[test]
+    fn guarded_sum_flow_refuses_actual_checked_owner_rebinding() {
+        const FUNCTION: &str = "pub fn calc(input :: Decision) -> Decision = input\n";
+        const LAW: &str = "context from GuardedProbe import Decision\nfrom GuardedProbe import calc\nlaw calc(input :: Decision) -> Decision do input end\n";
+        let original = fixture_with_sources(
+            "guarded_probe.mpl",
+            &format!("{GUARDED_SUM_DECLARATION}{FUNCTION}"),
+            LAW,
+            &[("shapes.mpl", "fn placeholder() -> Int = 0\n")],
+        );
+        let model = guarded_sum_flow_model(&original.law, &original).unwrap();
+        let input = guarded_sum_value(0, vec![]);
+        assert_eq!(
+            model.observe(model.identity(), &[input.clone()]),
+            Ok(probe::Observation::Compared {
+                actual: input.clone(),
+                expected: input
+            })
+        );
+        let import = "from Shapes import Decision\n";
+        let source = format!(
+            "{import}{}{FUNCTION}",
+            "\n".repeat(GUARDED_SUM_DECLARATION.len() - import.len())
+        );
+        let law = LAW.replace(
+            "context from GuardedProbe import Decision",
+            "context from Shapes import Decision",
+        );
+        let rebound = fixture_with_sources(
+            "guarded_probe.mpl",
+            &source,
+            &law,
+            &[("shapes.mpl", GUARDED_SUM_DECLARATION)],
+        );
+        assert_eq!(original.law.signature, rebound.law.signature);
+        assert_eq!(original.law.symbol, rebound.law.symbol);
+        assert_eq!(
+            original.law.entry.declaration.start,
+            rebound.law.entry.declaration.start
+        );
+        assert_eq!(
+            original.law.entry.declaration.end,
+            rebound.law.entry.declaration.end
+        );
+        assert_ne!(
+            original.law.entry.requirement_digest,
+            rebound.law.entry.requirement_digest
+        );
+        let context = rebound.law.context.as_ref().unwrap();
+        let owners =
+            contextual_nominal_owners(context, &rebound.project, &rebound.checked).unwrap();
+        assert_eq!(owners["Decision"].module, "Shapes");
+        assert_ne!(
+            context.nominal_owners["Decision"].id,
+            original.law.context.as_ref().unwrap().nominal_owners["Decision"].id
+        );
+        let error = guarded_sum_flow_model(&original.law, &rebound)
+            .err()
+            .expect("stale checked sum owner must refuse");
+        assert!(error.reason.contains("contextual nominal `GuardedProbe.Decision` has no unique checked public declaration"),"{}",error.reason);
+        assert_refused(
+            &rebound,
+            Code::LawUnsupported,
+            "checked cross-module nominal",
+        );
+    }
+
+    #[test]
+    fn guarded_sum_flow_refuses_unsupported_payload_and_match() {
+        let source = "pub type Decision do\n  Accepted\n  Wrapped(value :: (Int, Int))\nend\npub fn calc(input :: Decision) -> Decision = Accepted\n";
+        let law = "context from GuardedProbe import Decision\nfrom GuardedProbe import calc\nlaw calc(input :: Decision) -> Decision do Accepted end\n";
+        let f = fixture("guarded_probe.mpl", source, law);
+        let err = guarded_sum_flow_model(&f.law, &f)
+            .err()
+            .expect("unused unsupported payload still refuses");
+        assert!(
+            err.reason
+                .contains("guarded contextual probe requires scalar fields"),
+            "{}",
+            err.reason
+        );
+        let source = format!("{GUARDED_SUM_DECLARATION}pub fn calc(input :: Decision) -> Int do\n  case input do\n    Accepted -> 0\n    Delayed(seconds, _) -> seconds\n    Other(seconds, _) -> seconds\n  end\nend\n");
+        let law = "context from GuardedProbe import Decision\nfrom GuardedProbe import calc\nlaw calc(input :: Decision) -> Int do 0 end\n";
+        let f = fixture("guarded_probe.mpl", &source, law);
+        let err = guarded_sum_flow_model(&f.law, &f)
+            .err()
+            .expect("sum matching has no concrete evaluator");
+        assert!(
+            err.reason
+                .contains("guarded sum flow does not evaluate refutable matches"),
+            "{}",
+            err.reason
+        );
+    }
+
+    #[test]
+    fn guarded_sum_flow_checked_variant_mutation_and_stale_identity() {
+        use mesh_verify_core::scalar::Value;
+        let original = guarded_sum_fixture("return Delayed(7, true)", "Delayed(7, true)");
+        let changed = guarded_sum_fixture("return Other(7, true)", "Delayed(7, true)");
+        let model = guarded_sum_flow_model(&original.law, &original).unwrap();
+        let changed_model = guarded_sum_flow_model(&changed.law, &changed).unwrap();
+        assert_eq!(
+            model.identity().requirement,
+            changed_model.identity().requirement
+        );
+        assert_ne!(model.identity().model, changed_model.identity().model);
+        assert_eq!(
+            changed_model.observe(model.identity(), &guarded_args(1, 0)),
+            Err(probe::Error::StaleIdentity)
+        );
+        assert_eq!(
+            changed_model.observe(changed_model.identity(), &guarded_args(1, 0)),
+            Ok(probe::Observation::Compared {
+                actual: guarded_sum_value(2, vec![Value::Int(7), Value::Bool(true)]),
+                expected: guarded_sum_value(1, vec![Value::Int(7), Value::Bool(true)])
+            })
+        );
+        let simple = guarded_fixture("return 17", "17", None);
+        let old = guarded_tuple_flow_model(&simple.law, &simple).unwrap();
+        let new = guarded_sum_flow_model(&simple.law, &simple).unwrap();
+        assert_ne!(old.identity().model, new.identity().model);
+    }
 }

@@ -6,7 +6,7 @@ use mesh_verify_core::scalar::{self, BinaryOp, DivisionOp, Sort};
 #[path = "../../mesh-verify-core/tests/support/contextual_definedness.rs"]
 pub(crate) mod evaluator;
 
-use evaluator::{Expr, Local, Op, Record, Shape};
+use evaluator::{Expr, Local, Op, Record, Shape, Sum, Variant};
 
 pub(crate) fn extract(
     session: &mut ModelSession<'_>,
@@ -62,6 +62,27 @@ pub(crate) fn extract_tuple_flow(
     }
     session.guarded_flow_probe = true;
     session.guarded_tuple_probe = true;
+    extract(session, checked, requirement)
+}
+
+/// Further isolated diagnostic domain for concrete scalar-payload sums.
+/// Does not enable sum matching or change the earlier tuple refusal.
+pub(crate) fn extract_sum_flow(
+    session: &mut ModelSession<'_>,
+    checked: CheckedContextualResult<'_>,
+    requirement: &str,
+) -> Result<evaluator::Model, EncodingError> {
+    if session.guarded_probe
+        || session.guarded_flow_probe
+        || session.guarded_tuple_probe
+        || session.guarded_sum_probe
+        || !session.definitions.is_empty()
+    {
+        return Err("checked sum flow requires a fresh checked session".into());
+    }
+    session.guarded_flow_probe = true;
+    session.guarded_tuple_probe = true;
+    session.guarded_sum_probe = true;
     extract(session, checked, requirement)
 }
 
@@ -263,6 +284,11 @@ impl Lower<'_, '_> {
                 ))
             }
             ModelType::Nominal(nominal)
+                if self.session.guarded_sum_probe && nominal.kind == NominalKind::Sum =>
+            {
+                Ok(Shape::Sum(self.sum(ty)?))
+            }
+            ModelType::Nominal(nominal)
                 if self.session.guarded_tuple_probe && nominal.kind == NominalKind::Sum =>
             {
                 Err(format!(
@@ -274,6 +300,110 @@ impl Lower<'_, '_> {
             ModelType::Nominal(_) => Ok(Shape::Record(self.record(ty, None)?)),
             _ => Ok(Shape::Scalar(scalar_sort(ty)?)),
         }
+    }
+
+    fn sum(&self, ty: &ModelType) -> Result<Sum, EncodingError> {
+        let ModelType::Nominal(ty) = ty else {
+            return Err("guarded sum flow requires a checked nominal sum".into());
+        };
+        if ty.kind != NominalKind::Sum
+            || ty.head.indexed_origin.is_some()
+            || !ty.arguments.is_empty()
+            || !ty.model_arguments.is_empty()
+            || !self.selected.contains(&ty.head.name)
+        {
+            return Err("guarded sum flow requires a selected concrete nonindexed sum".into());
+        }
+        let nominal = self
+            .session
+            .nominals
+            .get(&ty.key)
+            .ok_or("missing guarded sum flow nominal")?;
+        let checked = self
+            .session
+            .families
+            .get(&ty.head.name)
+            .ok_or("missing guarded sum flow checked family")?;
+        if &nominal.ty != ty
+            || checked.kind != NominalKind::Sum
+            || checked.origin.is_some()
+            || !checked.parameters.is_empty()
+            || !checked.index_positions.is_empty()
+            || checked.constructors.len() != nominal.constructors.len()
+            || nominal.constructors.is_empty()
+        {
+            return Err("guarded sum flow checked family or nominal disagrees".into());
+        }
+        // The existing TypeScope verifies all checked registries and native
+        // variant tags/layouts. Retain the entire ordered checked inventory,
+        // not just the selected constructor's arity or its display alias.
+        let mut variants = Vec::new();
+        for (ordinal, (source, native)) in checked
+            .constructors
+            .iter()
+            .zip(&nominal.constructors)
+            .enumerate()
+        {
+            if source.name != native.name
+                || source.indexed.is_some()
+                || native.needs_refinement
+                || native.values.as_ref().map(Vec::len) != Some(native.fields.len())
+                || source.fields.len() != native.fields.len()
+                || !source
+                    .fields
+                    .iter()
+                    .zip(&native.fields)
+                    .all(|((name, _), (native_name, _))| name == native_name)
+            {
+                return Err("guarded sum flow checked constructor inventory disagrees".into());
+            }
+            let (reference, fields) = nominal.constructor(&source.name)?;
+            if reference.family != ty.head
+                || reference.ordinal != ordinal
+                || reference.display_family != ty.family
+                || fields.len() != native.fields.len()
+            {
+                return Err("guarded sum flow constructor identity disagrees".into());
+            }
+            let fields = fields
+                .into_iter()
+                .zip(&source.fields)
+                .map(|((name, field), (_, source_ty))| {
+                    let sort = scalar_sort(&field.ty)?;
+                    let exact = match sort {
+                        Sort::Int => Ty::int(),
+                        Sort::Bool => Ty::bool(),
+                    };
+                    if source_ty != &exact {
+                        return Err("guarded sum flow checked scalar payload type disagrees".into());
+                    }
+                    field.ty.require_mir(&field.storage)?;
+                    Ok((name, sort))
+                })
+                .collect::<Result<Vec<_>, EncodingError>>()?;
+            variants.push(Variant {
+                name: source.name.clone(),
+                fields,
+            });
+        }
+        let owners = self
+            .session
+            .project_owners
+            .as_ref()
+            .ok_or("missing checked project owners")?;
+        let owner = owners
+            .nominals
+            .get(&ty.head.name)
+            .copied()
+            .flatten()
+            .ok_or("missing unique guarded sum flow nominal owner")?;
+        let owner = owners.module(owner)?;
+        Ok(Sum {
+            package: owner.package.clone(),
+            module: owner.module.clone(),
+            name: ty.head.name.clone(),
+            variants,
+        })
     }
 
     fn record(
@@ -426,6 +556,35 @@ impl Lower<'_, '_> {
                 arguments,
                 ..
             } => Expr::Call(definition.0, children(arguments)?),
+            TermKind::Match(..) if self.session.guarded_sum_probe => {
+                return Err("guarded sum flow does not evaluate refutable matches".into());
+            }
+            TermKind::Construct(constructor, fields) if self.session.guarded_sum_probe => {
+                let sum = self.sum(&term.ty)?;
+                let ModelType::Nominal(ty) = &term.ty else {
+                    unreachable!()
+                };
+                if constructor.family != ty.head || constructor.display_family != ty.family {
+                    return Err(
+                        "guarded sum flow constructor disagrees with checked nominal".into(),
+                    );
+                }
+                let variant = sum
+                    .variants
+                    .get(constructor.ordinal)
+                    .ok_or("guarded sum flow constructor ordinal out of range")?;
+                if fields.len() != variant.fields.len()
+                    || !fields
+                        .iter()
+                        .zip(&variant.fields)
+                        .all(|(field, (_, sort))| scalar_sort(&field.ty).ok() == Some(*sort))
+                {
+                    return Err(
+                        "guarded sum flow payload disagrees with checked ordered fields".into(),
+                    );
+                }
+                Expr::ConstructSum(sum, constructor.ordinal, children(fields)?)
+            }
             TermKind::Struct {
                 constructor,
                 bindings,
