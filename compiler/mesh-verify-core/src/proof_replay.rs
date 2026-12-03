@@ -15,6 +15,8 @@ use std::{
     fmt, io,
 };
 
+pub mod closed_string;
+
 pub const FORMAT: &str = "mesh-native-proof-replay";
 pub const ARTIFACT_VERSION: u32 = 2;
 pub const MODEL_VERSION: u32 = 1;
