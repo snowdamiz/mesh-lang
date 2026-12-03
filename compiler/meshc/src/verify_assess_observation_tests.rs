@@ -1154,3 +1154,375 @@ fn authentic_assess_checked_sum_flow_observes_selected_constructor_and_state() {
         })
     );
 }
+
+// This test-only envelope is not a production law/replay artifact. A replay
+// caller must first rebuild all of it from independently checked source.
+use mesh_verify_core::{
+    replay::{BindingRole, BindingSort, BindingTrace},
+    scalar::{self, BinaryOp, DivisionOp, Node, NodeId},
+    scalar_divmod_checkpoint as adjacent,
+};
+
+const ROUND_UP_REQUIREMENT: &str =
+    "ba590c8c70b21a9898c68b3491c3c421027bc6274feabf0d9c15b8270c890fb0";
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct CheckedRoundUpObligation {
+    requirement: Requirement,
+    dependency: probe::Identity,
+    implementation_source_sha256: String,
+    model: scalar::Model,
+    bindings: BindingTrace,
+}
+
+struct CheckedRoundUpCheckpoint {
+    obligation: CheckedRoundUpObligation,
+    bytes: Vec<u8>,
+}
+
+impl CheckedRoundUpObligation {
+    fn from_checked_fixture(fixture: &Fixture) -> Self {
+        let law = &fixture.laws["round_up"];
+        let requirement = law.entry.native_requirement();
+        assert_eq!(requirement.requirement_digest, ROUND_UP_REQUIREMENT);
+        assert_eq!(requirement.package, "bind-ingestquota");
+        assert_eq!(requirement.module, "IngestQuota");
+        assert_eq!(requirement.function, "round_up");
+        assert_eq!(requirement.arity, 2);
+        assert_eq!(requirement.signature, "(Int, Int) -> Int");
+        assert_eq!(requirement.access, "public");
+        assert!(
+            law.context.is_none()
+                && law.premise.is_none()
+                && law.proof.is_none()
+                && law.helpers.is_empty()
+        );
+        assert!(
+            matches!(&law.signature, Ty::Fun(params, result) if params.as_slice() == [Ty::int(), Ty::int()] && result.as_ref() == &Ty::int())
+        );
+        // The existing contextual checked dependency path verifies the
+        // authentic assess -> refill_credit -> round_up identity, its owner,
+        // actual checked caller premise and independent scalar law. Its
+        // premise is NOT applied to the two scalar helper inputs.
+        let observation = fixture
+            .dependency_result(&["refill_credit", "round_up"])
+            .unwrap();
+        assert_eq!(observation.identity().requirement, ROUND_UP_REQUIREMENT);
+
+        let owner = law.module_id.0 as usize;
+        let module_index = fixture
+            .project
+            .compilation_order
+            .iter()
+            .position(|id| *id == law.module_id)
+            .unwrap();
+        let actual = lowered_function(&fixture.modules[module_index], &law.symbol).unwrap();
+        verify_proof::require_unambiguous_definition(&fixture.modules, actual).unwrap();
+        let callees = verify_proof::checked_callees(
+            &fixture.project,
+            &fixture.checked,
+            &fixture.modules,
+            &fixture.signatures,
+        );
+        let callee = callees
+            .get(law.symbol.as_str())
+            .copied()
+            .expect("unique actual checked scalar callee");
+        let entry = callee.lowering.expect("actual checked scalar lowering");
+        assert!(std::ptr::eq(actual, callee.function));
+        assert!(std::ptr::eq(
+            callee.registry,
+            &fixture.checked.typeck[owner].type_registry
+        ));
+        assert_eq!(callee.signature, &law.signature);
+        assert_eq!(entry.signature, law.signature);
+        assert_eq!(entry.source_name, law.source_symbol);
+        assert_eq!(entry.source_file, Some(MirSourceId(owner)));
+        assert_eq!(
+            u32::from(entry.declaration.start()),
+            law.entry.declaration.start
+        );
+        assert_eq!(
+            u32::from(entry.declaration.end()),
+            law.entry.declaration.end
+        );
+        assert_eq!(
+            fixture.checked.typeck[owner].types.get(&entry.declaration),
+            Some(&law.signature)
+        );
+        assert!(fixture.checked.exports[owner]
+            .as_ref()
+            .and_then(|exports| exports.functions.get(&law.source_symbol))
+            .is_some_and(|scheme| scheme.vars.is_empty() && scheme.ty == law.signature));
+
+        // Use the same independently checked scalar law lowering and ordinary
+        // scalar DAG extractor used by verification. No replacement formula,
+        // no relaxed eager/partial guard, no inferred assumptions.
+        let expected_source = MirSourceId(fixture.project.module_parses.len());
+        let (expected_module, signatures) =
+            mesh_codegen::mir::lower::lower_module_to_mir_with_signatures(
+                &law.expected,
+                &law.expected_types,
+                "",
+                &Default::default(),
+                &Default::default(),
+                &[],
+                |_| Some(expected_source),
+            )
+            .unwrap();
+        let symbol =
+            mesh_codegen::verification_function_symbol("", &law.entry.target.function, false);
+        let expected = lowered_function(&expected_module, &symbol).unwrap();
+        let mut matches = signatures.iter().filter(|entry| entry.symbol == symbol);
+        let entry = matches.next().expect("independent checked law lowering");
+        assert!(matches.next().is_none());
+        let range = law
+            .expected
+            .tree()
+            .fn_defs()
+            .next()
+            .unwrap()
+            .syntax()
+            .text_range();
+        assert_eq!(entry.declaration, range);
+        assert_eq!(entry.source_name, law.source_symbol);
+        assert_eq!(entry.source_file, Some(expected_source));
+        assert_eq!(entry.signature, law.signature);
+        assert_eq!(law.expected_types.types.get(&range), Some(&law.signature));
+        let (model, parameters, bindings) =
+            verify_solver::extract_bound(&fixture.modules, actual, expected).unwrap();
+        assert_eq!(parameters, ["value", "unit"]);
+        assert_eq!(model.inputs, [Sort::Int, Sort::Int]);
+        bindings.validate(&model).unwrap();
+        let [implementation, reference] = bindings.frames.as_slice() else {
+            panic!("round_up must have exactly two scalar root bindings and no calls")
+        };
+        for (frame, role, symbol, root) in [
+            (
+                implementation,
+                BindingRole::Actual,
+                &actual.name,
+                model.actual,
+            ),
+            (
+                reference,
+                BindingRole::Expected,
+                &expected.name,
+                model.expected,
+            ),
+        ] {
+            assert_eq!(frame.role, role);
+            assert_eq!(&frame.symbol, symbol);
+            assert_eq!(frame.parameters, [BindingSort::Int, BindingSort::Int]);
+            assert_eq!(frame.arguments, [Some(0), Some(1)]);
+            assert_eq!(frame.result, BindingSort::Int);
+            assert_eq!(frame.result_node, Some(root));
+            assert!(frame.parent.is_none());
+        }
+        Self {
+            requirement,
+            dependency: observation.identity().clone(),
+            implementation_source_sha256: format!(
+                "{:x}",
+                Sha256::digest(fixture.project.module_sources[owner].as_bytes())
+            ),
+            model,
+            bindings,
+        }
+    }
+
+    fn prove(&self) -> Result<CheckedRoundUpCheckpoint, adjacent::Error> {
+        let evidence = adjacent::prove(&self.model)?;
+        round_up_exact_arithmetic_shape(&self.model, evidence.plan())?;
+        adjacent::check(&self.model, &evidence)?;
+        adjacent::check_independent(&self.model, &evidence)?;
+        Ok(CheckedRoundUpCheckpoint {
+            obligation: self.clone(),
+            bytes: adjacent::encode(&self.model, &evidence)?,
+        })
+    }
+
+    fn replay(&self, checkpoint: &CheckedRoundUpCheckpoint) -> Result<(), adjacent::Error> {
+        if self != &checkpoint.obligation {
+            return Err(adjacent::Error::Identity);
+        }
+        // Decode validates the canonical checkpoint bytes with the primary
+        // checker on the fresh original DAG. Independently reconstruct and
+        // check the exact same evidence; never use a received model instead.
+        let evidence = adjacent::decode(&self.model, &checkpoint.bytes)?;
+        round_up_exact_arithmetic_shape(&self.model, evidence.plan())?;
+        adjacent::check_independent(&self.model, &evidence)
+    }
+}
+
+/// Certifies that the mathematical non-wrapping bound argument in the held
+/// receipt applies to the actual original operations. This is a recognizer,
+/// not a substitute model or certificate producer. The existing checkpoint
+/// separately proves all six universal violation predicates false.
+fn round_up_exact_arithmetic_shape(
+    model: &scalar::Model,
+    plan: &adjacent::Plan,
+) -> Result<(), adjacent::Error> {
+    model.validate().map_err(adjacent::Error::Model)?;
+    let node = |id: NodeId| model.nodes.get(id as usize);
+    let literal = |id, value| node(id) == Some(&Node::Int(value));
+    let compare_zero = |id, input| matches!(node(id), Some(Node::Binary { op: BinaryOp::LtEq, lhs, rhs }) if *lhs == input && literal(*rhs, 0));
+    let guard = |id| matches!(node(id), Some(Node::Binary { op: BinaryOp::Or, lhs, rhs }) if compare_zero(*lhs, 0) && compare_zero(*rhs, 1));
+    let quotient = |id| {
+        node(id)
+            == Some(&Node::Division {
+                op: DivisionOp::Quotient,
+                lhs: 0,
+                rhs: 1,
+            })
+    };
+    let remainder = |id| {
+        node(id)
+            == Some(&Node::Division {
+                op: DivisionOp::Remainder,
+                lhs: 0,
+                rhs: 1,
+            })
+    };
+    let zero_remainder = |id| matches!(node(id), Some(Node::Binary { op: BinaryOp::Eq, lhs, rhs }) if remainder(*lhs) && literal(*rhs, 0));
+    let increment_quotient = |id| matches!(node(id), Some(Node::Binary { op: BinaryOp::Add, lhs, rhs }) if quotient(*lhs) && literal(*rhs, 1));
+    let root = |id, condition, yes, no| node(id) == Some(&Node::Select { condition, yes, no });
+    let agrees = model.inputs == [Sort::Int, Sort::Int]
+        && node(0) == Some(&Node::Input { index: 0 })
+        && node(1) == Some(&Node::Input { index: 1 })
+        && plan.numerator == 0
+        && plan.divisor == 1
+        && !plan.active_when
+        && quotient(plan.quotient)
+        && remainder(plan.remainder)
+        && matches!(node(plan.predecessor), Some(Node::Binary { op: BinaryOp::Sub, lhs, rhs }) if *lhs == 0 && literal(*rhs, 1))
+        && node(plan.predecessor_quotient)
+            == Some(&Node::Division {
+                op: DivisionOp::Quotient,
+                lhs: plan.predecessor,
+                rhs: 1,
+            })
+        && guard(plan.actual_guard)
+        && guard(plan.expected_guard)
+        && literal(plan.actual_inactive, 0)
+        && literal(plan.expected_inactive, 0)
+        && root(
+            model.actual,
+            plan.actual_guard,
+            plan.actual_inactive,
+            plan.actual_active,
+        )
+        && root(
+            model.expected,
+            plan.expected_guard,
+            plan.expected_inactive,
+            plan.expected_active,
+        )
+        && matches!(node(plan.actual_active), Some(Node::Binary { op: BinaryOp::Add, lhs, rhs }) if literal(*lhs, 1) && *rhs == plan.predecessor_quotient)
+        && matches!(node(plan.expected_active), Some(Node::Select { condition, yes, no }) if zero_remainder(*condition) && quotient(*yes) && increment_quotient(*no));
+    if !agrees {
+        return Err(adjacent::Error::Ineligible(
+            "round_up exact selected arithmetic shape disagrees",
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn authentic_round_up_universal_checkpoint_bound_to_checked_source_and_replayed() {
+    let fixture = Fixture::new(None);
+    let original = CheckedRoundUpObligation::from_checked_fixture(&fixture);
+    assert_eq!(original.implementation_source_sha256, FILES[0].1);
+    let receipt = original
+        .prove()
+        .expect("all-input checked adjacent-divmod certificate");
+    let fresh = CheckedRoundUpObligation::from_checked_fixture(&Fixture::new(None));
+    assert_eq!(fresh, original);
+    fresh
+        .replay(&receipt)
+        .expect("fresh checked source, primary and independent replay");
+    let evidence = adjacent::decode(&fresh.model, &receipt.bytes).unwrap();
+    assert_eq!(
+        evidence.original_model_digest(),
+        fresh.model.digest().unwrap()
+    );
+
+    // A source change that preserves the exact scalar model and binding is
+    // still not the same authenticated source obligation.
+    let changed_source = Fixture::new(Some(("1 + (value - 1) / unit", "1 + (value - 1)/ unit ")));
+    let changed = CheckedRoundUpObligation::from_checked_fixture(&changed_source);
+    assert_eq!(changed.requirement, original.requirement);
+    assert_eq!(changed.model, original.model);
+    assert_eq!(changed.bindings, original.bindings);
+    assert_ne!(
+        changed.implementation_source_sha256,
+        original.implementation_source_sha256
+    );
+    assert_ne!(changed.dependency, original.dependency);
+    assert!(matches!(
+        changed.replay(&receipt),
+        Err(adjacent::Error::Identity)
+    ));
+
+    let mut wrong_model = fresh.model.clone();
+    let Node::Binary { op, .. } = &mut wrong_model.nodes[evidence.plan().actual_active as usize]
+    else {
+        panic!("checked actual increment")
+    };
+    *op = BinaryOp::Sub;
+    wrong_model.validate().unwrap();
+    assert!(matches!(
+        adjacent::check(&wrong_model, &evidence),
+        Err(adjacent::Error::Identity)
+    ));
+    assert!(matches!(
+        adjacent::check_independent(&wrong_model, &evidence),
+        Err(adjacent::Error::Identity)
+    ));
+    assert!(adjacent::decode(&wrong_model, &receipt.bytes).is_err());
+    let mut wrong = fresh.clone();
+    wrong.bindings.frames[0].source_name.push_str("_wrong");
+    assert!(matches!(
+        wrong.replay(&receipt),
+        Err(adjacent::Error::Identity)
+    ));
+    let mut wrong = fresh.clone();
+    wrong.requirement.requirement_digest = "0".repeat(64);
+    assert!(matches!(
+        wrong.replay(&receipt),
+        Err(adjacent::Error::Identity)
+    ));
+}
+
+#[test]
+fn authentic_round_up_universal_checkpoint_refuses_actual_result_and_definedness_mutants() {
+    // Each is a real independently rechecked implementation edit, not a
+    // changed expected law or a synthetic counterexample to an abstraction.
+    let result_mutant = Fixture::new(Some(("1 + (value - 1) / unit", "2 + (value - 1) / unit")));
+    let changed = CheckedRoundUpObligation::from_checked_fixture(&result_mutant);
+    assert_eq!(
+        changed
+            .model
+            .evaluate(&[Value::Int(1), Value::Int(1)])
+            .unwrap(),
+        (Value::Int(2), Value::Int(1))
+    );
+    assert!(matches!(
+        adjacent::prove(&changed.model),
+        Err(adjacent::Error::Unverified)
+    ));
+
+    let guard_mutant = Fixture::new(Some((
+        "if value <= 0 || unit <= 0 do",
+        "if value <= 0 || unit <  0 do",
+    )));
+    let changed = CheckedRoundUpObligation::from_checked_fixture(&guard_mutant);
+    assert!(matches!(
+        changed.model.evaluate(&[Value::Int(1), Value::Int(0)]),
+        Err(scalar::ModelError::UndefinedDivision { .. })
+    ));
+    assert!(matches!(
+        adjacent::prove(&changed.model),
+        Err(adjacent::Error::Ineligible(_))
+    ));
+}
