@@ -370,6 +370,8 @@ struct LawReport<'a> {
     backend: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     assurance: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reference_request: Option<mesh_verify_core::adjacent_reference::RequestReport>,
     #[serde(skip)]
     failure_code: Option<Code>,
 }
@@ -920,9 +922,10 @@ fn verify_laws(
         .map(|law| {
             let mut unsupported_at = None;
             let mut failure_code = None;
+            let mut reference_request = None;
             let verdict = program.as_ref().map(|program| {
                 let result = match program {
-                    Ok(modules) => prove(
+                    Ok(modules) => prove_with_reference_report(
                         law,
                         &project,
                         &checked,
@@ -930,6 +933,7 @@ fn verify_laws(
                         &lowering.signatures,
                         proof_settings,
                         mode,
+                        &mut reference_request,
                     ),
                     Err(error) => Err(verify_solver::EncodingError::new(
                         Code::LawUnverified,
@@ -947,13 +951,24 @@ fn verify_laws(
                     }
                 })
             });
+            let reference_request =
+                reference_request.filter(|_| matches!(verdict, Some(Verdict::Verified)));
             LawReport {
                 entry: &law.entry,
                 proof_location: law.proof.as_ref().map(|proof| &proof.location),
-                assurance: assurance(&verdict),
+                assurance: if reference_request.is_some() {
+                    Some("reference_solver")
+                } else {
+                    assurance(&verdict)
+                },
                 verdict,
                 unsupported_at,
-                backend: native_backend,
+                backend: if reference_request.is_some() {
+                    Some("reference")
+                } else {
+                    native_backend
+                },
+                reference_request,
                 failure_code,
             }
         })
@@ -1055,6 +1070,7 @@ fn verify_laws(
                 verdict,
                 unsupported_at,
                 backend: native_backend,
+                reference_request: None,
                 failure_code: logic_result
                     .as_ref()
                     .and_then(|result| result.as_ref().err())
@@ -2987,6 +3003,7 @@ fn prove_admitted_contextual(
     Ok(Verdict::Verified)
 }
 
+#[cfg(test)]
 fn prove(
     law: &BoundLaw,
     project: &ProjectData,
@@ -2995,6 +3012,28 @@ fn prove(
     signatures: &[Vec<mesh_codegen::mir::lower::LoweredSignature>],
     proof_settings: verify_proof::Settings<'_>,
     mode: Mode<'_>,
+) -> Result<Verdict, verify_solver::EncodingError> {
+    prove_with_reference_report(
+        law,
+        project,
+        checked,
+        modules,
+        signatures,
+        proof_settings,
+        mode,
+        &mut None,
+    )
+}
+
+fn prove_with_reference_report(
+    law: &BoundLaw,
+    project: &ProjectData,
+    checked: &CheckedProject,
+    modules: &[MirModule],
+    signatures: &[Vec<mesh_codegen::mir::lower::LoweredSignature>],
+    proof_settings: verify_proof::Settings<'_>,
+    mode: Mode<'_>,
+    reference_request: &mut Option<mesh_verify_core::adjacent_reference::RequestReport>,
 ) -> Result<Verdict, verify_solver::EncodingError> {
     // A distinct positive artifact can replay only through its own exact
     // source and model gate, before any contextual/authored/helper route.
@@ -3344,6 +3383,55 @@ fn prove(
             }
             Ok(result.verdict)
         }
+        None if matches!(mode, Mode::Verify(Backend::Reference)) => {
+            use mesh_verify_core::adjacent_reference::{self, Request};
+            // Preserve the original reference extractor, including all
+            // eager-erasure refusals. Only a structurally matching entire
+            // original DAG selects the new reference proof route.
+            let (model, names) = verify_solver::extract(modules, actual, expected)?;
+            if !adjacent_reference::eligible(&model).map_err(|error| {
+                verify_solver::EncodingError::new(Code::LawUnverified, error.to_string())
+            })? {
+                return verify_solver::check_reference_model(&model, &names);
+            }
+            // The proven mathematical recheck is not an independent
+            // proof artifact. Do not satisfy either stronger flag with
+            // solver status, a request, or a native certificate.
+            if proof_settings.verdict || proof_settings.emit.is_some() {
+                return Err(verify_solver::EncodingError::new(
+                    Code::LawUnverified,
+                    "reference adjacent independent proof evidence is unavailable; --verdict and --emit-proof are refused",
+                ));
+            }
+            let request = verify_solver::check_reference_adjacent(|| {
+                let bound = adjacent_checkpoint::checked_obligation(
+                    law, project, checked, modules, signatures,
+                )
+                .map_err(|mut error| {
+                    error.code = Code::LawUnverified;
+                    error
+                })?;
+                if bound.requirement != law.entry.native_requirement() || bound.model != model {
+                    return Err(verify_solver::EncodingError::new(
+                        Code::LawUnverified,
+                        "adjacent reference checked source disagrees with ordinary scalar extraction",
+                    ));
+                }
+                Request::new(
+                    bound.requirement,
+                    bound.model,
+                    bound.bindings,
+                    bound.source_digest,
+                )
+                .map_err(|error| {
+                    verify_solver::EncodingError::new(Code::LawUnverified, error.to_string())
+                })
+            })?;
+            *reference_request = Some(request.report().map_err(|error| {
+                verify_solver::EncodingError::new(Code::LawUnverified, error.to_string())
+            })?);
+            Ok(Verdict::Verified)
+        }
         None => verify_solver::check(modules, actual, expected),
     }
 }
@@ -3566,6 +3654,11 @@ mod assess_observation_tests;
 pub(crate) fn pinned_adjacent_reference_sources() -> mesh_verify_core::adjacent_reference::Request {
     contextual_admission_tests::prove_reference_adjacent_generic();
     assess_observation_tests::prove_reference_adjacent_archived()
+}
+
+#[cfg(test)]
+pub(crate) fn pinned_adjacent_reference_wire_reproof() {
+    assess_observation_tests::reference_request_wire_reproof();
 }
 
 #[cfg(test)]

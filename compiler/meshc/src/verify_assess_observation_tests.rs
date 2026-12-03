@@ -1678,3 +1678,63 @@ pub(super) fn prove_reference_adjacent_archived() -> mesh_verify_core::adjacent_
     }
     original
 }
+
+/// A versioned source-bound request is explicitly not native proof evidence.
+/// Fresh reproof uses the production reference proof route and rechecks the
+/// original archive's identity before starting the solver.
+pub(super) fn reference_request_wire_reproof() {
+    use mesh_verify_core::adjacent_reference::Request;
+    let bind = |fixture: &Fixture| {
+        let bound = adjacent_checkpoint::checked_obligation(
+            &fixture.laws["round_up"],
+            &fixture.project,
+            &fixture.checked,
+            &fixture.modules,
+            &fixture.signatures,
+        )?;
+        assert_eq!(bound.requirement.requirement_digest, ROUND_UP_REQUIREMENT);
+        Request::new(
+            bound.requirement,
+            bound.model,
+            bound.bindings,
+            bound.source_digest,
+        )
+        .map_err(|error| verify_solver::EncodingError::new(Code::LawUnverified, error.to_string()))
+    };
+    let issued = verify_solver::check_reference_adjacent(|| bind(&Fixture::new(None))).unwrap();
+    let bytes = issued.encode().unwrap();
+    let stored = Request::decode(&bytes).unwrap();
+    assert_eq!(stored, issued);
+    let fresh =
+        verify_solver::reprove_reference_adjacent_request(&stored, || bind(&Fixture::new(None)))
+            .unwrap();
+    assert_eq!(fresh.encode().unwrap(), bytes);
+    assert!(!fresh.report().unwrap().independent_verdict);
+    let stale = verify_solver::reprove_reference_adjacent_request(&stored, || {
+        bind(&Fixture::new(Some((
+            "1 + (value - 1) / unit",
+            "1 + (value - 1)/ unit ",
+        ))))
+    })
+    .unwrap_err();
+    assert_eq!(stale.code, Code::ProofReplayMismatch);
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("reference-request.json");
+    fs::write(&path, &bytes).unwrap();
+    let error = verify_native::load_artifact(&path)
+        .err()
+        .expect("a reference request cannot be a native proof artifact");
+    assert_eq!(error.code, Code::ProofReplayMismatch);
+    for independent in [false, true] {
+        assert!(super::replay(
+            &path,
+            None,
+            None,
+            true,
+            independent,
+            &mut Reporter::stderr(mesh_diagnostics::Format::Json)
+        )
+        .is_err());
+    }
+}

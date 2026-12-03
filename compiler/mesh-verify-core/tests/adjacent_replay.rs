@@ -506,3 +506,131 @@ fn reference_adjacent_exact_shape_refuses_mutated_or_unaccounted_nodes() {
         Err(ReferenceError::Ineligible)
     ));
 }
+
+#[test]
+fn reference_request_wire_is_canonical_bounded_and_never_proof_evidence() {
+    use mesh_verify_core::adjacent_reference::{self, Error as ReferenceError, Request};
+    let (requirement, model, bindings, source) = fixture();
+    assert!(adjacent_reference::eligible(&model).unwrap());
+    let request =
+        Request::new(requirement.clone(), model.clone(), bindings.clone(), source).unwrap();
+    let bytes = request.encode().unwrap();
+    let fresh = Request::decode(&bytes).unwrap();
+    request.check_fresh(&fresh).unwrap();
+    assert_eq!(fresh.queries(), request.queries());
+    assert_eq!(fresh.encode().unwrap(), bytes);
+    // The v1 identity from the previously proved request is retained.
+    assert_eq!(
+        request.identity(),
+        "e68fdb535641ff9ff854fab39bcfd5fa3a963276de2b379c08a9159c852c9c2d"
+    );
+    let report = request.report().unwrap();
+    assert_eq!(report.requirement, requirement);
+    assert_eq!(report.model_digest, model.digest().unwrap());
+    assert_eq!(report.request_digest, request.identity());
+    assert_eq!(report.solver_version, "4.15.7");
+    assert!(!report.independent_verdict);
+    assert!(AdjacentArtifact::decode(&bytes).is_err());
+    assert!(replay::Artifact::decode(&bytes).is_err());
+    // Actual standalone native proof dispatch must not treat even a
+    // canonical, internally valid reference request as positive evidence.
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let directory = std::env::temp_dir().join(format!(
+        "mesh-reference-request-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(directory.clone());
+    let path = directory.join("reference-request.json");
+    std::fs::write(&path, &bytes).unwrap();
+    for independent in [false, true] {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_mesh-proof-replay"));
+        command.arg(&path);
+        if independent {
+            command.arg("--verdict");
+        }
+        let output = command.output().unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .contains("unsupported native proof artifact format"));
+    }
+
+    let mut padded = bytes.clone();
+    padded.push(b'\n');
+    assert!(matches!(
+        Request::decode(&padded),
+        Err(ReferenceError::Replay(ReplayError::NonCanonical))
+    ));
+    let wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    for (field, value) in [
+        ("request_version", serde_json::json!(2)),
+        ("solver_version", serde_json::json!("unqualified")),
+        ("request_digest", serde_json::json!("0".repeat(64))),
+        ("queries", serde_json::json!(["(check-sat)", "(check-sat)"])),
+        ("status", serde_json::json!("verified")),
+        ("independent_verdict", serde_json::json!(true)),
+    ] {
+        let mut bad = wire.clone();
+        bad[field] = value;
+        assert!(Request::decode(&serde_json::to_vec(&bad).unwrap()).is_err());
+    }
+    let mut oversized_requirement = requirement.clone();
+    oversized_requirement.package = "a".repeat(adjacent_reference::MAX_REQUEST_BYTES);
+    assert!(matches!(
+        Request::new(
+            oversized_requirement,
+            model.clone(),
+            bindings.clone(),
+            source
+        ),
+        Err(ReferenceError::Replay(ReplayError::LimitExceeded {
+            resource: "reference request bytes",
+            ..
+        }))
+    ));
+    let mut changed = source;
+    changed[0] ^= 1;
+    let mut bad = wire.clone();
+    bad["source_digest"] = serde_json::json!(changed);
+    assert!(matches!(
+        Request::decode(&serde_json::to_vec(&bad).unwrap()),
+        Err(ReferenceError::Replay(
+            ReplayError::ObligationDigestMismatch
+        ))
+    ));
+    // A correctly self-consistent changed source is still stale against
+    // the original checked source. Decode does not confer authority.
+    let changed = Request::new(requirement, model, bindings, changed).unwrap();
+    let changed = Request::decode(&changed.encode().unwrap()).unwrap();
+    assert!(matches!(
+        request.check_fresh(&changed),
+        Err(ReferenceError::ProjectMismatch)
+    ));
+    assert!(matches!(
+        Request::decode(&vec![b' '; adjacent_reference::MAX_REQUEST_BYTES + 1]),
+        Err(ReferenceError::Replay(ReplayError::LimitExceeded {
+            resource: "reference request bytes",
+            ..
+        }))
+    ));
+    if let Some(directory) = std::env::var_os("MESH_REFERENCE_REQUEST_WIRE_RECEIPT_DIR") {
+        use std::io::Write as _;
+        let directory = std::path::PathBuf::from(directory);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(directory.join("synthetic-adjacent-reference-request.json"))
+            .unwrap();
+        file.write_all(&bytes).unwrap();
+    }
+}

@@ -103,6 +103,29 @@ pub(crate) fn check_reference_model(
     reference::check(model, names)
 }
 
+pub(crate) fn check_reference_adjacent(
+    bind: impl FnOnce() -> Result<mesh_verify_core::adjacent_reference::Request, EncodingError>,
+) -> Result<mesh_verify_core::adjacent_reference::Request, EncodingError> {
+    reference::check_adjacent(bind)
+}
+
+/// A request is not a proof. Reproof first requires independently rebuilt
+/// checked source, and repeats the reference queries rather than reusing a
+/// prior answer. Held separately from the public native proof replay CLI.
+#[cfg(test)]
+pub(crate) fn reprove_reference_adjacent_request(
+    stored: &mesh_verify_core::adjacent_reference::Request,
+    bind: impl FnOnce() -> Result<mesh_verify_core::adjacent_reference::Request, EncodingError>,
+) -> Result<mesh_verify_core::adjacent_reference::Request, EncodingError> {
+    check_reference_adjacent(|| {
+        let fresh = bind()?;
+        stored
+            .check_fresh(&fresh)
+            .map_err(|error| EncodingError::new(Code::ProofReplayMismatch, error.to_string()))?;
+        Ok(fresh)
+    })
+}
+
 #[cfg(test)]
 pub(crate) fn check_reference_adjacent_request(
     request: &mesh_verify_core::adjacent_reference::Request,
@@ -1752,6 +1775,13 @@ end
             error.reason,
             "reference adjacent mathematical obligation is satisfiable"
         );
+    }
+
+    #[test]
+    #[ignore = "requires pinned Z3; selected by the authoritative pinned_z3 filter"]
+    fn pinned_z3_adjacent_reference_wire_requires_fresh_source_reproof() {
+        assert!(std::env::var_os("MESH_VERIFY_Z3").is_some());
+        crate::verify::pinned_adjacent_reference_wire_reproof();
     }
 
     #[test]

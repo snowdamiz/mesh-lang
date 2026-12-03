@@ -5724,3 +5724,291 @@ fn mixed_helper_signatures_cover_cross_module_nominals_and_concrete_queues() {
     fails(&output, "checked builtin value signature");
     assert_eq!(diagnostics(&output)[0]["code"], "V0101");
 }
+
+fn adjacent_reference_cli_report(root: &Path) -> Value {
+    let output = on_cli("verify", root).arg("--json").output().unwrap();
+    let report = read_json(&output, true);
+    let laws = report["laws"].as_array().unwrap();
+    assert_eq!(laws.len(), 1);
+    let law = &laws[0];
+    assert_eq!(law["status"], "verified");
+    assert_eq!(law["backend"], "reference");
+    assert_eq!(law["assurance"], "reference_solver");
+    let request = &law["reference_request"];
+    assert_eq!(request["format"], "mesh-reference-adjacent-request");
+    assert_eq!(request["request_version"], 1);
+    assert_eq!(request["solver_version"], "4.15.7");
+    assert_eq!(request["independent_verdict"], false);
+    assert_eq!(
+        request["requirement"]["requirement_digest"],
+        law["requirement_digest"]
+    );
+    for field in [
+        "model_digest",
+        "source_digest",
+        "original_obligation_digest",
+        "request_digest",
+    ] {
+        let digest = request[field].as_str().unwrap();
+        assert_eq!(digest.len(), 64);
+        assert!(digest
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()));
+    }
+    law.clone()
+}
+
+fn adjacent_reference_refusal(output: &Output, code: &str, reason: &str) {
+    let report = read_json(output, false);
+    let laws = report["laws"].as_array().unwrap();
+    assert_eq!(laws.len(), 1);
+    let law = &laws[0];
+    assert_eq!(law["status"], "unverified");
+    assert!(law.get("assurance").is_none());
+    assert!(law.get("reference_request").is_none());
+    assert!(law["reason"].as_str().unwrap().contains(reason), "{law}");
+    assert!(diagnostics(output).iter().any(|item| item["code"] == code));
+}
+
+#[test]
+fn generic_adjacent_reference_ordinary_cli_and_stronger_evidence_refusals() {
+    // The authoritative reference-compiler job sets MESH_VERIFY_Z3.
+    // An explicitly configured but unavailable/wrong solver is a failure,
+    // not a skip. Native-only jobs need not install the reference tool.
+    if !pinned_solver_available() {
+        return;
+    }
+    const SOURCE: &str = "pub fn cover(width :: Int, step :: Int) -> Int do\n  if width <= 0 || step <= 0 do\n    0\n  else\n    1 + (width - 1) / step\n  end\nend\n";
+    const LAW: &str = "from Meter import cover\nlaw cover(width :: Int, step :: Int) -> Int do\n  if width <= 0 || step <= 0 do\n    0\n  else if width % step == 0 do\n    width / step\n  else\n    width / step + 1\n  end\nend\n";
+    let make = |source: &str, law: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "mesh.toml", MANIFEST);
+        write(dir.path(), "meter.mpl", source);
+        write(dir.path(), "laws/cover.law", law);
+        dir
+    };
+    let original = make(SOURCE, LAW);
+    let root = original.path();
+    let law = adjacent_reference_cli_report(root);
+    let fresh = make(SOURCE, LAW);
+    assert_eq!(
+        law["reference_request"],
+        adjacent_reference_cli_report(fresh.path())["reference_request"]
+    );
+    for (source, requirement) in [
+        (
+            SOURCE.to_owned(),
+            LAW.replace("Meter import", "Meter\timport"),
+        ),
+        (
+            SOURCE.replace("1 + (width - 1) / step", "1 + (width - 1)/ step "),
+            LAW.to_owned(),
+        ),
+    ] {
+        let changed = make(&source, &requirement);
+        let report = adjacent_reference_cli_report(changed.path());
+        let old = &law["reference_request"];
+        let new = &report["reference_request"];
+        assert_eq!(old["requirement"], new["requirement"]);
+        assert_eq!(old["model_digest"], new["model_digest"]);
+        assert_eq!(
+            old["original_obligation_digest"],
+            new["original_obligation_digest"]
+        );
+        assert_ne!(old["source_digest"], new["source_digest"]);
+        assert_ne!(old["request_digest"], new["request_digest"]);
+    }
+
+    // The new ordinary solver status cannot satisfy a stronger evidence
+    // request. No file is written, including a versioned reproof request.
+    let emit = root.join(".reference-proof");
+    for (verdict, export) in [(true, false), (false, true), (true, true)] {
+        let mut cmd = on_cli("verify", root);
+        cmd.arg("--json");
+        if verdict {
+            cmd.arg("--verdict");
+        }
+        if export {
+            cmd.arg("--emit-proof").arg(&emit);
+        }
+        adjacent_reference_refusal(
+            &cmd.output().unwrap(),
+            "V0002",
+            "reference adjacent independent proof evidence is unavailable",
+        );
+        assert!(!emit.exists());
+    }
+
+    let output = on_cli("verify", root)
+        .arg("--json")
+        .env("MESH_VERIFY_TIMEOUT_MS", "0")
+        .output()
+        .unwrap();
+    adjacent_reference_refusal(&output, "V0203", "solver time budget exhausted");
+    let output = on_cli("verify", root)
+        .arg("--json")
+        .env("MESH_VERIFY_Z3", root.join("missing-z3"))
+        .output()
+        .unwrap();
+    adjacent_reference_refusal(&output, "V0201", "could not start Z3");
+
+    // Nonmatching genuine checked source cannot receive the new proof.
+    // Retain the original QF_BV decision/refusal, including its budget.
+    for (source, expected) in [
+        (
+            SOURCE.replace("1 + (width - 1)", "2 + (width - 1)"),
+            LAW.to_owned(),
+        ),
+        (
+            SOURCE.replace("step <= 0", "step < 0"),
+            LAW.replace("step <= 0", "step < 0"),
+        ),
+    ] {
+        let mutant = make(&source, &expected);
+        assert_eq!(
+            read_json(&list(mutant.path()), true)["laws"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let output = on_cli("verify", mutant.path())
+            .arg("--json")
+            .output()
+            .unwrap();
+        let report = read_json(&output, false);
+        let law = &report["laws"][0];
+        assert!(matches!(
+            law["status"].as_str(),
+            Some("unverified" | "falsified")
+        ));
+        assert!(law.get("reference_request").is_none());
+        assert!(law.get("assurance").is_none());
+        assert!(diagnostics(&output)
+            .iter()
+            .any(|item| matches!(item["code"].as_str(), Some("V0001" | "V0002" | "V0203"))));
+    }
+    let eager = make(
+        &SOURCE.replace("  if width <= 0", "  let ignored = 1 / 0\n  if width <= 0"),
+        LAW,
+    );
+    let output = on_cli("verify", eager.path())
+        .arg("--json")
+        .output()
+        .unwrap();
+    adjacent_reference_refusal(
+        &output,
+        "V0003",
+        "unsupported integer division or remainder with eager bindings",
+    );
+
+    let inline = tempfile::tempdir().unwrap();
+    write(inline.path(), "mesh.toml", MANIFEST);
+    write(
+        inline.path(),
+        "carrier.mpl",
+        &format!("pub module Meter do\n{SOURCE}end\n"),
+    );
+    write(inline.path(), "laws/cover.law", LAW);
+    let output = on_cli("verify", inline.path())
+        .arg("--json")
+        .env("MESH_VERIFY_Z3", inline.path().join("missing-z3"))
+        .output()
+        .unwrap();
+    adjacent_reference_refusal(
+        &output,
+        "V0002",
+        "adjacent replay does not support synthesized inline module owners",
+    );
+}
+
+#[test]
+fn authentic_archived_round_up_ordinary_reference_cli_exact_selected_source() {
+    if !pinned_solver_available() {
+        return;
+    }
+    const SOURCE: &str = include_str!("fixtures/bind-assess-observation/project/ingest_quota.mpl");
+    const LAW_FILE: &str =
+        include_str!("fixtures/bind-assess-observation/project/laws-pending/division.law");
+    const INVENTORY: &str =
+        include_str!("fixtures/bind-assess-observation/historical/pending-inventory.json");
+    const REQUIREMENT: &str = "ba590c8c70b21a9898c68b3491c3c421027bc6274feabf0d9c15b8270c890fb0";
+    let inventory: Value = serde_json::from_str(INVENTORY).unwrap();
+    let original_entry = inventory["laws"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["target"]["function"] == "round_up")
+        .unwrap();
+    assert_eq!(original_entry["requirement_digest"], REQUIREMENT);
+    let start = original_entry["location"]["start"].as_u64().unwrap() as usize;
+    let end = original_entry["location"]["end"].as_u64().unwrap() as usize;
+    let import = "from IngestQuota import round_up";
+    let import_start = LAW_FILE.find(import).unwrap();
+    let import_end = import_start + import.len();
+    // Same exact selected archive law bytes and coordinates as the
+    // actual-qualified native control. No authored law is edited.
+    let mut isolated = LAW_FILE.as_bytes().to_vec();
+    for (index, byte) in isolated.iter_mut().enumerate() {
+        if !(import_start..import_end).contains(&index)
+            && !(start..end).contains(&index)
+            && !matches!(*byte, b'\n' | b'\r')
+        {
+            *byte = b' ';
+        }
+    }
+    let isolated = String::from_utf8(isolated).unwrap();
+    assert_eq!(
+        &isolated[import_start..import_end],
+        &LAW_FILE[import_start..import_end]
+    );
+    assert_eq!(&isolated[start..end], &LAW_FILE[start..end]);
+    let parsed = mesh_parser::law::parse(&isolated).unwrap();
+    assert_eq!(parsed.imports.len(), 1);
+    assert_eq!(parsed.laws.len(), 1);
+    assert_eq!(parsed.imports[0].span.start as usize, import_start);
+    assert_eq!(parsed.imports[0].span.end as usize, import_end);
+    assert_eq!(parsed.laws[0].span.start as usize, start);
+    assert_eq!(parsed.laws[0].span.end as usize, end);
+    let make = || {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "mesh.toml", "[package]\nname = \"bind-ingestquota\"\nversion = \"0.1.0\"\n[verify]\nlaw_roots = [\"laws-pending\"]\n");
+        write(dir.path(), "ingest_quota.mpl", SOURCE);
+        write(dir.path(), "laws-pending/division.law", &isolated);
+        dir
+    };
+    let original = make();
+    let listed = read_json(&list(original.path()), true);
+    assert_eq!(
+        listed["laws"].as_array().unwrap().as_slice(),
+        std::slice::from_ref(original_entry)
+    );
+    let law = adjacent_reference_cli_report(original.path());
+    let request = &law["reference_request"];
+    assert_eq!(request["requirement"]["requirement_digest"], REQUIREMENT);
+    assert_eq!(request["requirement"]["package"], "bind-ingestquota");
+    assert_eq!(request["requirement"]["module"], "IngestQuota");
+    assert_eq!(request["requirement"]["function"], "round_up");
+    assert_eq!(
+        request["source_digest"],
+        "33da94da3fc51c95723e0e5d4133faf44c8241ab1658a0a0e7767c8a6869df53"
+    );
+    let fresh = make();
+    assert_eq!(
+        *request,
+        adjacent_reference_cli_report(fresh.path())["reference_request"]
+    );
+    println!("authentic ordinary reference request identity: {request}");
+    let emit = original.path().join(".reference-proof");
+    let output = on_cli("verify", original.path())
+        .args(["--json", "--verdict", "--emit-proof"])
+        .arg(&emit)
+        .output()
+        .unwrap();
+    adjacent_reference_refusal(
+        &output,
+        "V0002",
+        "reference adjacent independent proof evidence is unavailable",
+    );
+    assert!(!emit.exists());
+}

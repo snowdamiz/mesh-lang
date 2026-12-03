@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-const Z3_VERSION: &str = "4.15.7";
+const Z3_VERSION: &str = mesh_verify_core::adjacent_reference::SOLVER_VERSION;
 
 pub(super) fn check(model: &Model, names: &[String]) -> Result<Verdict, EncodingError> {
     let query = Query::render(model, names)?;
@@ -60,6 +60,19 @@ pub(super) fn check(model: &Model, names: &[String]) -> Result<Verdict, Encoding
         }
     }
     Ok(verdict)
+}
+
+/// One ordinary reference deadline covers fresh checked binding and both
+/// independently derived queries. The caller supplies only a validated
+/// request; no native artifact or untrusted query string is accepted.
+pub(super) fn check_adjacent(
+    bind: impl FnOnce() -> Result<mesh_verify_core::adjacent_reference::Request, EncodingError>,
+) -> Result<mesh_verify_core::adjacent_reference::Request, EncodingError> {
+    let solver = Solver::configured()?;
+    solver.remaining()?;
+    let request = bind()?;
+    solver.prove_adjacent_queries(request.queries())?;
+    Ok(request)
 }
 
 fn smt_sort(sort: Sort) -> &'static str {
@@ -337,10 +350,9 @@ impl Solver {
         }
     }
 
-    /// Held positive mathematical reference prerequisite. Both queries
-    /// share one existing configured deadline and the exact pinned version.
+    /// Positive mathematical reference proof, requiring both queries
+    /// under one configured deadline and the exact pinned version.
     /// No native verifier, fallback, witness or stored answer participates.
-    #[cfg(test)]
     pub(super) fn prove_adjacent_queries(
         &self,
         queries: &[String; 2],
@@ -407,7 +419,6 @@ fn solver_response(output: &str) -> Option<(&str, &str)> {
     Some((status.trim_end_matches('\r'), remainder))
 }
 
-#[cfg(test)]
 fn positive_response(response: &str) -> Result<(), EncodingError> {
     match solver_response(response) {
         Some(("unsat", reason)) if reason.trim() == "(:reason-unknown \"\")" => Ok(()),
