@@ -12,7 +12,7 @@ namespace MeshAdjacentReference
 def signed (x : Int) : Prop :=
   -9223372036854775808 ≤ x ∧ x ≤ 9223372036854775807
 
-def inactive (n d : Int) : Prop := n ≤ 0 ∨ d ≤ 0
+abbrev inactive (n d : Int) : Prop := n ≤ 0 ∨ d ≤ 0
 
 def actual (n d : Int) : Int :=
   if inactive n d then 0 else 1 + (n - 1) / d
