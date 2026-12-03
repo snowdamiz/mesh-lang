@@ -67,6 +67,8 @@ fn run() -> Result<(), String> {
                 artifact.check_independent().map_err(|e| e.to_string())?;
             }
             report["requirement"] = serde_json::json!(artifact.requirement);
+            report["model_digest"] = serde_json::json!(artifact.model_digest());
+            report["source_digest"] = serde_json::json!(artifact.source_digest_hex());
             report["obligation_digest"] = serde_json::json!(artifact.obligation_digest);
         }
         proof_replay::FORMAT => {

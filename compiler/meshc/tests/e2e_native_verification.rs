@@ -428,16 +428,28 @@ fn native_bind_round_up_exact_law_admits_arithmetic_but_does_not_waive_budget() 
         "laws/round_up.law",
         include_str!("fixtures/bind-quota-arithmetic/round_up.law"),
     );
-    // Native source law must reach arithmetic decision, not return V0003
-    // merely because division/remainder appears. The current bounded
-    // decision cannot qualify the full variable-divisor identity.
-    let output = run(verify(root).arg("--verdict"));
-    let result = report(&output, false);
-    unverified(
-        only_law(&result),
-        "scalar decision BDD nodes limit exceeded",
+    // The original ordinary V0002 receipt remains immutable in the
+    // qualified parent. The direct circuit search still has the exact
+    // previous refusal on the *same* original checked DAG; the new
+    // structurally selected positive checkpoint is a different route.
+    let (path, adjacent) = issue_adjacent_cli(root, &root.join(".proof-adjacent"));
+    assert!(path.is_file());
+    let error = mesh_verify_core::scalar_decision::decide_result(&adjacent.model)
+        .err()
+        .expect("direct variable divisor decision must retain its budget refusal");
+    assert_eq!(
+        error.to_string(),
+        "scalar decision BDD nodes limit exceeded"
     );
-    diagnostic(&output, "V0002");
+    let refused = root.join(".proof-zero-budget");
+    let output = run(verify(root)
+        .arg("--verdict")
+        .arg("--emit-proof")
+        .arg(&refused)
+        .env("MESH_VERIFY_TIMEOUT_MS", "0"));
+    unverified(only_law(&report(&output, false)), "configured time budget");
+    diagnostic(&output, "V0203");
+    assert!(!refused.exists());
     let behavior = project();
     let behavior_root = behavior.path();
     write(
@@ -3083,4 +3095,464 @@ fn native_verify_and_project_replay_preserve_full_inventory() {
     assert!(!run(replay(root, &path).arg("--preserve").arg(&snapshot))
         .status
         .success());
+}
+
+// Adjacent artifacts have a distinct positive route. Exercise the real
+// meshc executable and production verify/export/replay, not a test issuer.
+fn issue_adjacent_cli(
+    root: &Path,
+    directory: &Path,
+) -> (PathBuf, mesh_verify_core::adjacent_replay::AdjacentArtifact) {
+    use mesh_verify_core::adjacent_replay::AdjacentArtifact;
+    let mut first = None;
+    for independent in [false, true] {
+        let mut cmd = verify_default(root);
+        cmd.arg("--emit-proof").arg(directory);
+        if independent {
+            cmd.arg("--verdict");
+        }
+        let result = report(&run(&mut cmd), true);
+        let law = only_law(&result);
+        assert_eq!(law["backend"], "native");
+        assert_eq!(law["status"], "verified");
+        assert_eq!(
+            law["assurance"],
+            if independent {
+                "native_second_checker"
+            } else {
+                "native_checked"
+            }
+        );
+        let paths: Vec<_> = fs::read_dir(directory)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(paths.len(), 1);
+        let path = paths[0].clone();
+        let bytes = fs::read(&path).unwrap();
+        let artifact = AdjacentArtifact::decode(&bytes).unwrap();
+        artifact.check_independent().unwrap();
+        assert_eq!(artifact.encode().unwrap(), bytes);
+        assert_eq!(
+            path.file_name().unwrap().to_str().unwrap(),
+            format!("Proof_{:x}.mesh-proof.json", Sha256::digest(&bytes))
+        );
+        assert_eq!(
+            artifact.requirement.requirement_digest,
+            law["requirement_digest"].as_str().unwrap()
+        );
+        assert_eq!(artifact.model.digest().unwrap(), artifact.model_digest());
+        assert_eq!(artifact.bindings.frames.len(), 2);
+        assert!(mesh_verify_core::scalar_divmod_checkpoint::eligible(&artifact.model).unwrap());
+        if let Some((previous_path, previous)) = &first {
+            assert_eq!(&path, previous_path);
+            assert_eq!(&artifact, previous);
+        } else {
+            first = Some((path, artifact));
+        }
+    }
+    first.unwrap()
+}
+
+fn adjacent_cli_replay(
+    root: &Path,
+    path: &Path,
+    artifact: &mesh_verify_core::adjacent_replay::AdjacentArtifact,
+    project: Option<&Path>,
+    independent: bool,
+    failure: Option<&str>,
+) {
+    let success = failure.is_none();
+    let mut cmd = replay(root, path);
+    if let Some(project) = project {
+        cmd.arg("--project").arg(project);
+    }
+    if independent {
+        cmd.arg("--verdict");
+    }
+    let output = run(&mut cmd);
+    let result = report(&output, success);
+    assert_eq!(result["format"], "mesh-native-replay-report");
+    assert_eq!(result["schema_version"], 1);
+    assert_eq!(
+        result["status"],
+        if success { "verified" } else { "unverified" }
+    );
+    assert_eq!(
+        result["project_match"],
+        if project.is_none() {
+            "not_checked"
+        } else if success {
+            "matched"
+        } else {
+            "not_matched"
+        }
+    );
+    assert_eq!(result["independent_verdict"], independent && success);
+    assert_eq!(
+        result["assurance"],
+        if independent && success {
+            "native_second_checker"
+        } else {
+            "native_replay"
+        }
+    );
+    assert_eq!(
+        result["requirement"],
+        serde_json::to_value(&artifact.requirement).unwrap()
+    );
+    assert_eq!(result["model_digest"], artifact.model.digest().unwrap());
+    assert_eq!(result["source_digest"], artifact.source_digest_hex());
+    assert_eq!(result["obligation_digest"], artifact.obligation_digest);
+    assert!(result["preservation"].is_null());
+    if let Some(code) = failure {
+        diagnostic(&output, code);
+    }
+}
+
+fn adjacent_cli_refused(root: &Path, reason: &str, code: &str) {
+    let emit = root.join(".proof-refused");
+    assert!(!emit.exists());
+    let output = run(verify(root).arg("--verdict").arg("--emit-proof").arg(&emit));
+    unverified(only_law(&report(&output, false)), reason);
+    diagnostic(&output, code);
+    assert!(!emit.exists());
+}
+
+#[test]
+fn generic_adjacent_native_cli_issues_replays_and_refuses_changed_checked_source() {
+    const SOURCE: &str = "pub fn cover(width :: Int, step :: Int) -> Int do
+  if width <= 0 || step <= 0 do
+    0
+  else
+    1 + (width - 1) / step
+  end
+end
+";
+    const LAW: &str = "from Meter import cover
+law cover(width :: Int, step :: Int) -> Int do
+  if width <= 0 || step <= 0 do
+    0
+  else if width % step == 0 do
+    width / step
+  else
+    width / step + 1
+  end
+end
+";
+    let make = |source: &str, law: &str| {
+        let dir = project();
+        write(dir.path(), "meter.mpl", source);
+        write(dir.path(), "laws/cover.law", law);
+        dir
+    };
+    let original = make(SOURCE, LAW);
+    let root = original.path();
+    // Default ordinary verification works even when no artifact is requested.
+    checked(only_law(&report(&run(&mut verify_default(root)), true)));
+    let (path, artifact) = issue_adjacent_cli(root, &root.join(".proof-adjacent"));
+    let fresh = make(SOURCE, LAW);
+    for independent in [false, true] {
+        adjacent_cli_replay(root, &path, &artifact, None, independent, None);
+        adjacent_cli_replay(
+            root,
+            &path,
+            &artifact,
+            Some(fresh.path()),
+            independent,
+            None,
+        );
+    }
+
+    // Actual compiler replay dispatch must reject a malformed certificate
+    // with the original obligation identity, before issuing a report.
+    let mut wire: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    wire["evidence"]["certificate"]["gate_roots"][0] = u32::MAX.into();
+    let bad: mesh_verify_core::adjacent_replay::AdjacentArtifact =
+        serde_json::from_value(wire).unwrap();
+    let bad_path = root.join(".malformed-adjacent.mesh-proof.json");
+    fs::write(&bad_path, serde_json::to_vec(&bad).unwrap()).unwrap();
+    for independent in [false, true] {
+        let mut cmd = replay(root, &bad_path);
+        cmd.arg("--project").arg(fresh.path());
+        if independent {
+            cmd.arg("--verdict");
+        }
+        let output = run(&mut cmd);
+        diagnostic(&output, "V0302");
+        assert!(output.stdout.is_empty());
+    }
+
+    let import = make(SOURCE, &LAW.replace("Meter import", "Meter	import"));
+    adjacent_cli_replay(
+        root,
+        &path,
+        &artifact,
+        Some(import.path()),
+        true,
+        Some("V0302"),
+    );
+    let (_, changed) = issue_adjacent_cli(import.path(), &import.path().join(".proof-adjacent"));
+    assert_eq!(changed.requirement, artifact.requirement);
+    assert_eq!(changed.model, artifact.model);
+    assert_eq!(changed.bindings, artifact.bindings);
+    assert_ne!(changed.source_digest, artifact.source_digest);
+    assert_ne!(changed.obligation_digest, artifact.obligation_digest);
+
+    let result = make(&SOURCE.replace("1 + (width - 1)", "2 + (width - 1)"), LAW);
+    adjacent_cli_replay(
+        root,
+        &path,
+        &artifact,
+        Some(result.path()),
+        true,
+        Some("V0302"),
+    );
+    adjacent_cli_refused(result.path(), "adjacent divmod checkpoint", "V0002");
+
+    // Same new guard on both roots: the structural plan still matches,
+    // but the checkpoint must prove totality rather than assume positivity.
+    let no_guard = make(
+        &SOURCE.replace("step <= 0", "step < 0"),
+        &LAW.replace("step <= 0", "step < 0"),
+    );
+    adjacent_cli_replay(
+        root,
+        &path,
+        &artifact,
+        Some(no_guard.path()),
+        true,
+        Some("V0302"),
+    );
+    adjacent_cli_refused(no_guard.path(), "adjacent divmod checkpoint", "V0002");
+
+    let eager = make(
+        &SOURCE.replace(
+            "  if width <= 0",
+            "  let ignored = 1 / 0
+  if width <= 0",
+        ),
+        LAW,
+    );
+    adjacent_cli_replay(
+        root,
+        &path,
+        &artifact,
+        Some(eager.path()),
+        true,
+        Some("V0003"),
+    );
+    adjacent_cli_refused(
+        eager.path(),
+        "unsupported integer division or remainder with eager bindings",
+        "V0003",
+    );
+
+    let inline = project();
+    write(
+        inline.path(),
+        "carrier.mpl",
+        &format!(
+            "pub module Meter do
+{SOURCE}end
+"
+        ),
+    );
+    write(inline.path(), "laws/cover.law", LAW);
+    adjacent_cli_replay(
+        root,
+        &path,
+        &artifact,
+        Some(inline.path()),
+        true,
+        Some("V0302"),
+    );
+    adjacent_cli_refused(
+        inline.path(),
+        "adjacent replay does not support synthesized inline module owners",
+        "V0002",
+    );
+}
+
+#[test]
+fn authentic_archived_round_up_native_cli_issues_and_replays_exact_selected_law() {
+    const SOURCE: &str = include_str!("fixtures/bind-assess-observation/project/ingest_quota.mpl");
+    const LAW_FILE: &str =
+        include_str!("fixtures/bind-assess-observation/project/laws-pending/division.law");
+    const INVENTORY: &str =
+        include_str!("fixtures/bind-assess-observation/historical/pending-inventory.json");
+    const REQUIREMENT: &str = "ba590c8c70b21a9898c68b3491c3c421027bc6274feabf0d9c15b8270c890fb0";
+    let inventory: Value = serde_json::from_str(INVENTORY).unwrap();
+    let original_entry = inventory["laws"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["target"]["function"] == "round_up")
+        .unwrap();
+    assert_eq!(original_entry["requirement_digest"], REQUIREMENT);
+    let start = original_entry["location"]["start"].as_u64().unwrap() as usize;
+    let end = original_entry["location"]["end"].as_u64().unwrap() as usize;
+    let import = "from IngestQuota import round_up";
+    let import_start = LAW_FILE.find(import).unwrap();
+    let import_end = import_start + import.len();
+    // Isolate exactly the selected archived spans in a temporary law root.
+    // Preserve every selected authored byte and original byte coordinate;
+    // blank unselected declarations/imports, retaining original newlines.
+    // No archived fixture or Bind law is edited or promoted.
+    let mut isolated = LAW_FILE.as_bytes().to_vec();
+    for (index, byte) in isolated.iter_mut().enumerate() {
+        if !(import_start..import_end).contains(&index)
+            && !(start..end).contains(&index)
+            && !matches!(*byte, b'\n' | b'\r')
+        {
+            *byte = b' ';
+        }
+    }
+    let isolated = String::from_utf8(isolated).unwrap();
+    assert_eq!(
+        &isolated[import_start..import_end],
+        &LAW_FILE[import_start..import_end]
+    );
+    assert_eq!(&isolated[start..end], &LAW_FILE[start..end]);
+    let parsed = mesh_parser::law::parse(&isolated).unwrap();
+    assert_eq!(parsed.imports.len(), 1);
+    assert_eq!(parsed.laws.len(), 1);
+    assert_eq!(parsed.imports[0].span.start as usize, import_start);
+    assert_eq!(parsed.imports[0].span.end as usize, import_end);
+    assert_eq!(parsed.laws[0].span.start as usize, start);
+    assert_eq!(parsed.laws[0].span.end as usize, end);
+    let make = |source: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "mesh.toml", "[package]\nname = \"bind-ingestquota\"\nversion = \"0.1.0\"\n[verify]\nlaw_roots = [\"laws-pending\"]\n");
+        write(dir.path(), "ingest_quota.mpl", source);
+        write(dir.path(), "laws-pending/division.law", &isolated);
+        dir
+    };
+    let original = make(SOURCE);
+    let root = original.path();
+    let listed = report(&run(verify(root).arg("--list")), true);
+    assert_eq!(only_law(&listed), original_entry);
+    let (path, artifact) = issue_adjacent_cli(root, &root.join(".proof-adjacent"));
+    assert_eq!(artifact.requirement.requirement_digest, REQUIREMENT);
+    assert_eq!(artifact.requirement.package, "bind-ingestquota");
+    assert_eq!(artifact.requirement.module, "IngestQuota");
+    assert_eq!(artifact.requirement.function, "round_up");
+    // Independently reconstruct the selected original source-v2 identity
+    // from the real archived file bytes, inventory and exact import span.
+    let mut hash = Sha256::new();
+    hash.update(b"mesh-checked-adjacent-source-v2\0");
+    for part in [
+        b"IngestQuota".as_slice(),
+        b"ingest_quota.mpl".as_slice(),
+        SOURCE.as_bytes(),
+        b"laws-pending/division.law".as_slice(),
+        &LAW_FILE.as_bytes()[import_start..import_end],
+        &LAW_FILE.as_bytes()[start..end],
+    ] {
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part);
+    }
+    for offset in [
+        original_entry["declaration"]["start"].as_u64().unwrap() as u32,
+        original_entry["declaration"]["end"].as_u64().unwrap() as u32,
+        start as u32,
+        end as u32,
+        import_start as u32,
+        import_end as u32,
+    ] {
+        hash.update(offset.to_le_bytes());
+    }
+    let expected_source: [u8; 32] = hash.finalize().into();
+    assert_eq!(artifact.source_digest, expected_source);
+    let fresh = make(SOURCE);
+    for independent in [false, true] {
+        adjacent_cli_replay(root, &path, &artifact, None, independent, None);
+        adjacent_cli_replay(
+            root,
+            &path,
+            &artifact,
+            Some(fresh.path()),
+            independent,
+            None,
+        );
+    }
+    let (fresh_path, fresh_artifact) =
+        issue_adjacent_cli(fresh.path(), &fresh.path().join(".proof-adjacent"));
+    assert_eq!(fresh_artifact, artifact);
+    let bytes = fs::read(&path).unwrap();
+    assert_eq!(fs::read(fresh_path).unwrap(), bytes);
+    println!("authentic round_up adjacent artifact: requirement={} model={} source={} obligation={} bytes={} sha256={:x}",
+        artifact.requirement.requirement_digest, artifact.model_digest(), artifact.source_digest_hex(),
+        artifact.obligation_digest, bytes.len(), Sha256::digest(&bytes));
+
+    let stale = make(&SOURCE.replace("1 + (value - 1) / unit", "1 + (value - 1)/ unit "));
+    adjacent_cli_replay(
+        root,
+        &path,
+        &artifact,
+        Some(stale.path()),
+        true,
+        Some("V0302"),
+    );
+    let result = make(&SOURCE.replace("1 + (value - 1) / unit", "2 + (value - 1) / unit"));
+    adjacent_cli_replay(
+        root,
+        &path,
+        &artifact,
+        Some(result.path()),
+        true,
+        Some("V0302"),
+    );
+    adjacent_cli_refused(result.path(), "adjacent divmod checkpoint", "V0002");
+    let undefined = make(&SOURCE.replace(
+        "if value <= 0 || unit <= 0 do",
+        "if value <= 0 || unit <  0 do",
+    ));
+    adjacent_cli_replay(
+        root,
+        &path,
+        &artifact,
+        Some(undefined.path()),
+        true,
+        Some("V0302"),
+    );
+    // Guard mismatch stays on the old route; no new checkpoint or proof.
+    let emit = undefined.path().join(".proof-refused");
+    let output = run(verify(undefined.path())
+        .arg("--verdict")
+        .arg("--emit-proof")
+        .arg(&emit));
+    let report = report(&output, false);
+    assert_eq!(only_law(&report)["status"], "unverified");
+    assert!(only_law(&report).get("assurance").is_none());
+    diagnostic(&output, "V0002");
+    assert!(!emit.exists());
+    // Optional bounded receipt for a separately authorized test execution.
+    // Standard authority does not set this variable. Preserve the exact
+    // compiler-issued bytes, not a reconstruction of the evidence.
+    if let Some(directory) = std::env::var_os("MESH_ADJACENT_AUTHENTIC_CLI_RECEIPT_DIR") {
+        use std::io::Write;
+        let directory = PathBuf::from(directory);
+        assert!(bytes.len() <= mesh_verify_core::replay::MAX_ARTIFACT_BYTES);
+        let mut file = tempfile::NamedTempFile::new_in(&directory).unwrap();
+        file.write_all(&bytes).unwrap();
+        file.persist_noclobber(directory.join(path.file_name().unwrap()))
+            .unwrap();
+        let mut seal = tempfile::NamedTempFile::new_in(&directory).unwrap();
+        writeln!(
+            seal,
+            "{}",
+            json!({
+                "requirement": artifact.requirement,
+                "model_digest": artifact.model_digest(),
+                "source_digest": artifact.source_digest_hex(),
+                "obligation_digest": artifact.obligation_digest,
+                "bytes": bytes.len(),
+                "sha256": format!("{:x}", Sha256::digest(&bytes)),
+            })
+        )
+        .unwrap();
+        seal.persist_noclobber(directory.join("authentic-round-up-adjacent-receipt.json"))
+            .unwrap();
+    }
 }

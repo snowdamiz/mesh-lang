@@ -12,8 +12,9 @@ use mesh_verify_core::proof::{Declaration as ProofDeclaration, Limits as ProofLi
 use mesh_verify_core::proof_independent;
 use mesh_verify_core::proof_replay::{self, ProofArtifact};
 use mesh_verify_core::replay::{Artifact, BindingTrace, Requirement, MAX_ARTIFACT_BYTES};
-use mesh_verify_core::scalar::{Model, Value};
+use mesh_verify_core::scalar::{Model, Node, Value};
 use mesh_verify_core::scalar_decision::{self, Decision};
+use mesh_verify_core::scalar_divmod_checkpoint;
 use mesh_verify_core::scalar_independent;
 use serde_json::Value as Json;
 use sha2::{Digest, Sha256};
@@ -90,9 +91,14 @@ fn json_value(value: Value) -> Json {
     }
 }
 
+pub(crate) enum ScalarEvidence {
+    Direct(Artifact),
+    Adjacent(AdjacentArtifact),
+}
+
 pub(crate) struct ScalarCheck {
     pub(crate) verdict: Verdict,
-    pub(crate) artifact: Option<Artifact>,
+    pub(crate) artifact: Option<ScalarEvidence>,
 }
 
 pub(crate) fn check_scalar(
@@ -103,8 +109,43 @@ pub(crate) fn check_scalar(
     deadline: Instant,
     emit: bool,
     independent: bool,
+    checked_adjacent_source: impl FnOnce() -> Result<[u8; 32], EncodingError>,
 ) -> Result<ScalarCheck, EncodingError> {
     remaining(deadline)?;
+    // Select by the exact existing checkpoint plan, before any proof
+    // search. Direct scalar laws with helpers or another arithmetic shape
+    // retain their old decision route. Never retry after a selected
+    // checkpoint fails, or after a budget/validation error.
+    if bindings.frames.len() == 2
+        && model
+            .nodes
+            .iter()
+            .any(|node| matches!(node, Node::Division { .. }))
+    {
+        let eligible = scalar_divmod_checkpoint::eligible(model)
+            .map_err(|error| EncodingError::new(Code::LawUnverified, error.to_string()))?;
+        remaining(deadline)?;
+        if eligible {
+            let source_digest = checked_adjacent_source()?;
+            remaining(deadline)?;
+            // prove_bound validates the original requirement/model/trace,
+            // proves the whole derived obligation, and runs both checkers
+            // even without --verdict. Unverified abstraction is not a
+            // concrete counterexample or an ordinary positive verdict.
+            let artifact = AdjacentArtifact::prove_bound(
+                requirement,
+                model.clone(),
+                bindings.clone(),
+                source_digest,
+            )
+            .map_err(|error| EncodingError::new(Code::LawUnverified, error.to_string()))?;
+            remaining(deadline)?;
+            return Ok(ScalarCheck {
+                verdict: Verdict::Verified,
+                artifact: emit.then_some(ScalarEvidence::Adjacent(artifact)),
+            });
+        }
+    }
     let (mode, decision) = scalar_decision::decide_result(model)
         .map_err(|error| EncodingError::new(Code::LawUnverified, error.to_string()))?;
     remaining(deadline)?;
@@ -115,7 +156,7 @@ pub(crate) fn check_scalar(
                 remaining(deadline)?;
             }
             let artifact = if emit {
-                Some(
+                Some(ScalarEvidence::Direct(
                     Artifact::new_bound_with_mode(
                         requirement,
                         model.clone(),
@@ -124,7 +165,7 @@ pub(crate) fn check_scalar(
                         mode,
                     )
                     .map_err(replay_error)?,
-                )
+                ))
             } else {
                 None
             };
@@ -252,13 +293,35 @@ pub(crate) fn emit_artifact(
     })
 }
 
+pub(crate) fn emit_scalar_evidence(
+    directory: &Path,
+    artifact: &ScalarEvidence,
+    deadline: Instant,
+) -> Result<PathBuf, EncodingError> {
+    remaining(deadline)?;
+    match artifact {
+        ScalarEvidence::Direct(artifact) => emit_artifact(directory, artifact),
+        ScalarEvidence::Adjacent(artifact) => {
+            let bytes = artifact.encode().map_err(replay_error)?;
+            // Do not write a new artifact after encoding/checking has
+            // exhausted the same ordinary native time budget.
+            remaining(deadline)?;
+            emit_adjacent_bytes(directory, &bytes)
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn emit_adjacent_artifact(
     directory: &Path,
     artifact: &AdjacentArtifact,
 ) -> Result<PathBuf, EncodingError> {
     let bytes = artifact.encode().map_err(replay_error)?;
-    save_artifact(directory, &bytes).map_err(|error| {
+    emit_adjacent_bytes(directory, &bytes)
+}
+
+fn emit_adjacent_bytes(directory: &Path, bytes: &[u8]) -> Result<PathBuf, EncodingError> {
+    save_artifact(directory, bytes).map_err(|error| {
         EncodingError::new(
             Code::PathNotFound,
             format!(

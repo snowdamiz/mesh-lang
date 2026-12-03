@@ -1,8 +1,9 @@
 //! Model-level positive proof checkpoint for guarded adjacent Int division.
 //!
-//! Not an automatic result-law backend or a native replay artifact format.
-//! Original models and their checked source bindings are never replaced by
-//! derived obligations in the production verifier.
+//! The model-level checkpoint supplies positive evidence only. Ordinary
+//! native dispatch and the separate adjacent replay artifact additionally
+//! require checked source authority; the original model is never replaced
+//! by the derived obligation.
 
 use crate::scalar::{
     BinaryOp, DivisionOp, Model, ModelError, Node, NodeId, Sort, UnaryOp, MAX_INPUTS, MAX_NODES,
@@ -570,6 +571,21 @@ fn derive_with_fuel(original: &Model, mut fuel: Fuel) -> Result<Derived> {
         build_steps: b.fuel.0,
         violations,
     })
+}
+
+/// Structural dispatch only, not a proof or a decision. Nonmatching shapes
+/// stay on their existing direct scalar route. Resource/validation failures
+/// are errors, not permission to spend a second search budget.
+pub fn eligible(original: &Model) -> Result<bool> {
+    let mut fuel = Fuel(MAX_BUILD_STEPS);
+    fuel.charge(original.inputs.len().saturating_add(original.nodes.len()))?;
+    original.validate().map_err(Error::Model)?;
+    let canonical = Canonical::build(original, &mut fuel)?;
+    match plan(original, &canonical, &mut fuel) {
+        Ok(_) => Ok(true),
+        Err(Error::Ineligible(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 fn derive(original: &Model) -> Result<Derived> {

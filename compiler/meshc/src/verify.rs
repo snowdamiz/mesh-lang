@@ -505,7 +505,9 @@ fn replay_report(
             report["requirement"] = serde_json::json!(artifact.requirement)
         }
         NativeArtifact::Adjacent(artifact) => {
-            report["requirement"] = serde_json::json!(artifact.requirement)
+            report["requirement"] = serde_json::json!(artifact.requirement);
+            report["model_digest"] = serde_json::json!(artifact.model_digest());
+            report["source_digest"] = serde_json::json!(artifact.source_digest_hex());
         }
         NativeArtifact::Proof(artifact) => {
             report["requirements"] = serde_json::json!(artifact.requirements)
@@ -3310,12 +3312,35 @@ fn prove(
                 deadline,
                 proof_settings.emit.is_some(),
                 proof_settings.verdict,
+                || {
+                    // The ordinary partial extractor above remains the
+                    // first gate. A selected adjacent route additionally
+                    // regenerates exact checked-source authority, and
+                    // may not substitute a different model or trace.
+                    let bound = adjacent_checkpoint::checked_obligation(
+                        law, project, checked, modules, signatures,
+                    )
+                    .map_err(|mut error| {
+                        error.code = Code::LawUnverified;
+                        error
+                    })?;
+                    if bound.requirement != law.entry.native_requirement()
+                        || bound.model != model
+                        || bound.bindings != bindings
+                    {
+                        return Err(verify_solver::EncodingError::new(
+                            Code::LawUnverified,
+                            "adjacent checked source disagrees with ordinary scalar extraction",
+                        ));
+                    }
+                    Ok(bound.source_digest)
+                },
             )?;
             verify_native::remaining(deadline)?;
             if let (Some(directory), Some(artifact)) =
                 (proof_settings.emit, result.artifact.as_ref())
             {
-                verify_native::emit_artifact(directory, artifact)?;
+                verify_native::emit_scalar_evidence(directory, artifact, deadline)?;
                 verify_native::remaining(deadline)?;
             }
             Ok(result.verdict)

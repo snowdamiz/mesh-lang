@@ -274,6 +274,8 @@ fn standalone_cli_reports_detached_identity_and_actual_independent_verdict() {
             }
         );
         assert_eq!(report["obligation_digest"], artifact.obligation_digest);
+        assert_eq!(report["model_digest"], artifact.model.digest().unwrap());
+        assert_eq!(report["source_digest"], artifact.source_digest_hex());
         assert_eq!(
             report["requirement"],
             serde_json::to_value(&artifact.requirement).unwrap()
@@ -310,4 +312,32 @@ fn standalone_cli_reports_detached_identity_and_actual_independent_verdict() {
             out
         );
     }
+}
+
+#[test]
+fn adjacent_dispatch_shape_is_not_a_positive_decision() {
+    let (_, mut model, _, _) = fixture();
+    assert!(checkpoint::eligible(&model).unwrap());
+    // A different result with identical plan is still selected, but must
+    // never receive a positive certificate or go to an alternate search.
+    model.nodes[9] = Node::Binary {
+        op: BinaryOp::Sub,
+        lhs: 3,
+        rhs: 8,
+    };
+    assert!(checkpoint::eligible(&model).unwrap());
+    assert!(checkpoint::prove(&model).is_err());
+    // The original guard equality is a structural prerequisite.
+    model.nodes[15] = Node::Binary {
+        op: BinaryOp::And,
+        lhs: 13,
+        rhs: 14,
+    };
+    assert!(!checkpoint::eligible(&model).unwrap());
+    // Invalid node IDs are an error, not an ineligible route selection.
+    model.actual = u32::MAX;
+    assert!(matches!(
+        checkpoint::eligible(&model),
+        Err(checkpoint::Error::Model(_))
+    ));
 }

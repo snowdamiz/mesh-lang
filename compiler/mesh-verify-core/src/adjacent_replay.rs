@@ -104,6 +104,19 @@ fn limit(bytes: &[u8]) -> Result<()> {
 }
 
 impl AdjacentArtifact {
+    /// The original, never reduced, checkpoint model identity. Valid after
+    /// checked construction or decoding, like the public obligation digest.
+    pub fn model_digest(&self) -> &str {
+        self.evidence.original_model_digest()
+    }
+
+    pub fn source_digest_hex(&self) -> String {
+        self.source_digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
     /// Positive-only issuance for the exact original scalar model. No
     /// fallback to direct search, no assumed division value or eager erasure.
     pub fn prove_bound(

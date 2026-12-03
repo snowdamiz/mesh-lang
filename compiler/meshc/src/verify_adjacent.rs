@@ -1,6 +1,6 @@
 //! Checked-source authority for direct scalar adjacent-divmod artifacts.
-//! Used by fresh project replay and explicit staged issuance, not the
-//! ordinary verification decision path. No caller premise or helpers.
+//! Shared by selected ordinary native issuance and fresh project replay.
+//! No caller premise or helpers; reference verification is separate.
 use super::*;
 use mesh_verify_core::replay::{BindingTrace, MAX_ARTIFACT_BYTES};
 use mesh_verify_core::scalar::Model;
