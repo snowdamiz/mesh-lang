@@ -197,6 +197,23 @@ fn range_predicate(
     lo: i64,
     hi: i64,
 ) -> ReadResult<()> {
+    // The parser keeps grouping as TupleExpr. Type checking and MIR
+    // lowering select the sole element; the lowered operation retains the
+    // inner span. Do not normalize type equality or accept the outer span.
+    let elements;
+    let source = if let Expr::TupleExpr(group) = source {
+        elements = group.elements().collect::<Vec<_>>();
+        let [inner] = elements.as_slice() else {
+            return Err("wrong grouped predicate arity");
+        };
+        require!(
+            reader.checked(source, &Ty::bool()) && reader.checked(inner, &Ty::bool()),
+            "wrong checked grouped predicate type"
+        );
+        inner
+    } else {
+        source
+    };
     let (left, right, ml, mr) = reader.binary(source, mir, BinOp::And, SyntaxKind::AMP_AMP)?;
     let (a, b, ma, mb) = reader.binary(&left, ml, BinOp::GtEq, SyntaxKind::GT_EQ)?;
     require!(
@@ -575,6 +592,18 @@ fn bind_scan(fixture: &Fixture) -> ReadResult<ScanSite> {
     hash.update(native_source_identity(&byte));
     for (source, expected) in [
         (
+            include_str!("../../mesh-parser/src/parser/expressions.rs"),
+            "696480f0c69a5a677d59bcf53c7214f2e8a1ac9d579e341dfa77319021fc7083",
+        ),
+        (
+            include_str!("../../mesh-parser/src/ast/expr.rs"),
+            "e17f0e6d15e9e637b684cc0ea5a25f342100d9eea82d6a17bb1f4a8e9c0cc583",
+        ),
+        (
+            include_str!("../../mesh-codegen/src/mir/mod.rs"),
+            "8cc95336373672a85be6fb2541f267759b93ee0d7d324ea7d70b45ac12a995c5",
+        ),
+        (
             include_str!("../../mesh-typeck/src/env.rs"),
             "a0f4aaff57ac073161ab2ef54c951b3bfeb9bcb62656bb6f8c2312a45fcd82b8",
         ),
@@ -949,4 +978,128 @@ fn authentic_scan_while_rejects_wrong_predicate_guard_recursion_and_owner() {
     assert!(bind_scan(&fixture).is_err());
     fixture.project.module_sources[site.owner.0 as usize] = original_source;
     assert!(bind_scan(&fixture).is_ok());
+}
+
+#[test]
+fn authentic_hex_range_grouping_requires_checked_boolean_and_inner_mir_span() {
+    let mut fixture = parser_fixture("law-candidates-t213/hex-end.law", HEX);
+    let scan = bind_scan(&fixture).unwrap();
+    let hex = function_site(&fixture, scan.owner, "hex_digit").unwrap();
+    let symbol = hex.entry.symbol.clone();
+    let tuple = mesh_parser::parse("fn probe() do (true, false) end");
+    assert!(tuple.ok());
+    let tuple_source = single(&tuple.tree().fn_defs().next().unwrap().body().unwrap()).unwrap();
+    assert_eq!(
+        range_predicate(&hex.reader, &tuple_source, &hex.mir.body, 65, 70),
+        Err("wrong grouped predicate arity")
+    );
+    let groups = hex
+        .source
+        .syntax()
+        .descendants()
+        .filter_map(Expr::cast)
+        .filter_map(|expr| {
+            let Expr::TupleExpr(group) = expr else {
+                return None;
+            };
+            let elements = group.elements().collect::<Vec<_>>();
+            let [inner] = elements.as_slice() else {
+                panic!("authentic single-element predicate group")
+            };
+            let group_range = group.syntax().text_range();
+            let inner_range = inner.syntax().text_range();
+            let group_span = source_span(scan.owner, group.syntax());
+            let inner_span = source_span(scan.owner, inner.syntax());
+            assert_ne!(group_range, inner_range);
+            assert_eq!(hex.reader.ty.types.get(&group_range), Some(&Ty::bool()));
+            assert_eq!(hex.reader.ty.types.get(&inner_range), Some(&Ty::bool()));
+            assert_eq!(
+                hex.entry.expression_types.get(&inner_range),
+                Some(&Ty::bool())
+            );
+            Some((group_range, inner_range, group_span, inner_span))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(groups.len(), 2);
+    let owner = scan.owner.0 as usize;
+    let original = fixture.modules[scan.module_index].clone();
+    for (outer, inner, outer_span, inner_span) in groups {
+        for (range, invalid) in [(outer, Ty::Tuple(vec![Ty::bool()])), (inner, Ty::int())] {
+            let old = fixture.checked.typeck[owner]
+                .types
+                .insert(range, invalid)
+                .unwrap();
+            assert_eq!(
+                bind_scan(&fixture).err(),
+                Some("wrong checked grouped predicate type")
+            );
+            fixture.checked.typeck[owner].types.insert(range, old);
+            let old = fixture.checked.typeck[owner].types.remove(&range).unwrap();
+            assert_eq!(
+                bind_scan(&fixture).err(),
+                Some("wrong checked grouped predicate type")
+            );
+            fixture.checked.typeck[owner].types.insert(range, old);
+        }
+        let entry = fixture.signatures[scan.module_index]
+            .iter_mut()
+            .find(|e| e.symbol == symbol)
+            .unwrap();
+        let old = entry.expression_types.insert(inner, Ty::int()).unwrap();
+        assert_eq!(
+            bind_scan(&fixture).err(),
+            Some("wrong checked guard operator/span")
+        );
+        fixture.signatures[scan.module_index]
+            .iter_mut()
+            .find(|e| e.symbol == symbol)
+            .unwrap()
+            .expression_types
+            .insert(inner, old);
+        let entry = fixture.signatures[scan.module_index]
+            .iter_mut()
+            .find(|e| e.symbol == symbol)
+            .unwrap();
+        let old = entry.expression_types.remove(&inner).unwrap();
+        assert_eq!(
+            bind_scan(&fixture).err(),
+            Some("wrong checked guard operator/span")
+        );
+        fixture.signatures[scan.module_index]
+            .iter_mut()
+            .find(|e| e.symbol == symbol)
+            .unwrap()
+            .expression_types
+            .insert(inner, old);
+        fn corrupt_span(
+            expr: &mut MirExpr,
+            inner: MirSourceSpan,
+            replacement: Option<MirSourceSpan>,
+        ) -> bool {
+            if expr.source_span() == Some(inner) {
+                let MirExpr::BinOp { source_span, .. } = expr else {
+                    panic!("inner grouped range must lower to a binary operation")
+                };
+                *source_span = replacement;
+                return true;
+            }
+            expr.children_mut()
+                .into_iter()
+                .any(|child| corrupt_span(child, inner, replacement))
+        }
+        for replacement in [Some(outer_span), None] {
+            let mir = fixture.modules[scan.module_index]
+                .functions
+                .iter_mut()
+                .find(|f| f.name == symbol)
+                .unwrap();
+            assert!(corrupt_span(&mut mir.body, inner_span, replacement));
+            assert_eq!(
+                bind_scan(&fixture).err(),
+                Some("wrong checked guard operator/span")
+            );
+            fixture.modules[scan.module_index] = original.clone();
+        }
+        assert!(bind_scan(&fixture).is_ok());
+    }
 }
