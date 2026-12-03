@@ -1511,25 +1511,21 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_linker_that_fails_quietly_or_on_stdout_is_reported() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = unique_temp_target_dir("quiet-linker");
-        let link_error = |script: &str| {
-            let linker = dir.join("linker");
-            fs::write(&linker, script).unwrap();
-            fs::set_permissions(&linker, fs::Permissions::from_mode(0o755)).unwrap();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/linker");
+        let link_error = |fixture: &str| {
             let plan = LinkPlan {
-                linker_program: linker,
+                linker_program: fixtures.join(fixture),
                 ..plan_for("x86_64-unknown-linux-gnu")
             };
             crate::error_text(
                 &link_with_plan(&dir.join("main.o"), &dir.join("app"), &plan).unwrap_err(),
             )
         };
-        let error = link_error("#!/bin/sh\necho undefined symbol\nexit 1\n");
+        let error = link_error("fail-on-stdout.sh");
         assert!(error.starts_with("[B0102] Linking failed"), "{error}");
         assert!(error.ends_with("stdout:\nundefined symbol"), "{error}");
-        let error = link_error("#!/bin/sh\nexit 1\n");
+        let error = link_error("fail-quietly.sh");
         assert!(error.contains("without emitting output"), "{error}");
         fs::remove_dir_all(dir).unwrap();
     }

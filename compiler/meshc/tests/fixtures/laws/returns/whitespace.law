@@ -1,0 +1,22 @@
+from MinerTokens import whitespace_width
+
+# Exact UTF-8 encodings of Unicode White_Space. Comma/equals are not
+# whitespace in the Drain lexer; it must retain their syntax as tokens.
+law whitespace_width(first :: Int, second :: Int, third :: Int) -> Int do
+  if first >= 9 && first <= 13 || first == 32 do
+    1
+  else if first == 194 && (second == 133 || second == 160) do
+    2
+  else if first == 225 && second == 154 && third == 128 do
+    3
+  else if first == 226 && second == 128
+    && (third >= 128 && third <= 138 || third == 168 || third == 169 || third == 175) do
+    3
+  else if first == 226 && second == 129 && third == 159 do
+    3
+  else if first == 227 && second == 128 && third == 128 do
+    3
+  else
+    0
+  end
+end
