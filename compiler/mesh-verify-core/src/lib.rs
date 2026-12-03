@@ -6,6 +6,7 @@
 pub mod dependent;
 pub mod dependent_independent;
 pub mod dependent_replay;
+pub mod ground_literal;
 pub mod list_independent;
 pub mod list_proof;
 pub mod list_replay;

@@ -20,6 +20,7 @@ use mesh_parser::ast::item::{
 };
 use mesh_parser::ast::pat::Pattern;
 use mesh_parser::ast::AstNode;
+use mesh_parser::string_literal::unescape_string_for_lowering as unescape_string;
 use mesh_parser::syntax_kind::SyntaxKind;
 use mesh_parser::Parse;
 use mesh_typeck::error::TypeError;
@@ -15992,47 +15993,6 @@ fn apply_heredoc_content(text: String, is_first: bool, is_last: bool, trim_level
         .collect();
 
     stripped_lines.join("\n")
-}
-
-/// Process escape sequences in a raw string token, converting `\"` → `"`,
-/// `\\` → `\`, `\n` → newline, `\t` → tab, `\r` → carriage return, and
-/// `\0` → null. Any other `\X` sequence passes through `X` literally.
-fn unescape_string(raw: &str) -> String {
-    let mut result = String::with_capacity(raw.len());
-    let mut chars = raw.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            result.push(c);
-            continue;
-        }
-        // The lexer ends no string content with a lone backslash, and the
-        // parser admits only the escapes below (`\$` and `\#` are the
-        // character itself).
-        match chars.next().expect("a backslash escapes a character") {
-            'n' => result.push('\n'),
-            't' => result.push('\t'),
-            'r' => result.push('\r'),
-            '0' => result.push('\0'),
-            // `\u{1F389}`.
-            'u' => {
-                let rest: String = chars.clone().collect();
-                let (digits, _) = rest
-                    .strip_prefix('{')
-                    .and_then(|r| r.split_once('}'))
-                    .expect("the parser admits only a well-formed unicode escape");
-                result.extend(
-                    u32::from_str_radix(digits, 16)
-                        .ok()
-                        .and_then(char::from_u32),
-                );
-                for _ in 0..digits.len() + 2 {
-                    chars.next();
-                }
-            }
-            other => result.push(other),
-        }
-    }
-    result
 }
 
 /// Extract simple string content from a LITERAL or STRING_EXPR syntax node.

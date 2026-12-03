@@ -11,5 +11,6 @@ mesh-lexer = { path = "../mesh-lexer" }
 rowan = { workspace = true }
 
 [dev-dependencies]
+mesh-verify-core = { path = "../mesh-verify-core" }
 insta = { workspace = true }
 serde = { workspace = true }

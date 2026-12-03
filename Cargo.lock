@@ -1698,6 +1698,7 @@ dependencies = [
  "mesh-common",
  "mesh-diagnostics",
  "mesh-lexer",
+ "mesh-verify-core",
  "rowan",
  "serde",
 ]
