@@ -412,15 +412,35 @@ fn scan_body(site: &FunctionSite<'_>) -> ReadResult<()> {
             .and_then(|b| b.block())
             .ok_or("missing scan recursion")?,
     )?;
-    let (src, args) = direct(
-        reader,
-        &no,
-        else_body,
-        site,
-        "scan_while",
-        false,
-        &Ty::int(),
-    )?;
+    let Expr::CallExpr(call) = &no else {
+        return Err("wrong source recursive scan call");
+    };
+    let callee = call.callee().ok_or("missing recursive scan callee")?;
+    // After TCE the target is implicit in the authenticated containing
+    // function, and ty() is Never; the stored result type is still Int.
+    let MirExpr::TailCall { args, ty, .. } = else_body.as_ref() else {
+        return Err("wrong recursive scan MIR");
+    };
+    require!(
+        site.entry.source_name == "scan_while"
+            && site.mir.name == site.entry.symbol
+            && is_name(&callee, "scan_while")
+            && reader.checked(&callee, &site.entry.signature)
+            && has_reference(reader, &callee, "scan_while", false)
+            && site.mir.has_tail_calls,
+        "wrong checked recursive scan identity/flag"
+    );
+    require!(
+        reader.lowered(&no, else_body, &Ty::int())
+            && ty == &MirType::Int
+            && ty == &site.mir.return_type,
+        "wrong checked recursive scan span/result"
+    );
+    let src = call.args();
+    require!(
+        src.len() == 4 && args.len() == 4 && args.len() == site.mir.params.len(),
+        "wrong recursive scan arity"
+    );
     require!(
         source_record(reader, &src[0], &args[0])
             && int_var(reader, &src[2], &args[2], "limit")
@@ -883,8 +903,8 @@ fn authentic_scan_while_rejects_wrong_predicate_guard_recursion_and_owner() {
             };
             *op = BinOp::And;
         } else {
-            let MirExpr::Call { args, .. } = else_body.as_mut() else {
-                panic!("recursive call")
+            let MirExpr::TailCall { args, .. } = else_body.as_mut() else {
+                panic!("recursive tail call")
             };
             if kind == 1 {
                 let MirExpr::BinOp { rhs, .. } = &mut args[1] else {
@@ -978,6 +998,178 @@ fn authentic_scan_while_rejects_wrong_predicate_guard_recursion_and_owner() {
     assert!(bind_scan(&fixture).is_err());
     fixture.project.module_sources[site.owner.0 as usize] = original_source;
     assert!(bind_scan(&fixture).is_ok());
+}
+
+#[test]
+fn authentic_scan_while_requires_exact_self_tail_call() {
+    let mut fixture = parser_fixture("law-candidates-t213/hex-end.law", HEX);
+    let owner = fixture
+        .project
+        .graph
+        .resolve("ParserRuntime.Cursor")
+        .unwrap();
+    let index = module_index(&fixture, owner);
+    let check = |fixture: &Fixture| {
+        let site = function_site(fixture, owner, "scan_while")?;
+        scan_body(&site)
+    };
+    // Stop at the recursive edge: this positive control does not depend on
+    // the later grouped predicates, root call binding or native observation.
+    assert_eq!(check(&fixture), Ok(()));
+    let site = function_site(&fixture, owner, "scan_while").unwrap();
+    let symbol = site.entry.symbol.clone();
+    let source = single(&site.source.body().unwrap()).unwrap();
+    let Expr::IfExpr(branch) = source else {
+        panic!("scan conditional")
+    };
+    let source = single(&branch.else_branch().unwrap().block().unwrap()).unwrap();
+    let Expr::CallExpr(call) = &source else {
+        panic!("recursive source call")
+    };
+    let callee_range = call.callee().unwrap().syntax().text_range();
+    let call_range = source.syntax().text_range();
+    let wrong_span = source_span(owner, call.callee().unwrap().syntax());
+    let MirExpr::If { else_body, .. } = &site.mir.body else {
+        panic!("scan conditional")
+    };
+    assert!(matches!(else_body.as_ref(), MirExpr::TailCall { .. }));
+    assert_eq!(
+        direct(
+            &site.reader,
+            &source,
+            else_body,
+            &site,
+            "scan_while",
+            false,
+            &Ty::int(),
+        )
+        .err(),
+        Some("wrong direct scan MIR")
+    );
+    let function_index = fixture.modules[index]
+        .functions
+        .iter()
+        .position(|f| f.name == symbol)
+        .unwrap();
+    let entry_index = fixture.signatures[index]
+        .iter()
+        .position(|entry| entry.symbol == symbol)
+        .unwrap();
+    let original = fixture.modules[index].functions[function_index].clone();
+    for (kind, expected) in [
+        ("direct", "wrong recursive scan MIR"),
+        ("flag", "wrong checked recursive scan identity/flag"),
+        ("result", "wrong checked recursive scan span/result"),
+        ("span", "wrong checked recursive scan span/result"),
+        ("missing span", "wrong checked recursive scan span/result"),
+        ("short", "wrong recursive scan arity"),
+        ("long", "wrong recursive scan arity"),
+        ("src", "wrong recursive scan lineage"),
+        ("at", "wrong signed recursive offset"),
+        ("limit", "wrong recursive scan lineage"),
+        ("accepts", "wrong recursive scan lineage"),
+    ] {
+        let function = &mut fixture.modules[index].functions[function_index];
+        let MirExpr::If { else_body, .. } = &mut function.body else {
+            panic!("scan conditional")
+        };
+        let MirExpr::TailCall {
+            source_span,
+            args,
+            ty,
+        } = else_body.as_mut()
+        else {
+            panic!("recursive tail call")
+        };
+        match kind {
+            "direct" => {
+                // A pre-TCE Call with the exact target, arguments, type and
+                // span must not pass the post-TCE recursive edge check.
+                **else_body = MirExpr::Call {
+                    func: Box::new(MirExpr::Var(
+                        symbol.clone(),
+                        MirType::FnPtr(
+                            original.params.iter().map(|(_, ty)| ty.clone()).collect(),
+                            Box::new(original.return_type.clone()),
+                        ),
+                    )),
+                    source_span: *source_span,
+                    args: args.clone(),
+                    ty: ty.clone(),
+                };
+            }
+            "flag" => function.has_tail_calls = false,
+            "result" => *ty = MirType::Never,
+            "span" => *source_span = Some(wrong_span),
+            "missing span" => *source_span = None,
+            "short" => {
+                args.pop().unwrap();
+            }
+            "long" => args.push(MirExpr::IntLit(0, MirType::Int)),
+            "src" => args[0] = MirExpr::Var("other".into(), MirType::Struct("ScanInput".into())),
+            "at" => {
+                let MirExpr::BinOp { lhs, .. } = &mut args[1] else {
+                    panic!("recursive increment")
+                };
+                **lhs = MirExpr::Var("limit".into(), MirType::Int);
+            }
+            "limit" => args[2] = MirExpr::Var("at".into(), MirType::Int),
+            "accepts" => args[3] = MirExpr::Var("other".into(), predicate_abi()),
+            _ => unreachable!(),
+        }
+        assert_eq!(check(&fixture), Err(expected), "{kind}");
+        fixture.modules[index].functions[function_index] = original.clone();
+    }
+
+    let id = owner.0 as usize;
+    for wrong in [
+        Some(FunctionReference::Imported("scan_while".into())),
+        Some(FunctionReference::Defined("digit".into())),
+        Some(FunctionReference::LawHelper(symbol)),
+        None,
+    ] {
+        let references = &mut fixture.checked.typeck[id].function_references;
+        let old = references.remove(&callee_range).unwrap();
+        if let Some(wrong) = wrong {
+            references.insert(callee_range, wrong);
+        }
+        assert_eq!(
+            check(&fixture),
+            Err("wrong checked recursive scan identity/flag")
+        );
+        fixture.checked.typeck[id]
+            .function_references
+            .insert(callee_range, old);
+    }
+    for (range, expected) in [
+        (callee_range, "wrong checked recursive scan identity/flag"),
+        (call_range, "wrong checked recursive scan span/result"),
+    ] {
+        for wrong in [Some(Ty::bool()), None] {
+            let types = &mut fixture.checked.typeck[id].types;
+            let old = types.remove(&range).unwrap();
+            if let Some(wrong) = wrong {
+                types.insert(range, wrong);
+            }
+            assert_eq!(check(&fixture), Err(expected));
+            fixture.checked.typeck[id].types.insert(range, old);
+        }
+    }
+    for wrong in [Some(Ty::bool()), None] {
+        let types = &mut fixture.signatures[index][entry_index].expression_types;
+        let old = types.remove(&call_range).unwrap();
+        if let Some(wrong) = wrong {
+            types.insert(call_range, wrong);
+        }
+        assert_eq!(
+            check(&fixture),
+            Err("wrong checked recursive scan span/result")
+        );
+        fixture.signatures[index][entry_index]
+            .expression_types
+            .insert(call_range, old);
+    }
+    assert_eq!(check(&fixture), Ok(()));
 }
 
 #[test]
