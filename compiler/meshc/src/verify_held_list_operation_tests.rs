@@ -1139,3 +1139,6 @@ fn checked_fallback_requires_exact_span_bearing_unary_operation() {
 
 #[path = "verify_held_runtime_view_tests.rs"]
 mod runtime_view;
+
+#[path = "verify_held_bytes_construction_tests.rs"]
+mod bytes_construction;

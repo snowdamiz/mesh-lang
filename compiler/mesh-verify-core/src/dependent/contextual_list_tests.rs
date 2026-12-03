@@ -762,3 +762,209 @@ fn held_native_view_reifies_exact_initialized_window_and_observations() {
         assert!(check_declarations(&wrong).is_err());
     }
 }
+
+#[test]
+fn held_bytes_constructor_universal_conversion() {
+    use crate::held_list_domain::HeldListCondition;
+    use crate::held_list_universal::{bytes::HeldBytes, HeldListUniversal};
+    let model = ListDomain::new();
+    let operation = id(244, 0);
+    let stored = id(244, 2);
+    let mut declarations = model.declarations.clone();
+    for (condition, op, obligation) in [
+        (HeldListCondition::LogicalLength, operation, id(244, 1)),
+        (HeldListCondition::StoredSize, stored, id(244, 3)),
+    ] {
+        let refinement = model
+            .domain
+            .refinement(condition, -1, op, obligation, &mut budget())
+            .unwrap();
+        declarations.extend([refinement.operation, refinement.obligation]);
+    }
+    let proof = HeldListUniversal {
+        domain: model.domain,
+        nil: model.nil,
+        cons: model.cons,
+        owner: [245; 32],
+    };
+    declarations.extend(proof.declarations(operation, -1).unwrap());
+    let bytes = HeldBytes {
+        list: proof,
+        owner: [246; 32],
+    };
+    declarations.extend(bytes.declarations(stored));
+    let mut limits = Budget::new(Limits {
+        steps: crate::dependent_replay::CHECK_STEPS,
+        ..Limits::default()
+    })
+    .unwrap();
+    check_environment(&declarations, &mut limits).unwrap();
+    check_declarations(&declarations).unwrap();
+    // Distinct Bytes carrier cannot be replaced by a structural List or
+    // by a signed value outside the byte range.
+    let env = check_environment(
+        &declarations,
+        &mut Budget::new(Limits {
+            steps: crate::dependent_replay::CHECK_STEPS,
+            ..Limits::default()
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(env
+        .check_term(&model.list_value(&[1]), &bytes.bytes_type(), &mut budget())
+        .is_err());
+    for invalid in [-1, 256, i64::MAX] {
+        let wrong = bytes.cons_with_range(
+            int(invalid),
+            e(Refl(e(Bool), e(BoolLit(true)))),
+            bytes.empty(),
+        );
+        assert!(env
+            .check_term(&wrong, &bytes.bytes_type(), &mut budget())
+            .is_err());
+    }
+    // Distinct Bytes semantics also covers non-UTF8 raw bytes. This is
+    // deliberately NOT a String constructor instance.
+    let (binary, witness) = bytes.reify(&[0, 127, 128, 255]).unwrap();
+    env.check_term(&witness, &bytes.convertible(binary.clone()), &mut budget())
+        .unwrap();
+    let expected = model.list_value(&[0, 127, 128, 255]);
+    env.check_proof(
+        &eq(
+            model.list_type(e(Int)),
+            bytes.to_list(binary),
+            expected.clone(),
+        ),
+        &refl(model.list_type(e(Int)), expected),
+        &mut budget(),
+    )
+    .unwrap();
+    let limits = || {
+        Budget::new(Limits {
+            steps: crate::dependent_replay::CHECK_STEPS,
+            ..Limits::default()
+        })
+        .unwrap()
+    };
+    let mut exact = declarations.clone();
+    for (n, text) in ["", "Ascii", "é", "💡", "a\0é", "\u{7f}"]
+        .into_iter()
+        .enumerate()
+    {
+        let values = text
+            .as_bytes()
+            .iter()
+            .map(|b| i64::from(*b))
+            .collect::<Vec<_>>();
+        exact.extend(
+            bytes
+                .observation_declarations(
+                    [200 + n as u8; 32],
+                    stored,
+                    text,
+                    text.as_bytes(),
+                    &values,
+                    values.len() as i64,
+                    values.len() as i64,
+                )
+                .unwrap(),
+        );
+    }
+    check_environment(&exact, &mut limits()).unwrap();
+    check_declarations(&exact).unwrap();
+    use crate::dependent_replay::{DependentArtifact, DependentReplayError, DependentRequirement};
+    use crate::replay::Requirement;
+    use sha2::{Digest, Sha256};
+    let statement="forall bounded Bytes. exact conversion preserves ordered unsigned Int slots and raw length; stored-size byte guard defined";
+    let requirement = DependentRequirement {
+        theorem: bytes.constructor_totality(),
+        requirement: Requirement {
+            package: "held-core".into(),
+            module: "BytesConstruction".into(),
+            function: "constructor_subset".into(),
+            arity: 3,
+            signature: statement.into(),
+            access: "theorem".into(),
+            requirement_digest: format!("{:x}", Sha256::digest(statement.as_bytes())),
+        },
+    };
+    let requirements = vec![requirement];
+    let artifact = DependentArtifact::new(requirements.clone(), exact.clone()).unwrap();
+    let recovered = DependentArtifact::decode(&artifact.encode().unwrap()).unwrap();
+    recovered.check_project(&requirements, &exact).unwrap();
+    check_declarations(&recovered.declarations).unwrap();
+
+    // Same-length unrelated Bytes, reordered/signed/wrong Int slots and
+    // independently wrong size or list length all fail the actual proof.
+    for (raw, list, size, list_len) in [
+        (b"bb".as_slice(), vec![97, 97], 2, 2),
+        (b"aa".as_slice(), vec![97, 98], 2, 2),
+        (b"aa".as_slice(), vec![-159, 97], 2, 2),
+        (b"aa".as_slice(), vec![97, 97], 3, 2),
+        (b"aa".as_slice(), vec![97, 97], 2, 1),
+    ] {
+        let mut wrong = declarations.clone();
+        wrong.extend(
+            bytes
+                .observation_declarations([230; 32], stored, "aa", raw, &list, size, list_len)
+                .unwrap(),
+        );
+        assert!(check_environment(&wrong, &mut limits()).is_err());
+        assert!(check_declarations(&wrong).is_err());
+        assert!(matches!(
+            recovered.check_project(&requirements, &wrong),
+            Err(DependentReplayError::ProjectDeclarationMismatch)
+        ));
+    }
+}
+
+#[test]
+fn held_bytes_builder_prefix_arithmetic_replays_separately() {
+    use crate::dependent_replay::{DependentArtifact, DependentRequirement, CHECK_STEPS};
+    use crate::held_list_universal::bytes::builder_prefix_arithmetic;
+    use crate::replay::Requirement;
+    use sha2::{Digest, Sha256};
+    let theorem_id = id(248, 0);
+    let declarations = vec![builder_prefix_arithmetic(theorem_id).unwrap()];
+    let env = check_environment(
+        &declarations,
+        &mut Budget::new(Limits {
+            steps: CHECK_STEPS,
+            ..Limits::default()
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    // No huge allocation: exercise the actual native cap edge through
+    // the checked arithmetic premise, including invalid signs/overflow.
+    let cap = crate::held_list_universal::view::NATIVE_MAX_CAPACITY as i64;
+    let apply = |n| family_app(theorem_id, [int(n), refl(e(Bool), e(BoolLit(true)))]);
+    for n in [0, cap - 1] {
+        env.infer(&apply(n), &mut budget()).unwrap();
+    }
+    for n in [-1, cap, i64::MAX] {
+        assert!(env.infer(&apply(n), &mut budget()).is_err());
+    }
+    check_declarations(&declarations).unwrap();
+    let statement =
+        "forall native List prefix length n with 0 <= n < cap. signed room and 0 <= n+1 <= cap";
+    let requirements = vec![DependentRequirement {
+        theorem: theorem_id,
+        requirement: Requirement {
+            package: "held-core".into(),
+            module: "BytesConstruction".into(),
+            function: "bounded_prefix".into(),
+            arity: 2,
+            signature: statement.into(),
+            access: "theorem".into(),
+            requirement_digest: format!("{:x}", Sha256::digest(statement.as_bytes())),
+        },
+    }];
+    let saved = DependentArtifact::new(requirements.clone(), declarations.clone()).unwrap();
+    let replayed = DependentArtifact::decode(&saved.encode().unwrap()).unwrap();
+    replayed
+        .check_project(&requirements, &declarations)
+        .unwrap();
+    check_declarations(&replayed.declarations).unwrap();
+}

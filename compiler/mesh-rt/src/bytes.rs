@@ -754,6 +754,34 @@ pub(crate) mod tests {
     use super::*;
     use crate::gc::mesh_rt_init;
 
+    #[test]
+    fn legitimate_utf8_and_binary_bytes_preserve_unsigned_list_slots() {
+        mesh_rt_init();
+        let assert_conversion = |raw: *mut MeshBytes, expected: &[u8]| {
+            assert!(!raw.is_null());
+            // SAFETY: this pointer is from a live ordinary Bytes constructor.
+            unsafe {
+                assert_eq!((*raw).as_slice(), expected);
+            }
+            assert_eq!(mesh_bytes_length(raw), expected.len() as i64);
+            let list = mesh_bytes_to_list(raw);
+            assert_eq!(mesh_list_length(list), expected.len() as i64);
+            for (index, byte) in expected.iter().enumerate() {
+                assert_eq!(mesh_list_get(list, index as i64), u64::from(*byte));
+            }
+        };
+        for text in ["", "Ascii", "é", "💡", "a\0é", "\u{7f}"] {
+            assert_conversion(mesh_bytes_from_utf8(mesh_str(text)), text.as_bytes());
+        }
+        // Legitimate Bytes can contain non-UTF8 octets, including FF.
+        // This is not a String-to-Bytes constructor instance.
+        let binary = [0u8, 127, 128, 255];
+        assert_conversion(
+            mesh_bytes_new(binary.as_ptr(), binary.len() as u64),
+            &binary,
+        );
+    }
+
     fn refused(result: *mut MeshResult) -> String {
         let result = unsafe { &*result };
         assert_eq!(result.tag, 1, "expected an error");
