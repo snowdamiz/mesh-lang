@@ -586,3 +586,6 @@ pub fn builder_prefix_arithmetic(id: GlobalId) -> Result<Declaration, String> {
         }),
     ))
 }
+
+#[path = "held_bytes_slice.rs"]
+pub mod slice;

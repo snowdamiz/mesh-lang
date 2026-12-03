@@ -1142,3 +1142,6 @@ mod runtime_view;
 
 #[path = "verify_held_bytes_construction_tests.rs"]
 mod bytes_construction;
+
+#[path = "verify_held_bytes_slice_tests.rs"]
+mod bytes_slice;

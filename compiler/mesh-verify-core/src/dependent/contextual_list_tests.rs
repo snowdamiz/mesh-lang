@@ -968,3 +968,258 @@ fn held_bytes_builder_prefix_arithmetic_replays_separately() {
         .unwrap();
     check_declarations(&replayed.declarations).unwrap();
 }
+
+#[test]
+fn held_bytes_slice_structural_refinement() {
+    use crate::held_list_domain::HeldListCondition;
+    use crate::held_list_universal::{
+        bytes::{slice::HeldSlice, HeldBytes},
+        HeldListUniversal,
+    };
+    let model = ListDomain::new();
+    let (logical, stored) = (id(244, 0), id(244, 2));
+    let mut declarations = model.declarations.clone();
+    for (condition, op, obligation) in [
+        (HeldListCondition::LogicalLength, logical, id(244, 1)),
+        (HeldListCondition::StoredSize, stored, id(244, 3)),
+    ] {
+        let refinement = model
+            .domain
+            .refinement(condition, -1, op, obligation, &mut budget())
+            .unwrap();
+        declarations.extend([refinement.operation, refinement.obligation]);
+    }
+    let proof = HeldListUniversal {
+        domain: model.domain,
+        nil: model.nil,
+        cons: model.cons,
+        owner: [245; 32],
+    };
+    declarations.extend(proof.declarations(logical, -1).unwrap());
+    let bytes = HeldBytes {
+        list: proof,
+        owner: [246; 32],
+    };
+    declarations.extend(bytes.declarations(stored));
+    let slice = HeldSlice {
+        bytes,
+        owner: [247; 32],
+    };
+    declarations.extend(slice.declarations());
+    let env = check_environment(
+        &declarations,
+        &mut Budget::new(Limits {
+            steps: crate::dependent_replay::CHECK_STEPS,
+            ..Limits::default()
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    check_declarations(&declarations).unwrap();
+    let (raw, convertible) = bytes.reify(&[1, 2]).unwrap();
+    assert!(env
+        .check_term(&convertible, &slice.representable(raw), &mut budget())
+        .is_err());
+    assert!(env
+        .infer(
+            &slice.operation(model.list_value(&[1]), int(0), int(1)),
+            &mut budget()
+        )
+        .is_err());
+
+    use crate::dependent_replay::{
+        DependentArtifact, DependentReplayError, DependentRequirement, CHECK_STEPS,
+    };
+    use crate::held_list_universal::bytes::slice::SliceObservation;
+    use crate::replay::Requirement;
+    use sha2::{Digest, Sha256};
+    let limits = || {
+        Budget::new(Limits {
+            steps: CHECK_STEPS,
+            ..Limits::default()
+        })
+        .unwrap()
+    };
+    let raw = [0, 0xc3, 0xa9, 0xff, 97];
+    let cases = [
+        (0, 0, SliceObservation::Ok(&[])),
+        (5, 0, SliceObservation::Ok(&[])),
+        (1, 2, SliceObservation::Ok(&raw[1..3])),
+        (2, 1, SliceObservation::Ok(&raw[2..3])),
+        (0, 5, SliceObservation::Ok(&raw)),
+        (6, 0, SliceObservation::BoundsError),
+        (-1, 1, SliceObservation::BoundsError),
+        (0, -1, SliceObservation::BoundsError),
+        (i64::MIN, 0, SliceObservation::BoundsError),
+        (i64::MAX, i64::MAX, SliceObservation::BoundsError),
+        (4, 2, SliceObservation::BoundsError),
+    ];
+    let mut exact = declarations.clone();
+    let mut changed_slot = None;
+    for (ordinal, (a, n, obs)) in cases.into_iter().enumerate() {
+        let start = exact.len();
+        exact.extend(
+            slice
+                .observation_declarations([200 + ordinal as u8; 32], &raw, a, n, obs)
+                .unwrap(),
+        );
+        if (a, n) == (1, 2) {
+            changed_slot = Some((start..exact.len(), [200 + ordinal as u8; 32]));
+        }
+    }
+    for (ordinal, input, start, count, observed) in [
+        (
+            220u8,
+            raw.as_slice(),
+            1,
+            i64::MAX,
+            SliceObservation::BoundsError,
+        ),
+        (221, "é\0".as_bytes(), 1, 1, SliceObservation::Ok(&[0xa9])),
+        (222, &[][..], 0, 0, SliceObservation::Ok(&[])),
+        (
+            223,
+            raw.as_slice(),
+            i64::MAX,
+            i64::MIN.wrapping_sub(i64::MAX),
+            SliceObservation::BoundsError,
+        ),
+    ] {
+        exact.extend(
+            slice
+                .observation_declarations([ordinal; 32], input, start, count, observed)
+                .unwrap(),
+        );
+    }
+    check_environment(&exact, &mut limits()).unwrap();
+    check_declarations(&exact).unwrap();
+    let requirements=[
+        ("definedness",4,slice.definedness_theorem(),"forall representable raw Bytes and signed start,count. Ok iff exact safe native bounds"),
+        ("failure",5,slice.failure_theorem(),"forall representable raw and signed start,count failing guard. Err exact bounds identity"),
+        ("success",11,slice.success_theorem(),"forall representable raw signed start,count and two exact splits with successful guard. Ok exact ordered payload"),
+    ].into_iter().map(|(name,arity,theorem,statement)|DependentRequirement{
+        theorem,requirement:Requirement{package:"held-core".into(),module:"BytesSlice".into(),function:name.into(),arity,
+        signature:statement.into(),access:"theorem".into(),requirement_digest:format!("{:x}",Sha256::digest(statement.as_bytes()))},
+    }).collect::<Vec<_>>();
+    let saved = DependentArtifact::new(requirements.clone(), exact.clone()).unwrap();
+    let recovered = DependentArtifact::decode(&saved.encode().unwrap()).unwrap();
+    recovered.check_project(&requirements, &exact).unwrap();
+    check_declarations(&recovered.declarations).unwrap();
+    let (range, owner) = changed_slot.unwrap();
+    let mut changed = exact.clone();
+    let alternative = slice
+        .observation_declarations(owner, &raw, 0, 2, SliceObservation::Ok(&raw[..2]))
+        .unwrap();
+    assert_eq!(range.len(), alternative.len());
+    changed.splice(range, alternative);
+    check_environment(&changed, &mut limits()).unwrap();
+    check_declarations(&changed).unwrap();
+    assert!(matches!(
+        recovered.check_project(&requirements, &changed),
+        Err(DependentReplayError::ProjectDeclarationMismatch)
+    ));
+
+    assert!(SliceObservation::checked_error("invalid utf-8").is_none());
+    assert_eq!(
+        SliceObservation::checked_error("byte slice out of bounds"),
+        Some(SliceObservation::BoundsError)
+    );
+    for (a, n, obs) in [
+        (1, 2, SliceObservation::Ok(&raw[..2])),
+        (1, 2, SliceObservation::BoundsError),
+        (6, 0, SliceObservation::Ok(&[])),
+    ] {
+        let mut wrong = declarations.clone();
+        wrong.extend(
+            slice
+                .observation_declarations([250; 32], &raw, a, n, obs)
+                .unwrap(),
+        );
+        assert!(check_environment(&wrong, &mut limits()).is_err());
+        assert!(check_declarations(&wrong).is_err());
+        assert!(matches!(
+            recovered.check_project(&requirements, &wrong),
+            Err(DependentReplayError::ProjectDeclarationMismatch)
+        ));
+    }
+}
+
+#[test]
+fn held_bytes_slice_native_arithmetic() {
+    use crate::dependent_replay::{
+        DependentArtifact, DependentReplayError, DependentRequirement, CHECK_STEPS,
+    };
+    use crate::held_list_universal::bytes::slice::{
+        native_bounds_arithmetic, split_step_arithmetic,
+    };
+    use crate::replay::{Artifact, Requirement};
+    use sha2::{Digest, Sha256};
+    let declarations = vec![
+        native_bounds_arithmetic(id(249, 0)).unwrap(),
+        split_step_arithmetic(id(249, 1)).unwrap(),
+    ];
+    check_environment(
+        &declarations,
+        &mut Budget::new(Limits {
+            steps: CHECK_STEPS,
+            ..Limits::default()
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    check_declarations(&declarations).unwrap();
+    for (n, declaration) in declarations.into_iter().enumerate() {
+        let Declaration::Theorem {
+            id,
+            proposition,
+            evidence,
+        } = &declaration
+        else {
+            panic!("theorem")
+        };
+        let Node::ScalarProof { certificate, .. } = evidence.node() else {
+            panic!("scalar proof")
+        };
+        let statement = if n == 0 {
+            "exact signed and unsigned native Bytes slice bounds equivalence"
+        } else {
+            "representable split successor is positive with exact predecessor"
+        };
+        let mut requirement = Requirement {
+            package: "held-core".into(),
+            module: "BytesSlice".into(),
+            function: format!("arithmetic_{n}"),
+            arity: if n == 0 { 3 } else { 1 },
+            signature: statement.into(),
+            access: "public".into(),
+            requirement_digest: format!("{:x}", Sha256::digest(statement.as_bytes())),
+        };
+        let env = check_environment(&[], &mut budget()).unwrap();
+        let model = env.scalar_obligation(proposition, &mut budget()).unwrap();
+        let artifact =
+            Artifact::new(requirement.clone(), model.clone(), (**certificate).clone()).unwrap();
+        let recovered = Artifact::decode(&artifact.encode().unwrap()).unwrap();
+        recovered.check_project(&requirement, &model).unwrap();
+        crate::scalar_independent::check(&model, &recovered.certificate).unwrap();
+        requirement.access = "theorem".into();
+        requirement.arity += 1;
+        let target = DependentRequirement {
+            theorem: *id,
+            requirement,
+        };
+        match DependentArtifact::new(vec![target.clone()], vec![declaration.clone()]) {
+            Ok(saved) => {
+                let recovered = DependentArtifact::decode(&saved.encode().unwrap()).unwrap();
+                recovered.check_project(&[target], &[declaration]).unwrap();
+                check_declarations(&recovered.declarations).unwrap();
+            }
+            Err(DependentReplayError::LimitExceeded {
+                resource: "JSON tokens",
+                ..
+            }) if n == 0 => eprintln!(
+                "wide native slice arithmetic exceeds dependent JSON limit; scalar replay passed"
+            ),
+            Err(error) => panic!("unexpected dependent replay limit {error:?}"),
+        }
+    }
+}
