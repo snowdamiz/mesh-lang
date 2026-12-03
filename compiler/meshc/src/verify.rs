@@ -28,7 +28,6 @@ use mesh_verify_core::proof::{
     Evidence as NativeEvidence, Proposition as NativeProposition,
 };
 use mesh_verify_core::proof_replay::{ProofArtifact, ProofRequirement};
-use mesh_verify_core::replay::Requirement;
 
 #[path = "verify_inventory.rs"]
 mod inventory;

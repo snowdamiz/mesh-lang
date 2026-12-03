@@ -593,12 +593,13 @@ impl<'a> Binding<'a> {
 
     fn term(&mut self, term: &'a Term, scope: &Scope<'a>) -> Result<BoundTerm, String> {
         use BoundTerm as B;
+        let symbolic_strings = self.symbolic_strings;
         let mut boxed = |term| self.term(term, scope).map(Box::new);
         Ok(match term {
             Term::Name(parts) => B::Name(self.resolve(parts, scope)?),
             Term::Nat(value) => B::Nat(*value),
             Term::Bool(value) => B::Bool(*value),
-            Term::StringLiteral(literal) if self.symbolic_strings => B::StringLiteral {
+            Term::StringLiteral(literal) if symbolic_strings => B::StringLiteral {
                 value: StringLiteral::from_bytes(literal.decoded().as_bytes()).map_err(|_| {
                     at(literal.span(), "held String literal exceeds the byte limit")
                 })?,
