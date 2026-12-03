@@ -385,6 +385,8 @@ pub(crate) struct ModelSession<'a> {
     guarded_probe: bool,
     #[cfg(test)]
     guarded_flow_probe: bool,
+    #[cfg(test)]
+    guarded_tuple_probe: bool,
     modules: &'a [MirModule],
     declarations: &'a [NominalDeclaration<'a>],
     nominals: BTreeMap<String, NominalDef>,
@@ -413,6 +415,8 @@ impl<'a> ModelSession<'a> {
             guarded_probe: false,
             #[cfg(test)]
             guarded_flow_probe: false,
+            #[cfg(test)]
+            guarded_tuple_probe: false,
             modules,
             declarations,
             nominals: BTreeMap::new(),
@@ -1551,7 +1555,18 @@ impl<'a> ModelSession<'a> {
         let mut roots = vec![model.actual, model.expected];
         roots.extend(premise);
         #[cfg(test)]
-        let digest = if self.guarded_flow_probe {
+        let digest = if self.guarded_tuple_probe {
+            self.project_model_digest_in_domain(
+                b"mesh-project-contextual-tuple-flow-probe-v1\0",
+                || {
+                    ir::tuple_flow_probe_model_digest(
+                        self.family_definitions(),
+                        self.definitions(),
+                        &roots,
+                    )
+                },
+            )?
+        } else if self.guarded_flow_probe {
             self.project_model_digest_in_domain(
                 b"mesh-project-contextual-checked-flow-probe-v1\0",
                 || {
@@ -3932,6 +3947,16 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
             } => self.struct_literal(name, fields, ty, expected, depth)?,
             MirExpr::FieldAccess { object, field, .. } => {
                 self.field_access(object, field, depth)?
+            }
+            #[cfg(test)]
+            MirExpr::Match {
+                scrutinee, arms, ..
+            } if self.types.session.guarded_tuple_probe
+                && arms
+                    .iter()
+                    .any(|arm| matches!(&arm.pattern, MirPattern::Tuple(_))) =>
+            {
+                self.probe_tuple_value(scrutinee, arms, expected, depth)?
             }
             MirExpr::Match {
                 scrutinee, arms, ..

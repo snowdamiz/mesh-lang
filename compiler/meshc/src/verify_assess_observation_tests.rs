@@ -917,3 +917,73 @@ fn authentic_assess_checked_flow_stops_at_reference_return_bearing_match() {
     )
     .unwrap();
 }
+
+#[test]
+fn authentic_assess_checked_tuple_flow_stops_at_sum_value_boundary() {
+    use mesh_codegen::mir::{MirPattern, MirType};
+    use verify_proof::model::{DefinitionScope, ModelType, NominalKind, ProbeFlow, TermKind};
+    let fixture = Fixture::new(None);
+    let law = fixture.assess();
+    assert_eq!(law.entry.requirement_digest, ASSESS);
+    with_checked_contextual_law(law, law.context.as_ref().unwrap(), &fixture.project,
+        &fixture.checked, &fixture.modules, &fixture.signatures, |session, checked, expected| {
+            // Identify the genuine lowered reference destructure, not a
+            // substitute fixture or a match guessed from a source name.
+            let destructures: Vec<_> = expected.body.descendants().into_iter().filter_map(|expr| {
+                let MirExpr::Match { scrutinee, arms, .. } = expr else { return None };
+                let [arm] = arms.as_slice() else { return None };
+                let MirPattern::Tuple(fields) = &arm.pattern else { return None };
+                let [MirPattern::Var(day, MirType::Int), MirPattern::Var(used, MirType::Int)] = fields.as_slice() else { return None };
+                (day == "day" && used == "used" && arm.guard.is_none() && matches!(scrutinee.as_ref(), MirExpr::If { .. }) && arm.body.descendants().iter().any(|node| matches!(node, MirExpr::Return(..)))).then_some(expr)
+            }).collect();
+            assert_eq!(destructures.len(), 1);
+            let error = guarded_probe::extract_tuple_flow(session, checked, ASSESS).err().expect("no executable sum result observer");
+            assert_eq!(error.reason, "guarded tuple flow has no concrete sum value for `QuotaDecision`");
+            let actual = session.definitions().iter().find(|def| def.scope == DefinitionScope::Project && def.checked_source.as_ref().is_some_and(|source| source.name == "assess")).expect("typed actual assess");
+            let reference = session.definitions().iter().find(|def| def.scope == DefinitionScope::StandaloneLaw).expect("typed independent reference assess");
+            assert!(actual.result == reference.result && actual.params == reference.params);
+            let ModelType::Tuple(parts) = &actual.result else { panic!("assess tuple result required") };
+            let [ModelType::Nominal(state), ModelType::Nominal(decision)] = parts.as_slice() else { panic!("assess exact ordered nominal tuple required") };
+            assert!(state.head.name == "ProjectState" && state.kind == NominalKind::Struct);
+            assert!(decision.head.name == "QuotaDecision" && decision.kind == NominalKind::Sum);
+            for (definition, expected_exits, expected_captures) in [(actual, 2, 0), (reference, 1, 1)] {
+                let TermKind::ProbeFunctionFlow(body) = &definition.body.kind else { panic!("typed checked body required") };
+                let mut steps = vec![body.as_ref()];
+                let mut exits = 0;
+                let mut captures = 0;
+                while let Some(step) = steps.pop() {
+                    match step {
+                        ProbeFlow::Return(payload) => { assert!(payload.ty == definition.result); exits += 1; }
+                        ProbeFlow::Select(_, yes, no) => steps.extend([yes.as_ref(), no.as_ref()]),
+                        ProbeFlow::Let(captured, subject, body) => {
+                            if matches!(&subject.ty, ModelType::Tuple(parts) if parts.as_slice() == [ModelType::Int, ModelType::Int]) && matches!(&subject.kind, TermKind::If(..)) {
+                                // One eager subject, then the two ordered
+                                // checked lexical bindings in its continuation.
+                                let ProbeFlow::Let(first, first_term, rest) = body.as_ref() else { panic!("missing day binding") };
+                                let ProbeFlow::Let(second, second_term, _) = rest.as_ref() else { panic!("missing used binding") };
+                                assert_ne!(first, second);
+                                for (index, (id, term)) in [(first, first_term), (second, second_term)].into_iter().enumerate() {
+                                    assert_ne!(id, captured);
+                                    assert!(term.ty == ModelType::Int);
+                                    let TermKind::TupleField(tuple, position) = &term.kind else { panic!("expected ordered checked projection") };
+                                    assert_eq!(*position, index);
+                                    assert!(tuple.ty == subject.ty);
+                                    assert!(matches!(&tuple.kind, TermKind::Local(local) if local == captured));
+                                }
+                                captures += 1;
+                            }
+                            steps.push(body.as_ref());
+                        }
+                        ProbeFlow::Block(block) => steps.extend(block),
+                        ProbeFlow::Value(_) | ProbeFlow::Unit => {}
+                    }
+                }
+                assert_eq!(exits, expected_exits);
+                assert_eq!(captures, expected_captures);
+            }
+            assert!(session.canonical_digest(&[]).is_err());
+            assert!(session.project_model_digest(&[]).is_err());
+            assert!(session.admit_contextual_result(checked).is_err());
+            Ok(())
+        }).unwrap();
+}

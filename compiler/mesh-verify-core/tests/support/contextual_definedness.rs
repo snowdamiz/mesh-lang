@@ -14,12 +14,26 @@ pub struct Record {
 pub enum Shape {
     Scalar(Sort),
     Record(Record),
+    // Only flat products of the existing scalar/concrete-record slice.
+    Tuple(Vec<Shape>),
+}
+
+impl Shape {
+    fn valid(&self) -> bool {
+        match self {
+            Self::Tuple(fields) => {
+                fields.len() >= 2 && fields.iter().all(|field| !matches!(field, Self::Tuple(_)))
+            }
+            _ => true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Value {
     Scalar(scalar::Value),
     Record(Record, Vec<scalar::Value>),
+    Tuple(Vec<Value>),
 }
 
 impl Value {
@@ -35,6 +49,14 @@ impl Value {
                         .all(|((_, s), v)| *s == v.sort()) =>
             {
                 Some(Shape::Record(record.clone()))
+            }
+            Self::Tuple(fields)
+                if fields.len() >= 2
+                    && fields.iter().all(|field| !matches!(field, Self::Tuple(_))) =>
+            {
+                Some(Shape::Tuple(
+                    fields.iter().map(Self::shape).collect::<Option<_>>()?,
+                ))
             }
             _ => None,
         }
@@ -64,6 +86,10 @@ pub enum Expr {
     Call(usize, Vec<Expr>),
     Record(Record, Vec<Expr>),
     Field(Record, usize, Box<Expr>),
+    #[allow(dead_code)] // shared with the earlier probe tests
+    Tuple(Vec<Expr>),
+    #[allow(dead_code)]
+    TupleField(Box<Expr>, usize),
     // Function root only: an exit is not an expression value.
     #[allow(dead_code)] // shared with the return-free test binary
     FunctionFlow(Box<Flow>),
@@ -191,6 +217,9 @@ impl Model {
         // concrete input. Runtime definedness is checked separately.
         let mut budget = Budget(200_000);
         for (index, def) in model.definitions.iter().enumerate() {
+            if !def.result.valid() || !def.params.iter().all(Shape::valid) {
+                return Err(Error::InvalidModel);
+            }
             let mut locals = def
                 .params
                 .iter()
@@ -320,6 +349,24 @@ impl Model {
                     }
                 }
                 definition.result.clone()
+            }
+            Expr::Tuple(fields) => {
+                let shape = Shape::Tuple(
+                    fields
+                        .iter()
+                        .map(|field| self.shape(field, index, locals, budget, next))
+                        .collect::<Result<_>>()?,
+                );
+                if !shape.valid() {
+                    return Err(Error::InvalidModel);
+                }
+                shape
+            }
+            Expr::TupleField(tuple, index_field) => {
+                let Shape::Tuple(fields) = self.shape(tuple, index, locals, budget, next)? else {
+                    return Err(Error::InvalidModel);
+                };
+                fields.get(*index_field).ok_or(Error::InvalidModel)?.clone()
             }
             Expr::Record(record, fields) => {
                 if fields.len() != record.fields.len() {
@@ -561,6 +608,19 @@ impl Model {
                     values.push(self.eval(arg, locals, root, budget, next)?);
                 }
                 self.evaluate(*id, &values, root, budget, next)?
+            }
+            Expr::Tuple(fields) => {
+                let mut values = Vec::new();
+                for field in fields {
+                    values.push(self.eval(field, locals, root, budget, next)?);
+                }
+                Value::Tuple(values)
+            }
+            Expr::TupleField(tuple, index) => {
+                let Value::Tuple(fields) = self.eval(tuple, locals, root, budget, next)? else {
+                    return Err(Error::InvalidModel);
+                };
+                fields.get(*index).ok_or(Error::InvalidModel)?.clone()
             }
             Expr::Record(record, fields) => {
                 let mut values = Vec::new();

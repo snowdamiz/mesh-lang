@@ -6441,4 +6441,321 @@ end
         let flow = guarded_flow_model(&return_free.law, &return_free).unwrap();
         assert_ne!(old.identity().model, flow.identity().model);
     }
+
+    fn guarded_tuple_flow_model(
+        law: &BoundLaw,
+        fixture: &Fixture,
+    ) -> Result<probe::Model, verify_solver::EncodingError> {
+        let context = law.context.as_ref().unwrap();
+        with_checked_contextual_law(
+            law,
+            context,
+            &fixture.project,
+            &fixture.checked,
+            &fixture.modules,
+            &fixture.signatures,
+            |session, binding, _| {
+                assert!(contextual_model_limitation(law, context).is_none());
+                let model = verify_proof::model::guarded_probe::extract_tuple_flow(
+                    session,
+                    binding,
+                    &law.entry.requirement_digest,
+                )?;
+                assert!(session.canonical_digest(&[]).is_err());
+                assert!(session.project_model_digest(&[]).is_err());
+                assert!(session.admit_contextual_result(binding).is_err());
+                Ok(model)
+            },
+        )
+    }
+
+    #[test]
+    fn guarded_tuple_flow_checked_destructure_selected_return_and_value_match() {
+        let subject = "let (day, used) = if input.numerator > 0 do\n  (17, 58 / input.denominator)\nelse\n  (29, 7)\nend\n";
+        let body = format!("{subject}if input.numerator > 0 do\n  return day\nend\nday + used");
+        let expected =
+            format!("{subject}if input.numerator > 0 do\n  day\nelse\n  day + used\nend");
+        let fixture = guarded_fixture(&body, &expected, None);
+        let model = guarded_tuple_flow_model(&fixture.law, &fixture).unwrap();
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(1, 0)),
+            Err(probe::Error::Undefined(probe::Root::Actual))
+        );
+        for (n, d, answer) in [(1, 2, 17), (-1, 0, 36), (-1, 2, 36)] {
+            assert_eq!(
+                model.observe(model.identity(), &guarded_args(n, d)),
+                Ok(guarded_same(answer))
+            );
+        }
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "Checked contextual nominal proof-model admission refused",
+        );
+        // The reference's value-only irrefutable match is independently
+        // evaluated, not erased just because the wildcard is unused.
+        let reference = guarded_fixture(
+            "17",
+            "let (day, _) = (17, 1 / input.denominator)\nday",
+            None,
+        );
+        let model = guarded_tuple_flow_model(&reference.law, &reference).unwrap();
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(1, 0)),
+            Err(probe::Error::Undefined(probe::Root::Expected))
+        );
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(1, 1)),
+            Ok(guarded_same(17))
+        );
+    }
+
+    #[test]
+    fn guarded_tuple_flow_checked_eager_subject_and_skipped_continuation() {
+        for body in [
+            "let (keep, _) = (17, 1 / input.denominator)\nreturn keep",
+            "let (_, _) = (17, 1 / input.denominator)\nreturn 17",
+        ] {
+            let fixture = guarded_fixture(body, "17", None);
+            let model = guarded_tuple_flow_model(&fixture.law, &fixture).unwrap();
+            assert_eq!(
+                model.observe(model.identity(), &guarded_args(1, 0)),
+                Err(probe::Error::Undefined(probe::Root::Actual))
+            );
+            assert_eq!(
+                model.observe(model.identity(), &guarded_args(1, 1)),
+                Ok(guarded_same(17))
+            );
+        }
+        let fixture = guarded_fixture("if input.numerator > 0 do\n  return 17\nend\nlet (_, used) = (7, 58 / input.denominator)\nreturn used", "17", None);
+        let model = guarded_tuple_flow_model(&fixture.law, &fixture).unwrap();
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(1, 0)),
+            Ok(guarded_same(17))
+        );
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(-1, 0)),
+            Err(probe::Error::Undefined(probe::Root::Actual))
+        );
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(-1, 2)),
+            Ok(probe::Observation::Compared {
+                actual: probe::Value::Scalar(mesh_verify_core::scalar::Value::Int(29)),
+                expected: probe::Value::Scalar(mesh_verify_core::scalar::Value::Int(17))
+            })
+        );
+        // Even an unreachable or unselected match must satisfy the restricted
+        // checked grammar, not be removed before encoding.
+        for body in [
+            "return 17\ncase (input.numerator, input.denominator) do\n  (0, y) -> return y\n  _ -> 29\nend",
+            "if input.numerator > 0 do\n  return 17\nelse\n  let ((x, y), z) = ((1, 2), 3)\n  return x + y + z\nend",
+        ] {
+            let fixture = guarded_fixture(body, "17", None);
+            let error = guarded_tuple_flow_model(&fixture.law, &fixture).err().expect("unsupported checked pattern must refuse");
+            assert!(error.reason.contains("single unguarded irrefutable flat tuple pattern"), "{}", error.reason);
+        }
+    }
+
+    #[test]
+    fn guarded_tuple_flow_checked_callee_return_is_consumed() {
+        const SOURCE: &str = "pub struct Reading do\n  numerator :: Int\n  denominator :: Int\nend\nfn helper(input :: Reading) -> (Int, Int) do\n  if input.numerator > 0 do\n    return (7, 11)\n  end\n  (20 / input.denominator, 13)\nend\npub fn calc(input :: Reading) -> Int do\n  let (x, y) = helper(input)\n  x + y + 10\nend\n";
+        const LAW: &str = "context from GuardedProbe import Reading\nfrom GuardedProbe import calc\nlaw calc(input :: Reading) -> Int do\n  if input.numerator > 0 do\n    28\n  else\n    20 / input.denominator + 23\n  end\nend\n";
+        let fixture = fixture("guarded_probe.mpl", SOURCE, LAW);
+        let model = guarded_tuple_flow_model(&fixture.law, &fixture).unwrap();
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(1, 0)),
+            Ok(guarded_same(28))
+        );
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(-1, 2)),
+            Ok(guarded_same(33))
+        );
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(-1, 0)),
+            Err(probe::Error::Undefined(probe::Root::Actual))
+        );
+    }
+
+    #[test]
+    fn guarded_tuple_flow_checked_ordered_nominal_payload_and_input() {
+        use mesh_verify_core::scalar::Value;
+        const SOURCE: &str = "pub struct Reading do\n  numerator :: Int\n  denominator :: Int\nend\npub fn calc(input :: (Reading, Int)) -> (Reading, Int) do\n  let (reading, divisor) = input\n  if reading.numerator > 0 do\n    return (reading, 17)\n  end\n  (reading, 58 / divisor)\nend\n";
+        const LAW: &str = "context from GuardedProbe import Reading\nfrom GuardedProbe import calc\nlaw calc(input :: (Reading, Int)) -> (Reading, Int) do\n  let (reading, divisor) = input\n  if reading.numerator > 0 do\n    (reading, 17)\n  else\n    (reading, 58 / divisor)\n  end\nend\n";
+        let fixture = fixture("guarded_probe.mpl", SOURCE, LAW);
+        let model = guarded_tuple_flow_model(&fixture.law, &fixture).unwrap();
+        let input = |n, d| {
+            probe::Value::Tuple(vec![
+                guarded_args(n, d)[0].clone(),
+                probe::Value::Scalar(Value::Int(d)),
+            ])
+        };
+        for (n, d, answer) in [(1, 0, 17), (-1, 2, 29)] {
+            let expected = probe::Value::Tuple(vec![
+                guarded_args(n, d)[0].clone(),
+                probe::Value::Scalar(Value::Int(answer)),
+            ]);
+            assert_eq!(
+                model.observe(model.identity(), &[input(n, d)]),
+                Ok(probe::Observation::Compared {
+                    actual: expected.clone(),
+                    expected
+                })
+            );
+        }
+        assert_eq!(
+            model.observe(model.identity(), &[input(-1, 0)]),
+            Err(probe::Error::Undefined(probe::Root::Actual))
+        );
+        let probe::Value::Tuple(mut fields) = input(1, 0) else {
+            unreachable!()
+        };
+        fields.swap(0, 1);
+        assert_eq!(
+            model.observe(model.identity(), &[probe::Value::Tuple(fields.clone())]),
+            Err(probe::Error::InvalidModel)
+        );
+        fields.swap(0, 1);
+        let probe::Value::Record(owner, _) = &mut fields[0] else {
+            unreachable!()
+        };
+        owner.module = "Other".into();
+        assert_eq!(
+            model.observe(model.identity(), &[probe::Value::Tuple(fields)]),
+            Err(probe::Error::InvalidModel)
+        );
+        assert_eq!(
+            model.observe(
+                model.identity(),
+                &[probe::Value::Tuple(vec![guarded_args(1, 0)[0].clone()])]
+            ),
+            Err(probe::Error::InvalidModel)
+        );
+    }
+
+    #[test]
+    fn guarded_tuple_flow_refuses_actual_checked_owner_rebinding() {
+        const DECLARATION: &str =
+            "pub struct Reading do\n  numerator :: Int\n  denominator :: Int\nend\n";
+        const FUNCTION: &str = "pub fn calc(input :: (Reading, Int)) -> Int do\n  let (reading, used) = input\n  if reading.numerator > 0 do\n    return used\n  end\n  reading.denominator\nend\n";
+        const REQUIREMENT: &str = "context from GuardedProbe import Reading\nfrom GuardedProbe import calc\nlaw calc(input :: (Reading, Int)) -> Int do 7 end\n";
+        let original = fixture_with_sources(
+            "guarded_probe.mpl",
+            &format!("{DECLARATION}{FUNCTION}"),
+            REQUIREMENT,
+            &[("shapes.mpl", "fn placeholder() -> Int = 0\n")],
+        );
+        let model = guarded_tuple_flow_model(&original.law, &original).unwrap();
+        let args = [probe::Value::Tuple(vec![
+            guarded_args(1, 1)[0].clone(),
+            probe::Value::Scalar(mesh_verify_core::scalar::Value::Int(7)),
+        ])];
+        assert_eq!(model.observe(model.identity(), &args), Ok(guarded_same(7)));
+        let import = "from Shapes import Reading\n";
+        let source = format!(
+            "{import}{}{FUNCTION}",
+            "\n".repeat(DECLARATION.len() - import.len())
+        );
+        let requirement = REQUIREMENT.replace(
+            "context from GuardedProbe import Reading",
+            "context from Shapes import Reading",
+        );
+        let rebound = fixture_with_sources(
+            "guarded_probe.mpl",
+            &source,
+            &requirement,
+            &[("shapes.mpl", DECLARATION)],
+        );
+        assert_eq!(original.law.module_id, rebound.law.module_id);
+        assert_eq!(original.law.signature, rebound.law.signature);
+        assert_eq!(original.law.symbol, rebound.law.symbol);
+        assert_eq!(
+            original.law.entry.declaration.start,
+            rebound.law.entry.declaration.start
+        );
+        assert_eq!(
+            original.law.entry.declaration.end,
+            rebound.law.entry.declaration.end
+        );
+        assert_ne!(
+            original.law.entry.requirement_digest,
+            rebound.law.entry.requirement_digest
+        );
+        let context = rebound.law.context.as_ref().unwrap();
+        let owners =
+            contextual_nominal_owners(context, &rebound.project, &rebound.checked).unwrap();
+        assert_eq!(owners["Reading"].module, "Shapes");
+        assert_ne!(
+            original.law.context.as_ref().unwrap().nominal_owners["Reading"].id,
+            context.nominal_owners["Reading"].id
+        );
+        let error = guarded_tuple_flow_model(&original.law, &rebound)
+            .err()
+            .expect("old checked tuple owner must refuse after rebinding");
+        assert!(error.reason.contains("contextual nominal `GuardedProbe.Reading` has no unique checked public declaration"), "{}", error.reason);
+        assert_refused(
+            &rebound,
+            Code::LawUnsupported,
+            "checked cross-module nominal",
+        );
+    }
+
+    #[test]
+    fn guarded_tuple_flow_checked_binding_order_and_stale_identity() {
+        let body = "let (day, used) = (17, 29)\nif input.numerator > 0 do\n  return day\nend\nused";
+        let original = guarded_fixture(body, "17", Some("input.numerator > 0"));
+        let model = guarded_tuple_flow_model(&original.law, &original).unwrap();
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(0, 0)),
+            Ok(probe::Observation::OutsideDomain)
+        );
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(1, 0)),
+            Ok(guarded_same(17))
+        );
+        let changed = guarded_fixture(
+            &body.replace("(day, used)", "(used, day)"),
+            "17",
+            Some("input.numerator > 0"),
+        );
+        let changed_model = guarded_tuple_flow_model(&changed.law, &changed).unwrap();
+        assert_eq!(
+            model.identity().requirement,
+            changed_model.identity().requirement
+        );
+        assert_ne!(model.identity().model, changed_model.identity().model);
+        assert_eq!(
+            changed_model.observe(model.identity(), &guarded_args(1, 0)),
+            Err(probe::Error::StaleIdentity)
+        );
+        assert_eq!(
+            changed_model.observe(changed_model.identity(), &guarded_args(1, 0)),
+            Ok(probe::Observation::Compared {
+                actual: probe::Value::Scalar(mesh_verify_core::scalar::Value::Int(29)),
+                expected: probe::Value::Scalar(mesh_verify_core::scalar::Value::Int(17))
+            })
+        );
+        let changed_premise = guarded_fixture(body, "17", Some("input.numerator >=0"));
+        let error = guarded_tuple_flow_model(&original.law, &changed_premise)
+            .err()
+            .expect("stale checked premise must refuse");
+        assert!(
+            error
+                .reason
+                .contains("checked premise declaration disagrees"),
+            "{}",
+            error.reason
+        );
+        let old = guarded_flow_model(&original.law, &original)
+            .err()
+            .expect("old exact domain retains its Match refusal");
+        assert!(
+            old.reason.contains("Return-bearing match"),
+            "{}",
+            old.reason
+        );
+        let simple = guarded_fixture("return 17", "17", None);
+        let old = guarded_flow_model(&simple.law, &simple).unwrap();
+        let new = guarded_tuple_flow_model(&simple.law, &simple).unwrap();
+        assert_ne!(old.identity().model, new.identity().model);
+    }
 }

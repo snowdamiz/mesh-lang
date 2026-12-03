@@ -46,6 +46,25 @@ pub(crate) fn extract_flow(
     extract(session, checked, requirement)
 }
 
+/// A further opt-in diagnostic domain. Older probes keep their exact frontier
+/// and identities; only this domain lowers tuple values and destructuring.
+pub(crate) fn extract_tuple_flow(
+    session: &mut ModelSession<'_>,
+    checked: CheckedContextualResult<'_>,
+    requirement: &str,
+) -> Result<evaluator::Model, EncodingError> {
+    if session.guarded_probe
+        || session.guarded_flow_probe
+        || session.guarded_tuple_probe
+        || !session.definitions.is_empty()
+    {
+        return Err("checked tuple flow requires a fresh checked session".into());
+    }
+    session.guarded_flow_probe = true;
+    session.guarded_tuple_probe = true;
+    extract(session, checked, requirement)
+}
+
 /// A separately bound original scalar law for an actual checked call path.
 /// Observation is of that dependency, never a result or domain proof for the
 /// contextual caller. Both its own requirement and caller source are bound.
@@ -226,6 +245,32 @@ fn scalar_sort(ty: &ModelType) -> Result<Sort, EncodingError> {
 impl Lower<'_, '_> {
     fn shape(&self, ty: &ModelType) -> Result<Shape, EncodingError> {
         match ty {
+            ModelType::Tuple(fields) if self.session.guarded_tuple_probe => {
+                if fields.len() < 2
+                    || fields
+                        .iter()
+                        .any(|field| matches!(field, ModelType::Tuple(_)))
+                {
+                    return Err(
+                        "guarded tuple flow requires a flat tuple of at least two fields".into(),
+                    );
+                }
+                Ok(Shape::Tuple(
+                    fields
+                        .iter()
+                        .map(|field| self.shape(field))
+                        .collect::<Result<_, _>>()?,
+                ))
+            }
+            ModelType::Nominal(nominal)
+                if self.session.guarded_tuple_probe && nominal.kind == NominalKind::Sum =>
+            {
+                Err(format!(
+                    "guarded tuple flow has no concrete sum value for `{}`",
+                    nominal.head.name
+                )
+                .into())
+            }
             ModelType::Nominal(_) => Ok(Shape::Record(self.record(ty, None)?)),
             _ => Ok(Shape::Scalar(scalar_sort(ty)?)),
         }
@@ -356,6 +401,26 @@ impl Lower<'_, '_> {
                 Expr::Let(local(*id), boxed(initializer)?, boxed(body)?)
             }
             TermKind::Block(steps) => Expr::Block(children(steps)?),
+            TermKind::Tuple(fields) if self.session.guarded_tuple_probe => {
+                let ModelType::Tuple(types) = &term.ty else {
+                    return Err("guarded tuple literal lacks checked tuple type".into());
+                };
+                if fields.len() != types.len()
+                    || fields.iter().zip(types).any(|(field, ty)| &field.ty != ty)
+                {
+                    return Err("guarded tuple literal disagrees with ordered field types".into());
+                }
+                Expr::Tuple(children(fields)?)
+            }
+            TermKind::TupleField(tuple, index) if self.session.guarded_tuple_probe => {
+                let ModelType::Tuple(fields) = &tuple.ty else {
+                    return Err("guarded tuple projection lacks checked tuple type".into());
+                };
+                if fields.get(*index) != Some(&term.ty) {
+                    return Err("guarded tuple projection disagrees with checked field".into());
+                }
+                Expr::TupleField(boxed(tuple)?, *index)
+            }
             TermKind::Call {
                 definition,
                 arguments,
