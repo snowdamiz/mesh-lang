@@ -17,10 +17,13 @@ use mesh_verify_core::scalar_decision::{self, Decision};
 use mesh_verify_core::scalar_divmod_checkpoint;
 use mesh_verify_core::scalar_independent;
 use serde_json::Value as Json;
-use sha2::{Digest, Sha256};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+#[path = "verify_native_artifact_file.rs"]
+mod artifact_file;
+use artifact_file::save_artifact;
 
 pub(crate) enum NativeArtifact {
     Scalar(Artifact),
@@ -214,13 +217,17 @@ pub(crate) fn deadline_for(default_ms: u32) -> Result<Instant, EncodingError> {
 
 pub(crate) fn remaining(deadline: Instant) -> Result<(), EncodingError> {
     if Instant::now() >= deadline {
-        Err(EncodingError::new(
-            Code::SolverTimeout,
-            "native verification exhausted the configured time budget",
-        ))
+        Err(native_timeout())
     } else {
         Ok(())
     }
+}
+
+fn native_timeout() -> EncodingError {
+    EncodingError::new(
+        Code::SolverTimeout,
+        "native verification exhausted the configured time budget",
+    )
 }
 
 pub(crate) fn replay_error(error: impl std::fmt::Display) -> EncodingError {
@@ -300,13 +307,24 @@ pub(crate) fn emit_scalar_evidence(
 ) -> Result<PathBuf, EncodingError> {
     remaining(deadline)?;
     match artifact {
-        ScalarEvidence::Direct(artifact) => emit_artifact(directory, artifact),
+        ScalarEvidence::Direct(artifact) => {
+            let path = emit_artifact(directory, artifact)?;
+            // Preserve the original direct scalar post-export check.
+            remaining(deadline)?;
+            Ok(path)
+        }
         ScalarEvidence::Adjacent(artifact) => {
             let bytes = artifact.encode().map_err(replay_error)?;
-            // Do not write a new artifact after encoding/checking has
-            // exhausted the same ordinary native time budget.
             remaining(deadline)?;
-            emit_adjacent_bytes(directory, &bytes)
+            let staged = artifact_file::stage_artifact(directory, &bytes)
+                .map_err(|error| export_error(directory, error))?;
+            // The no-clobber publication is the final successful commit
+            // point. Failure before it drops the staged file; no deadline
+            // check may report a timeout after committing a new proof.
+            artifact_file::publish_before(staged, &bytes, deadline).map_err(|error| match error {
+                artifact_file::PublicationError::Deadline => native_timeout(),
+                artifact_file::PublicationError::Io(error) => export_error(directory, error),
+            })
         }
     }
 }
@@ -317,19 +335,17 @@ pub(crate) fn emit_adjacent_artifact(
     artifact: &AdjacentArtifact,
 ) -> Result<PathBuf, EncodingError> {
     let bytes = artifact.encode().map_err(replay_error)?;
-    emit_adjacent_bytes(directory, &bytes)
+    save_artifact(directory, &bytes).map_err(|error| export_error(directory, error))
 }
 
-fn emit_adjacent_bytes(directory: &Path, bytes: &[u8]) -> Result<PathBuf, EncodingError> {
-    save_artifact(directory, bytes).map_err(|error| {
-        EncodingError::new(
-            Code::PathNotFound,
-            format!(
-                "could not export checked native proof to {}: {error}",
-                directory.display()
-            ),
-        )
-    })
+fn export_error(directory: &Path, error: io::Error) -> EncodingError {
+    EncodingError::new(
+        Code::PathNotFound,
+        format!(
+            "could not export checked native proof to {}: {error}",
+            directory.display()
+        ),
+    )
 }
 
 pub(crate) fn emit_proof_artifact(
@@ -377,32 +393,6 @@ pub(crate) fn emit_dependent_artifact(
             ),
         )
     })
-}
-
-fn save_artifact(directory: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
-    std::fs::create_dir_all(directory)?;
-    let hash = Sha256::digest(bytes);
-    let path = directory.join(format!("Proof_{hash:x}.mesh-proof.json"));
-    let mut file = tempfile::NamedTempFile::new_in(directory)?;
-    file.write_all(bytes)?;
-    match file.persist_noclobber(&path) {
-        Ok(_) => Ok(path),
-        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
-            let metadata = std::fs::symlink_metadata(&path)?;
-            if metadata.is_file()
-                && metadata.len() == bytes.len() as u64
-                && std::fs::read(&path)? == bytes
-            {
-                Ok(path)
-            } else {
-                Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("proof artifact differs at {}", path.display()),
-                ))
-            }
-        }
-        Err(error) => Err(error.error),
-    }
 }
 
 pub(crate) fn load_artifact(path: &Path) -> Result<NativeArtifact, EncodingError> {

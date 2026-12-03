@@ -1,5 +1,9 @@
 # Ordinary native adjacent-divmod issuance
 
+Historical candidate rejected by protected review on the deadline/publication
+boundary. See [the narrow successor](adjacent-publication-deadline.md) for
+the correction. The original commit and receipts remain immutable.
+
 ## Authority and limits
 
 Direct parent `1c881be9599eda4428b63a2e4f62255a94748a5d`, tree

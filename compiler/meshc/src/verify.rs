@@ -3341,7 +3341,6 @@ fn prove(
                 (proof_settings.emit, result.artifact.as_ref())
             {
                 verify_native::emit_scalar_evidence(directory, artifact, deadline)?;
-                verify_native::remaining(deadline)?;
             }
             Ok(result.verdict)
         }
