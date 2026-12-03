@@ -150,6 +150,10 @@ pub(super) fn dependencies(
                 pending.push(*definition);
             }
             Bool(_) | Int(_) | Unit | Local(_) => {}
+            #[cfg(test)]
+            ProbeFunctionFlow(_) => {
+                return Err(unsupported("checked flow probe is not proof input"))
+            }
         }
         Ok(())
     }

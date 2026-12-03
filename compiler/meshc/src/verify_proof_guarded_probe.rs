@@ -32,6 +32,20 @@ pub(crate) fn extract(
     .map_err(|err| format!("guarded contextual probe model validation refused: {err:?}").into())
 }
 
+/// Separate diagnostic domain for genuine checked function-local control.
+/// The existing return-free probe remains unchanged and still refuses Return.
+pub(crate) fn extract_flow(
+    session: &mut ModelSession<'_>,
+    checked: CheckedContextualResult<'_>,
+    requirement: &str,
+) -> Result<evaluator::Model, EncodingError> {
+    if session.guarded_probe || session.guarded_flow_probe || !session.definitions.is_empty() {
+        return Err("checked flow probe requires a fresh checked session".into());
+    }
+    session.guarded_flow_probe = true;
+    extract(session, checked, requirement)
+}
+
 /// A separately bound original scalar law for an actual checked call path.
 /// Observation is of that dependency, never a result or domain proof for the
 /// contextual caller. Both its own requirement and caller source are bound.
@@ -283,6 +297,31 @@ impl Lower<'_, '_> {
         })
     }
 
+    fn flow(&self, flow: &ProbeFlow) -> Result<evaluator::Flow, EncodingError> {
+        use evaluator::Flow;
+        Ok(match flow {
+            ProbeFlow::Value(value) => Flow::Value(self.term(value)?),
+            ProbeFlow::Unit => Flow::Unit,
+            ProbeFlow::Return(value) => Flow::Return(self.term(value)?),
+            ProbeFlow::Select(cond, yes, no) => Flow::Select(
+                Box::new(self.term(cond)?),
+                Box::new(self.flow(yes)?),
+                Box::new(self.flow(no)?),
+            ),
+            ProbeFlow::Let(local, value, body) => Flow::Let(
+                self::local(*local),
+                Box::new(self.term(value)?),
+                Box::new(self.flow(body)?),
+            ),
+            ProbeFlow::Block(steps) => Flow::Block(
+                steps
+                    .iter()
+                    .map(|step| self.flow(step))
+                    .collect::<Result<_, _>>()?,
+            ),
+        })
+    }
+
     fn term(&self, term: &Term) -> Result<Expr, EncodingError> {
         self.shape(&term.ty)?;
         let boxed = |t: &Term| self.term(t).map(Box::new);
@@ -293,6 +332,12 @@ impl Lower<'_, '_> {
                 .collect::<Result<Vec<_>, _>>()
         };
         let expr = match &term.kind {
+            TermKind::ProbeFunctionFlow(flow) => {
+                if !self.session.guarded_flow_probe {
+                    return Err("checked flow is outside the return-free diagnostic domain".into());
+                }
+                Expr::FunctionFlow(Box::new(self.flow(flow)?))
+            }
             TermKind::Int(value) => Expr::Literal(scalar::Value::Int(*value)),
             TermKind::Bool(value) => Expr::Literal(scalar::Value::Bool(*value)),
             TermKind::Local(id) => Expr::Local(local(*id)),

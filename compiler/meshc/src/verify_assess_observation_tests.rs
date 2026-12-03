@@ -832,3 +832,88 @@ fn authentic_assess_return_payload_representation_is_exact() {
         &tuple(empty(&state), decision)
     ));
 }
+
+#[test]
+fn authentic_assess_checked_flow_stops_at_reference_return_bearing_match() {
+    let fixture = Fixture::new(None);
+    let law = fixture.assess();
+    assert_eq!(law.entry.requirement_digest, ASSESS);
+    with_checked_contextual_law(
+        law,
+        law.context.as_ref().unwrap(),
+        &fixture.project,
+        &fixture.checked,
+        &fixture.modules,
+        &fixture.signatures,
+        |session, checked, expected| {
+            // The original reference's destructuring let lowers to a match
+            // enclosing its non-tail Return. It is not in this first flow slice.
+            assert!(expected
+                .body
+                .descendants()
+                .iter()
+                .any(|expression| matches!(expression, MirExpr::Match { .. })
+                    && expression
+                        .descendants()
+                        .iter()
+                        .any(|child| matches!(child, MirExpr::Return(..)))));
+            let error = guarded_probe::extract_flow(session, checked, ASSESS)
+                .err()
+                .expect("no executable aggregate assess model");
+            assert!(
+                error.reason.starts_with("expected expression:"),
+                "{}",
+                error.reason
+            );
+            assert!(
+                error.reason.contains("Return-bearing match"),
+                "{}",
+                error.reason
+            );
+            let actual = session
+                .definitions()
+                .iter()
+                .find(|definition| {
+                    definition
+                        .checked_source
+                        .as_ref()
+                        .is_some_and(|source| source.name == "assess")
+                })
+                .expect("typed implementation completed before reference refusal");
+            use verify_proof::model::{ModelType, NominalKind, ProbeFlow, TermKind};
+            let ModelType::Tuple(parts) = &actual.result else {
+                panic!("actual assess result is not a tuple")
+            };
+            let [ModelType::Nominal(state), ModelType::Nominal(decision)] = parts.as_slice() else {
+                panic!("actual assess tuple must contain the two checked nominal results")
+            };
+            assert_eq!(state.head.name, "ProjectState");
+            assert_eq!(decision.head.name, "QuotaDecision");
+            assert!(state.kind == NominalKind::Struct && decision.kind == NominalKind::Sum);
+            assert!(state.arguments.is_empty() && decision.arguments.is_empty());
+            let TermKind::ProbeFunctionFlow(body) = &actual.body.kind else {
+                panic!("actual assess has no checked flow body")
+            };
+            let mut steps = vec![body.as_ref()];
+            let mut exits = 0;
+            while let Some(step) = steps.pop() {
+                match step {
+                    ProbeFlow::Return(payload) => {
+                        assert!(payload.ty == actual.result);
+                        exits += 1;
+                    }
+                    ProbeFlow::Select(_, yes, no) => steps.extend([yes.as_ref(), no.as_ref()]),
+                    ProbeFlow::Let(_, _, body) => steps.push(body.as_ref()),
+                    ProbeFlow::Block(block) => steps.extend(block),
+                    ProbeFlow::Value(_) | ProbeFlow::Unit => {}
+                }
+            }
+            assert_eq!(exits, 2);
+            assert!(session.canonical_digest(&[]).is_err());
+            assert!(session.project_model_digest(&[]).is_err());
+            assert!(session.admit_contextual_result(checked).is_err());
+            Ok(())
+        },
+    )
+    .unwrap();
+}

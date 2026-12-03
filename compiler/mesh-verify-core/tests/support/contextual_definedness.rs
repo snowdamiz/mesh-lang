@@ -64,6 +64,33 @@ pub enum Expr {
     Call(usize, Vec<Expr>),
     Record(Record, Vec<Expr>),
     Field(Record, usize, Box<Expr>),
+    // Function root only: an exit is not an expression value.
+    #[allow(dead_code)] // shared with the return-free test binary
+    FunctionFlow(Box<Flow>),
+}
+
+/// Structured function-local control, separate from value expressions. Unit
+/// is only a statement continuation; a Return always carries a real value.
+#[allow(dead_code)] // shared with the return-free test binary
+pub enum Flow {
+    Value(Expr),
+    Unit,
+    Return(Expr),
+    Select(Box<Expr>, Box<Flow>, Box<Flow>),
+    Let(Local, Box<Expr>, Box<Flow>),
+    Block(Vec<Flow>),
+}
+
+#[derive(PartialEq, Eq)]
+enum Continuation {
+    Stops,
+    Unit,
+    Value(Shape),
+}
+
+enum Outcome {
+    Continue(Option<Value>),
+    Return(Value),
 }
 
 pub struct Definition {
@@ -153,7 +180,10 @@ impl Model {
         }
         if let Some(premise) = premise {
             let premise = model.definition(premise)?;
-            if premise.params != actual.params || premise.result != BOOL {
+            if premise.params != actual.params
+                || premise.result != BOOL
+                || matches!(&premise.body, Expr::FunctionFlow(_))
+            {
                 return Err(Error::InvalidModel);
             }
         }
@@ -167,9 +197,19 @@ impl Model {
                 .enumerate()
                 .map(|(i, shape)| (Local::Parameter(i), shape.clone()))
                 .collect();
-            let shape = model.shape(&def.body, index, &mut locals, &mut budget, 0)?;
-            if shape != def.result {
-                return Err(Error::InvalidModel);
+            if let Expr::FunctionFlow(body) = &def.body {
+                let continuation =
+                    model.flow_shape(body, index, &def.result, &mut locals, &mut budget, 0)?;
+                if continuation != Continuation::Stops
+                    && continuation != Continuation::Value(def.result.clone())
+                {
+                    return Err(Error::InvalidModel);
+                }
+            } else {
+                let shape = model.shape(&def.body, index, &mut locals, &mut budget, 0)?;
+                if shape != def.result {
+                    return Err(Error::InvalidModel);
+                }
             }
         }
         Ok(model)
@@ -212,6 +252,7 @@ impl Model {
         budget.step(depth)?;
         let next = depth + 1;
         let shape = match expr {
+            Expr::FunctionFlow(_) => return Err(Error::InvalidModel),
             Expr::Literal(value) => Shape::Scalar(value.sort()),
             Expr::Local(id) => locals.get(id).ok_or(Error::InvalidModel)?.clone(),
             Expr::Unary(op, value) => {
@@ -308,6 +349,69 @@ impl Model {
         Ok(shape)
     }
 
+    fn flow_shape(
+        &self,
+        flow: &Flow,
+        index: usize,
+        result: &Shape,
+        locals: &mut Locals<Shape>,
+        budget: &mut Budget,
+        depth: usize,
+    ) -> Result<Continuation> {
+        budget.step(depth)?;
+        let next = depth + 1;
+        let continuation = match flow {
+            Flow::Value(value) => {
+                Continuation::Value(self.shape(value, index, locals, budget, next)?)
+            }
+            Flow::Unit => Continuation::Unit,
+            Flow::Return(value) => {
+                if &self.shape(value, index, locals, budget, next)? != result {
+                    return Err(Error::InvalidModel);
+                }
+                Continuation::Stops
+            }
+            Flow::Select(cond, yes, no) => {
+                if self.shape(cond, index, locals, budget, next)? != BOOL {
+                    return Err(Error::InvalidModel);
+                }
+                let yes = self.flow_shape(yes, index, result, locals, budget, next)?;
+                let no = self.flow_shape(no, index, result, locals, budget, next)?;
+                match (yes, no) {
+                    (Continuation::Stops, other) | (other, Continuation::Stops) => other,
+                    (yes, no) if yes == no => yes,
+                    _ => return Err(Error::InvalidModel),
+                }
+            }
+            Flow::Let(id, initializer, body) => {
+                let value = self.shape(initializer, index, locals, budget, next)?;
+                if !matches!(id, Local::Generated(_)) || locals.contains_key(id) {
+                    return Err(Error::InvalidModel);
+                }
+                locals.insert(*id, value);
+                let body = self.flow_shape(body, index, result, locals, budget, next);
+                locals.remove(id);
+                body?
+            }
+            Flow::Block(steps) => {
+                if steps.is_empty() {
+                    return Err(Error::InvalidModel);
+                }
+                let mut continuation = Continuation::Unit;
+                for step in steps {
+                    // Still validate unreachable syntax, including its local
+                    // bindings and return payload. Do not evaluate it.
+                    let next_step = self.flow_shape(step, index, result, locals, budget, next)?;
+                    if continuation != Continuation::Stops {
+                        continuation = next_step;
+                    }
+                }
+                continuation
+            }
+        };
+        Ok(continuation)
+    }
+
     fn evaluate(
         &self,
         id: usize,
@@ -331,7 +435,66 @@ impl Model {
             .enumerate()
             .map(|(i, value)| (Local::Parameter(i), value.clone()))
             .collect();
-        self.eval(&def.body, &mut locals, root, budget, depth + 1)
+        if let Expr::FunctionFlow(body) = &def.body {
+            // Consume the callee-local exit here. A caller sees only its
+            // value, never the callee's control-flow outcome.
+            let value = match self.eval_flow(body, &mut locals, root, budget, depth + 1)? {
+                Outcome::Return(value) | Outcome::Continue(Some(value)) => value,
+                Outcome::Continue(None) => return Err(Error::InvalidModel),
+            };
+            if value.shape().as_ref() != Some(&def.result) {
+                return Err(Error::InvalidModel);
+            }
+            Ok(value)
+        } else {
+            self.eval(&def.body, &mut locals, root, budget, depth + 1)
+        }
+    }
+
+    fn eval_flow(
+        &self,
+        flow: &Flow,
+        locals: &mut Locals<Value>,
+        root: Root,
+        budget: &mut Budget,
+        depth: usize,
+    ) -> Result<Outcome> {
+        budget.step(depth)?;
+        let next = depth + 1;
+        match flow {
+            Flow::Value(value) => Ok(Outcome::Continue(Some(
+                self.eval(value, locals, root, budget, next)?,
+            ))),
+            Flow::Unit => Ok(Outcome::Continue(None)),
+            Flow::Return(value) => Ok(Outcome::Return(
+                self.eval(value, locals, root, budget, next)?,
+            )),
+            Flow::Select(cond, yes, no) => {
+                let selected = match self.eval(cond, locals, root, budget, next)? {
+                    Value::Scalar(scalar::Value::Bool(true)) => yes,
+                    Value::Scalar(scalar::Value::Bool(false)) => no,
+                    _ => return Err(Error::InvalidModel),
+                };
+                self.eval_flow(selected, locals, root, budget, next)
+            }
+            Flow::Let(id, initializer, body) => {
+                let value = self.eval(initializer, locals, root, budget, next)?;
+                locals.insert(*id, value);
+                let outcome = self.eval_flow(body, locals, root, budget, next);
+                locals.remove(id);
+                outcome
+            }
+            Flow::Block(steps) => {
+                let mut outcome = Outcome::Continue(None);
+                for step in steps {
+                    outcome = self.eval_flow(step, locals, root, budget, next)?;
+                    if matches!(&outcome, Outcome::Return(_)) {
+                        break;
+                    }
+                }
+                Ok(outcome)
+            }
+        }
     }
 
     fn eval(
@@ -345,6 +508,7 @@ impl Model {
         budget.step(depth)?;
         let next = depth + 1;
         let value = match expr {
+            Expr::FunctionFlow(_) => return Err(Error::InvalidModel),
             Expr::Literal(value) => Value::Scalar(*value),
             Expr::Local(id) => locals.get(id).ok_or(Error::InvalidModel)?.clone(),
             Expr::Unary(op, value) => {

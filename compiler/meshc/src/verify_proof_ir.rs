@@ -138,6 +138,21 @@ pub(crate) enum TermKind {
         rigid_arguments: Vec<RigidArgument>,
         arguments: Vec<Term>,
     },
+    // Only a function body root in the separate typed control-flow probe.
+    // Its Term type is the enclosing result, never Never or a control value.
+    #[cfg(test)]
+    ProbeFunctionFlow(Box<ProbeFlow>),
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) enum ProbeFlow {
+    Value(Term),
+    Unit,
+    Return(Term),
+    Select(Term, Box<ProbeFlow>, Box<ProbeFlow>),
+    Let(LocalId, Term, Box<ProbeFlow>),
+    Block(Vec<ProbeFlow>),
 }
 
 /// Only operations admitted by the checked executable encoder. Integer
@@ -399,6 +414,8 @@ impl Term {
     pub(crate) fn lean(&self) -> String {
         use TermKind::*;
         match &self.kind {
+            #[cfg(test)]
+            ProbeFunctionFlow(_) => panic!("checked flow probe has no reference rendering"),
             Bool(value) => value.to_string(),
             Int(value) => format!("{}#64", *value as u64),
             Unit => "()".into(),
@@ -647,6 +664,24 @@ pub(crate) fn canonical_model_bytes(
 
 #[cfg(test)]
 const PROBE_DOMAIN: &[u8] = b"mesh-contextual-definedness-probe-v1\0";
+#[cfg(test)]
+const FLOW_PROBE_DOMAIN: &[u8] = b"mesh-contextual-checked-flow-probe-v1\0";
+
+#[cfg(test)]
+pub(super) fn flow_probe_model_digest(
+    families: &[FamilyDefinition],
+    definitions: &[Definition],
+    roots: &[DefinitionId],
+) -> IdentityResult<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    Ok(Sha256::digest(canonical_model_bytes_in_domain(
+        families,
+        definitions,
+        roots,
+        FLOW_PROBE_DOMAIN,
+    )?)
+    .into())
+}
 
 #[cfg(test)]
 pub(super) fn probe_model_digest(
@@ -672,7 +707,9 @@ fn canonical_model_bytes_in_domain(
 ) -> IdentityResult<Vec<u8>> {
     let mut encoder = IdentityEncoder {
         #[cfg(test)]
-        probe: domain == PROBE_DOMAIN,
+        probe: domain == PROBE_DOMAIN || domain == FLOW_PROBE_DOMAIN,
+        #[cfg(test)]
+        flow_probe: domain == FLOW_PROBE_DOMAIN,
         bytes: Vec::new(),
         remaining: MAX_IDENTITY_NODES,
         families: BTreeMap::new(),
@@ -725,6 +762,8 @@ pub(crate) fn canonical_model_digest(
 struct IdentityEncoder<'a> {
     #[cfg(test)]
     probe: bool,
+    #[cfg(test)]
+    flow_probe: bool,
     bytes: Vec<u8>,
     remaining: usize,
     families: BTreeMap<&'a str, (usize, &'a FamilyDefinition)>,
@@ -1202,11 +1241,58 @@ impl IdentityEncoder<'_> {
             Count(usize),
             Index(ModelIndex),
             Field(&'a ConstructorRef, usize, usize),
+            #[cfg(test)]
+            Flow(&'a ProbeFlow, usize),
+            #[cfg(test)]
+            FlowSequence(&'a [ProbeFlow], usize),
         }
         let mut pending = vec![Work::Term(term, depth)];
         while let Some(work) = pending.pop() {
             let (term, depth) = match work {
                 Work::Term(term, depth) => (term, depth),
+                #[cfg(test)]
+                Work::Flow(flow, depth) => {
+                    self.node(depth)?;
+                    let child = depth + 1;
+                    match flow {
+                        ProbeFlow::Value(value) => {
+                            self.tag(0)?;
+                            pending.push(Work::Term(value, child));
+                        }
+                        ProbeFlow::Unit => self.tag(1)?,
+                        ProbeFlow::Return(value) => {
+                            self.tag(2)?;
+                            pending.push(Work::Term(value, child));
+                        }
+                        ProbeFlow::Select(cond, yes, no) => {
+                            self.tag(3)?;
+                            pending.push(Work::Flow(no, child));
+                            pending.push(Work::Flow(yes, child));
+                            pending.push(Work::Term(cond, child));
+                        }
+                        ProbeFlow::Let(local, value, body) => {
+                            self.tag(4)?;
+                            pending.push(Work::Restore(scope.locals.len()));
+                            pending.push(Work::Flow(body, child));
+                            pending.push(Work::Bind(*local));
+                            pending.push(Work::Term(value, child));
+                        }
+                        ProbeFlow::Block(steps) => {
+                            self.tag(5)?;
+                            self.count(steps.len())?;
+                            pending.push(Work::FlowSequence(steps, child));
+                        }
+                    }
+                    continue;
+                }
+                #[cfg(test)]
+                Work::FlowSequence(steps, depth) => {
+                    if let Some((step, rest)) = steps.split_first() {
+                        pending.push(Work::FlowSequence(rest, depth));
+                        pending.push(Work::Flow(step, depth));
+                    }
+                    continue;
+                }
                 Work::Terms(terms, depth) => {
                     self.count(terms.len())?;
                     pending.push(Work::Sequence(terms, depth));
@@ -1301,6 +1387,16 @@ impl IdentityEncoder<'_> {
             }
             use TermKind::*;
             match &term.kind {
+                #[cfg(test)]
+                ProbeFunctionFlow(flow) => {
+                    if !self.flow_probe || depth != 0 {
+                        return Err(
+                            "checked flow probe has no ordinary executable model identity".into(),
+                        );
+                    }
+                    self.tag(21)?;
+                    pending.push(Work::Flow(flow, child));
+                }
                 Bool(value) => {
                     self.tag(0)?;
                     self.tag(u8::from(*value))?;

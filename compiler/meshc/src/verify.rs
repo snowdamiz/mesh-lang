@@ -6158,4 +6158,287 @@ end
             .contains("checked declaration"));
         assert_ne!(admit(&signature.law, &signature).unwrap(), original);
     }
+
+    fn guarded_flow_model(
+        law: &BoundLaw,
+        fixture: &Fixture,
+    ) -> Result<probe::Model, verify_solver::EncodingError> {
+        let context = law.context.as_ref().unwrap();
+        with_checked_contextual_law(
+            law,
+            context,
+            &fixture.project,
+            &fixture.checked,
+            &fixture.modules,
+            &fixture.signatures,
+            |session, binding, _| {
+                assert!(contextual_model_limitation(law, context).is_none());
+                assert!(law
+                    .expected_types
+                    .layout_only_nominal_constructors()
+                    .is_empty());
+                let model = verify_proof::model::guarded_probe::extract_flow(
+                    session,
+                    binding,
+                    &law.entry.requirement_digest,
+                )?;
+                assert!(session.canonical_digest(&[]).is_err());
+                assert!(session.project_model_digest(&[]).is_err());
+                assert!(session.admit_contextual_result(binding).is_err());
+                if session.definitions().iter().any(|definition| {
+                    matches!(
+                        &definition.body.kind,
+                        verify_proof::model::TermKind::ProbeFunctionFlow(_)
+                    )
+                }) {
+                    assert!(verify_proof::model::canonical_model_bytes(
+                        session.family_definitions(),
+                        session.definitions(),
+                        &[]
+                    )
+                    .is_err());
+                }
+                Ok(model)
+            },
+        )
+    }
+
+    #[test]
+    fn guarded_flow_checked_selected_exit_and_fallthrough() {
+        let fixture = guarded_fixture(
+            "if input.numerator > 0 do\n  return 17\nend\n58 / input.denominator",
+            "if input.numerator > 0 do\n  17\nelse\n  58 / input.denominator\nend",
+            None,
+        );
+        let model = guarded_flow_model(&fixture.law, &fixture).unwrap();
+        for (n, d, value) in [(1, 0, 17), (-1, 2, 29), (1, 2, 17)] {
+            assert_eq!(
+                model.observe(model.identity(), &guarded_args(n, d)),
+                Ok(guarded_same(value))
+            );
+        }
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(-1, 0)),
+            Err(probe::Error::Undefined(probe::Root::Actual))
+        );
+        assert_refused(
+            &fixture,
+            Code::LawUnverified,
+            "Checked contextual nominal proof-model admission refused",
+        );
+        let fixture = guarded_fixture(
+            "if input.numerator > 0 do\n  return -7 / input.denominator\nelse\n  29\nend",
+            "if input.numerator > 0 do\n  -7 / input.denominator\nelse\n  29\nend",
+            None,
+        );
+        let model = guarded_flow_model(&fixture.law, &fixture).unwrap();
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(-1, 0)),
+            Ok(guarded_same(29))
+        );
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(1, 0)),
+            Err(probe::Error::Undefined(probe::Root::Actual))
+        );
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(1, 3)),
+            Ok(guarded_same(-2))
+        );
+        let condition = guarded_fixture(
+            "if 1 / input.denominator > 0 do\n  return 17\nend\n29",
+            "29",
+            None,
+        );
+        let model = guarded_flow_model(&condition.law, &condition).unwrap();
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(1, 0)),
+            Err(probe::Error::Undefined(probe::Root::Actual))
+        );
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(1, 2)),
+            Ok(guarded_same(29))
+        );
+        // The independently checked law can have its own early exit too;
+        // undefinedness must identify the expected root, not the actual one.
+        let fixture = guarded_fixture(
+            "29",
+            "if input.numerator > 0 do\n  return -7 / input.denominator\nend\n29",
+            None,
+        );
+        let model = guarded_flow_model(&fixture.law, &fixture).unwrap();
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(-1, 0)),
+            Ok(guarded_same(29))
+        );
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(1, 0)),
+            Err(probe::Error::Undefined(probe::Root::Expected))
+        );
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(1, 3)),
+            Ok(probe::Observation::Compared {
+                actual: probe::Value::Scalar(mesh_verify_core::scalar::Value::Int(29)),
+                expected: probe::Value::Scalar(mesh_verify_core::scalar::Value::Int(-2))
+            })
+        );
+    }
+
+    #[test]
+    fn guarded_flow_checked_eager_before_and_skipped_after_exit() {
+        for body in [
+            "let unused = 1 / input.denominator\nreturn 17",
+            "ignored(1 / input.denominator)\nreturn 17",
+            "1 / input.denominator\nreturn 17",
+        ] {
+            let fixture = guarded_fixture(body, "17", None);
+            let model = guarded_flow_model(&fixture.law, &fixture).unwrap();
+            assert_eq!(
+                model.observe(model.identity(), &guarded_args(1, 0)),
+                Err(probe::Error::Undefined(probe::Root::Actual))
+            );
+            assert_eq!(
+                model.observe(model.identity(), &guarded_args(1, 1)),
+                Ok(guarded_same(17))
+            );
+        }
+        let fixture = guarded_fixture("return 17\n1 / input.denominator", "17", None);
+        let model = guarded_flow_model(&fixture.law, &fixture).unwrap();
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(1, 0)),
+            Ok(guarded_same(17))
+        );
+        // The Return-bearing match is not the supported structured branch
+        // slice. Refuse it even when an earlier Return would skip it.
+        let fixture = guarded_fixture(
+            "return 17\ncase input.numerator do\n  0 -> return 29\n  _ -> 29\nend",
+            "17",
+            None,
+        );
+        let error = guarded_flow_model(&fixture.law, &fixture)
+            .err()
+            .expect("unreachable unsupported checked flow must refuse");
+        assert!(
+            error.reason.contains("Return-bearing match"),
+            "{}",
+            error.reason
+        );
+    }
+
+    #[test]
+    fn guarded_flow_checked_helper_exit_is_function_local() {
+        const SOURCE: &str = "pub struct Reading do\n  numerator :: Int\n  denominator :: Int\nend\nfn local_helper(input :: Reading) -> Int do\n  if input.numerator > 0 do\n    return 7\n  end\n  20 / input.denominator\nend\npub fn calc(input :: Reading) -> Int do\n  local_helper(input) + 10\nend\n";
+        const LAW: &str = "context from GuardedProbe import Reading\nfrom GuardedProbe import calc\nlaw calc(input :: Reading) -> Int do\n  if input.numerator > 0 do\n    17\n  else\n    20 / input.denominator + 10\n  end\nend\n";
+        let fixture = fixture("guarded_probe.mpl", SOURCE, LAW);
+        let model = guarded_flow_model(&fixture.law, &fixture).unwrap();
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(1, 0)),
+            Ok(guarded_same(17))
+        );
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(-1, 0)),
+            Err(probe::Error::Undefined(probe::Root::Actual))
+        );
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(-1, 2)),
+            Ok(guarded_same(20))
+        );
+    }
+
+    #[test]
+    fn guarded_flow_checked_nominal_result_and_eager_return_fields() {
+        const SOURCE: &str = "pub struct Reading do\n  numerator :: Int\n  denominator :: Int\nend\npub fn calc(input :: Reading) -> Reading do\n  if input.numerator > 0 do\n    return Reading { denominator: 1 / input.denominator, numerator: 17 }\n  end\n  Reading { numerator: 29, denominator: 0 }\nend\n";
+        const LAW: &str = "context from GuardedProbe import Reading\nfrom GuardedProbe import calc\nlaw calc(input :: Reading) -> Reading do\n  if input.numerator > 0 do\n    Reading { numerator: 17, denominator: 1 / input.denominator }\n  else\n    Reading { numerator: 29, denominator: 0 }\n  end\nend\n";
+        let fixture = fixture("guarded_probe.mpl", SOURCE, LAW);
+        let model = guarded_flow_model(&fixture.law, &fixture).unwrap();
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(1, 0)),
+            Err(probe::Error::Undefined(probe::Root::Actual))
+        );
+        for (n, d, expected) in [
+            (-1, 0, guarded_args(29, 0)[0].clone()),
+            (1, 1, guarded_args(17, 1)[0].clone()),
+        ] {
+            assert_eq!(
+                model.observe(model.identity(), &guarded_args(n, d)),
+                Ok(probe::Observation::Compared {
+                    actual: expected.clone(),
+                    expected
+                })
+            );
+        }
+        let mut wrong = guarded_args(1, 1);
+        let probe::Value::Record(owner, _) = &mut wrong[0] else {
+            unreachable!()
+        };
+        owner.module = "Other".into();
+        assert_eq!(
+            model.observe(model.identity(), &wrong),
+            Err(probe::Error::InvalidModel)
+        );
+    }
+
+    #[test]
+    fn guarded_flow_checked_premise_and_stale_identity() {
+        let body = "if input.numerator > 0 do\n  return 17\nend\n1 / input.denominator";
+        let original = guarded_fixture(body, "17", Some("input.numerator > 0"));
+        let model = guarded_flow_model(&original.law, &original).unwrap();
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(0, 0)),
+            Ok(probe::Observation::OutsideDomain)
+        );
+        assert_eq!(
+            model.observe(model.identity(), &guarded_args(1, 0)),
+            Ok(guarded_same(17))
+        );
+        let edited = guarded_fixture(
+            &body.replace("return 17", "return 19"),
+            "17",
+            Some("input.numerator > 0"),
+        );
+        let changed = guarded_flow_model(&edited.law, &edited).unwrap();
+        assert_eq!(model.identity().requirement, changed.identity().requirement);
+        assert_ne!(model.identity().model, changed.identity().model);
+        assert_eq!(
+            changed.observe(model.identity(), &guarded_args(1, 0)),
+            Err(probe::Error::StaleIdentity)
+        );
+        assert_eq!(
+            changed.observe(changed.identity(), &guarded_args(1, 0)),
+            Ok(probe::Observation::Compared {
+                actual: probe::Value::Scalar(mesh_verify_core::scalar::Value::Int(19)),
+                expected: probe::Value::Scalar(mesh_verify_core::scalar::Value::Int(17))
+            })
+        );
+        let changed_premise = guarded_fixture(body, "17", Some("input.numerator >=0"));
+        assert_ne!(
+            original.law.entry.requirement_digest,
+            changed_premise.law.entry.requirement_digest
+        );
+        let error = guarded_flow_model(&original.law, &changed_premise)
+            .err()
+            .expect("stale checked premise must refuse");
+        assert!(
+            error
+                .reason
+                .contains("checked premise declaration disagrees"),
+            "{}",
+            error.reason
+        );
+        // No partial arithmetic here: canonical identity must still refuse
+        // the flow root itself, and the original probe must still refuse Return.
+        let return_only = guarded_fixture("return 17", "17", None);
+        let old_error = guarded_model(&return_only.law, &return_only)
+            .err()
+            .expect("return-free probe must refuse Return");
+        assert!(old_error.reason.contains("Never"), "{}", old_error.reason);
+        let checked_flow = guarded_flow_model(&return_only.law, &return_only).unwrap();
+        assert_eq!(
+            checked_flow.observe(checked_flow.identity(), &guarded_args(1, 0)),
+            Ok(guarded_same(17))
+        );
+        let return_free = guarded_fixture("17", "17", None);
+        let old = guarded_model(&return_free.law, &return_free).unwrap();
+        let flow = guarded_flow_model(&return_free.law, &return_free).unwrap();
+        assert_ne!(old.identity().model, flow.identity().model);
+    }
 }

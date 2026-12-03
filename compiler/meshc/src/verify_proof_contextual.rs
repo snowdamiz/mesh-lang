@@ -253,6 +253,8 @@ impl Subset<'_> {
                     definition.0 < current
                 }
                 Unit | List(_) | Concat(..) | DependentMatch { .. } | Recur { .. } => false,
+                #[cfg(test)]
+                ProbeFunctionFlow(_) => false,
             })
         };
         match valid() {

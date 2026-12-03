@@ -1081,6 +1081,8 @@ impl Lower<'_> {
                 arguments,
                 ..
             } => self.recur(rigid_arguments, arguments, s),
+            #[cfg(test)]
+            ProbeFunctionFlow(_) => Err(unsupported("checked flow probe is not proof input")),
         }
     }
     fn construct(

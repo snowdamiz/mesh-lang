@@ -383,6 +383,8 @@ impl ProjectIdentity<'_> {
 pub(crate) struct ModelSession<'a> {
     #[cfg(test)]
     guarded_probe: bool,
+    #[cfg(test)]
+    guarded_flow_probe: bool,
     modules: &'a [MirModule],
     declarations: &'a [NominalDeclaration<'a>],
     nominals: BTreeMap<String, NominalDef>,
@@ -409,6 +411,8 @@ impl<'a> ModelSession<'a> {
         Self {
             #[cfg(test)]
             guarded_probe: false,
+            #[cfg(test)]
+            guarded_flow_probe: false,
             modules,
             declarations,
             nominals: BTreeMap::new(),
@@ -1547,7 +1551,18 @@ impl<'a> ModelSession<'a> {
         let mut roots = vec![model.actual, model.expected];
         roots.extend(premise);
         #[cfg(test)]
-        let digest = if self.guarded_probe {
+        let digest = if self.guarded_flow_probe {
+            self.project_model_digest_in_domain(
+                b"mesh-project-contextual-checked-flow-probe-v1\0",
+                || {
+                    ir::flow_probe_model_digest(
+                        self.family_definitions(),
+                        self.definitions(),
+                        &roots,
+                    )
+                },
+            )?
+        } else if self.guarded_probe {
             self.project_model_digest_in_domain(
                 b"mesh-project-contextual-definedness-probe-v1\0",
                 || ir::probe_model_digest(self.family_definitions(), self.definitions(), &roots),
@@ -3527,6 +3542,9 @@ impl StructuralOrigin {
 mod ir;
 pub(crate) use ir::*;
 #[cfg(test)]
+#[path = "verify_proof_guarded_flow.rs"]
+mod guarded_flow;
+#[cfg(test)]
 #[path = "verify_proof_guarded_probe.rs"]
 pub(crate) mod guarded_probe;
 
@@ -3605,6 +3623,19 @@ impl<'a, 'session, 'project, 'registry> Encoder<'a, 'session, 'project, 'registr
             }
             encoder.locals.push((local, term));
         }
+        #[cfg(test)]
+        let body = if encoder.types.session.guarded_flow_probe
+            && function
+                .body
+                .descendants()
+                .iter()
+                .any(|expr| matches!(expr, MirExpr::Return(..)))
+        {
+            encoder.probe_function_body(&function.body, depth)?
+        } else {
+            encoder.expression(&function.body, Some(result), depth)?
+        };
+        #[cfg(not(test))]
         let body = encoder.expression(&function.body, Some(result), depth)?;
         let mut recursive_aliases: Vec<_> = encoder
             .types
