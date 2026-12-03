@@ -138,6 +138,7 @@ impl Fixture {
                         unsupported_at: None,
                         backend: None,
                         assurance: None,
+                        reference_request: None,
                         failure_code: None,
                     })
                     .unwrap();
