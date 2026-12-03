@@ -181,6 +181,48 @@ impl WireArtifact {
     }
 }
 
+/// Canonical requirement identity for a caller's typed named theorem.
+/// This uses exactly the symbolic artifact's semantic projection (including
+/// the owner-bound declaration ID), not Debug formatting or proof evidence.
+/// The result does not establish theorem truth, owner or source authority.
+/// The bounded artifact constructor must still check the complete declaration.
+pub fn theorem_statement_digest(
+    name: &str,
+    arity: usize,
+    declaration: &Declaration,
+) -> Result<String> {
+    let Declaration::Theorem { .. } = declaration else {
+        return Err(ProofReplayError::InvalidRequirement("expected theorem declaration").into());
+    };
+    super::limit(
+        "theorem name bytes",
+        name.len(),
+        crate::replay::MAX_REQUIREMENT_FIELD_BYTES,
+    )?;
+    if name.is_empty() || arity > super::MAX_AST_DEPTH {
+        return Err(ProofReplayError::InvalidRequirement("theorem name or arity").into());
+    }
+    bound_ast_in_domain(
+        std::slice::from_ref(declaration),
+        AstDomain::SymbolicString {
+            found: false,
+            literal_bytes: 0,
+        },
+    )?;
+    let payload = bounded_json_with_limit(
+        &(name, arity, wire::Semantic::from(declaration)),
+        MAX_ARTIFACT_BYTES,
+    )?;
+    preflight_bounded(&payload, MAX_ARTIFACT_BYTES, MAX_JSON_DEPTH)?;
+    let mut hash = Sha256::new();
+    hash.update(b"mesh-held-symbolic-string-specification-v1\0");
+    hash.update(MODEL_VERSION.to_le_bytes());
+    hash.update(SEMANTICS_VERSION.to_le_bytes());
+    hash.update((payload.len() as u32).to_le_bytes());
+    hash.update(payload);
+    Ok(format!("{:x}", hash.finalize()))
+}
+
 impl SymbolicStringArtifact {
     pub fn new(
         requirements: Vec<ProofRequirement>,

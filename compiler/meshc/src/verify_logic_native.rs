@@ -256,6 +256,60 @@ pub(super) fn evidence(program: &Program) -> std::result::Result<NativeEvidence,
     Ok((declarations, theorems))
 }
 
+// This test-only entry point deliberately bypasses neither binding nor typing.
+// The caller supplies the owner-derived module identity; ordinary evidence()
+// cannot select the held domain. Truth is checked by the symbolic artifact.
+#[cfg(test)]
+pub(super) fn held_symbolic_declaration(
+    parsed: &mesh_parser::logic::symbolic_string::SymbolicStringFile<'_>,
+    module: [u8; 32],
+) -> Result<Declaration> {
+    let plan = super::render::model::bind_symbolic(parsed)?;
+    let [declaration] = plan.declarations.as_slice() else {
+        return Err("expected one held symbolic theorem".into());
+    };
+    if !plan.symbolic_strings || !matches!(&declaration.kind, Kind::Theorem { public: false, .. }) {
+        return Err("expected held private theorem binding".into());
+    }
+    let id = DeclarationId {
+        module,
+        ordinal: u32::try_from(declaration.id.0).map_err(|_| "held theorem ordinal overflow")?,
+    };
+    let mut elaborator = Elaborator {
+        symbolic_strings: true,
+        ..Elaborator::default()
+    };
+    let checked = elaborator
+        .declaration(id, declaration)
+        .map_err(|error| error.reason)?;
+    let Declaration::Theorem { proposition, .. } = &checked else {
+        return Err("expected held symbolic theorem".into());
+    };
+    // Keep this source unit disjoint from the production closed literal route
+    // and ordinary scalar theorems. A String binder must occur in the goal,
+    // not just in arbitrary proof annotations.
+    let mut pending = vec![proposition];
+    let mut has_string_binder = false;
+    while let Some(goal) = pending.pop() {
+        match goal {
+            P::Forall(Sort::String, _) | P::Exists(Sort::String, _) => {
+                has_string_binder = true;
+                break;
+            }
+            P::Forall(_, body) | P::Exists(_, body) => pending.push(body),
+            P::And(a, b) | P::Or(a, b) | P::Implies(a, b) => {
+                pending.push(a);
+                pending.push(b);
+            }
+            _ => {}
+        }
+    }
+    if !has_string_binder {
+        return Err("held symbolic theorem requires a String binder in its proposition".into());
+    }
+    Ok(checked)
+}
+
 struct ElaborationError {
     in_proof: bool,
     code: Code,
@@ -335,6 +389,7 @@ impl Context {
 
 struct Elaborator {
     globals: BTreeMap<DeclId, Global>,
+    symbolic_strings: bool,
     fuel: Cell<u64>,
 }
 
@@ -342,6 +397,7 @@ impl Default for Elaborator {
     fn default() -> Self {
         Self {
             globals: BTreeMap::new(),
+            symbolic_strings: false,
             fuel: Cell::new(Limits::default().steps),
         }
     }
@@ -352,10 +408,14 @@ impl Elaborator {
         if depth > mesh_verify_core::proof::MAX_DEPTH {
             return Err("native elaboration depth exhausted".into());
         }
+        self.charge(1)
+    }
+
+    fn charge(&self, cost: u64) -> Result<()> {
         self.fuel.set(
             self.fuel
                 .get()
-                .checked_sub(1)
+                .checked_sub(cost)
                 .ok_or("native elaboration budget exhausted")?,
         );
         Ok(())
@@ -442,6 +502,9 @@ impl Elaborator {
             Syntax::Name(Reference::Builtin(BuiltinValue::Bool)) => Ok(Sort::Bool),
             Syntax::Name(Reference::Builtin(BuiltinValue::Int)) => Ok(Sort::Int),
             Syntax::Name(Reference::Builtin(BuiltinValue::Nat)) => Ok(Sort::Nat),
+            Syntax::Name(Reference::Builtin(BuiltinValue::String)) if self.symbolic_strings => {
+                Ok(Sort::String)
+            }
             _ => Err("expected native value sort Bool, Int or Nat".into()),
         }
     }
@@ -452,6 +515,7 @@ impl Elaborator {
         self.visit(depth)?;
         Ok(match syntax {
             Syntax::Bool(_) => Some(Sort::Bool),
+            Syntax::StringLiteral { .. } if self.symbolic_strings => Some(Sort::String),
             Syntax::Name(Reference::Local(id)) => match context.lookup(*id) {
                 Some(Local::Value(_, sort)) => Some(sort),
                 _ => None,
@@ -503,6 +567,14 @@ impl Elaborator {
                 Sort::String => return Err("symbolic String sort is not source-admitted".into()),
             },
             Syntax::Bool(value) => (Sort::Bool, T::Bool(*value)),
+            Syntax::StringLiteral { value, span } if self.symbolic_strings => {
+                self.charge(value.bytes().len() as u64).map_err(|reason| {
+                    format!("source bytes {}..{}: {reason}", span.start, span.end)
+                })?;
+                // The ordinary decoder and bounded binder minted this value.
+                // Both core checkers will independently validate it again.
+                (Sort::String, T::StringLiteral(value.clone()))
+            }
             Syntax::Name(Reference::Local(id)) => match context.lookup(*id) {
                 Some(Local::Value(level, sort)) => (sort, T::Var(level)),
                 _ => return Err("expected an in-scope native value binding".into()),
@@ -597,6 +669,13 @@ impl Elaborator {
             }
             _ => return Err("unsupported native value syntax".into()),
         };
+        // The held source fragment admits only String variables and
+        // literals (not computation, functions, or executable String terms).
+        if result.0 == Sort::String
+            && (!self.symbolic_strings || !matches!(&result.1, T::Var(_) | T::StringLiteral(_)))
+        {
+            return Err("held String values must be variables or literals".into());
+        }
         if expected.is_some_and(|sort| sort != result.0) {
             return Err(format!(
                 "native value sort mismatch: expected {expected:?}, got {:?}",
@@ -922,6 +1001,7 @@ impl Elaborator {
             T::Bool(_) => Ok(Sort::Bool),
             T::Int(_) => Ok(Sort::Int),
             T::Nat(_) => Ok(Sort::Nat),
+            T::StringLiteral(_) if self.symbolic_strings => Ok(Sort::String),
             T::StringLiteral(_) => Err("symbolic String term is not source-admitted".into()),
             T::Var(level) => context
                 .values
@@ -968,7 +1048,7 @@ impl Elaborator {
                 self.map_term(a, transform, depth + 1)?,
                 self.map_term(b, transform, depth + 1)?,
             ),
-            P::Forall(Sort::String, _) | P::Exists(Sort::String, _) => {
+            P::Forall(Sort::String, _) | P::Exists(Sort::String, _) if !self.symbolic_strings => {
                 return Err("symbolic String sort is not source-admitted".into())
             }
             P::Forall(sort, body) => P::Forall(*sort, sub(body)?),
@@ -981,10 +1061,18 @@ impl Elaborator {
 
     fn map_term(&self, term: &T, transform: Transform<'_>, depth: usize) -> Result<T> {
         self.visit(depth)?;
-        if matches!(term, T::StringLiteral(_)) {
-            return Err("symbolic String term is not source-admitted".into());
+        if let T::StringLiteral(value) = term {
+            if !self.symbolic_strings {
+                return Err("symbolic String term is not source-admitted".into());
+            }
+            self.charge(value.bytes().len() as u64)?;
         }
         if let Transform::Abstract(at, from, found) = transform {
+            // In the held source fragment String terms are leaves. Charge
+            // both operands before comparing their byte representations.
+            if let (T::StringLiteral(_), T::StringLiteral(value)) = (term, from) {
+                self.charge(value.bytes().len() as u64)?;
+            }
             if term == from {
                 found.set(true);
                 return Ok(T::Var(at));
@@ -1010,6 +1098,7 @@ impl Elaborator {
                 Box::new(self.map_term(a, transform, depth + 1)?),
                 Box::new(self.map_term(b, transform, depth + 1)?),
             ),
+            T::StringLiteral(value) if self.symbolic_strings => T::StringLiteral(value.clone()),
             T::StringLiteral(_) => return Err("symbolic String term is not source-admitted".into()),
             T::Bool(_) | T::Int(_) | T::Nat(_) | T::Definition(_) => term.clone(),
         })

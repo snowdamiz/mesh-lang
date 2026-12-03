@@ -7,7 +7,9 @@
 
 use mesh_common::span::Span;
 use mesh_parser::logic::{self, Binary, Declaration, Pattern, Proof, Term};
-use mesh_verify_core::ground_literal::{GroundStringEquality, GroundValue, StringValue};
+use mesh_verify_core::ground_literal::{
+    GroundStringEquality, GroundValue, StringLiteral, StringValue,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 
@@ -82,6 +84,7 @@ pub(crate) enum BoundTerm {
     Name(Reference),
     Nat(u64),
     Bool(bool),
+    StringLiteral { value: StringLiteral, span: Span },
     Call(Box<Self>, Vec<Self>),
     Binary(Binary, Box<Self>, Box<Self>),
     Forall(Box<Binder>, Box<Self>),
@@ -175,6 +178,7 @@ pub(crate) struct BoundDeclaration {
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct BindingPlan {
+    pub symbolic_strings: bool,
     pub imports: ImportBindings,
     pub declarations: Vec<BoundDeclaration>,
 }
@@ -183,6 +187,28 @@ pub(super) fn bind(
     declarations: &[Declaration],
     import_aliases: &BTreeSet<&str>,
     imports: impl FnOnce() -> Result<ImportBindings, String>,
+) -> Result<BindingPlan, String> {
+    bind_in_domain(declarations, import_aliases, imports, false)
+}
+
+/// No production caller can select this mode through the ordinary binder.
+#[cfg(test)]
+pub(crate) fn bind_symbolic(
+    parsed: &logic::symbolic_string::SymbolicStringFile<'_>,
+) -> Result<BindingPlan, String> {
+    bind_in_domain(
+        &parsed.logic().declarations,
+        &BTreeSet::new(),
+        || Ok(ImportBindings::default()),
+        true,
+    )
+}
+
+fn bind_in_domain(
+    declarations: &[Declaration],
+    import_aliases: &BTreeSet<&str>,
+    imports: impl FnOnce() -> Result<ImportBindings, String>,
+    symbolic_strings: bool,
 ) -> Result<BindingPlan, String> {
     let mut names = BTreeSet::new();
     let mut proofs = BTreeMap::new();
@@ -230,7 +256,10 @@ pub(super) fn bind(
     if bound_aliases.len() != imports.names.len() || &bound_aliases != import_aliases {
         return Err("checked logic import aliases do not match the binding scope".into());
     }
-    let mut binder = Binding::default();
+    let mut binder = Binding {
+        symbolic_strings,
+        ..Binding::default()
+    };
     for (index, imported) in imports.names.iter().enumerate() {
         binder
             .globals
@@ -364,6 +393,7 @@ pub(super) fn bind(
         });
     }
     Ok(BindingPlan {
+        symbolic_strings,
         imports,
         declarations: bound,
     })
@@ -391,6 +421,7 @@ type Scope<'a> = BTreeMap<&'a str, LocalId>;
 
 #[derive(Default)]
 struct Binding<'a> {
+    symbolic_strings: bool,
     globals: BTreeMap<&'a str, Reference>,
     constructors: BTreeMap<(&'a str, &'a str), (ConstructorRef, Family)>,
     unqualified: BTreeMap<&'a str, Option<&'a str>>,
@@ -552,6 +583,9 @@ impl<'a> Binding<'a> {
                 return Err(format!("unknown logic name `{name}`"));
             }
         }
+        if self.symbolic_strings && name == "String" {
+            return Ok(Reference::Builtin(BuiltinValue::String));
+        }
         BuiltinValue::from_name(&name)
             .map(Reference::Builtin)
             .ok_or_else(|| format!("unknown logic name `{name}`"))
@@ -564,6 +598,15 @@ impl<'a> Binding<'a> {
             Term::Name(parts) => B::Name(self.resolve(parts, scope)?),
             Term::Nat(value) => B::Nat(*value),
             Term::Bool(value) => B::Bool(*value),
+            Term::StringLiteral(literal) if self.symbolic_strings => B::StringLiteral {
+                value: StringLiteral::from_bytes(literal.decoded().as_bytes()).map_err(|_| {
+                    at(literal.span(), "held String literal exceeds the byte limit")
+                })?,
+                span: literal.span(),
+            },
+            Term::StringLiteral(_) => {
+                return Err("symbolic String literal is not source-admitted".into())
+            }
             Term::ClosedStringEqual(_) => {
                 return Err("closed String equality is not a general logic term".into())
             }
@@ -823,6 +866,7 @@ pub(crate) enum BuiltinValue {
     Nat,
     Int,
     Bool,
+    String,
     List,
     Unit,
     Empty,

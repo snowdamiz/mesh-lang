@@ -41,6 +41,21 @@ fn span(hash: &mut Sha256, value: Span) {
     hash.update(value.end.to_le_bytes());
 }
 
+// Exact existing standalone logical owner identity, shared by held source
+// fragments. The closed route retains the identical domain and field order.
+pub(crate) fn owner_module(
+    owner: &CheckedStandaloneLogicSource,
+    module_name: &str,
+    path: &str,
+) -> [u8; 32] {
+    let mut module = Sha256::new();
+    module.update(b"mesh-held-standalone-logic-owner-v1\0");
+    for part in [owner.package(), owner.version(), module_name, path] {
+        field(&mut module, part.as_bytes());
+    }
+    module.finalize().into()
+}
+
 impl Subject {
     /// Build the exact native subject from the checked owner and actual
     /// inventory row (including both locations). This does not check truth:
@@ -79,12 +94,7 @@ impl Subject {
         // runtime ModuleId. Bind its precise discovered carrier as well as the
         // checked package identity. Equivalent checkouts of the same logical
         // package are portable; moving the theorem to another carrier is not.
-        let mut module = Sha256::new();
-        module.update(b"mesh-held-standalone-logic-owner-v1\0");
-        for part in [owner.package(), owner.version(), &target.module, &path] {
-            field(&mut module, part.as_bytes());
-        }
-        let module = module.finalize().into();
+        let module = owner_module(owner, &target.module, &path);
         let prepared = closed_string::prepare_in_module(&parsed, module)?;
         let Declaration::Theorem {
             id,

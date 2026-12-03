@@ -161,6 +161,9 @@ struct Renderer<'a> {
 
 impl<'a> Renderer<'a> {
     fn render(plan: &'a BindingPlan) -> Result<Rendered, String> {
+        if plan.symbolic_strings {
+            return Err("symbolic String reference rendering remains held".into());
+        }
         let mut renderer = Self {
             source: String::new(),
             imports: &plan.imports,
@@ -278,6 +281,7 @@ impl<'a> Renderer<'a> {
             B::Name(reference) => self.reference(reference),
             B::Nat(value) => value.to_string(),
             B::Bool(value) => format!("_root_.Bool.{value}"),
+            B::StringLiteral { .. } => unreachable!("ordinary binding excludes held String terms"),
             B::Call(function, arguments) => {
                 let mut function = self.term(function);
                 if arguments.is_empty() {
@@ -500,6 +504,7 @@ fn builtin_value(value: BuiltinValue) -> &'static str {
         BuiltinValue::Nat => "_root_.Nat",
         BuiltinValue::Int => "(_root_.BitVec 64)",
         BuiltinValue::Bool => "_root_.Bool",
+        BuiltinValue::String => unreachable!("ordinary binding excludes held String sorts"),
         BuiltinValue::List => "_root_.List",
         BuiltinValue::Unit => "_root_.Unit",
         BuiltinValue::Empty => "_root_.Empty",

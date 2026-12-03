@@ -83,6 +83,8 @@ pub enum Term {
     /// Held closed proposition, not a general String term. Only the explicit
     /// standalone held entry may produce it as the entire theorem statement.
     ClosedStringEqual(closed_string::Equality),
+    /// Held symbolic source only; ordinary named grammar never emits this.
+    StringLiteral(closed_string::Literal),
     Call(Box<Term>, Vec<Term>),
     Binary(Binary, Box<Term>, Box<Term>),
     Forall(Box<Binder>, Box<Term>),
@@ -145,6 +147,7 @@ pub enum Proof {
 }
 
 pub mod closed_string;
+pub mod symbolic_string;
 
 const MAX_NESTING: usize = 64;
 const ARROW_PRECEDENCE: u8 = 1;
@@ -158,16 +161,16 @@ pub fn is_logic_file(source: &str) -> bool {
 pub fn parse(source: &str) -> Result<LogicFile, ParseError> {
     let mut parser = Parser::new(source)?;
     parser.marker()?;
-    parse_declarations(parser)
+    parse_declarations(&mut parser)
 }
 
 /// Parse the contents of a `logic do ... end` block in a Mesh source file.
 /// Byte ranges start at the beginning of the supplied block body.
 pub fn parse_body(source: &str) -> Result<LogicFile, ParseError> {
-    parse_declarations(Parser::new(source)?)
+    parse_declarations(&mut Parser::new(source)?)
 }
 
-fn parse_declarations(mut parser: Parser<'_>) -> Result<LogicFile, ParseError> {
+fn parse_declarations(parser: &mut Parser<'_>) -> Result<LogicFile, ParseError> {
     parser.separators();
     let mut imports = Vec::new();
     while parser.at_word("from") {
@@ -228,6 +231,8 @@ struct Parser<'src> {
     current: Token,
     previous_end: u32,
     held_closed_string: bool,
+    // Only the explicitly held parser collects these lexer-delimited spans.
+    held_symbolic_literals: Option<Vec<Span>>,
 }
 
 impl<'src> Parser<'src> {
@@ -247,6 +252,7 @@ impl<'src> Parser<'src> {
             current,
             previous_end: 0,
             held_closed_string: false,
+            held_symbolic_literals: None,
         })
     }
 
@@ -727,6 +733,14 @@ impl<'src> Parser<'src> {
 
     fn atom(&mut self, depth: usize, context: TermContext) -> Result<ParsedTerm, ParseError> {
         match self.current.kind {
+            TokenKind::StringStart if self.held_symbolic_literals.is_some() => {
+                let literal = closed_string::quoted_literal(self)?;
+                self.held_symbolic_literals
+                    .as_mut()
+                    .expect("held parser")
+                    .push(literal.span());
+                Ok(ParsedTerm::leaf(Term::StringLiteral(literal)))
+            }
             TokenKind::IntLiteral => Ok(ParsedTerm::leaf(Term::Nat(self.nat()?))),
             TokenKind::True | TokenKind::False => {
                 let value = self.at(TokenKind::True);

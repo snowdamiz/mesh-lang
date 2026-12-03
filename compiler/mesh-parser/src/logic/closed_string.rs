@@ -104,7 +104,7 @@ pub fn parse(source: &str) -> Result<ClosedStringFile<'_>, ParseError> {
     let mut parser = Parser::new(source)?;
     parser.marker()?;
     parser.held_closed_string = true;
-    let logic = parse_declarations(parser)?;
+    let logic = parse_declarations(&mut parser)?;
     if !logic.imports.is_empty()
         || !matches!(logic.declarations.as_slice(),
             [Declaration::Theorem {
@@ -127,7 +127,7 @@ pub(super) fn equality(parser: &mut Parser<'_>) -> Result<Equality, ParseError> 
     Ok(Equality { left, right })
 }
 
-fn quoted_literal(parser: &mut Parser<'_>) -> Result<Literal, ParseError> {
+pub(super) fn quoted_literal(parser: &mut Parser<'_>) -> Result<Literal, ParseError> {
     parser.newlines();
     let start = parser.current.span.start;
     if !parser.at(TokenKind::StringStart) || parser.text() != "\"" {

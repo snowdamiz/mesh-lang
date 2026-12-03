@@ -10,6 +10,9 @@ mod dependent;
 mod native;
 #[path = "verify_logic_render.rs"]
 mod render;
+#[cfg(test)]
+#[path = "verify_logic_symbolic_string.rs"]
+mod symbolic_string;
 
 use mesh_codegen::mir::lower::LoweredSignature;
 use mesh_parser::logic::{self, Arm, Binary, Binder, Declaration, Pattern, Proof, Term};
@@ -629,7 +632,10 @@ impl Program {
                     dependent_term(&binder.ty) || dependent_term(value) || dependent_term(body)
                 }
                 Term::If(c, a, b) => dependent_term(c) || dependent_term(a) || dependent_term(b),
-                Term::Nat(_) | Term::Bool(_) | Term::ClosedStringEqual(_) => false,
+                Term::Nat(_)
+                | Term::Bool(_)
+                | Term::ClosedStringEqual(_)
+                | Term::StringLiteral(_) => false,
             }
         }
         fn dependent_proof(proof: &Proof, scope: &SortHints) -> bool {
@@ -2050,7 +2056,7 @@ impl<'a> References<'a, '_> {
     fn term(&mut self, term: &'a Term) {
         match term {
             Term::Name(name) => self.name(name),
-            Term::Nat(_) | Term::Bool(_) | Term::ClosedStringEqual(_) => {}
+            Term::Nat(_) | Term::Bool(_) | Term::ClosedStringEqual(_) | Term::StringLiteral(_) => {}
             Term::Call(function, args) => {
                 self.term(function);
                 for arg in args {
