@@ -114,14 +114,16 @@ fn bind_constructor(fixture: &Fixture) -> ReadResult<ConstructorSite> {
                 .any(|m| m.name.rsplit('.').next() == Some("Bytes")),
         "shadowed Bytes module"
     );
-    let checked_fields = &typeck.type_registry.struct_defs["ScanInput"].fields;
+    let checked_record = &typeck.type_registry.struct_defs["ScanInput"];
+    let checked_fields = &checked_record.fields;
     require!(
-        checked_fields.as_slice()
-            == [
-                ("raw".to_owned(), Ty::bytes()),
-                ("bytes".to_owned(), Ty::list(Ty::int())),
-                ("size".to_owned(), Ty::int())
-            ],
+        checked_record.generic_params.is_empty()
+            && checked_fields.as_slice()
+                == [
+                    ("raw".to_owned(), Ty::bytes()),
+                    ("bytes".to_owned(), Ty::list(Ty::int())),
+                    ("size".to_owned(), Ty::int())
+                ],
         "wrong checked constructor fields"
     );
     let index = module_index(fixture, owner);
@@ -148,6 +150,9 @@ fn bind_constructor(fixture: &Fixture) -> ReadResult<ConstructorSite> {
     let Some(Ty::Fun(params, result)) = typeck.types.get(&range) else {
         return Err("missing checked constructor signature");
     };
+    let Ty::Con(result_con) = result.as_ref() else {
+        return Err("wrong checked constructor signature/shape");
+    };
     let names = f
         .param_list()
         .ok_or("missing parameters")?
@@ -156,7 +161,8 @@ fn bind_constructor(fixture: &Fixture) -> ReadResult<ConstructorSite> {
         .collect::<Vec<_>>();
     require!(
         params.as_slice() == [Ty::string()]
-            && result.con_name() == Some("ScanInput")
+            && result_con.name == "ScanInput"
+            && result_con.indexed_origin.is_none()
             && typeck.types.get(&range) == Some(&entry.signature)
             && names == ["text"]
             && f.visibility().is_some()
@@ -276,8 +282,12 @@ fn bind_constructor(fixture: &Fixture) -> ReadResult<ConstructorSite> {
         MirType::Ptr,
     )?;
     let literal_expr = Expr::StructLiteral(literal.clone());
+    // The checker represents a non-generic struct literal as App(Con, [])
+    // even though its declared return annotation is Con. Preserve the exact
+    // already-checked declaring constructor, both maps, and the MIR span.
+    let literal_ty = Ty::App(Box::new(Ty::Con(result_con.clone())), vec![]);
     require!(
-        reader.lowered(&literal_expr, body, result),
+        reader.lowered(&literal_expr, body, &literal_ty),
         "wrong checked record literal span/type"
     );
     let src_fields = literal.fields().collect::<Vec<_>>();
@@ -674,7 +684,86 @@ fn authentic_scan_input_constructor_rejects_wrong_native_lineage_and_checked_typ
     let mut fixture = parser_fixture("law-candidates-t213/hex-end.law", HEX);
     assert_scan_input(&fixture);
     let site = bind_constructor(&fixture).unwrap();
+    let owner = site.byte.owner.0 as usize;
+    let literal_range = {
+        let function = fixture.project.module_parses[owner]
+            .tree()
+            .fn_defs()
+            .find(|f| f.name().and_then(|n| n.text()).as_deref() == Some("scan_input"))
+            .unwrap();
+        let block = function.body().unwrap();
+        let node = block.syntax().children().nth(1).unwrap();
+        let Some(Expr::StructLiteral(literal)) = Expr::cast(node) else {
+            panic!("expected checked constructor literal");
+        };
+        literal.syntax().text_range()
+    };
+    let entry_index = fixture.signatures[site.module_index]
+        .iter()
+        .position(|entry| entry.symbol == site.symbol)
+        .unwrap();
+    let literal_ty = fixture.checked.typeck[owner].types[&literal_range].clone();
+    let Ty::App(head, args) = &literal_ty else {
+        panic!("expected zero-argument checked literal type");
+    };
+    let Ty::Con(con) = head.as_ref() else {
+        panic!("expected literal nominal constructor");
+    };
+    assert!(args.is_empty() && con.name == "ScanInput" && con.indexed_origin.is_none());
+    assert_eq!(
+        fixture.signatures[site.module_index][entry_index].expression_types[&literal_range],
+        literal_ty
+    );
+    let mut foreign = con.clone();
+    foreign.indexed_origin = Some(std::sync::Arc::new("Other.Module".to_owned()));
+    let wrong = [
+        Ty::Con(con.clone()),
+        Ty::App(head.clone(), vec![Ty::int()]),
+        Ty::App(Box::new(Ty::Con(foreign)), vec![]),
+    ];
+    for ty in wrong {
+        // Each map must independently match the precise literal type.
+        fixture.checked.typeck[owner]
+            .types
+            .insert(literal_range, ty.clone());
+        assert_eq!(
+            bind_constructor(&fixture).err(),
+            Some("wrong checked record literal span/type")
+        );
+        fixture.checked.typeck[owner]
+            .types
+            .insert(literal_range, literal_ty.clone());
+        fixture.signatures[site.module_index][entry_index]
+            .expression_types
+            .insert(literal_range, ty);
+        assert_eq!(
+            bind_constructor(&fixture).err(),
+            Some("wrong checked record literal span/type")
+        );
+        fixture.signatures[site.module_index][entry_index]
+            .expression_types
+            .insert(literal_range, literal_ty.clone());
+    }
     let original = fixture.modules[site.module_index].clone();
+    let function = fixture.modules[site.module_index]
+        .functions
+        .iter_mut()
+        .find(|f| f.name == site.symbol)
+        .unwrap();
+    let MirExpr::Let { body, .. } = &mut function.body else {
+        panic!("expected constructor binding");
+    };
+    let MirExpr::StructLit { source_span, .. } = body.as_mut() else {
+        panic!("expected constructor literal");
+    };
+    assert!(source_span.take().is_some());
+    assert_eq!(
+        bind_constructor(&fixture).err(),
+        Some("wrong checked record literal span/type")
+    );
+    fixture.modules[site.module_index] = original.clone();
+    assert!(bind_constructor(&fixture).is_ok());
+
     let function = fixture.modules[site.module_index]
         .functions
         .iter_mut()
@@ -695,7 +784,6 @@ fn authentic_scan_input_constructor_rejects_wrong_native_lineage_and_checked_typ
         Some("wrong native Bytes input lineage")
     );
     fixture.modules[site.module_index] = original;
-    let owner = site.byte.owner.0 as usize;
     let raw = &mut fixture.checked.typeck[owner]
         .type_registry
         .struct_defs
