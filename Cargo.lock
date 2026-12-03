@@ -1713,6 +1713,7 @@ dependencies = [
  "mesh-lint",
  "mesh-parser",
  "mesh-typeck",
+ "mesh-verify-core",
  "serde",
  "serde_json",
  "sha2 0.10.9",

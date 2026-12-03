@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -31,6 +30,9 @@ use mesh_verify_core::proof::{
 use mesh_verify_core::proof_replay::{ProofArtifact, ProofRequirement};
 use mesh_verify_core::replay::Requirement;
 
+#[path = "verify_inventory.rs"]
+mod inventory;
+use inventory::*;
 #[path = "verify_logic.rs"]
 mod logic;
 #[path = "verify_private_helpers.rs"]
@@ -202,108 +204,6 @@ pub(crate) enum Backend {
 enum Mode<'a> {
     Verify(Backend),
     Replay(&'a NativeArtifact),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-struct Target {
-    package: String,
-    module: String,
-    function: String,
-    arity: usize,
-    signature: String,
-}
-
-impl fmt::Display for Target {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}::{}.{}/{} {}",
-            self.package, self.module, self.function, self.arity, self.signature
-        )
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct Location {
-    path: String,
-    line: u32,
-    column: u32,
-    start: u32,
-    end: u32,
-}
-
-impl Location {
-    fn new(path: &str, lines: &LineIndex, span: Span) -> Self {
-        let (line, column) = lines.line_col(span.start);
-        Self {
-            path: path.to_owned(),
-            line,
-            column,
-            start: span.start,
-            end: span.end,
-        }
-    }
-
-    fn span(&self) -> Span {
-        Span::new(self.start, self.end)
-    }
-}
-
-impl fmt::Display for Location {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}:{}", self.path, self.line, self.column)
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-struct InventoryEntry {
-    target: Target,
-    #[serde(skip)]
-    legacy_target: Option<Target>,
-    access: Access,
-    requirement_digest: String,
-    location: Location,
-    declaration: Location,
-}
-
-impl InventoryEntry {
-    fn native_requirement(&self) -> Requirement {
-        Requirement {
-            package: self.target.package.clone(),
-            module: self.target.module.clone(),
-            function: self.target.function.clone(),
-            arity: self.target.arity,
-            signature: self.target.signature.clone(),
-            access: self.access.as_str().to_owned(),
-            requirement_digest: self.requirement_digest.clone(),
-        }
-    }
-
-    fn is_replay_target(&self, requirement: &Requirement) -> bool {
-        self.target.package == requirement.package
-            && self.target.module == requirement.module
-            && self.target.function == requirement.function
-            && self.target.arity == requirement.arity
-            && self.target.signature == requirement.signature
-    }
-}
-
-#[derive(Copy, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Access {
-    Public,
-    Private,
-    Theorem,
-}
-
-impl Access {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Public => "public",
-            Self::Private => "private",
-            Self::Theorem => "theorem",
-        }
-    }
 }
 
 struct BoundLaw {
@@ -2496,13 +2396,6 @@ fn candidate_list(names: &[&str]) -> String {
     } else {
         format!("; candidates: {}", names.join(", "))
     }
-}
-
-fn portable_path(path: &Path) -> Result<String, String> {
-    let path = path
-        .to_str()
-        .ok_or_else(|| format!("Law path '{}' is not UTF-8", path.display()))?;
-    Ok(path.replace(std::path::MAIN_SEPARATOR, "/"))
 }
 
 fn digest(target: &Target, access: Access, function: &SyntaxNode) -> String {

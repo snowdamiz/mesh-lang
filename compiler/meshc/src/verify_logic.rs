@@ -387,7 +387,7 @@ impl Program {
                 continue;
             };
             let (module, previous_module) = match dependency {
-                None => ("<logic>".to_owned(), None),
+                None => (ROOT_LOGIC_MODULE.to_owned(), None),
                 Some(root) => {
                     let owner = &self.embedded_theorem_modules[name];
                     let relative = Path::new(&location.path).strip_prefix(root).map_err(|_| {
@@ -401,25 +401,18 @@ impl Program {
                     (format!("<dependency-logic:{owner}>"), Some(carrier))
                 }
             };
-            let target = Target {
-                package: package.to_owned(),
+            let target = Target::named_theorem(package, module, name, params.len());
+            let legacy_target = previous_module.map(|module| Target {
                 module,
-                function: name.clone(),
-                arity: params.len(),
-                signature: "Prop".to_owned(),
-            };
+                ..target.clone()
+            });
             theorems.push(Theorem {
-                entry: InventoryEntry {
-                    legacy_target: previous_module.map(|module| Target {
-                        module,
-                        ..target.clone()
-                    }),
+                entry: InventoryEntry::named_theorem(
                     target,
-                    access: Access::Theorem,
-                    requirement_digest: self.requirement_digest(name, &scope),
-                    location: location.clone(),
-                    declaration: location.clone(),
-                },
+                    legacy_target,
+                    self.requirement_digest(name, &scope),
+                    location.clone(),
+                ),
                 proof_location: self.proofs.get(name).map(|(_, location)| location.clone()),
             });
         }

@@ -22,5 +22,6 @@ ureq = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
+mesh-verify-core = { path = "../mesh-verify-core" }
 mesh-lint = { path = "../mesh-lint" }
 tempfile = "3"

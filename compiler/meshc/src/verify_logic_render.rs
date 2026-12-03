@@ -12,6 +12,11 @@ use model::*;
 #[cfg(test)]
 #[path = "verify_logic_closed_string.rs"]
 mod closed_string;
+#[cfg(test)]
+use super::super::inventory;
+#[cfg(test)]
+#[path = "verify_logic_project_string.rs"]
+mod project_string;
 
 const SIGNED_INT_ORDER: &str = "
 local instance (priority := high) : LT (BitVec 64) where
@@ -570,7 +575,21 @@ mod tests {
                     verdict: false,
                 },
             );
-            assert_eq!(checked.is_ok(), expected);
+            if expected {
+                checked.expect("pinned Lean must check the true String equality");
+            } else {
+                let error = checked.expect_err("pinned Lean must reject unequal String Refl");
+                assert_eq!(error.code, mesh_diagnostics::Code::ProofRejected);
+                assert!(
+                    error
+                        .reason
+                        .starts_with("proof did not check with the permitted axioms: ")
+                        && error.reason.contains("error:")
+                        && error.reason.contains("rfl")
+                        && error.reason.contains("not definitionally equal"),
+                    "expected the actual Lean rfl diagnostic, not a tool failure: {error:?}"
+                );
+            }
         }
     }
 

@@ -28,6 +28,15 @@ pub(super) struct PreparedClosedString<'a, 'src> {
 pub(super) fn prepare<'a, 'src>(
     source: &'a closed_string::ClosedStringFile<'src>,
 ) -> Result<PreparedClosedString<'a, 'src>, String> {
+    prepare_in_module(source, [0; 32])
+}
+
+/// The project adapter supplies a module identity derived from the checked
+/// standalone owner. No project-facing caller supplies an arbitrary digest.
+pub(super) fn prepare_in_module<'a, 'src>(
+    source: &'a closed_string::ClosedStringFile<'src>,
+    module: [u8; 32],
+) -> Result<PreparedClosedString<'a, 'src>, String> {
     let bound = bind_closed_string(source)?;
     if !matches!(bound.proof, BoundProof::Refl) {
         return Err("held closed String equality admits only a resolved refl proof".into());
@@ -40,10 +49,7 @@ pub(super) fn prepare<'a, 'src>(
     .map_err(|error| format!("invalid held closed String operands: {error:?}"))?;
     let ordinal = u32::try_from(bound.id.0).map_err(|_| "too many bound declarations")?;
     let declaration = Declaration::Theorem {
-        id: DeclarationId {
-            module: [0; 32],
-            ordinal,
-        },
+        id: DeclarationId { module, ordinal },
         proposition: Proposition::GroundStringEqual(eq),
         evidence: Evidence::Refl,
     };

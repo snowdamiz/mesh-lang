@@ -126,3 +126,138 @@ fn walk(
     }
     Ok(())
 }
+
+/// A freshly checked, single standalone law source in the root package.
+/// This restricted owner does not admit a theorem or establish its proof.
+/// Standalone laws have no runtime ModuleId; callers must not invent one.
+///
+/// The constructor uses the same frontend and law discovery as verification.
+/// Other admitted laws, embedded logic, dependencies and native bindings are
+/// outside the isolated fragment, rather than silently omitted. Like ordinary
+/// verification, loading assumes the project is not concurrently rewritten.
+pub struct CheckedStandaloneLogicSource {
+    package: crate::manifest::SourcePackageIdentity,
+    roots: Vec<PathBuf>,
+    path: PathBuf,
+    text: String,
+}
+
+impl CheckedStandaloneLogicSource {
+    pub fn load(root: &Path) -> Result<Self, String> {
+        use crate::frontend::{check, CheckOptions, Target};
+        use std::io::Read;
+
+        let root = root.canonicalize().map_err(|error| error.to_string())?;
+        let manifest_path = root.join("mesh.toml");
+        require_owned_regular_file(&manifest_path)?;
+        let (manifest, manifest_source) = Manifest::from_file_with_source(&manifest_path)
+            .map_err(|error| error.message().to_owned())?;
+        if !manifest.dependencies.is_empty() || manifest.native.is_some() {
+            return Err("standalone logic owner requires a root package without dependencies or native bindings".into());
+        }
+
+        let frontend = check(Target::Project { root: &root }, &CheckOptions::cli());
+        if let Some(error) = frontend
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.severity() == mesh_diagnostics::Severity::Error)
+        {
+            return Err(format!(
+                "standalone logic owner requires a successfully checked project: {}",
+                error.message()
+            ));
+        }
+        let analysis = frontend.analysis.ok_or("missing checked project")?;
+        let checked_manifest = analysis
+            .manifest
+            .as_ref()
+            .ok_or("missing checked manifest")?;
+        let package = crate::manifest::SourcePackageIdentity::from(checked_manifest);
+        require_owned_regular_file(&manifest_path)?;
+        if package != crate::manifest::SourcePackageIdentity::from(&manifest)
+            || !checked_manifest.dependencies.is_empty()
+            || checked_manifest.native.is_some()
+            || super::read_file(&manifest_path).map_err(|error| error.message().to_owned())?
+                != manifest_source
+        {
+            return Err("standalone logic package changed while checking".into());
+        }
+        if analysis
+            .project
+            .graph
+            .modules
+            .iter()
+            .any(|module| module.dependency_root.is_some())
+            || analysis
+                .project
+                .module_parses
+                .iter()
+                .any(|parse| parse.tree().logic_blocks().next().is_some())
+        {
+            return Err("embedded or dependency logic is outside the standalone owner".into());
+        }
+
+        let LawFiles { roots, paths } = discover(&root, Some(checked_manifest))?;
+        let [path] = paths.as_slice() else {
+            return Err("standalone logic owner requires exactly one discovered law file".into());
+        };
+        // Use the actual discovered relative path, never a caller-selected
+        // file. Limit the read before allocating the held source text.
+        let full = root.join(path);
+        require_owned_regular_file(&full)?;
+        let max = mesh_parser::logic::closed_string::MAX_HELD_SOURCE_BYTES;
+        let mut bytes = Vec::new();
+        fs::File::open(&full)
+            .map_err(|error| error.to_string())?
+            .take((max + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|error| error.to_string())?;
+        if bytes.len() > max {
+            return Err("standalone logic source exceeds the byte limit".into());
+        }
+        let text = String::from_utf8(bytes).map_err(|_| "standalone logic source is not UTF-8")?;
+        if !mesh_parser::logic::is_logic_file(&text) {
+            return Err("standalone owner does not contain a logic file".into());
+        }
+        Ok(Self {
+            package,
+            roots,
+            path: path.clone(),
+            text,
+        })
+    }
+
+    pub fn package(&self) -> &str {
+        &self.package.name
+    }
+
+    pub fn version(&self) -> &str {
+        &self.package.version
+    }
+
+    pub fn law_roots(&self) -> &[PathBuf] {
+        &self.roots
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+}
+
+fn require_owned_regular_file(path: &Path) -> Result<(), String> {
+    if !fs::symlink_metadata(path)
+        .map_err(|error| error.to_string())?
+        .is_file()
+        || path.canonicalize().map_err(|error| error.to_string())? != path
+    {
+        return Err(format!(
+            "standalone logic owner path '{}' is not an owned regular file",
+            path.display()
+        ));
+    }
+    Ok(())
+}

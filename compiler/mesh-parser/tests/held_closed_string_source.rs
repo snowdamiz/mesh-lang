@@ -10,7 +10,10 @@ mod model;
 use mesh_common::span::Span;
 use mesh_diagnostics::Code;
 use mesh_parser::logic;
-use mesh_verify_core::proof::{Declaration, Evidence, Proposition};
+use mesh_verify_core::proof::{
+    CheckError, CheckedEnvironment, Declaration, Evidence, Limits, Proposition,
+};
+use mesh_verify_core::proof_independent::{self, IndependentProofError};
 
 fn file(left: &str, right: &str, proof: &str) -> String {
     format!("logic\ntheorem held() do {left} == {right} end\nproof held do {proof} end\n")
@@ -25,6 +28,8 @@ fn actual_named_parser_binder_and_dual_checkers_agree_on_closed_judgements() {
     for (left, right, expected) in [
         (r#""é""#, r#""\u{e9}""#, true),
         (r#""é""#, r#""e\u{301}""#, false),
+        (r#""é\0""#, r#""\u{e9}\0""#, true),
+        (r#""é\0""#, r#""e\u{301}\0""#, false),
         (r#""a\0b""#, r#""a\u{0}b""#, true),
         (r#""a\0b""#, r#""a""#, false),
         (r#""""#, r#""""#, true),
@@ -49,7 +54,7 @@ fn actual_named_parser_binder_and_dual_checkers_agree_on_closed_judgements() {
         let Declaration::Theorem {
             proposition: Proposition::GroundStringEqual(eq),
             evidence: Evidence::Refl,
-            ..
+            id,
         } = prepared.declaration()
         else {
             panic!("expected actual closed String theorem");
@@ -58,6 +63,30 @@ fn actual_named_parser_binder_and_dual_checkers_agree_on_closed_judgements() {
             eq.operands(),
             (a.decoded().as_bytes(), b.decoded().as_bytes())
         );
+        let declarations = std::slice::from_ref(prepared.declaration());
+        let primary = CheckedEnvironment::check_declarations(declarations, Limits::default());
+        let independent = proof_independent::check_declarations(declarations, Limits::default());
+        if expected {
+            assert!(primary.is_ok(), "{source}");
+            assert_eq!(independent, Ok(()), "{source}");
+        } else {
+            assert_eq!(
+                primary.err(),
+                Some(CheckError::InDeclaration {
+                    id: *id,
+                    cause: Box::new(CheckError::GoalMismatch)
+                }),
+                "{source}"
+            );
+            assert_eq!(
+                independent,
+                Err(IndependentProofError::InDeclaration {
+                    id: *id,
+                    cause: Box::new(IndependentProofError::GoalMismatch)
+                }),
+                "{source}"
+            );
+        }
         assert_eq!(prepared.check_native().is_ok(), expected, "{source}");
         // The production dispatcher still rejects this exact file at syntax,
         // before inventory, resolver, or either proof authority.
