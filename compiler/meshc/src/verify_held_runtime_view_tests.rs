@@ -274,3 +274,6 @@ fn held_checked_source_and_ordinary_native_view_construction_rebind_versioned_mo
         Err(DependentReplayError::ProjectSourceModelMismatch)
     ));
 }
+
+#[path = "verify_held_scan_while_tests.rs"]
+mod scan;

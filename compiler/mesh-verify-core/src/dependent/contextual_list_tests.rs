@@ -1408,3 +1408,180 @@ fn held_utf8_typed_result_and_exact_image_replay() {
         ));
     }
 }
+
+#[test]
+fn held_scan_while_window_prefix_and_selected_lookup() {
+    use crate::dependent_replay::{
+        DependentArtifact, DependentReplayError, DependentRequirement, CHECK_STEPS,
+    };
+    use crate::held_list_domain::HeldListCondition;
+    use crate::held_list_universal::{
+        scan::{HeldScan, Predicate},
+        view::LogicalWindow,
+        HeldListUniversal,
+    };
+    use crate::replay::Requirement;
+    use sha2::{Digest, Sha256};
+    let model = ListDomain::new();
+    let mut base = model.declarations.clone();
+    let logical = id(244, 0);
+    let refinement = model
+        .domain
+        .refinement(
+            HeldListCondition::LogicalLength,
+            -1,
+            logical,
+            id(244, 1),
+            &mut budget(),
+        )
+        .unwrap();
+    base.extend([refinement.operation, refinement.obligation]);
+    let list = HeldListUniversal {
+        domain: model.domain,
+        nil: model.nil,
+        cons: model.cons,
+        owner: [245; 32],
+    };
+    base.extend(list.declarations(logical, -1).unwrap());
+    let scan = HeldScan {
+        list,
+        owner: [248; 32],
+    };
+    base.extend(scan.declarations());
+    let limits = || {
+        Budget::new(Limits {
+            steps: CHECK_STEPS,
+            ..Limits::default()
+        })
+        .unwrap()
+    };
+    check_environment(&base, &mut limits()).unwrap();
+    check_declarations(&base).unwrap();
+    let mut exact = base.clone();
+    let backing = [99, 48, 57, 65, 102, 103, 49, 98];
+    let view = LogicalWindow::owned(&backing).unwrap().drop(1);
+    let cases = [
+        (view, 0, 6, Predicate::HexDigit, 4),
+        (view, 0, 6, Predicate::Digit, 2),
+        (view, 2, 4, Predicate::HexDigit, 4),
+        (view, 4, 6, Predicate::HexDigit, 4),
+        (view, 7, 7, Predicate::HexDigit, 7),
+        (
+            LogicalWindow::owned(&[]).unwrap(),
+            0,
+            0,
+            Predicate::Digit,
+            0,
+        ),
+        (
+            LogicalWindow::owned(&[i64::MIN, 48]).unwrap(),
+            0,
+            2,
+            Predicate::HexDigit,
+            0,
+        ),
+    ];
+    for (n, (w, a, l, p, r)) in cases.into_iter().enumerate() {
+        exact.extend(
+            scan.observation_declarations(
+                [200 + n as u8; 32],
+                w,
+                a,
+                l,
+                p,
+                &w.values()[a as usize..l as usize],
+                r,
+            )
+            .unwrap(),
+        );
+    }
+    check_environment(&exact, &mut limits()).unwrap();
+    check_declarations(&exact).unwrap();
+    let requirements=[
+        ("prefix",6,scan.prefix_theorem(),"forall witnessed interval and exact predicate. scan stops at limit or first rejected member after only accepted members"),
+        ("defined",6,scan.defined_theorem(),"forall witnessed finite interval and predicate. scan is defined"),
+        ("fuel",5,scan.fuel_theorem(),"forall witnessed window. exact fuel length equals limit-at"),
+        ("lookup",6,scan.selected_lookup_theorem(),"forall witnessed window and representable list. selected lookup is defined"),
+    ].into_iter().map(|(name,arity,theorem,statement)|DependentRequirement{
+        theorem,requirement:Requirement{package:"held-core".into(),module:"ScanWhile".into(),function:name.into(),arity,
+            signature:statement.into(),access:"theorem".into(),requirement_digest:format!("{:x}",Sha256::digest(statement.as_bytes()))}
+    }).collect::<Vec<_>>();
+    let saved = DependentArtifact::new(requirements.clone(), exact.clone()).unwrap();
+    let restored = DependentArtifact::decode(&saved.encode().unwrap()).unwrap();
+    restored.check_project(&requirements, &exact).unwrap();
+    check_declarations(&restored.declarations).unwrap();
+    for (p, fuel, stop) in [
+        (Predicate::Digit, &view.values()[..6], 4),
+        (Predicate::HexDigit, &[48, 57, 102, 65, 103, 49][..], 4),
+        (Predicate::HexDigit, &view.values()[..6], 5),
+    ] {
+        let mut wrong = base.clone();
+        wrong.extend(
+            scan.observation_declarations([230; 32], view, 0, 6, p, fuel, stop)
+                .unwrap(),
+        );
+        assert!(check_environment(&wrong, &mut limits()).is_err());
+        assert!(check_declarations(&wrong).is_err());
+        assert!(matches!(
+            restored.check_project(&requirements, &wrong),
+            Err(DependentReplayError::ProjectDeclarationMismatch)
+        ));
+    }
+    for (a, l, fuel) in [
+        (-1, 2, &[][..]),
+        (0, 8, &[][..]),
+        (4, 3, &[][..]),
+        (0, 6, &[48][..]),
+    ] {
+        assert!(scan
+            .observation_declarations([239; 32], view, a, l, Predicate::Digit, fuel, 0)
+            .is_err());
+    }
+}
+
+#[test]
+fn held_scan_while_signed_progress_scalar_replay() {
+    use crate::dependent_replay::CHECK_STEPS;
+    use crate::held_list_universal::scan::signed_step;
+    use crate::replay::{Artifact, Requirement};
+    use sha2::{Digest, Sha256};
+    let declaration = signed_step(id(249, 0)).unwrap();
+    check_environment(
+        &[declaration.clone()],
+        &mut Budget::new(Limits {
+            steps: CHECK_STEPS,
+            ..Limits::default()
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    check_declarations(&[declaration.clone()]).unwrap();
+    let Declaration::Theorem {
+        proposition,
+        evidence,
+        ..
+    } = &declaration
+    else {
+        panic!("theorem")
+    };
+    let Node::ScalarProof { certificate, .. } = evidence.node() else {
+        panic!("certificate")
+    };
+    let statement="nonnegative at strictly below signed limit implies nonwrapping at+1 and exact remaining decrement";
+    let requirement = Requirement {
+        package: "held-core".into(),
+        module: "ScanWhile".into(),
+        function: "signed_step".into(),
+        arity: 2,
+        signature: statement.into(),
+        access: "public".into(),
+        requirement_digest: format!("{:x}", Sha256::digest(statement.as_bytes())),
+    };
+    let env = check_environment(&[], &mut budget()).unwrap();
+    let model = env.scalar_obligation(proposition, &mut budget()).unwrap();
+    let artifact =
+        Artifact::new(requirement.clone(), model.clone(), (**certificate).clone()).unwrap();
+    let recovered = Artifact::decode(&artifact.encode().unwrap()).unwrap();
+    recovered.check_project(&requirement, &model).unwrap();
+    crate::scalar_independent::check(&model, &recovered.certificate).unwrap();
+}

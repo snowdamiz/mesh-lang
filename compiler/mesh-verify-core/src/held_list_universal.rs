@@ -631,3 +631,6 @@ pub mod view;
 
 #[path = "held_bytes_construction.rs"]
 pub mod bytes;
+
+#[path = "held_scan_while.rs"]
+pub mod scan;
