@@ -806,3 +806,13 @@ fn authentic_scan_input_constructor_rejects_wrong_native_lineage_and_checked_typ
     assert_eq!(bind_constructor(&number).unwrap().identity, site.identity);
     assert_refused(&number, Code::LawUnsupported, REASON);
 }
+
+// Reuse the exact checked constructor binder without repeating the native
+// observation loop. The result is a source identity, not a record invariant.
+pub(super) fn constructive_window_constructor(
+    fixture: &Fixture,
+) -> ReadResult<(CheckedSite, [u8; 32])> {
+    let site = bind_constructor(fixture)?;
+    let identity = source_identity(&site);
+    Ok((site.byte, identity))
+}

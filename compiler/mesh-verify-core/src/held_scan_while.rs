@@ -1046,3 +1046,6 @@ impl HeldScan {
         ])
     }
 }
+
+#[path = "held_scan_window.rs"]
+mod window;

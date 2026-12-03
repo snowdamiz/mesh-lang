@@ -1585,3 +1585,169 @@ fn held_scan_while_signed_progress_scalar_replay() {
     recovered.check_project(&requirement, &model).unwrap();
     crate::scalar_independent::check(&model, &recovered.certificate).unwrap();
 }
+
+#[test]
+fn held_scan_constructive_interval_and_constructor_window_replay() {
+    use crate::dependent_replay::{
+        DependentArtifact, DependentReplayError, DependentRequirement, CHECK_STEPS,
+    };
+    use crate::held_list_domain::HeldListCondition;
+    use crate::held_list_universal::{bytes::HeldBytes, scan::HeldScan, HeldListUniversal};
+    use crate::replay::Requirement;
+    use sha2::{Digest, Sha256};
+
+    let model = ListDomain::new();
+    let mut declarations = model.declarations.clone();
+    let (logical, stored) = (id(244, 0), id(244, 2));
+    for (condition, op, obligation) in [
+        (HeldListCondition::LogicalLength, logical, id(244, 1)),
+        (HeldListCondition::StoredSize, stored, id(244, 3)),
+    ] {
+        let refinement = model
+            .domain
+            .refinement(condition, -1, op, obligation, &mut budget())
+            .unwrap();
+        declarations.extend([refinement.operation, refinement.obligation]);
+    }
+    let list = HeldListUniversal {
+        domain: model.domain,
+        nil: model.nil,
+        cons: model.cons,
+        owner: [245; 32],
+    };
+    declarations.extend(list.declarations(logical, -1).unwrap());
+    let bytes = HeldBytes {
+        list,
+        owner: [246; 32],
+    };
+    declarations.extend(bytes.declarations(stored));
+    let scan = HeldScan {
+        list,
+        owner: [248; 32],
+    };
+    declarations.extend(scan.declarations());
+    declarations.extend(scan.constructive_window_declarations(bytes));
+    let limits = || {
+        Budget::new(Limits {
+            steps: CHECK_STEPS,
+            ..Limits::default()
+        })
+        .unwrap()
+    };
+    check_environment(&declarations, &mut limits()).unwrap();
+    check_declarations(&declarations).unwrap();
+
+    // Instantiate the quantified theorem, not a finite fuel observation.
+    // The plan depends on the length and indices only. The actual words
+    // and recursive suffix are determined by the theorem's exact lookups.
+    let instance = |ordinal, raw: &[u8], at, limit, plan_at, plan_limit, plan_length| {
+        let (raw, convertible) = bytes.reify(raw).unwrap();
+        let plan = scan
+            .closed_interval_plan(plan_length, plan_at, plan_limit)
+            .unwrap();
+        Declaration::Theorem {
+            id: id(249, ordinal),
+            proposition: scan.window_exists(
+                bytes.to_list(raw.clone()),
+                int(at),
+                int(limit),
+                int(limit - at),
+            ),
+            evidence: family_app(
+                scan.constructor_window_theorem(),
+                [raw, convertible, int(at), int(limit), int(limit - at), plan],
+            ),
+        }
+    };
+    let mut exact = declarations.clone();
+    exact.extend([
+        instance(0, b"", 0, 0, 0, 0, 0),
+        instance(1, b"0x1fX", 2, 5, 2, 5, 5),
+        instance(2, b"azQ12", 2, 5, 2, 5, 5),
+        instance(3, b"0x1fX", 3, 5, 3, 5, 5),
+        instance(4, b"0x1fX", 5, 5, 5, 5, 5),
+    ]);
+    let (raw, convertible) = bytes.reify(b"0x1fX").unwrap();
+    exact.push(Declaration::Theorem {
+        id: id(249, 6),
+        proposition: scan.hex_prefix_exists(bytes.to_list(raw.clone()), int(2), int(5), int(3)),
+        evidence: family_app(
+            scan.constructor_hex_prefix_theorem(),
+            [
+                raw,
+                convertible,
+                int(2),
+                int(5),
+                int(3),
+                scan.closed_interval_plan(5, 2, 5).unwrap(),
+            ],
+        ),
+    });
+    // Arithmetic certificates also check the signed endpoint independently
+    // from the much smaller legitimate native Bytes conversion domain.
+    for (ordinal, at, count) in [(7, i64::MAX, 0), (8, i64::MAX - 1, 1)] {
+        exact.push(Declaration::Theorem {
+            id: id(249, ordinal),
+            proposition: scan.interval_plan(int(i64::MAX), int(at), int(i64::MAX), int(count)),
+            evidence: scan.closed_interval_plan(i64::MAX, at, i64::MAX).unwrap(),
+        });
+    }
+    check_environment(&exact, &mut limits()).unwrap();
+    check_declarations(&exact).unwrap();
+    let requirements = [
+        ("present_slot", 2, scan.selected_slot_theorem(), "forall lookup outcomes. checked definedness constructs an exact present-value witness"),
+        ("window_from_plan", 8, scan.window_from_plan_theorem(), "forall checked arithmetic interval plans, representable lists and exact logical length. exists fuel with exact count and scan window"),
+        ("constructor_window", 6, scan.constructor_window_theorem(), "forall convertible Bytes and checked arithmetic interval plans on the raw length. exists exact scan window on the converted List<Int>"),
+        ("constructor_hex_prefix", 6, scan.constructor_hex_prefix_theorem(), "forall convertible Bytes and checked arithmetic interval plans on the raw length. exists exact selected window and defined maximal HexDigit prefix"),
+    ].into_iter().map(|(name, arity, theorem, statement)| DependentRequirement {
+        theorem,
+        requirement: Requirement {
+            package: "held-core".into(), module: "ScanWhile".into(), function: name.into(),
+            arity, signature: statement.into(), access: "theorem".into(),
+            requirement_digest: format!("{:x}", Sha256::digest(statement.as_bytes())),
+        }
+    }).collect::<Vec<_>>();
+    let artifact = DependentArtifact::new(requirements.clone(), exact.clone()).unwrap();
+    let restored = DependentArtifact::decode(&artifact.encode().unwrap()).unwrap();
+    restored.check_project(&requirements, &exact).unwrap();
+    check_declarations(&restored.declarations).unwrap();
+
+    // Same count but a different interval; same indices but a different
+    // length; wrong suffix count/limit; and a conversion witness for a
+    // same-length different raw value must all be rejected.
+    let (raw, _) = bytes.reify(b"0x1fX").unwrap();
+    let (_, wrong_conversion) = bytes.reify(b"0x2fX").unwrap();
+    let wrong_raw = Declaration::Theorem {
+        id: id(249, 5),
+        proposition: scan.hex_prefix_exists(bytes.to_list(raw.clone()), int(2), int(5), int(3)),
+        evidence: family_app(
+            scan.constructor_hex_prefix_theorem(),
+            [
+                raw,
+                wrong_conversion,
+                int(2),
+                int(5),
+                int(3),
+                scan.closed_interval_plan(5, 2, 5).unwrap(),
+            ],
+        ),
+    };
+    for wrong_instance in [
+        instance(5, b"0x1fX", 2, 5, 1, 4, 5),
+        instance(5, b"0x1fX", 2, 5, 2, 5, 6),
+        instance(5, b"0x1fX", 2, 5, 2, 4, 5),
+        wrong_raw,
+    ] {
+        let mut wrong = declarations.clone();
+        wrong.push(wrong_instance);
+        assert!(check_environment(&wrong, &mut limits()).is_err());
+        assert!(check_declarations(&wrong).is_err());
+        assert!(matches!(
+            restored.check_project(&requirements, &wrong),
+            Err(DependentReplayError::ProjectDeclarationMismatch)
+        ));
+    }
+    for (len, at, limit) in [(5, -1, 3), (5, 4, 3), (5, 0, 6), (-1, 0, 0)] {
+        assert!(scan.closed_interval_plan(len, at, limit).is_err());
+    }
+}

@@ -1295,3 +1295,104 @@ fn authentic_hex_range_grouping_requires_checked_boolean_and_inner_mir_span() {
         assert!(bind_scan(&fixture).is_ok());
     }
 }
+
+fn regenerate_constructive_window() -> ([u8; 32], Vec<DependentRequirement>, Vec<Declaration>) {
+    use mesh_verify_core::held_list_universal::bytes::HeldBytes;
+
+    let hex = parser_fixture("law-candidates-t213/hex-end.law", HEX);
+    assert_scan_input(&hex);
+    let scan_site = bind_scan(&hex).unwrap();
+    let (byte, constructor_identity) =
+        super::super::bytes_construction::constructive_window_constructor(&hex).unwrap();
+    assert_eq!(byte.owner, scan_site.owner);
+    assert_eq!(byte.guard, Guard::StoredSize);
+    assert_refused(&hex, Code::LawUnsupported, REASON);
+
+    let positive = SourceFixture::new();
+    let logical = positive
+        .scope()
+        .bind(positive.owner(), "CheckedList", "guarded", "bytes")
+        .unwrap();
+    let mut hash = Sha256::new();
+    hash.update(b"mesh-held-constructive-scan-window-v1\0");
+    hash.update(scan_site.identity);
+    hash.update(constructor_identity);
+    hash.update(logical.identity);
+    let digest: [u8; 32] = hash.finalize().into();
+    let owner = |label: &[u8]| {
+        let mut h = Sha256::new();
+        h.update(digest);
+        h.update(label);
+        h.finalize().into()
+    };
+
+    let model = Refinement::new(&logical);
+    let stored = Refinement::new(&byte);
+    let list = model.universal();
+    let mut declarations = model.declarations;
+    declarations.extend(
+        stored
+            .declarations
+            .into_iter()
+            .rev()
+            .take(2)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev(),
+    );
+    declarations.extend(list.declarations(model.operation, -1).unwrap());
+    let bytes = HeldBytes {
+        list,
+        owner: owner(b"constructor"),
+    };
+    declarations.extend(bytes.declarations(stored.operation));
+    let scan = HeldScan {
+        list,
+        owner: owner(b"scan"),
+    };
+    declarations.extend(scan.declarations());
+    declarations.extend(scan.constructive_window_declarations(bytes));
+
+    // These targets are held mathematical statements, not the authored
+    // hex_end law. The qualified binder checks the called scan and the real
+    // constructor; caller-specific selection of the start is still separate.
+    let requirements = [
+        ("selected_slot", 2, scan.selected_slot_theorem(), "forall lookup outcomes. checked definedness constructs an exact present-value witness"),
+        ("window_from_plan", 8, scan.window_from_plan_theorem(), "forall checked arithmetic interval plans, representable lists and exact logical length. exists fuel with exact count and scan window"),
+        ("constructor_window", 6, scan.constructor_window_theorem(), "forall convertible Bytes and checked arithmetic interval plans on the raw length. exists exact scan window on the converted List<Int>"),
+        ("constructor_hex_prefix", 6, scan.constructor_hex_prefix_theorem(), "forall convertible Bytes and checked arithmetic interval plans on the raw length. exists exact selected window and defined maximal HexDigit prefix"),
+    ].into_iter().map(|(name, arity, theorem, statement)| DependentRequirement {
+        theorem,
+        requirement: Requirement {
+            package: "held-bind-constructive-window".into(),
+            module: "ParserRuntime.Cursor".into(),
+            function: name.into(),
+            arity,
+            signature: statement.into(),
+            access: "theorem".into(),
+            requirement_digest: format!("{:x}", Sha256::digest(statement.as_bytes())),
+        },
+    }).collect::<Vec<_>>();
+    (digest, requirements, declarations)
+}
+
+#[test]
+fn authentic_constructor_and_scan_constructive_window_rebind() {
+    let (digest, requirements, declarations) = regenerate_constructive_window();
+    check_model(&declarations);
+    let artifact = DependentArtifact::new_bound(requirements, declarations, digest).unwrap();
+    let restored = DependentArtifact::decode(&artifact.encode().unwrap()).unwrap();
+    let (fresh, requirements, declarations) = regenerate_constructive_window();
+    assert_eq!(fresh, digest);
+    restored
+        .check_project_bound(&requirements, &declarations, fresh)
+        .unwrap();
+    check_model(&declarations);
+    check_declarations(&restored.declarations).unwrap();
+    let mut stale = fresh;
+    stale[0] ^= 1;
+    assert!(matches!(
+        restored.check_project_bound(&requirements, &declarations, stale),
+        Err(DependentReplayError::ProjectSourceModelMismatch)
+    ));
+}
