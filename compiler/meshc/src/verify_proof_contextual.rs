@@ -5,7 +5,7 @@
 use super::dependent_model;
 use super::model::{
     AdmittedContextualResult, ConstructorRef, DefinitionId, DefinitionScope, FamilyDefinition,
-    ModelSession, ModelType, Pattern, PatternKind, Term, TermKind,
+    ModelSession, ModelType, NominalKind, Pattern, PatternKind, Term, TermKind,
 };
 use super::Settings;
 use crate::verify_solver::{EncodingError, Verdict};
@@ -17,7 +17,7 @@ use mesh_verify_core::dependent::{
     Limits, Node,
 };
 use mesh_verify_core::dependent_replay::CHECK_STEPS;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 type Result<T> = std::result::Result<T, EncodingError>;
 
@@ -47,6 +47,24 @@ impl Subset<'_> {
             ModelType::Tuple(fields) => fields.len() >= 2 && fields.iter().all(Self::field_type),
             _ => false,
         }
+    }
+
+    fn nullary_family(&self, ty: &ModelType) -> Option<&FamilyDefinition> {
+        let ModelType::Nominal(n) = ty else {
+            return None;
+        };
+        let family = self.family(&n.head.name)?;
+        (self.ty(ty)
+            && n.kind == NominalKind::Sum
+            && n.family == family.display_family
+            && family.origin.is_none()
+            && family.parameters.is_empty()
+            && family.index_positions.is_empty()
+            && !family.constructors.is_empty()
+            && family.constructors.iter().all(|c| {
+                c.fields.is_empty() && c.index_parameters.is_empty() && c.indexed_result.is_none()
+            }))
+        .then_some(family)
     }
 
     fn ty(&self, ty: &ModelType) -> bool {
@@ -98,6 +116,76 @@ impl Subset<'_> {
     }
 
     fn total_match(&self, subject: &Term, arms: &[(Pattern, Term)]) -> bool {
+        self.flat_total_match(subject, arms) || self.nullary_payload_match(subject, arms)
+    }
+
+    // Each outer constructor is covered either by one irrefutable pattern or
+    // by all tags of its single, direct nullary-enum payload. Do not admit
+    // overlapping, partial, multi-column or deeper refutable patterns.
+    fn nullary_payload_match(&self, subject: &Term, arms: &[(Pattern, Term)]) -> bool {
+        let ModelType::Nominal(n) = &subject.ty else {
+            return false;
+        };
+        let Some(family) = self.family(&n.head.name) else {
+            return false;
+        };
+        if n.kind != NominalKind::Sum || n.family != family.display_family {
+            return false;
+        }
+        let mut groups = BTreeMap::<usize, Vec<&[Pattern]>>::new();
+        for (pattern, _) in arms {
+            let PatternKind::Constructor(c, fields) = &pattern.kind else {
+                return false;
+            };
+            if pattern.ty != subject.ty
+                || c.family != n.head
+                || c.display_family != family.display_family
+                || !self.constructor(c, fields.len())
+                || !family.constructors[c.ordinal]
+                    .fields
+                    .iter()
+                    .zip(fields)
+                    .all(|((_, ty), field)| *ty == field.ty)
+            {
+                return false;
+            }
+            groups.entry(c.ordinal).or_default().push(fields);
+        }
+        family
+            .constructors
+            .iter()
+            .enumerate()
+            .all(|(ordinal, ctor)| {
+                let Some(group) = groups.get(&ordinal) else {
+                    return false;
+                };
+                if group.len() == 1 && group[0].iter().all(|p| self.irrefutable(p)) {
+                    return true;
+                }
+                let [(_, ty)] = ctor.fields.as_slice() else {
+                    return false;
+                };
+                let Some(inner) = self.nullary_family(ty) else {
+                    return false;
+                };
+                let ModelType::Nominal(inner_ty) = ty else {
+                    return false;
+                };
+                let mut tags = BTreeSet::new();
+                group.iter().all(|fields| {
+                    let [p] = *fields else {
+                        return false;
+                    };
+                    matches!(&p.kind, PatternKind::Constructor(c, fs)
+                    if p.ty == *ty && c.family == inner_ty.head
+                        && c.display_family == inner.display_family
+                        && fs.is_empty() && self.constructor(c, 0)
+                        && tags.insert(c.ordinal))
+                }) && tags.len() == inner.constructors.len()
+            })
+    }
+
+    fn flat_total_match(&self, subject: &Term, arms: &[(Pattern, Term)]) -> bool {
         if let [(p, _)] = arms {
             if p.ty == subject.ty && self.irrefutable(p) {
                 return true;
@@ -282,7 +370,10 @@ impl Subset<'_> {
                 || f.constructors.iter().any(|c| {
                     !c.index_parameters.is_empty()
                         || c.indexed_result.is_some()
-                        || c.fields.iter().any(|(_, t)| !Self::field_type(t))
+                        || c.fields.iter().any(|(_, t)| {
+                            !Self::field_type(t)
+                                && !(f.kind == NominalKind::Sum && self.nullary_family(t).is_some())
+                        })
                 })
             {
                 return Err(unsupported(

@@ -2465,8 +2465,11 @@ fn contextual_model_limitation(law: &BoundLaw, context: &CheckedLawContext) -> O
         &context.selected.sum_type_defs,
     )
     .into_iter()
-    .find(|(_, _, ty)| !contextual_model_field_type(ty))
-    {
+    .find(|(name, _, ty)| {
+        !contextual_model_field_type(ty)
+            && !(context.selected.sum_type_defs.contains_key(*name)
+                && verify_proof::model::contextual_nullary_sum_field(ty, &context.selected))
+    }) {
         return Some(format!(
             "contextual proof model does not support checked field `{}.{name}.{field}` of type `{ty}`",
             context.nominal_owners[name].module
