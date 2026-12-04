@@ -3364,15 +3364,43 @@ pub(crate) fn check_contextual_nominal_layouts(
         let checked = CheckedNominal::read(name, selected)?;
         if !checked.parameters.is_empty()
             || checked.origin.is_some()
-            || checked
-                .constructors
-                .iter()
-                .any(|ctor| ctor.fields.iter().any(|(_, ty)| !contextual_field_type(ty)))
+            || checked.constructors.iter().any(|ctor| {
+                ctor.fields.iter().any(|(_, ty)| {
+                    !contextual_field_type(ty)
+                        && !(checked.kind == NominalKind::Sum
+                            && contextual_nullary_sum_field(ty, selected))
+                })
+            })
         {
             return Err(format!("unsupported contextual nominal layout for `{name}`").into());
         }
     }
     Ok(())
+}
+
+/// A direct payload of an ordinary sum may name a selected, nonempty
+/// enum with no payloads of its own. This cannot introduce a recursive
+/// field edge, and does not extend tuple or struct field admission.
+pub(crate) fn contextual_nullary_sum_field(ty: &Ty, selected: &TypeRegistry) -> bool {
+    let head = match ty {
+        Ty::Con(head) => head,
+        Ty::App(head, args) if args.is_empty() => match head.as_ref() {
+            Ty::Con(head) => head,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    head.indexed_origin.is_none()
+        && CheckedNominal::read(&head.name, selected).is_ok_and(|def| {
+            def.kind == NominalKind::Sum
+                && def.parameters.is_empty()
+                && def.origin.is_none()
+                && def.index_positions.is_empty()
+                && def
+                    .constructors
+                    .iter()
+                    .all(|ctor| ctor.indexed.is_none() && ctor.fields.is_empty())
+        })
 }
 
 fn contextual_field_type(ty: &Ty) -> bool {

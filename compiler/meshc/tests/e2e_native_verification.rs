@@ -1156,6 +1156,116 @@ fn native_contextual_authored_results_have_checked_bound_evidence() {
 }
 
 #[test]
+fn native_contextual_nullary_sum_payloads_check_and_replay() {
+    let dir = project();
+    let root = dir.path();
+    let implementation = r#"pub type Shade do
+  Pale
+  Dark
+end
+
+pub type Swatch do
+  Blank
+  Painted(Shade)
+end
+
+pub fn intensity(swatch :: Swatch) -> Int do
+  case swatch do
+    Blank -> 0
+    Painted(Pale) -> 1
+    Painted(Dark) -> 2
+  end
+end
+"#;
+    let law = r#"context from Palette import Swatch
+context from Palette import Shade
+from Palette import intensity
+law intensity(sample :: Swatch) -> Int do
+  case sample do
+    Blank -> 0
+    Painted(Pale) -> 1
+    Painted(Dark) -> 2
+  end
+end
+proof intensity do refl end
+"#;
+    write(root, "palette.mpl", implementation);
+    write(root, CONTEXT_LAW, law);
+    let test = "tests/palette.test.mpl";
+    write(
+        root,
+        test,
+        r#"from Palette import Shade, Swatch, intensity
+
+test("compiled nested enum payload tags") do
+  assert_eq(intensity(Blank), 0)
+  assert_eq(intensity(Painted(Pale)), 1)
+  assert_eq(intensity(Painted(Dark)), 2)
+end
+"#,
+    );
+    artifacts::ensure_mesh_rt_staticlib();
+    let tested = run(cli(root).arg("test").arg(root.join(test)));
+    assert!(
+        tested.status.success(),
+        "{}",
+        artifacts::command_output_text(&tested)
+    );
+    assert!(String::from_utf8_lossy(&tested.stdout).contains("compiled nested enum payload tags"));
+
+    let listed = run(verify(root).arg("--list"));
+    let inventory = report(&listed, true);
+    let baseline = root.join(".baseline.json");
+    fs::write(&baseline, &listed.stdout).unwrap();
+    let artifact = emit_checked(root, &root.join(".artifacts"), 1);
+    check_contextual_dependent_artifact(root, &artifact, "public");
+    assert_fresh_native_verdict(root, &artifact, 1);
+    assert_native_replay_independent(root, &artifact);
+    let matched = run(replay(root, &artifact)
+        .arg("--project")
+        .arg(root)
+        .arg("--preserve")
+        .arg(&baseline));
+    let result = report(&matched, true);
+    replay_status(&result, "matched", "verified");
+    assert_eq!(result["preservation"]["preserved"], true);
+    assert_eq!(
+        only_law(&inventory)["target"]["signature"],
+        "(Swatch) -> Int"
+    );
+
+    // A different ordinary expected value is not reflexivity.
+    write(
+        root,
+        CONTEXT_LAW,
+        &law.replace("Painted(Dark) -> 2", "Painted(Dark) -> 3"),
+    );
+    let refused = root.join(".different-result");
+    let output = run(verify(root).arg("--emit-proof").arg(&refused));
+    assert_eq!(only_law(&report(&output, false))["status"], "unverified");
+    assert!(!refused.exists());
+
+    // A payload-carrying nested sum remains outside this finite fragment.
+    write(
+        root,
+        "palette.mpl",
+        &implementation
+            .replace("  Dark\n", "  Dark(Int)\n")
+            .replace("Painted(Dark)", "Painted(Dark(_))"),
+    );
+    write(
+        root,
+        CONTEXT_LAW,
+        &law.replace("Painted(Dark)", "Painted(Dark(_))"),
+    );
+    let evidence = root.join(".unsupported");
+    let output = run(verify(root).arg("--emit-proof").arg(&evidence));
+    unverified(only_law(&report(&output, false)), "checked field");
+    diagnostic(&output, "V0002");
+    assert!(!evidence.exists());
+}
+
+#[test]
 fn native_contextual_nested_cases_and_export_no_clobber() {
     let dir = project();
     let root = dir.path();
