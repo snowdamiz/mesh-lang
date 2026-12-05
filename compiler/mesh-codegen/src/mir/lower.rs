@@ -20338,7 +20338,13 @@ end
         let locals = lowerer.capturable_vars();
 
         let result = lowerer.lower_expr(&expression);
-        assert!(matches!(result, MirExpr::If { ty: MirType::Int, .. }));
+        assert!(matches!(
+            result,
+            MirExpr::If {
+                ty: MirType::Int,
+                ..
+            }
+        ));
         assert_eq!(lowerer.scopes.len(), depth);
         assert_eq!(lowerer.capturable_vars(), locals);
     }
