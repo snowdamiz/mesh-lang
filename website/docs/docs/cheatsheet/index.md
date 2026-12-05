@@ -717,8 +717,8 @@ for each message until the test ends, ignoring the return value.
 | Assertion | Description |
 |-----------|-------------|
 | `assert(expr)` | Fail if `expr` is false |
-| `assert_eq(a, b)` | Fail if `a` and `b` display differently |
-| `assert_ne(a, b)` | Fail if `a` and `b` display the same |
+| `assert_eq(a, b)` | Fail if `a` and `b` display differently, or compare unequal for Eq-only types |
+| `assert_ne(a, b)` | Fail if `a` and `b` display the same, or compare equal for Eq-only types |
 | `assert_raises(fn)` | Fail if calling `fn` does not panic or fail an assertion |
 | `assert_receive pat, ms` | Fail if the next message does not match `pat`, or none arrives within `ms` (default 100) |
 

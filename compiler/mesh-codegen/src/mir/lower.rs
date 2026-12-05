@@ -23,6 +23,7 @@ use mesh_parser::ast::AstNode;
 use mesh_parser::syntax_kind::SyntaxKind;
 use mesh_parser::Parse;
 use mesh_typeck::error::TypeError;
+use mesh_typeck::traits::AssertionComparison;
 use mesh_typeck::ty::{NatIndex, Ty, TyVar};
 use mesh_typeck::{
     ClusteredRouteWrapperMetadata, StructDefInfo, TraitRegistry, TypeRegistry, TypeckResult,
@@ -14817,22 +14818,52 @@ impl<'a> Lowerer<'a> {
                     text(args[0].syntax().text().to_string()),
                 ],
             ),
-            // Both sides are compared as `"#{value}"` would show them, and the
-            // failure shows the comparison as written.
             "assert_eq" | "assert_ne" => {
                 let (runtime, op) = match name {
                     "assert_eq" => ("mesh_test_assert_eq", "=="),
                     _ => ("mesh_test_assert_ne", "!="),
                 };
-                (
-                    runtime,
-                    vec![MirType::Ptr; 3],
-                    vec![
-                        self.lower_shown(&args[0]),
-                        self.lower_shown(&args[1]),
-                        text(Self::compared_source(call, op)),
-                    ],
-                )
+                let source = text(Self::compared_source(call, op));
+                let ty = self
+                    .get_ty(args[0].syntax().text_range())
+                    .expect("checked assertion operand type")
+                    .clone();
+                match self
+                    .trait_registry
+                    .assertion_comparison(&ty)
+                    .expect("checked assertion comparison")
+                {
+                    AssertionComparison::Shown => (
+                        runtime,
+                        vec![MirType::Ptr; 3],
+                        vec![
+                            self.lower_shown(&args[0]),
+                            self.lower_shown(&args[1]),
+                            source,
+                        ],
+                    ),
+                    AssertionComparison::Equality => {
+                        let lhs = self.lower_expr(&args[0]);
+                        let rhs = self.lower_expr(&args[1]);
+                        let equal = self.eq_expr(lhs, rhs, &ty);
+                        let condition = if name == "assert_ne" {
+                            MirExpr::BinOp {
+                                source_span: None,
+                                op: BinOp::Eq,
+                                lhs: Box::new(equal),
+                                rhs: Box::new(MirExpr::BoolLit(false, MirType::Bool)),
+                                ty: MirType::Bool,
+                            }
+                        } else {
+                            equal
+                        };
+                        (
+                            "mesh_test_assert",
+                            vec![MirType::Bool, MirType::Ptr],
+                            vec![condition, source],
+                        )
+                    }
+                }
             }
             // The closure is passed as its function and environment.
             "assert_raises" => (

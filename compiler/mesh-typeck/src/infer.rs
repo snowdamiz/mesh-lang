@@ -36,7 +36,7 @@ use crate::exhaustiveness::{
 use crate::ownership::source_function_name;
 use crate::traits::{
     AssocTypeDef as TraitAssocTypeDef, ImplDef as TraitImplDef, ImplMethodSig, ImplProblem,
-    TraitDef, TraitMethodSig, TraitRegistry,
+    TraitDef, TraitMethodSig, TraitRegistry, ASSERTION_COMPARABLE,
 };
 use crate::ty::{NatIndex, Scheme, Ty, TyCon, TyVar};
 use crate::unify::{DeriveNeed, EarlyReturn, ImplChoice, InferCtx, MethodParam, PendingField};
@@ -11951,6 +11951,27 @@ fn check_call(
         }
     }
 
+    // The assertion builtins compare rendered values when supported, or
+    // otherwise require the same equality operation as ==.
+    if let (Expr::NameRef(name), Some(arg)) = (callee_expr, arg_types.first()) {
+        if let Some(name) = name.text() {
+            let builtin = match name.as_str() {
+                "assert_eq" => Some(TyVar(99003)),
+                "assert_ne" => Some(TyVar(99004)),
+                _ => None,
+            };
+            if builtin
+                .is_some_and(|var| env.lookup(&name).is_some_and(|scheme| scheme.vars == [var]))
+            {
+                ctx.operand_traits.push((
+                    arg.clone(),
+                    ASSERTION_COMPARABLE.to_string(),
+                    origin.clone(),
+                ));
+            }
+        }
+    }
+
     // `String.from(x)` shows `x` as interpolating it would: x needs Display.
     // `Json.encode(x)`: x must be something JSON holds (checked with the
     // operators' traits, see `check_type_param_bounds`).
@@ -17017,7 +17038,12 @@ fn check_type_param_bounds(
         // A type fixed only later must still implement the trait, and one
         // left partly open must have an instance that could: no `Queue`
         // implements Display, whatever it holds.
-        if !is_type_var(&used) && !trait_registry.has_impl(&trait_name, &used) {
+        let supported = if trait_name == ASSERTION_COMPARABLE {
+            trait_registry.assertion_comparison(&used).is_some()
+        } else {
+            trait_registry.has_impl(&trait_name, &used)
+        };
+        if !is_type_var(&used) && !supported {
             let err = trait_not_satisfied(ctx, used.with_holes(), trait_name, origin);
             ctx.errors.push(err);
             continue;
@@ -17038,7 +17064,10 @@ fn check_type_param_bounds(
         };
         let bounded = constraints.iter().any(|(bound_param, bound)| {
             *bound_param == param
-                && (*bound == trait_name || (trait_name == "Eq" && bound == "Ord"))
+                && (*bound == trait_name
+                    || (trait_name == "Eq" && bound == "Ord")
+                    || (trait_name == ASSERTION_COMPARABLE
+                        && matches!(bound.as_str(), "Display" | "Debug" | "Eq" | "Ord")))
         });
         if !bounded && reported.insert((param.clone(), trait_name.clone())) {
             ctx.errors.push(TypeError::UnboundedTypeParam {

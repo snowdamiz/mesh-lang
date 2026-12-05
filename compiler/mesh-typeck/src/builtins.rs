@@ -2724,7 +2724,7 @@ pub fn register_builtins(
     );
 
     // assert_eq(lhs: T, rhs: T) -> Unit and assert_ne: both sides share a type,
-    // and the lowerer compares them as string interpolation would show them.
+    // checked as renderable or Eq-capable at calls to these builtins.
     for (name, var) in [("assert_eq", TyVar(99003)), ("assert_ne", TyVar(99004))] {
         env.insert(
             name.into(),
