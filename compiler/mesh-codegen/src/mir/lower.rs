@@ -10344,10 +10344,12 @@ impl<'a> Lowerer<'a> {
             .map(|e| self.lower_expr(&e))
             .unwrap_or(MirExpr::BoolLit(true, MirType::Bool));
 
+        self.push_scope();
         let then_body = if_
             .then_branch()
             .map(|b| self.lower_block(&b))
             .unwrap_or(MirExpr::Unit);
+        self.pop_scope();
 
         let else_body = if let Some(else_branch) = if_.else_branch() {
             if let Some(chained_if) = else_branch.if_expr() {
@@ -10358,7 +10360,10 @@ impl<'a> Lowerer<'a> {
                 let block = else_branch
                     .block()
                     .expect("the parser gives an `else` its block");
-                self.lower_block(&block)
+                self.push_scope();
+                let body = self.lower_block(&block);
+                self.pop_scope();
+                body
             }
         } else {
             MirExpr::Unit
@@ -20296,6 +20301,52 @@ end
         let func = mir.functions.iter().find(|f| f.name == "test");
         assert!(func.is_some());
         assert!(matches!(func.unwrap().body, MirExpr::If { .. }));
+    }
+
+    #[test]
+    fn ordinary_if_branches_restore_local_frame() {
+        let parse = mesh_parser::parse(
+            "fn adjust(base :: Int) -> Int do
+                if base > 10 do
+                    let extra = 2
+                    base + extra
+                else if base > 5 do
+                    let bonus = 3
+                    base + bonus
+                else
+                    let minimum = 4
+                    base + minimum
+                end
+            end",
+        );
+        assert!(parse.errors().is_empty(), "{:?}", parse.errors());
+        let checked = mesh_typeck::check(&parse);
+        assert!(checked.errors.is_empty(), "{:?}", checked.errors);
+        let body = parse.tree().fn_defs().next().unwrap().body().unwrap();
+        let expression = body.syntax().children().find_map(Expr::cast).unwrap();
+        let mut lowerer = Lowerer::new(
+            &checked,
+            &parse,
+            "",
+            &HashSet::new(),
+            &HashMap::new(),
+            &checked.type_registry,
+        );
+        lowerer.push_scope();
+        lowerer.insert_var("base".into(), MirType::Int);
+        let depth = lowerer.scopes.len();
+        let locals = lowerer.capturable_vars();
+
+        let result = lowerer.lower_expr(&expression);
+        assert!(matches!(
+            result,
+            MirExpr::If {
+                ty: MirType::Int,
+                ..
+            }
+        ));
+        assert_eq!(lowerer.scopes.len(), depth);
+        assert_eq!(lowerer.capturable_vars(), locals);
     }
 
     #[test]

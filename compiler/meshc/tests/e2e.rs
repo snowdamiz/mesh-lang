@@ -7277,6 +7277,46 @@ end
 // Else-if chain value correctness
 // ---------------------------------------------------------------------------
 
+#[test]
+fn e2e_ordinary_if_branch_local_results() {
+    let source = r##"
+fn adjust(base :: Int) -> Int do
+  let selected = if base > 10 do
+    let extra = 2
+    let adjusted = if base > 20 do
+      let large_bonus = 5
+      base + large_bonus
+    else
+      let small_bonus = 1
+      base + small_bonus
+    end
+    adjusted + extra
+  else if base > 5 do
+    let bonus = 3
+    base + bonus
+  else
+    let minimum = 4
+    base + minimum
+  end
+  selected + base
+end
+
+fn main() do
+  println("#{adjust(25)}")
+  println("#{adjust(12)}")
+  println("#{adjust(8)}")
+  println("#{adjust(2)}")
+  if true do
+    let amount = 6
+    println("#{amount + 1}")
+  end
+  println("done")
+end
+"##;
+    let output = compile_and_run(source);
+    assert_eq!(output, "57\n27\n19\n8\n7\ndone\n");
+}
+
 /// else if chain returning Int values — verify correct branch is picked.
 #[test]
 fn e2e_else_if_chain_int_value() {
