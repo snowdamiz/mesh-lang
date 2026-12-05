@@ -23,9 +23,11 @@ use mesh_parser::ast::AstNode;
 use mesh_parser::syntax_kind::SyntaxKind;
 use mesh_parser::Parse;
 use mesh_typeck::error::TypeError;
+use mesh_typeck::traits::AssertionComparison;
 use mesh_typeck::ty::{NatIndex, Ty, TyVar};
 use mesh_typeck::{
-    ClusteredRouteWrapperMetadata, StructDefInfo, TraitRegistry, TypeRegistry, TypeckResult,
+    ClusteredRouteWrapperMetadata, FunctionReference, StructDefInfo, TestAssertion, TraitRegistry,
+    TypeRegistry, TypeckResult,
 };
 use rowan::TextRange;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -1764,7 +1766,7 @@ impl<'a> Lowerer<'a> {
                 let (_, ty, _) = fns.iter().find(|(name, _, _)| *name == symbol)?;
                 Self::ty_contains_var(ty).then_some(symbol)?
             }
-            mesh_typeck::FunctionReference::LawHelper(_) => return None,
+            FunctionReference::LawHelper(_) | FunctionReference::TestAssertion(_) => return None,
             mesh_typeck::FunctionReference::Imported(name) => {
                 self.types
                     .get(&range)
@@ -9327,11 +9329,11 @@ impl<'a> Lowerer<'a> {
         // In test mode, the assertions are expanded to their runtime checks,
         // before the normal lowering path would count their arguments.
         if self.is_test_mode {
-            if let Some(Expr::NameRef(callee)) = call.callee() {
-                let name = callee.text().unwrap_or_default();
-                if let Some(assertion) = self.lower_test_assertion(call, &name) {
-                    return assertion;
-                }
+            if let Some(FunctionReference::TestAssertion(assertion)) = call
+                .callee()
+                .and_then(|callee| self.function_references.get(&callee.syntax().text_range()))
+            {
+                return self.lower_test_assertion(call, *assertion);
             }
         }
 
@@ -14808,13 +14810,12 @@ impl<'a> Lowerer<'a> {
     /// `assert(cond)`, `assert_eq(a, b)`, `assert_ne(a, b)`,
     /// `assert_raises(f)` or `test_fail_msg(msg)` called in a test (the type
     /// checker gives each its arguments): the runtime check, given the
-    /// asserted source and the call's file and line. `None` for any other
-    /// call.
-    fn lower_test_assertion(&mut self, call: &CallExpr, name: &str) -> Option<MirExpr> {
+    /// asserted source and the call's file and line.
+    fn lower_test_assertion(&mut self, call: &CallExpr, assertion: TestAssertion) -> MirExpr {
         let args = call.args();
         let text = |text: String| MirExpr::StringLit(text, MirType::String, None);
-        let (runtime, mut params, mut values) = match name {
-            "assert" => (
+        let (runtime, mut params, mut values) = match assertion {
+            TestAssertion::Assert => (
                 "mesh_test_assert",
                 vec![MirType::Bool, MirType::Ptr],
                 vec![
@@ -14822,36 +14823,66 @@ impl<'a> Lowerer<'a> {
                     text(args[0].syntax().text().to_string()),
                 ],
             ),
-            // Both sides are compared as `"#{value}"` would show them, and the
-            // failure shows the comparison as written.
-            "assert_eq" | "assert_ne" => {
-                let (runtime, op) = match name {
-                    "assert_eq" => ("mesh_test_assert_eq", "=="),
-                    _ => ("mesh_test_assert_ne", "!="),
+            TestAssertion::Equal | TestAssertion::NotEqual => {
+                let (runtime, op) = if assertion == TestAssertion::Equal {
+                    ("mesh_test_assert_eq", "==")
+                } else {
+                    ("mesh_test_assert_ne", "!=")
                 };
-                (
-                    runtime,
-                    vec![MirType::Ptr; 3],
-                    vec![
-                        self.lower_shown(&args[0]),
-                        self.lower_shown(&args[1]),
-                        text(Self::compared_source(call, op)),
-                    ],
-                )
+                let source = text(Self::compared_source(call, op));
+                let ty = self
+                    .get_ty(args[0].syntax().text_range())
+                    .expect("checked assertion operand type")
+                    .clone();
+                match self
+                    .trait_registry
+                    .assertion_comparison(&ty)
+                    .expect("checked assertion comparison")
+                {
+                    AssertionComparison::Shown => (
+                        runtime,
+                        vec![MirType::Ptr; 3],
+                        vec![
+                            self.lower_shown(&args[0]),
+                            self.lower_shown(&args[1]),
+                            source,
+                        ],
+                    ),
+                    AssertionComparison::Equality => {
+                        let lhs = self.lower_expr(&args[0]);
+                        let rhs = self.lower_expr(&args[1]);
+                        let equal = self.eq_expr(lhs, rhs, &ty);
+                        let condition = if assertion == TestAssertion::NotEqual {
+                            MirExpr::BinOp {
+                                source_span: None,
+                                op: BinOp::Eq,
+                                lhs: Box::new(equal),
+                                rhs: Box::new(MirExpr::BoolLit(false, MirType::Bool)),
+                                ty: MirType::Bool,
+                            }
+                        } else {
+                            equal
+                        };
+                        (
+                            "mesh_test_assert",
+                            vec![MirType::Bool, MirType::Ptr],
+                            vec![condition, source],
+                        )
+                    }
+                }
             }
             // The closure is passed as its function and environment.
-            "assert_raises" => (
+            TestAssertion::Raises => (
                 "mesh_test_assert_raises",
                 vec![MirType::Ptr; 2],
                 vec![self.lower_expr(&args[0])],
             ),
             // What a missed `assert_receive` becomes.
-            "test_fail_msg" => (
+            TestAssertion::FailMessage => (
                 "mesh_test_fail_msg_at",
                 vec![MirType::Ptr],
                 vec![self.lower_expr(&args[0])],
             ),
-            _ => return None,
         };
         // The location: the file's name, its length, and the 1-based line;
         // an empty name and line 0 where the file is not known.
@@ -14865,7 +14896,7 @@ impl<'a> Lowerer<'a> {
             MirExpr::IntLit(file_len, MirType::Int),
             MirExpr::IntLit(i64::from(line), MirType::Int),
         ]);
-        Some(Self::call_named(runtime, params, values, MirType::Unit))
+        Self::call_named(runtime, params, values, MirType::Unit)
     }
 
     // ── Actor expression lowering ───────────────────────────────────────
