@@ -1,0 +1,6 @@
+[package]
+name = "mesh-treesitter-fixture-reader"
+version = "0.1.0"
+
+[dependencies]
+mesh-treesitter = { path = ".." }

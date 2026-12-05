@@ -1,0 +1,12 @@
+{
+  "name": "tree-sitter-typescript",
+  "version": "0.23.2",
+  "license": "MIT",
+  "repository": "https://github.com/tree-sitter/tree-sitter-typescript",
+  "source_commit": "f975a621f4e7f532fe322e13c4f79495e0a7b2e7",
+  "path": "LICENSE",
+  "git_blob_sha1": "aa9f858db5722d9576104726471b11cc0e31f131",
+  "license_sha256": "49bf33cf78ef5897e4e161ce1517df7de1ae5042a65b6bcfd44401e0fc606559",
+  "crate_sha256": "6c5f76ed8d947a75cc446d5fccd8b602ebf0cde64ccf2ffa434d873d7a575eff",
+  "source_url": "https://github.com/tree-sitter/tree-sitter-typescript/blob/f975a621f4e7f532fe322e13c4f79495e0a7b2e7/LICENSE"
+}

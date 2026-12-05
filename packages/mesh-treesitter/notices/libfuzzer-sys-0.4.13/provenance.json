@@ -1,0 +1,338 @@
+{
+  "name": "libfuzzer-sys",
+  "version": "0.4.13",
+  "registry_source": "registry+https://github.com/rust-lang/crates.io-index",
+  "crate_sha256": "a9fd2f41a1cba099f79a0b6b6c35656cf7c03351a7bae8ff0f28f25270f929d2",
+  "crate_url": "https://static.crates.io/crates/libfuzzer-sys/libfuzzer-sys-0.4.13.crate",
+  "declared_license": "(MIT OR Apache-2.0) AND NCSA",
+  "rust_fuzz_repository": "https://github.com/rust-fuzz/libfuzzer",
+  "rust_fuzz_commit": "719e4efb9b8857ebaa782ae59376c8cbb78fed0f",
+  "llvm_repository": "https://github.com/llvm/llvm-project",
+  "llvm_commit": "a47b42eb9f9b302167b4fc413e6c92798d65dd0b",
+  "llvm_vendored_path": "compiler-rt/lib/fuzzer",
+  "packaged_declarations": {
+    "Cargo.toml.orig": {
+      "upstream_path": "Cargo.toml",
+      "git_blob_sha1": "1ffde1a25604609182d9a04f7d16ed81770895d7",
+      "sha256": "987722013feb2bb74beb739e6792ea8a8bc715af673c986f501ff3424c7b2160"
+    },
+    "README.md": {
+      "upstream_path": "README.md",
+      "git_blob_sha1": "131e82770a38fdc253d9695640e4c0094f3bba5d",
+      "sha256": "a994ed6bf3124ec743b359e4f75417daa19dfe52d85583270ae47a3ae000651a"
+    },
+    "LICENSE-APACHE": {
+      "upstream_path": "LICENSE-APACHE",
+      "git_blob_sha1": "16fe87b06e802f094b3fbb0894b137bca2b16ef1",
+      "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+    },
+    "LICENSE-MIT": {
+      "upstream_path": "LICENSE-MIT",
+      "git_blob_sha1": "25597d5838fa4cd7ff5c3c2bb1d1b4c3731eda7f",
+      "sha256": "0621878e61f0d0fda054bcbe02df75192c28bde1ecc8289cbd86aeba2dd72720"
+    }
+  },
+  "upstream_material": {
+    "rust-fuzz/update-libfuzzer.sh.txt": {
+      "upstream_path": "update-libfuzzer.sh",
+      "git_blob_sha1": "effae6de005418a6f9c9bce498001a5524329113",
+      "sha256": "6bcd5c7c68a616b4586334f1bc63f2a48235714df4ab8e22c4a52f5ba886a225"
+    },
+    "llvm-project/LICENSE.TXT": {
+      "upstream_path": "LICENSE.TXT",
+      "git_blob_sha1": "fa6ac540007032cbd0ec772a1c72e6cb5527a4fe",
+      "sha256": "8d85c1057d742e597985c7d4e6320b015a9139385cff4cbae06ffc0ebe89afee"
+    },
+    "llvm-project/compiler-rt/LICENSE.TXT": {
+      "upstream_path": "compiler-rt/LICENSE.TXT",
+      "git_blob_sha1": "5a79a1b9d5cb0af9a779751f07033e44ca3b14d8",
+      "sha256": "1a8f1058753f1ba890de984e48f0242a3a5c29a6a8f2ed9fd813f36985387e8d"
+    },
+    "llvm-project/compiler-rt/CREDITS.TXT": {
+      "upstream_path": "compiler-rt/CREDITS.TXT",
+      "git_blob_sha1": "6964eba020b8aa7a08629b249e3b9aea3ce3e448",
+      "sha256": "a9901f47a089da41e4690682d00ce4cedaa2baf41fedbe79beee366d43ac2461"
+    }
+  },
+  "bundled_files": {
+    "libfuzzer/FuzzerBuiltins.h": {
+      "git_blob_sha1": "ce0bd5cb47f4ebc4a272cdba877744bc6d0fae9a",
+      "sha256": "766b0c57707d1ec953034a852b152b3f0daa35ee705bed8952b501705f0799cf",
+      "license_header": "//===- FuzzerBuiltins.h - Internal header for builtins ----------*- C++ -* ===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerBuiltinsMsvc.h": {
+      "git_blob_sha1": "421dee7f66034908444a60a165817bb2f5e05743",
+      "sha256": "e1af98f02bd5aa07c90ef761ae2a04d8c8119ceedf221f0bc4d535c65c091e00",
+      "license_header": "//===- FuzzerBuiltinsMSVC.h - Internal header for builtins ------*- C++ -* ===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerCommand.h": {
+      "git_blob_sha1": "718d7e951fb1acad9cb05d1fef6538d242bdaa35",
+      "sha256": "dcebaec18fc8d3040974748e47294d4e86972eebcc42e75380f9ce39e959e485",
+      "license_header": "//===- FuzzerCommand.h - Interface representing a process -------*- C++ -* ===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerCorpus.h": {
+      "git_blob_sha1": "3ea30630e18274b2702ca026da406096875e0695",
+      "sha256": "87396916fbd773f5ddc4f40ac3e818b36aaa77a24183c84fa2a31f4d61f929fb",
+      "license_header": "//===- FuzzerCorpus.h - Internal header for the Fuzzer ----------*- C++ -* ===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerCrossOver.cpp": {
+      "git_blob_sha1": "83d9f8d47cb18f88c0aa50708b4846df421a97ad",
+      "sha256": "5bf910d4c8aea8a888eebddfb68250e521d0aba30c9f22bedc8624bcb3cd30c6",
+      "license_header": "//===- FuzzerCrossOver.cpp - Cross over two test inputs -------------------===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerDataFlowTrace.cpp": {
+      "git_blob_sha1": "c9210c78a06315f771b2deddd8def76c5ddca661",
+      "sha256": "22996430dba1be545504e552eca11ad26bccf5b69ec95679316c08d0a258c828",
+      "license_header": "//===- FuzzerDataFlowTrace.cpp - DataFlowTrace                ---*- C++ -* ===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerDataFlowTrace.h": {
+      "git_blob_sha1": "054dce1bdcb61e835536678b4cd36cfe5635c363",
+      "sha256": "8398d7a7370fc908ea13c9e683a081c8c9835337e758a4cb717f3998088bf175",
+      "license_header": "//===- FuzzerDataFlowTrace.h - Internal header for the Fuzzer ---*- C++ -* ===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerDefs.h": {
+      "git_blob_sha1": "db1f74a545e3605e66eb8c8b0a9a36c4286df531",
+      "sha256": "2117821633a53c435a40aad1b4fb13598b3c755b2cd34f1eef8b3529d551aab8",
+      "license_header": "//===- FuzzerDefs.h - Internal header for the Fuzzer ------------*- C++ -* ===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerDictionary.h": {
+      "git_blob_sha1": "64eb35c57a5610419629d3a4b7234c787aa03ff0",
+      "sha256": "8cec4d9cacd1d23d0b08b6629b913c88cbeaf067b056b8d366e429abab0b7ead",
+      "license_header": "//===- FuzzerDictionary.h - Internal header for the Fuzzer ------*- C++ -* ===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerDriver.cpp": {
+      "git_blob_sha1": "5928d1d96acd1d3e0b8821123f60224a82541052",
+      "sha256": "9f0ff17b5ede0670ea5c23e4eaef96e28af6d9744ea085c9701077968562034e",
+      "license_header": "//===- FuzzerDriver.cpp - FuzzerDriver function and flags -----------------===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerExtFunctions.def": {
+      "git_blob_sha1": "51edf8444e94d3f12b5b477e2000568a89fd687b",
+      "sha256": "679fa9342b62966b48d78e39fbcbbfe9f7d1048c8d2083469a5630298ea0c796",
+      "license_header": "//===- FuzzerExtFunctions.def - External functions --------------*- C++ -* ===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerExtFunctions.h": {
+      "git_blob_sha1": "c88aac4e67c25d408d15f0c3fa0908cfaf2fb997",
+      "sha256": "f8c5e034004e5c4dc2adf4ad5053f93614802f3489b0510ae4bf447bfa3e480b",
+      "license_header": "//===- FuzzerExtFunctions.h - Interface to external functions ---*- C++ -* ===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerExtFunctionsDlsym.cpp": {
+      "git_blob_sha1": "95233d2a10d37161c55c5f7baa5edde345ae62d6",
+      "sha256": "1f778d077c895651956fe8923f2f7601395d5c5cfd1d5bce0054db5a77a7e0fc",
+      "license_header": "//===- FuzzerExtFunctionsDlsym.cpp - Interface to external functions ------===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerExtFunctionsWeak.cpp": {
+      "git_blob_sha1": "3ef758daa7b695650decf3356029d91338810502",
+      "sha256": "2decf5d7713268ba720101c2387e31147a69e3ed0d3918cbe02aa5d8b80c94f2",
+      "license_header": "//===- FuzzerExtFunctionsWeak.cpp - Interface to external functions -------===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerExtFunctionsWindows.cpp": {
+      "git_blob_sha1": "cb29af9329bb2139301c2ed29b44e758014acefd",
+      "sha256": "ec59de4c4b9ebeb9e94b65f5b8421309705810615b792edd02931145664bfb74",
+      "license_header": "//=== FuzzerExtWindows.cpp - Interface to external functions --------------===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerExtraCounters.cpp": {
+      "git_blob_sha1": "54ecbf7c62f122d5c3a49c270d48194266e9d5fc",
+      "sha256": "bb7aa6b0319a2756a146ae2f8b8b4be78a1942e7b67cdaec727c6d3b978dccc5",
+      "license_header": "//===- FuzzerExtraCounters.cpp - Extra coverage counters ------------------===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerExtraCountersDarwin.cpp": {
+      "git_blob_sha1": "2321ba8a3d40c1843a07ae7dbd6196bd9e998210",
+      "sha256": "ad2e4ba43dbbc5b584771d4fc4df013498a8c8b28c4db7b4263e7b7b46aa6539",
+      "license_header": "//===- FuzzerExtraCountersDarwin.cpp - Extra coverage counters for Darwin -===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerExtraCountersWindows.cpp": {
+      "git_blob_sha1": "102f5febdaec0c3b79fd7f827c4c42b30ce88409",
+      "sha256": "e4e6bca52b76046676f0d8db6305f649a525cc3812bfb0fcf1410d5b837f801c",
+      "license_header": "//===- FuzzerExtraCountersWindows.cpp - Extra coverage counters for Win32 -===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerFlags.def": {
+      "git_blob_sha1": "96282b8f72a4f6753fc6303aec23cc8ea2ba4301",
+      "sha256": "fd1bb22acad5dd8d4c45c993f4ac5d1c7606de5c846d2df455a537a239448f6c",
+      "license_header": "//===- FuzzerFlags.def - Run-time flags -------------------------*- C++ -* ===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerFork.cpp": {
+      "git_blob_sha1": "e544cd846e4db520aa9502e5432044b5d19b9cc0",
+      "sha256": "f4c53e469aefef482f0614cf59a0b818e77cfacc4c4f43b80f58cb3c61ab39d2",
+      "license_header": "//===- FuzzerFork.cpp - run fuzzing in separate subprocesses --------------===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerFork.h": {
+      "git_blob_sha1": "fc3e9d636cbc69da4b8c2729119d46d50a59d9c7",
+      "sha256": "94c5a6ceedd1922784999a7e36a08c7d044425b4b5c5c04602d570b6e094764a",
+      "license_header": "//===- FuzzerFork.h - run fuzzing in sub-processes --------------*- C++ -* ===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerIO.cpp": {
+      "git_blob_sha1": "54cc4ee54be0a61a40ed06bdb22ef2197b6dbf69",
+      "sha256": "ab62b3b4c2af6ca8126deed6481f3edb55d69e95007c761ed5797d2bc8d30814",
+      "license_header": "//===- FuzzerIO.cpp - IO utils. -------------------------------------------===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerIO.h": {
+      "git_blob_sha1": "874caad1baedbdcf3f876b38a3c893e3bad913e1",
+      "sha256": "872b100d87f28ef136eed1f19e1f2435ee625223e5ab6fc7ca132418301513d7",
+      "license_header": "//===- FuzzerIO.h - Internal header for IO utils ----------------*- C++ -* ===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerIOPosix.cpp": {
+      "git_blob_sha1": "f145dddcbb29c9a63cae7d7f18fa4bfaf8467b9d",
+      "sha256": "6ab501ca1d35a731542ac01bf0ab28d27f13d393fd221f16641829060fb44dbd",
+      "license_header": "//===- FuzzerIOPosix.cpp - IO utils for Posix. ----------------------------===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerIOWindows.cpp": {
+      "git_blob_sha1": "6771fc173c91327e08ccbc01bc206568cae4be6f",
+      "sha256": "464a596346443ec5b3abe55080a8efc4ef07cab4dd834cbe02bba64d16559a31",
+      "license_header": "//===- FuzzerIOWindows.cpp - IO utils for Windows. ------------------------===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerInterceptors.cpp": {
+      "git_blob_sha1": "d5b0a42fd3fb4e79f7f4fbacf82ce9fb2e2fbea5",
+      "sha256": "9f6a427e5eb498416a969dcffa65e53205615e0a69cb115227f46fd437b36b66",
+      "license_header": "//===-- FuzzerInterceptors.cpp --------------------------------------------===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerInterface.h": {
+      "git_blob_sha1": "4f62822eac0512b8319665a873054e5cd3e643f4",
+      "sha256": "79d35cc74761177495f1c9490f86cc394895c51d10442f7ba8fd3658d34d1f46",
+      "license_header": "//===- FuzzerInterface.h - Interface header for the Fuzzer ------*- C++ -* ===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerInternal.h": {
+      "git_blob_sha1": "88504705137a8f2f2ac788c521cfc03da9f3b81e",
+      "sha256": "12a6a94d51e34096f165babe341354ba5e3831a3bfb384c67c048e4d361d1734",
+      "license_header": "//===- FuzzerInternal.h - Internal header for the Fuzzer --------*- C++ -* ===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerLoop.cpp": {
+      "git_blob_sha1": "a93cd16b879348b7d45e56dc1cf1f6f0c502ec4f",
+      "sha256": "40a274123c4a391316155c2d0d93502a9db9a9df6833af854a6d19030a69f784",
+      "license_header": "//===- FuzzerLoop.cpp - Fuzzer's main loop --------------------------------===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerMain.cpp": {
+      "git_blob_sha1": "75f2f8e75c9bd69e999c813662f64b0341a6b164",
+      "sha256": "273d432cac2fb564ca05760ee776503e26bfa35d0f06f263a4fb2493ad1d58be",
+      "license_header": "//===- FuzzerMain.cpp - main() function and flags -------------------------===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerMerge.cpp": {
+      "git_blob_sha1": "8c8806e8aafd3d547baae32be85c888904e89b56",
+      "sha256": "4866a3a40c17772dcc02bdbe985c8bb9e4a780b03dd2278e56d5bb20f6e8b4ae",
+      "license_header": "//===- FuzzerMerge.cpp - merging corpora ----------------------------------===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerMerge.h": {
+      "git_blob_sha1": "42f798e1da18ade6ad02e0c47dbfe3f8b66e0d99",
+      "sha256": "957b1fd91416eec6f66fb5da0306b13bd91934582e9bd2ece77af4e6f05d599b",
+      "license_header": "//===- FuzzerMerge.h - merging corpa ----------------------------*- C++ -* ===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerMutate.cpp": {
+      "git_blob_sha1": "4587f8616b0196b1a03965d4b0a1ad9abc094e69",
+      "sha256": "5762ce216a70ed36160c7ec455e5c29d9a7da700f17fcdda362d0106e8e675b6",
+      "license_header": "//===- FuzzerMutate.cpp - Mutate a test input -----------------------------===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerMutate.h": {
+      "git_blob_sha1": "97704e2160aa42c852ab675403eec7913cff0e02",
+      "sha256": "5355d2d89d3ae68e829d16d358c8e65c11c842ab4c3b17baed8ef2c7053a2a4b",
+      "license_header": "//===- FuzzerMutate.h - Internal header for the Fuzzer ----------*- C++ -* ===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerOptions.h": {
+      "git_blob_sha1": "6478b63ad69358a035eca73683c308cbb3c59db3",
+      "sha256": "61d06401d6cf12ab2b9ba8e2e34e9ceca4daa4a9a2eae6dbd6709693efec82a2",
+      "license_header": "//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerPlatform.h": {
+      "git_blob_sha1": "1602e67895004a52d8127f3e56ccb80f0b9a1714",
+      "sha256": "2d76795e56398779dcde4d3bcd85d835141ab471eab2c46fcc70a33f82a75094",
+      "license_header": "//===-- FuzzerPlatform.h --------------------------------------------------===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerRandom.h": {
+      "git_blob_sha1": "b12fc21a1855eda922d6a6b2a4019bf6f386b6e2",
+      "sha256": "9648af77dae937ac37f8cc0be5df500c8259b9220ef4ae3be84c9e5706296186",
+      "license_header": "//===- FuzzerRandom.h - Internal header for the Fuzzer ----------*- C++ -* ===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerSHA1.cpp": {
+      "git_blob_sha1": "b05655c8ef4da2dcfdf6184de95b02a62d41a5bd",
+      "sha256": "18296f57c7342d6952d37266031b60036220645db8dbb0c70f6b1e602c97150f",
+      "license_header": "//===- FuzzerSHA1.h - Private copy of the SHA1 implementation ---*- C++ -* ===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerSHA1.h": {
+      "git_blob_sha1": "05cbacda87d07c51d87358f4bed199efcde5fad2",
+      "sha256": "29334b9aca30a5a51bcd0f8f958ac6bbabd5984235bf53bca24eac87bedc5fe8",
+      "license_header": "//===- FuzzerSHA1.h - Internal header for the SHA1 utils --------*- C++ -* ===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerTracePC.cpp": {
+      "git_blob_sha1": "7bd1a0870c5933d88a570e284e09cd7405981733",
+      "sha256": "04d0f8adddac269564d91ba155964bfcc0dd232b617e3f7235a01fe86593618e",
+      "license_header": "//===- FuzzerTracePC.cpp - PC tracing--------------------------------------===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerTracePC.h": {
+      "git_blob_sha1": "af1f9d81e9509fb6e2676417f08b0d675cabe301",
+      "sha256": "f076d558a97ff07e9f782ea3b74d7b1f8e4c944155b55ea5465cf24bf6a95bd1",
+      "license_header": "//===- FuzzerTracePC.h - Internal header for the Fuzzer ---------*- C++ -* ===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerUtil.cpp": {
+      "git_blob_sha1": "aeab70f20c28e87bc70e8f4d5fdcb13337ff02af",
+      "sha256": "cf0e9217539c77117a739e47e9e9f35e43141db291ab6167deae365b3ef496be",
+      "license_header": "//===- FuzzerUtil.cpp - Misc utils ----------------------------------------===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerUtil.h": {
+      "git_blob_sha1": "554567e1b8fcb3677b64583480fe3e2e974b102b",
+      "sha256": "e2efd3959787d1c21780881b3c6c318cd84626fa55bae3841e56b3b9846770d2",
+      "license_header": "//===- FuzzerUtil.h - Internal header for the Fuzzer Utils ------*- C++ -* ===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerUtilDarwin.cpp": {
+      "git_blob_sha1": "6c3ece30f67bdff075066e325a2dbf0125e66f95",
+      "sha256": "a47741b0a0aa90b3232eb955cacbb9340f79301a82709ea8249cc1888b762f01",
+      "license_header": "//===- FuzzerUtilDarwin.cpp - Misc utils ----------------------------------===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerUtilFuchsia.cpp": {
+      "git_blob_sha1": "1ae8e663505393fe8220ad2e72be00b82779add3",
+      "sha256": "aca42134cf54d5f8e5a0c38fab2e82d401d5631854a23ca652b98e8ddb9a94c7",
+      "license_header": "//===- FuzzerUtilFuchsia.cpp - Misc utils for Fuchsia. --------------------===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerUtilLinux.cpp": {
+      "git_blob_sha1": "e5409f22f0e3a2c98911c2bb5a15589af7288da3",
+      "sha256": "5885dd9462a62d09e9cf5c627b68d80b53a694d0f69e380d607058a13fa1a4ec",
+      "license_header": "//===- FuzzerUtilLinux.cpp - Misc utils for Linux. ------------------------===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerUtilPosix.cpp": {
+      "git_blob_sha1": "ae22ecf108420c88f93245951552847f98728e3b",
+      "sha256": "36841be411c3305102a14dc4942ac459a865d43bcdab5ad55a1751c4dd36daef",
+      "license_header": "//===- FuzzerUtilPosix.cpp - Misc utils for Posix. ------------------------===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerUtilWindows.cpp": {
+      "git_blob_sha1": "45ee15526b275012ff71e3e0e4cfcb1aa48978b1",
+      "sha256": "13f754e2e7553cf9aae245620d15a3cebd6451ffd4529ef4d380a8bf9af30362",
+      "license_header": "//===- FuzzerUtilWindows.cpp - Misc utils for Windows. --------------------===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/FuzzerValueBitMap.h": {
+      "git_blob_sha1": "ddbfe200af9c669f874a009fa070bd2c19f92180",
+      "sha256": "785a4131a3ff36c455469375092a87efc165eb926b53dad9851b53cc034a09e9",
+      "license_header": "//===- FuzzerValueBitMap.h - INTERNAL - Bit map -----------------*- C++ -* ===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/README.txt": {
+      "git_blob_sha1": "3eee01c77672345d94b779dda3fe3933c7394626",
+      "sha256": "f1d3f05793b5ea2993be318f882afba3d4035442ed8fdffee841603ae3ea944d"
+    },
+    "libfuzzer/afl/afl_driver.cpp": {
+      "git_blob_sha1": "52aede7e078dc35bd9dc0bc14703185958729891",
+      "sha256": "9bd8a0213c2e57edc8b3940c02f45dee724fe3d0f5f4f225a17d7c139fc5d975",
+      "license_header": "//===- afl_driver.cpp - a glue between AFL and libFuzzer --------*- C++ -* ===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/dataflow/DataFlow.cpp": {
+      "git_blob_sha1": "7e5f041c91f21a588d1daac9e9bdcd9a6dce6f23",
+      "sha256": "2401b8d16c784c7c2d2ece598b13084125e0227515d126b32bf31c9f693e1068",
+      "license_header": "/*===- DataFlow.cpp - a standalone DataFlow tracer                  -------===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/dataflow/DataFlow.h": {
+      "git_blob_sha1": "35849fd8d8e6c23eb1cdeab89f449e3fa36fc7d1",
+      "sha256": "62ba10dec5ab8451e9a35a91565a4fa20e2fa2fa8c1992bd2de2f490a846d578",
+      "license_header": "/*===- DataFlow.h - a standalone DataFlow trace                     -------===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/dataflow/DataFlowCallbacks.cpp": {
+      "git_blob_sha1": "170b4d891d7587c354249ff165cbae77f67f1c37",
+      "sha256": "cb2cdd57ceefdfc90086a73b6b6ac7eeb44e9b272ca1b5aa607560e6fa372d9e",
+      "license_header": "/*===- DataFlowCallbacks.cpp - a standalone DataFlow trace          -------===//\n//\n// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/tests/FuzzedDataProviderUnittest.cpp": {
+      "git_blob_sha1": "ea6774e5a5cda654b99f52565cde00eb9268daee",
+      "sha256": "ceae621f1d2c29c15e00292cb2064d1bce409202ed12751e1749786cf2fa31c5",
+      "license_header": "// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    },
+    "libfuzzer/tests/FuzzerUnittest.cpp": {
+      "git_blob_sha1": "5315a8ec0167d45eadbe25d1f58459a988864b46",
+      "sha256": "03880b4acf2cb843f73ce01251914c09999aea15a086349674bb28f7569e85d3",
+      "license_header": "// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.\n// See https://llvm.org/LICENSE.txt for license information.\n// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n"
+    }
+  }
+}

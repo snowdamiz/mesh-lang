@@ -1,0 +1,248 @@
+name: Tree-sitter package qualification
+on:
+  pull_request:
+    paths:
+      - 'packages/mesh-treesitter/**'
+      - '.github/workflows/treesitter-package-qualification.yml'
+      - 'compiler/mesh-pkg/src/native.rs'
+      - 'compiler/mesh-rt/src/bytes.rs'
+      - 'compiler/mesh-rt/src/lib.rs'
+      - 'compiler/meshc/tests/e2e_native.rs'
+  push:
+    branches: [main]
+    paths:
+      - 'packages/mesh-treesitter/**'
+      - '.github/workflows/treesitter-package-qualification.yml'
+      - 'compiler/mesh-pkg/src/native.rs'
+      - 'compiler/mesh-rt/src/bytes.rs'
+      - 'compiler/mesh-rt/src/lib.rs'
+      - 'compiler/meshc/tests/e2e_native.rs'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: treesitter-package-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  RUSTUP_TOOLCHAIN: "1.99.0"
+jobs:
+  native:
+    name: Native Mesh package (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: macos-15
+            target: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust and confirm real host
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          test "$(rustc -vV | sed -n 's/^host: //p')" = "$TARGET"
+          rustc --version
+      - name: LLVM 21 on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          case "$TARGET" in
+            x86_64-unknown-linux-gnu)
+              url=https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/LLVM-21.1.8-Linux-X64.tar.xz
+              digest=b3b7f2801d15d50736acea3c73982994d025b01c2f035b91ae3b49d1b575732b
+              ;;
+            aarch64-unknown-linux-gnu)
+              url=https://github.com/ycm-core/llvm/releases/download/21.1.3/clang+llvm-21.1.3-aarch64-linux-gnu.tar.xz
+              digest=ed9545f6a2a751f0a47bb7ce2d7d13465cb2626e1c69d40535360f2ae15400f0
+              ;;
+            *) exit 1 ;;
+          esac
+          archive="$RUNNER_TEMP/treesitter-llvm.tar.xz"
+          curl -fsSL --retry 3 "$url" -o "$archive"
+          printf '%s  %s\n' "$digest" "$archive" | sha256sum -c -
+          prefix="$RUNNER_TEMP/treesitter-llvm"
+          mkdir "$prefix"
+          tar -xf "$archive" --strip-components=1 -C "$prefix"
+          unlink "$archive"
+          "$prefix/bin/llvm-config" --version
+          echo "LLVM_SYS_211_PREFIX=$prefix" >> "$GITHUB_ENV"
+      - name: Configure Linux x86_64 linker
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          "$LLVM_SYS_211_PREFIX/bin/clang" --version
+          "$LLVM_SYS_211_PREFIX/bin/ld.lld" --version
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=$GITHUB_WORKSPACE/scripts/ci-x86_64-linux-gnu-clang" >> "$GITHUB_ENV"
+      - name: LLVM 21 on macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! brew list --formula --versions llvm@21 >/dev/null; then
+            brew install --as-dependency --skip-link llvm@21
+          fi
+          prefix="$(brew --prefix llvm@21)"
+          "$prefix/bin/llvm-config" --version
+          echo "LLVM_SYS_211_PREFIX=$prefix" >> "$GITHUB_ENV"
+      - name: Build and verify exact Mesh toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p meshc -p mesh-rt -p mesh-test-rt
+          sh scripts/verify-meshc-source-version.sh "$GITHUB_WORKSPACE/target/debug/meshc"
+      - name: Run actual Rust and linked Mesh package tests
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          receipt="$RUNNER_TEMP/treesitter-receipt"
+          mkdir "$receipt"
+          git rev-parse HEAD > "$receipt/source-sha"
+          rustc -vV > "$receipt/rust"
+          "$GITHUB_WORKSPACE/target/debug/meshc" --version > "$receipt/mesh"
+          printf '%s\n' "$TARGET" > "$receipt/target"
+          MESHC="$GITHUB_WORKSPACE/target/debug/meshc" TREE_FIXTURE_RECEIPTS="$receipt/facts" sh packages/mesh-treesitter/check.sh
+          git diff --exit-code -- Cargo.lock packages/mesh-treesitter/Cargo.lock packages/mesh-treesitter/fuzz/Cargo.lock
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: treesitter-facts-${{ matrix.target }}
+          path: ${{ runner.temp }}/treesitter-receipt/
+          if-no-files-found: error
+  parity:
+    name: Cross-target fixture byte parity
+    runs-on: ubuntu-24.04
+    needs: native
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: treesitter-facts-*
+          path: ${{ runner.temp }}/treesitter-targets
+      - name: Require all targets and exact fixture bytes
+        shell: bash
+        env:
+          RECEIPTS: ${{ runner.temp }}/treesitter-targets
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from hashlib import sha256
+          from pathlib import Path
+          import os
+          root = Path(os.environ["RECEIPTS"])
+          targets = {"x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin", "aarch64-apple-darwin"}
+          languages = {"javascript", "jsx", "typescript", "tsx", "swift"}
+          expected_dirs = {"treesitter-facts-" + t for t in targets}
+          assert {p.name for p in root.iterdir()} == expected_dirs
+          source = os.environ["GITHUB_SHA"]
+          facts = {}
+          for target in sorted(targets):
+              receipt = root / ("treesitter-facts-" + target)
+              assert (receipt / "source-sha").read_text().strip() == source
+              assert (receipt / "target").read_text().strip() == target
+              assert (receipt / "rust").read_text().splitlines().count("host: " + target) == 1
+              assert (receipt / "mesh").read_text().strip()
+              directory = receipt / "facts"
+              assert {p.name for p in directory.iterdir()} == {lang + ".json" for lang in languages}
+              actual = {lang: (directory / (lang + ".json")).read_bytes() for lang in languages}
+              if facts:
+                  assert actual == facts, target
+              else:
+                  facts = actual
+          for lang, data in sorted(facts.items()):
+              print(lang, sha256(data).hexdigest())
+          print("All five fixture documents are byte-identical on four native targets.")
+          PY
+  dependencies:
+    name: Locked package and fuzz dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Locked metadata, notices and fuzz target compile
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          receipt="$RUNNER_TEMP/treesitter-dependencies"
+          mkdir "$receipt"
+          package=packages/mesh-treesitter
+          cargo metadata --locked --manifest-path "$package/Cargo.toml" --format-version 1 > "$receipt/package-metadata.json"
+          cargo metadata --locked --manifest-path "$package/fuzz/Cargo.toml" --format-version 1 > "$receipt/fuzz-metadata.json"
+          python3 "$package/scripts/collect-notices.py" "$receipt/package-metadata.json" "$receipt/package-notices"
+          python3 "$package/scripts/collect-notices.py" "$receipt/fuzz-metadata.json" "$receipt/fuzz-notices"
+          python3 "$package/scripts/test-collect-notices.py" "$receipt/package-metadata.json" "$receipt/fuzz-metadata.json" | tee "$receipt/notice-tests.txt"
+          cargo check --locked --manifest-path "$package/fuzz/Cargo.toml"
+          git diff --exit-code -- "$package/Cargo.lock" "$package/fuzz/Cargo.lock"
+      - name: Audit both committed lockfiles without exceptions
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'find "$tmp" -depth -delete' EXIT
+          curl -fsSL --retry 3 https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz -o "$tmp/audit.tgz"
+          echo "4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811  $tmp/audit.tgz" | sha256sum -c -
+          tar -xzf "$tmp/audit.tgz" -C "$tmp"
+          scanner=$(find "$tmp" -type f -name cargo-audit)
+          test -x "$scanner"
+          package="$GITHUB_WORKSPACE/packages/mesh-treesitter"
+          receipt="$RUNNER_TEMP/treesitter-dependencies"
+          mkdir -p "$receipt" "$tmp/.cargo"
+          # cargo-audit v0.23.0 checks ./.cargo/audit.toml before
+          # user Cargo configuration. This explicit empty policy is local
+          # to these two optional graphs; leave the workspace policy intact.
+          printf '[advisories]\nignore = []\n' > "$tmp/.cargo/audit.toml"
+          cd "$tmp"
+          status=0
+          "$scanner" audit --file "$package/Cargo.lock" --deny warnings | tee "$receipt/package-audit.txt" || status=1
+          "$scanner" audit --file "$package/fuzz/Cargo.lock" --deny warnings | tee "$receipt/fuzz-audit.txt" || status=1
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: treesitter-dependency-evidence
+          path: ${{ runner.temp }}/treesitter-dependencies/
+          if-no-files-found: error
+  bounded-invariant-check:
+    name: Bounded syntax-fact invariant check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Run existing invariant target from ordinary fixture seeds
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustup toolchain install nightly-2026-11-26 --profile minimal
+          cargo +"$RUSTUP_TOOLCHAIN" install cargo-fuzz --version 0.13.2 --locked
+          cd packages/mesh-treesitter
+          cargo +nightly-2026-11-26 fetch --locked --manifest-path fuzz/Cargo.toml
+          mkdir -p fuzz/corpus/syntax_facts
+          python3 - <<'PY'
+          from pathlib import Path
+          for code, suffix in enumerate(("js", "jsx", "ts", "tsx", "swift")):
+              source = Path("fixtures/sample." + suffix).read_bytes()
+              Path("fuzz/corpus/syntax_facts/" + suffix).write_bytes(bytes([code]) + source)
+          PY
+          CARGO_NET_OFFLINE=true cargo +nightly-2026-11-26 fuzz run syntax_facts -- -runs=10000 -max_len=4097
+          git diff --exit-code -- Cargo.lock fuzz/Cargo.lock
