@@ -18,8 +18,9 @@ a single `*.test.mpl` file. `meshc test` accepts `--quiet`, `--json`, and
 - Assertions are `assert(cond)`, `assert_eq(a, b)`, `assert_ne(a, b)`,
   `assert_raises(fn() do ... end)`, and statement-only
   `assert_receive PATTERN[, TIMEOUT_MS]` (default 100 ms). `assert_eq` and
-  `assert_ne` compare values of one type via `Display`, so custom types need
-  `Display`.
+  `assert_ne` compare values of one type via their supported rendering.
+  If the type has only `Eq`, they use its ordinary equality operation without
+  printing the operands.
 - Built-in `Test.*` fixtures include `Test.mock_actor`, durable jobs helpers
   (`Test.jobs_inspect`, `Test.jobs_inspect_in`, `Test.assert_enqueued`,
   `Test.refute_enqueued`, `Test.assert_enqueued_in`, `Test.refute_enqueued_in`,

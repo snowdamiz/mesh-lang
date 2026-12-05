@@ -201,12 +201,15 @@ its native functions.
 | Assertion | Passes when | Failure message |
 |-----------|-------------|-----------------|
 | `assert(expr)` | `expr`, a `Bool`, is `true` | `assert failed: <expr as written>` |
-| `assert_eq(a, b)` | `a` and `b` show the same text | `assert_eq failed: <a> == <b>`, then `left:` and `right:` values |
-| `assert_ne(a, b)` | `a` and `b` show different text | `assert_ne failed: <a> != <b>`, then `both sides equal:` |
+| `assert_eq(a, b)` | The values compare equal as described below | `assert_eq failed: <a> == <b>`, then `left:` and `right:` values when rendered; `assert failed: <a> == <b>` otherwise |
+| `assert_ne(a, b)` | The values compare unequal as described below | `assert_ne failed: <a> != <b>`, then `both sides equal:` when rendered; `assert failed: <a> != <b>` otherwise |
 | `assert_raises(fn)` | calling `fn` panics or fails an assertion | `assert_raises failed: expression did not raise` |
 
-`assert_eq` and `assert_ne` compare two values of the same type using their
-`Display` text (`"#{value}"`). That type must implement `Display`.
+`assert_eq` and `assert_ne` compare two values of the same type. When that
+type supports `Display` or `Debug`, they compare the rendered text as before.
+If it implements `Eq` but neither printing interface, they use its ordinary
+equality operation instead and report a failed comparison as written without
+printing the operands. The type must support one of these operations.
 
 A failed assertion or panic ends the current test as failed. The runner
 continues to the next test. Panics report `panicked: <message>`. Use `panic("...")` to fail

@@ -32,6 +32,16 @@ fn in_impl(ty: &Ty, impl_type: &Ty, assoc_types: &FxHashMap<String, Ty>) -> Ty {
     })
 }
 
+/// The checked operation for a same-type assertion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssertionComparison {
+    Shown,
+    Equality,
+}
+
+/// Internal operand requirement, not a user-definable interface.
+pub(crate) const ASSERTION_COMPARABLE: &str = "Display, Debug or Eq";
+
 /// A method signature within a trait definition.
 #[derive(Clone, Debug)]
 pub struct TraitMethodSig {
@@ -666,6 +676,18 @@ impl TraitRegistry {
     /// its Debug, as an element or a derived function's field is.
     pub fn can_show(&self, ty: &Ty) -> bool {
         self.has_impl("Display", ty) || self.has_impl("Debug", ty)
+    }
+
+    /// Retain the rendered comparison when the type can be shown. A type
+    /// with Eq but no printer is compared by its existing equality operation.
+    pub fn assertion_comparison(&self, ty: &Ty) -> Option<AssertionComparison> {
+        if *ty == Ty::Never || self.can_show(ty) {
+            Some(AssertionComparison::Shown)
+        } else if self.has_impl("Eq", ty) {
+            Some(AssertionComparison::Equality)
+        } else {
+            None
+        }
     }
 
     /// The impl of `trait_name` for `impl_ty` whose trait arguments are
