@@ -259,11 +259,12 @@ pub(super) fn check_expected(
     )
 }
 
-/// Source annotations and struct expressions have two representations of a
-/// concrete ordinary struct: Con(name) and App(Con(name), []). Inference
-/// treats them as the same nominal type, but retains the expression's
-/// original representation in the checked type map. Admit that identity
-/// only for a struct explicitly selected by the owning law context.
+/// Source annotations, struct expressions, and sum constructors have two
+/// representations of a concrete ordinary nominal: Con(name) and
+/// App(Con(name), []). Inference treats them as the same nominal type, but
+/// retains the expression's original representation in the checked type map.
+/// Admit that identity only for a struct or sum explicitly selected by the
+/// owning law context.
 ///
 /// Keep raw signature identity, and compare all other type constructors
 /// and arities structurally. Never use general unification or native ABI
@@ -280,13 +281,26 @@ fn checked_argument_matches(actual: &Ty, expected: &Ty, selected: Option<&TypeRe
             args.is_empty()
                 && con.indexed_origin.is_none()
                 && matches!(head.as_ref(), Ty::Con(other) if other == con)
-                && selected.struct_defs.get(&con.name).is_some_and(|def| {
-                    def.name == con.name && def.generic_params.is_empty() && def.schema.is_none()
-                })
-                && !selected.sum_type_defs.contains_key(&con.name)
                 && !selected.type_aliases.contains_key(&con.name)
                 && !selected.resource_types.contains(&con.name)
                 && !selected.plaintext_types.contains(&con.name)
+                && match (
+                    selected.struct_defs.get(&con.name),
+                    selected.sum_type_defs.get(&con.name),
+                ) {
+                    (Some(def), None) => {
+                        def.name == con.name
+                            && def.generic_params.is_empty()
+                            && def.schema.is_none()
+                    }
+                    (None, Some(def)) => {
+                        def.name == con.name
+                            && def.generic_params.is_empty()
+                            && def.indexed.is_none()
+                            && def.variants.iter().all(|variant| variant.indexed.is_none())
+                    }
+                    _ => false,
+                }
         }
         (Ty::App(head, args), Ty::App(other, expected_args)) => {
             // These are the contextual value applications with nonzero,
@@ -815,6 +829,53 @@ pub(super) fn prove(
 mod checked_argument_tests {
     use super::*;
     use mesh_typeck::ty::TyCon;
+
+    #[test]
+    fn argument_equality_ordinary_selected_sum() {
+        let parsed = mesh_parser::parse("pub type ReadingState do\n  Idle\n  Measured(Int)\nend\n");
+        let checked = mesh_typeck::check(&parsed);
+        assert!(checked.errors.is_empty());
+        let mut selected = TypeRegistry::default();
+        selected.sum_type_defs.insert(
+            "ReadingState".into(),
+            checked.type_registry.sum_type_defs["ReadingState"].clone(),
+        );
+        let bare = Ty::Con(TyCon::new("ReadingState"));
+        let applied = Ty::struct_ty("ReadingState", vec![]);
+        let matches = |actual: &Ty, expected: &Ty| {
+            checked_argument_matches(actual, expected, Some(&selected))
+        };
+        assert!(matches(&bare, &applied));
+        assert!(matches(&applied, &bare));
+        assert!(matches(
+            &Ty::option(applied.clone()),
+            &Ty::option(bare.clone()),
+        ));
+        assert!(matches(
+            &Ty::Tuple(vec![bare, Ty::int()]),
+            &Ty::Tuple(vec![applied, Ty::int()]),
+        ));
+    }
+
+    #[test]
+    fn argument_equality_ordinary_selected_struct() {
+        let parsed = mesh_parser::parse("pub struct Reading do\n  value :: Int\nend\n");
+        let checked = mesh_typeck::check(&parsed);
+        assert!(checked.errors.is_empty());
+        let mut selected = TypeRegistry::default();
+        selected.struct_defs.insert(
+            "Reading".into(),
+            checked.type_registry.struct_defs["Reading"].clone(),
+        );
+        let bare = Ty::Con(TyCon::new("Reading"));
+        let applied = Ty::struct_ty("Reading", vec![]);
+        let matches = |actual: &Ty, expected: &Ty| {
+            checked_argument_matches(actual, expected, Some(&selected))
+        };
+        assert!(matches(&bare, &applied));
+        assert!(matches(&applied, &bare));
+        assert!(matches(&Ty::queue(applied), &Ty::queue(bare)));
+    }
 
     #[test]
     fn argument_equality_recognizes_only_selected_ordinary_struct_representation() {
