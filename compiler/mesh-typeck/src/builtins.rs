@@ -532,6 +532,9 @@ pub fn register_builtins(
     env.insert("Bytes".into(), Scheme::mono(Ty::bytes()));
     env.insert("BytesBuilder".into(), Scheme::mono(Ty::bytes_builder()));
     env.insert("CodecDecoder".into(), Scheme::mono(Ty::codec_decoder()));
+    env.insert("FileSource".into(), Scheme::mono(Ty::file_source()));
+    env.insert("FileReader".into(), Scheme::mono(Ty::file_reader()));
+    env.insert("BinaryWriter".into(), Scheme::mono(Ty::binary_writer()));
     env.insert("DbValue".into(), Scheme::mono(Ty::db_value()));
     env.insert("U64".into(), Scheme::mono(Ty::u64()));
     env.insert("U128".into(), Scheme::mono(Ty::u128()));
@@ -745,6 +748,76 @@ pub fn register_builtins(
     );
 
     // ── Standard library: File I/O functions (Phase 8) ──────────────────
+    env.insert(
+        "file_binary_source_v1".into(),
+        Scheme::mono(Ty::fun(
+            vec![Ty::string(), Ty::int()],
+            Ty::result(Ty::file_source(), Ty::string()),
+        )),
+    );
+    env.insert(
+        "file_open_reader_v1".into(),
+        Scheme::mono(Ty::fun(
+            vec![Ty::file_source()],
+            Ty::result(Ty::file_reader(), Ty::string()),
+        )),
+    );
+    env.insert(
+        "file_reader_read_v1".into(),
+        Scheme::mono(Ty::fun(
+            vec![Ty::file_reader()],
+            Ty::result(Ty::option(Ty::bytes()), Ty::string()),
+        )),
+    );
+    env.insert(
+        "file_reader_finish_v1".into(),
+        Scheme::mono(Ty::fun(
+            vec![Ty::file_reader()],
+            Ty::result(Ty::int(), Ty::string()),
+        )),
+    );
+    env.insert(
+        "file_reader_cancel_v1".into(),
+        Scheme::mono(Ty::fun(
+            vec![Ty::file_reader()],
+            Ty::result(Ty::Tuple(vec![]), Ty::string()),
+        )),
+    );
+    env.insert(
+        "file_open_binary_writer_v1".into(),
+        Scheme::mono(Ty::fun(
+            vec![Ty::string(), Ty::int()],
+            Ty::result(Ty::binary_writer(), Ty::string()),
+        )),
+    );
+    env.insert(
+        "file_open_exact_binary_writer_v1".into(),
+        Scheme::mono(Ty::fun(
+            vec![Ty::string(), Ty::int()],
+            Ty::result(Ty::binary_writer(), Ty::string()),
+        )),
+    );
+    env.insert(
+        "file_writer_write_v1".into(),
+        Scheme::mono(Ty::fun(
+            vec![Ty::binary_writer(), Ty::bytes()],
+            Ty::result(Ty::Tuple(vec![]), Ty::string()),
+        )),
+    );
+    env.insert(
+        "file_writer_finish_v1".into(),
+        Scheme::mono(Ty::fun(
+            vec![Ty::binary_writer()],
+            Ty::result(Ty::int(), Ty::string()),
+        )),
+    );
+    env.insert(
+        "file_writer_cancel_v1".into(),
+        Scheme::mono(Ty::fun(
+            vec![Ty::binary_writer()],
+            Ty::result(Ty::Tuple(vec![]), Ty::string()),
+        )),
+    );
 
     env.insert(
         "file_read".into(),

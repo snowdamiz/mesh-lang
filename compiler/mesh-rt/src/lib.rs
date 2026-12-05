@@ -65,6 +65,7 @@ pub mod db;
 pub mod dist;
 pub mod env;
 pub mod file;
+pub mod file_stream;
 pub mod finance;
 pub mod gc;
 pub mod hash;

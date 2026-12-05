@@ -296,6 +296,56 @@ pub(crate) fn check(
             signatures.entry(operation.to_string()).or_insert(signature);
         }
     }
+    for (operation, modes, formal_types) in [
+        (
+            "open_reader_v1",
+            vec![ParamOwnership::Consume],
+            vec![Some(Ty::file_source())],
+        ),
+        (
+            "reader_read_v1",
+            vec![ParamOwnership::Borrow],
+            vec![Some(Ty::file_reader())],
+        ),
+        (
+            "reader_finish_v1",
+            vec![ParamOwnership::Consume],
+            vec![Some(Ty::file_reader())],
+        ),
+        (
+            "reader_cancel_v1",
+            vec![ParamOwnership::Consume],
+            vec![Some(Ty::file_reader())],
+        ),
+        (
+            "writer_write_v1",
+            vec![ParamOwnership::Borrow, ParamOwnership::Move],
+            vec![Some(Ty::binary_writer()), Some(Ty::bytes())],
+        ),
+        (
+            "writer_finish_v1",
+            vec![ParamOwnership::Consume],
+            vec![Some(Ty::binary_writer())],
+        ),
+        (
+            "writer_cancel_v1",
+            vec![ParamOwnership::Consume],
+            vec![Some(Ty::binary_writer())],
+        ),
+    ] {
+        let signature = FunctionSignature {
+            modes,
+            formal_types,
+        };
+        signatures.insert(format!("File.{operation}"), signature.clone());
+        signatures.insert(format!("file_{operation}"), signature.clone());
+        if stdlib_imports
+            .get(operation)
+            .is_some_and(|module| module == "File")
+        {
+            signatures.entry(operation.to_string()).or_insert(signature);
+        }
+    }
     let bytes_builder = Ty::bytes_builder();
     for name in [
         "bytes_builder_write_u8",

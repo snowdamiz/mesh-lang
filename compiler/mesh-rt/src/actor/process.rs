@@ -324,6 +324,7 @@ pub struct Process {
     pub heap: ActorHeap,
     /// Native decoder state belongs exclusively to this actor.
     pub(crate) codec_decoders: crate::codec::DecoderSlots,
+    pub(crate) file_streams: crate::file_stream::Slots,
 
     /// Embedded calls have no coroutine GC and release their heap on return.
     pub(crate) library_call: bool,
@@ -439,6 +440,7 @@ impl Process {
             mailbox: Mailbox::for_process(pid.local_id(), mailbox_shard),
             heap: ActorHeap::new(),
             codec_decoders: crate::codec::DecoderSlots::default(),
+            file_streams: crate::file_stream::Slots::default(),
             library_call: false,
             collects_at_safepoints: false,
             worker: None,
@@ -486,6 +488,7 @@ impl Process {
             true
         };
         self.codec_decoders.clear();
+        self.file_streams.clear();
         crate::secret::destroy_owned(self.pid);
         transitioned
     }
@@ -508,6 +511,7 @@ impl Process {
         };
         self.exit_finalization_started = true;
         self.codec_decoders.clear();
+        self.file_streams.clear();
         Some(reason)
     }
 }

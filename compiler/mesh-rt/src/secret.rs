@@ -371,6 +371,11 @@ fn destroy_resource_for_current_actor(
     if expected_kind.is_none() && crate::codec::destroy_for_process(&mut process, handle.cast()) {
         return;
     }
+    if expected_kind.is_none()
+        && crate::file_stream::destroy_for_process(&mut process, handle.cast())
+    {
+        return;
+    }
     destroy_resource_for_process(&process, handle, expected_kind);
 }
 

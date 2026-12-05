@@ -1994,6 +1994,76 @@ fn build_stdlib_modules(test_builtins: bool) -> StdlibModules {
             Ty::result(Ty::Tuple(vec![]), Ty::string()),
         )),
     );
+    file_mod.insert(
+        "binary_source_v1".into(),
+        Scheme::mono(Ty::fun(
+            vec![Ty::string(), Ty::int()],
+            Ty::result(Ty::file_source(), Ty::string()),
+        )),
+    );
+    file_mod.insert(
+        "open_reader_v1".into(),
+        Scheme::mono(Ty::fun(
+            vec![Ty::file_source()],
+            Ty::result(Ty::file_reader(), Ty::string()),
+        )),
+    );
+    file_mod.insert(
+        "reader_read_v1".into(),
+        Scheme::mono(Ty::fun(
+            vec![Ty::file_reader()],
+            Ty::result(Ty::option(Ty::bytes()), Ty::string()),
+        )),
+    );
+    file_mod.insert(
+        "reader_finish_v1".into(),
+        Scheme::mono(Ty::fun(
+            vec![Ty::file_reader()],
+            Ty::result(Ty::int(), Ty::string()),
+        )),
+    );
+    file_mod.insert(
+        "reader_cancel_v1".into(),
+        Scheme::mono(Ty::fun(
+            vec![Ty::file_reader()],
+            Ty::result(Ty::Tuple(vec![]), Ty::string()),
+        )),
+    );
+    file_mod.insert(
+        "open_binary_writer_v1".into(),
+        Scheme::mono(Ty::fun(
+            vec![Ty::string(), Ty::int()],
+            Ty::result(Ty::binary_writer(), Ty::string()),
+        )),
+    );
+    file_mod.insert(
+        "open_exact_binary_writer_v1".into(),
+        Scheme::mono(Ty::fun(
+            vec![Ty::string(), Ty::int()],
+            Ty::result(Ty::binary_writer(), Ty::string()),
+        )),
+    );
+    file_mod.insert(
+        "writer_write_v1".into(),
+        Scheme::mono(Ty::fun(
+            vec![Ty::binary_writer(), Ty::bytes()],
+            Ty::result(Ty::Tuple(vec![]), Ty::string()),
+        )),
+    );
+    file_mod.insert(
+        "writer_finish_v1".into(),
+        Scheme::mono(Ty::fun(
+            vec![Ty::binary_writer()],
+            Ty::result(Ty::int(), Ty::string()),
+        )),
+    );
+    file_mod.insert(
+        "writer_cancel_v1".into(),
+        Scheme::mono(Ty::fun(
+            vec![Ty::binary_writer()],
+            Ty::result(Ty::Tuple(vec![]), Ty::string()),
+        )),
+    );
     modules.insert("File".to_string(), file_mod);
 
     // ── Collection modules (Phase 8 Plan 02) ─────────────────────────
@@ -5783,6 +5853,9 @@ fn register_crypto_v2_types(type_registry: &mut TypeRegistry) {
     for resource in [
         "BytesBuilder",
         "CodecDecoder",
+        "FileSource",
+        "FileReader",
+        "BinaryWriter",
         "SecretMap",
         "StorageKey",
         "X25519PrivateKey",
