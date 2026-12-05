@@ -12337,6 +12337,7 @@ fn infer_if(
         )?;
     }
 
+    env.push_scope();
     let then_ty = infer_body(
         ctx,
         env,
@@ -12346,6 +12347,7 @@ fn infer_if(
         trait_registry,
         fn_constraints,
     );
+    env.pop_scope();
 
     if let Some(else_branch) = if_.else_branch() {
         let else_ty = if let Some(else_if) = else_branch.if_expr() {
@@ -12359,7 +12361,8 @@ fn infer_if(
                 fn_constraints,
             )?
         } else {
-            infer_body(
+            env.push_scope();
+            let body_ty = infer_body(
                 ctx,
                 env,
                 else_branch.block(),
@@ -12367,7 +12370,9 @@ fn infer_if(
                 type_registry,
                 trait_registry,
                 fn_constraints,
-            )
+            );
+            env.pop_scope();
+            body_ty
         };
 
         let origin = ConstraintOrigin::IfBranches {
@@ -17659,6 +17664,53 @@ fn infer_json_expr(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_if_branches_restore_local_frame() {
+        let parse = mesh_parser::parse(
+            "fn adjust(base :: Int) -> Int do
+                if base > 10 do
+                    let extra = 2
+                    base + extra
+                else if base > 5 do
+                    let bonus = 3
+                    base + bonus
+                else
+                    let minimum = 4
+                    base + minimum
+                end
+            end",
+        );
+        assert!(parse.errors().is_empty(), "{:?}", parse.errors());
+        let checked = crate::check(&parse);
+        assert!(checked.errors.is_empty(), "{:?}", checked.errors);
+
+        let body = parse.tree().fn_defs().next().unwrap().body().unwrap();
+        let expression = body.syntax().children().find_map(Expr::cast).unwrap();
+        let mut ctx = InferCtx::new();
+        let mut env = TypeEnv::new();
+        let mut traits = TraitRegistry::new();
+        builtins::register_builtins(&mut ctx, &mut env, &mut traits);
+        env.push_scope();
+        env.insert("base".into(), Scheme::mono(Ty::int()));
+        let depth = env.depth();
+        let names: FxHashSet<_> = env.names().cloned().collect();
+
+        let result = infer_expr(
+            &mut ctx,
+            &mut env,
+            &expression,
+            &mut FxHashMap::default(),
+            &TypeRegistry::new(),
+            &traits,
+            &FxHashMap::default(),
+        )
+        .unwrap();
+        assert!(ctx.errors.is_empty(), "{:?}", ctx.errors);
+        assert_eq!(ctx.resolve(result), Ty::int());
+        assert_eq!(env.depth(), depth);
+        assert_eq!(env.names().cloned().collect::<FxHashSet<_>>(), names);
+    }
 
     /// Abstract patterns read as they are written: an or-pattern's
     /// alternatives joined by `|` (the witnesses a missing-pattern error
