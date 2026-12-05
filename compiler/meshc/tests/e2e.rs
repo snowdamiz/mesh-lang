@@ -6684,6 +6684,104 @@ fn e2e_bytes_operations() {
     );
 }
 
+/// File v1: a compiled actor copies large binary and empty files, then abandons
+/// a reader, while an independent actor also makes progress on one worker.
+#[test]
+fn e2e_file_stream_v1_ordinary_copy() {
+    let temp = tempfile::tempdir().expect("failed to create temp dir");
+    let project = temp.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(
+        project.join("main.mpl"),
+        read_fixture("file_stream_v1/main.mpl"),
+    )
+    .unwrap();
+
+    let mut state = 0x1234_5678_u32;
+    let input: Vec<u8> = (0..24 * 1024 * 1024)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        })
+        .collect();
+    std::fs::write(temp.path().join("input.bin"), &input).unwrap();
+    std::fs::write(temp.path().join("empty.bin"), []).unwrap();
+
+    let binary = project
+        .join("file-stream-v1")
+        .with_extension(std::env::consts::EXE_EXTENSION);
+    let build = Command::new(find_meshc())
+        .arg("build")
+        .arg(&project)
+        .arg("-o")
+        .arg(&binary)
+        .output()
+        .expect("failed to invoke meshc");
+    assert!(
+        build.status.success(),
+        "{}",
+        artifacts::command_output_text(&build)
+    );
+
+    let child = Command::new(&binary)
+        .current_dir(temp.path())
+        .env("MESH_FILE_V1_ACTIVE_DRIVERS", "2")
+        .env("MESH_FILE_V1_OBSERVE", "1")
+        .env("MESH_SCHEDULER_MIN_WORKERS", "1")
+        .env("MESH_SCHEDULER_MAX_WORKERS", "1")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("failed to run file stream fixture");
+    let run = artifacts::wait_with_timeout(child, std::time::Duration::from_secs(60))
+        .unwrap_or_else(|timed_out| panic!("{timed_out}"));
+    assert!(
+        run.status.success(),
+        "{}",
+        artifacts::command_output_text(&run)
+    );
+
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let progress = "independent actor progressed";
+    assert_eq!(
+        stdout.lines().filter(|line| *line == progress).count(),
+        1,
+        "{stdout}"
+    );
+    // The independent actor need not print at a particular point in the copy.
+    let completion: Vec<_> = stdout.lines().filter(|line| *line != progress).collect();
+    assert_eq!(
+        completion,
+        [
+            "counts 25165824 25165824",
+            "large complete",
+            "counts 0 0",
+            "empty complete",
+            "scope complete"
+        ]
+    );
+
+    let output = std::fs::read(temp.path().join("output.bin")).unwrap();
+    assert!(
+        output == input,
+        "binary copy differs: expected {} bytes, got {}",
+        input.len(),
+        output.len()
+    );
+    assert!(std::fs::read(temp.path().join("empty-out.bin"))
+        .unwrap()
+        .is_empty());
+
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    let count = |event| stderr.lines().filter(|line| *line == event).count();
+    assert_eq!(count("file-v1 driver admitted"), 5);
+    assert_eq!(count("file-v1 file opened"), 5);
+    assert_eq!(count("file-v1 file closed terminal"), 4);
+    // All four explicit finishes release before replying; the fifth driver
+    // closes asynchronously on scope abandonment, possibly at process exit.
+    assert!((4..=5).contains(&count("file-v1 driver released")));
+}
+
 #[test]
 fn e2e_utf8_byte_length() {
     let project = tempfile::tempdir().unwrap();

@@ -664,6 +664,16 @@ impl<'a> Lowerer<'a> {
             if name.starts_with("crypto_")
                 || name.starts_with("bytes_builder_")
                 || name.starts_with("codec_decoder_")
+                || matches!(
+                    name.as_str(),
+                    "file_open_reader_v1"
+                        | "file_reader_read_v1"
+                        | "file_reader_finish_v1"
+                        | "file_reader_cancel_v1"
+                        | "file_writer_write_v1"
+                        | "file_writer_finish_v1"
+                        | "file_writer_cancel_v1"
+                )
             {
                 ownership_signatures
                     .entry(format!("mesh_{name}"))
@@ -2201,6 +2211,46 @@ impl<'a> Lowerer<'a> {
             MirType::FnPtr(vec![MirType::Ptr], Box::new(MirType::Ptr)),
         );
         // File I/O functions
+        self.known_functions.insert(
+            "mesh_file_binary_source_v1".into(),
+            MirType::FnPtr(vec![MirType::String, MirType::Int], Box::new(MirType::Ptr)),
+        );
+        self.known_functions.insert(
+            "mesh_file_open_reader_v1".into(),
+            MirType::FnPtr(vec![MirType::Ptr], Box::new(MirType::Ptr)),
+        );
+        self.known_functions.insert(
+            "mesh_file_reader_read_v1".into(),
+            MirType::FnPtr(vec![MirType::Ptr], Box::new(MirType::Ptr)),
+        );
+        self.known_functions.insert(
+            "mesh_file_reader_finish_v1".into(),
+            MirType::FnPtr(vec![MirType::Ptr], Box::new(MirType::Ptr)),
+        );
+        self.known_functions.insert(
+            "mesh_file_reader_cancel_v1".into(),
+            MirType::FnPtr(vec![MirType::Ptr], Box::new(MirType::Ptr)),
+        );
+        self.known_functions.insert(
+            "mesh_file_open_binary_writer_v1".into(),
+            MirType::FnPtr(vec![MirType::String, MirType::Int], Box::new(MirType::Ptr)),
+        );
+        self.known_functions.insert(
+            "mesh_file_open_exact_binary_writer_v1".into(),
+            MirType::FnPtr(vec![MirType::String, MirType::Int], Box::new(MirType::Ptr)),
+        );
+        self.known_functions.insert(
+            "mesh_file_writer_write_v1".into(),
+            MirType::FnPtr(vec![MirType::Ptr, MirType::Ptr], Box::new(MirType::Ptr)),
+        );
+        self.known_functions.insert(
+            "mesh_file_writer_finish_v1".into(),
+            MirType::FnPtr(vec![MirType::Ptr], Box::new(MirType::Ptr)),
+        );
+        self.known_functions.insert(
+            "mesh_file_writer_cancel_v1".into(),
+            MirType::FnPtr(vec![MirType::Ptr], Box::new(MirType::Ptr)),
+        );
         self.known_functions.insert(
             "mesh_file_read".to_string(),
             MirType::FnPtr(vec![MirType::String], Box::new(MirType::Ptr)),
@@ -15231,6 +15281,16 @@ fn map_builtin_name(name: &str) -> String {
         "string_to_float" => "mesh_string_to_float".to_string(),
         // File I/O functions
         "file_read" => "mesh_file_read".to_string(),
+        "file_binary_source_v1" => "mesh_file_binary_source_v1".to_string(),
+        "file_open_reader_v1" => "mesh_file_open_reader_v1".to_string(),
+        "file_reader_read_v1" => "mesh_file_reader_read_v1".to_string(),
+        "file_reader_finish_v1" => "mesh_file_reader_finish_v1".to_string(),
+        "file_reader_cancel_v1" => "mesh_file_reader_cancel_v1".to_string(),
+        "file_open_binary_writer_v1" => "mesh_file_open_binary_writer_v1".to_string(),
+        "file_open_exact_binary_writer_v1" => "mesh_file_open_exact_binary_writer_v1".to_string(),
+        "file_writer_write_v1" => "mesh_file_writer_write_v1".to_string(),
+        "file_writer_finish_v1" => "mesh_file_writer_finish_v1".to_string(),
+        "file_writer_cancel_v1" => "mesh_file_writer_cancel_v1".to_string(),
         "file_read_bytes" => "mesh_file_read_bytes".to_string(),
         "file_write_bytes" => "mesh_file_write_bytes".to_string(),
         "file_size" => "mesh_file_size".to_string(),

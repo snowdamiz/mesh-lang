@@ -835,6 +835,46 @@ fn runtime_symbols() -> Vec<(&'static str, *const ())> {
             "mesh_expr_value",
             mesh_rt::db::expr::mesh_expr_value as *const (),
         ),
+        (
+            "mesh_file_binary_source_v1",
+            mesh_rt::file_stream::mesh_file_binary_source_v1 as *const (),
+        ),
+        (
+            "mesh_file_open_reader_v1",
+            mesh_rt::file_stream::mesh_file_open_reader_v1 as *const (),
+        ),
+        (
+            "mesh_file_reader_read_v1",
+            mesh_rt::file_stream::mesh_file_reader_read_v1 as *const (),
+        ),
+        (
+            "mesh_file_reader_finish_v1",
+            mesh_rt::file_stream::mesh_file_reader_finish_v1 as *const (),
+        ),
+        (
+            "mesh_file_reader_cancel_v1",
+            mesh_rt::file_stream::mesh_file_reader_cancel_v1 as *const (),
+        ),
+        (
+            "mesh_file_open_binary_writer_v1",
+            mesh_rt::file_stream::mesh_file_open_binary_writer_v1 as *const (),
+        ),
+        (
+            "mesh_file_open_exact_binary_writer_v1",
+            mesh_rt::file_stream::mesh_file_open_exact_binary_writer_v1 as *const (),
+        ),
+        (
+            "mesh_file_writer_write_v1",
+            mesh_rt::file_stream::mesh_file_writer_write_v1 as *const (),
+        ),
+        (
+            "mesh_file_writer_finish_v1",
+            mesh_rt::file_stream::mesh_file_writer_finish_v1 as *const (),
+        ),
+        (
+            "mesh_file_writer_cancel_v1",
+            mesh_rt::file_stream::mesh_file_writer_cancel_v1 as *const (),
+        ),
         ("mesh_file_append", mesh_rt::mesh_file_append as *const ()),
         ("mesh_file_delete", mesh_rt::mesh_file_delete as *const ()),
         ("mesh_file_exists", mesh_rt::mesh_file_exists as *const ()),

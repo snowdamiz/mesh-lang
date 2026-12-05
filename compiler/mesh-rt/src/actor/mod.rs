@@ -147,6 +147,31 @@ pub(crate) fn cooperative_channel<T>() -> (CooperativeSender<T>, std::sync::mpsc
     (CooperativeSender { sender, waiter }, receiver)
 }
 
+/// Receive a single native reply without registering a per-demand timer.
+pub(crate) fn cooperative_recv<T>(
+    receiver: &std::sync::mpsc::Receiver<T>,
+) -> Result<T, std::sync::mpsc::RecvError> {
+    use std::sync::mpsc::{RecvError, TryRecvError};
+    let in_coroutine = stack::CURRENT_YIELDER.with(|current| current.yielder.get().is_some());
+    if !in_coroutine {
+        return receiver.recv();
+    }
+    let (_, me) = running_process();
+    loop {
+        me.lock().set_live_state(ProcessState::Waiting);
+        let answer = match receiver.try_recv() {
+            Ok(value) => Some(Ok(value)),
+            Err(TryRecvError::Disconnected) => Some(Err(RecvError)),
+            Err(TryRecvError::Empty) => None,
+        };
+        if let Some(answer) = answer {
+            me.lock().set_live_state(ProcessState::Ready);
+            return answer;
+        }
+        stack::yield_current();
+    }
+}
+
 /// Receive a reply with a monotonic timeout while yielding a Mesh coroutine.
 ///
 /// This is the scheduler-aware equivalent of `Receiver::recv_timeout`: an

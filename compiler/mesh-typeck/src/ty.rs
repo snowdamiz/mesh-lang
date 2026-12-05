@@ -322,6 +322,18 @@ impl Ty {
         Ty::Con(TyCon::new("CodecDecoder"))
     }
 
+    pub fn file_source() -> Ty {
+        Ty::Con(TyCon::new("FileSource"))
+    }
+
+    pub fn file_reader() -> Ty {
+        Ty::Con(TyCon::new("FileReader"))
+    }
+
+    pub fn binary_writer() -> Ty {
+        Ty::Con(TyCon::new("BinaryWriter"))
+    }
+
     pub fn bytes_builder() -> Ty {
         Ty::Con(TyCon::new("BytesBuilder"))
     }
