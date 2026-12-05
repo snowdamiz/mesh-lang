@@ -4,6 +4,7 @@ use std::fs::{self, File};
 use std::io;
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::process::CommandExt;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -69,6 +70,56 @@ pub(super) fn await_subscription(worker: &Worker, after: u64) -> Value {
     })
 }
 
+fn wait_due_completion(proof: &Proof<'_>, worker: &Worker, label: &str) -> Value {
+    match catch_unwind(AssertUnwindSafe(|| proof.wait_state(label, "completed"))) {
+        Ok(job) => job,
+        Err(payload) => {
+            // Sample before worker/proof teardown; diagnostics must not replace the panic.
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                let wakeups = worker.status().and_then(|report| {
+                    let wake = report.get("wakeups")?.as_object()?;
+                    Some(json!({
+                        "subscribed": wake.get("subscribed").and_then(Value::as_bool),
+                        "subscriptions": wake.get("subscriptions").and_then(Value::as_u64),
+                        "subscription_scans": wake.get("subscription_scans").and_then(Value::as_u64),
+                        "notification_scans": wake.get("notification_scans").and_then(Value::as_u64),
+                        "due_scans": wake.get("due_scans").and_then(Value::as_u64),
+                        "fallback_scans": wake.get("fallback_scans").and_then(Value::as_u64),
+                    }))
+                });
+                eprintln!(
+                    "{label} completion wait diagnostic wakeups: {}",
+                    json!(wakeups)
+                );
+
+                let snapshot = proof.sql_result(&format!(
+                    "SELECT jsonb_build_object(
+                        'db_now_ms', mesh_jobs.now_ms(),
+                        'job', (SELECT jsonb_build_object(
+                            'state', state, 'attempt', attempt, 'scheduled_at_ms', scheduled_at_ms)
+                            FROM mesh_jobs.jobs WHERE namespace={} AND args->>'label'={}
+                            ORDER BY position LIMIT 1),
+                        'effects', (SELECT jsonb_build_object(
+                            'count', count(*),
+                            'min_attempt', min((context->>'attempt')::bigint),
+                            'max_attempt', max((context->>'attempt')::bigint))
+                            FROM {}.effects WHERE label={}))",
+                    quoted(&proof.namespace),
+                    quoted(label),
+                    proof.namespace,
+                    quoted(label),
+                ));
+                match snapshot {
+                    Ok(snapshot) => eprintln!("{label} completion wait diagnostic DB: {snapshot}"),
+                    // Do not log sql_result's error, which can include connection details.
+                    Err(_) => eprintln!("{label} completion wait diagnostic DB: unavailable"),
+                }
+            }));
+            resume_unwind(payload);
+        }
+    }
+}
+
 pub(super) fn prove(proof: &Proof<'_>) {
     let mut worker =
         proof.worker_with_config("wake-single", false, config(proof, 60_000, true, false));
@@ -125,13 +176,13 @@ pub(super) fn prove(proof: &Proof<'_>) {
         publisher(proof, "enqueue", &scheduled)["state"],
         "scheduled"
     );
-    let due = proof.wait_state("wake-scheduled", "completed");
+    let due = wait_due_completion(proof, &worker, "wake-scheduled");
     assert!(due["attempted_at_ms"].as_i64().unwrap() >= due["scheduled_at_ms"].as_i64().unwrap());
     baseline = wake_status(&worker, |wake| {
         counter(wake, "due_scans") > counter(&baseline, "due_scans")
     });
     publisher(proof, "enqueue", &spec("wake-retry"));
-    let retry = proof.wait_state("wake-retry", "completed");
+    let retry = wait_due_completion(proof, &worker, "wake-retry");
     assert_eq!(retry["attempt"], 2);
     let timed = wake_status(&worker, |wake| {
         counter(wake, "due_scans") > counter(&baseline, "due_scans")
