@@ -9,7 +9,7 @@ use rowan::TextRange;
 use rustc_hash::FxHashMap;
 
 use crate::ty::Scheme;
-use crate::FunctionReference;
+use crate::{FunctionReference, TestAssertion};
 
 pub(crate) struct Binding {
     pub scheme: Scheme,
@@ -51,6 +51,15 @@ impl TypeEnv {
     /// Insert a name-scheme binding into the current (topmost) scope.
     pub fn insert(&mut self, name: String, scheme: Scheme) {
         self.insert_binding(name, scheme, None, None);
+    }
+
+    pub(crate) fn insert_test_assertion(&mut self, assertion: TestAssertion, scheme: Scheme) {
+        self.insert_binding(
+            assertion.name().into(),
+            scheme,
+            Some(FunctionReference::TestAssertion(assertion)),
+            None,
+        );
     }
 
     pub(crate) fn insert_function_definition(&mut self, name: String, scheme: Scheme) {

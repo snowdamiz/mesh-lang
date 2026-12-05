@@ -1396,6 +1396,9 @@ fn collect_inferred_fn_usage_types(
             let Some(reference) = typeck.function_references.get(&range) else {
                 continue;
             };
+            if matches!(reference, mesh_typeck::FunctionReference::TestAssertion(_)) {
+                continue;
+            }
             let name = reference.name();
             if !candidate_names.contains(name) {
                 continue;

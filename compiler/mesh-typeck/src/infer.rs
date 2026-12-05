@@ -41,7 +41,8 @@ use crate::traits::{
 use crate::ty::{NatIndex, Scheme, Ty, TyCon, TyVar};
 use crate::unify::{DeriveNeed, EarlyReturn, ImplChoice, InferCtx, MethodParam, PendingField};
 use crate::{
-    ClusteredRouteReplicationCount, ClusteredRouteWrapperMetadata, ImportContext, TypeckResult,
+    ClusteredRouteReplicationCount, ClusteredRouteWrapperMetadata, FunctionReference,
+    ImportContext, TestAssertion, TypeckResult,
 };
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -9201,6 +9202,8 @@ fn infer_let_binding(
             let function = ctx
                 .function_references
                 .get(&init_expr.syntax().text_range())
+                // Compiler-expanded assertions are direct calls, not function aliases.
+                .filter(|reference| !matches!(reference, FunctionReference::TestAssertion(_)))
                 .cloned();
             env.insert_binding(name, scheme, function, Some(let_.syntax().text_range()));
         }
@@ -11953,23 +11956,19 @@ fn check_call(
 
     // The assertion builtins compare rendered values when supported, or
     // otherwise require the same equality operation as ==.
-    if let (Expr::NameRef(name), Some(arg)) = (callee_expr, arg_types.first()) {
-        if let Some(name) = name.text() {
-            let builtin = match name.as_str() {
-                "assert_eq" => Some(TyVar(99003)),
-                "assert_ne" => Some(TyVar(99004)),
-                _ => None,
-            };
-            if builtin
-                .is_some_and(|var| env.lookup(&name).is_some_and(|scheme| scheme.vars == [var]))
-            {
-                ctx.operand_traits.push((
-                    arg.clone(),
-                    ASSERTION_COMPARABLE.to_string(),
-                    origin.clone(),
-                ));
-            }
-        }
+    if let (
+        Some(FunctionReference::TestAssertion(TestAssertion::Equal | TestAssertion::NotEqual)),
+        Some(arg),
+    ) = (
+        ctx.function_references
+            .get(&callee_expr.syntax().text_range()),
+        arg_types.first(),
+    ) {
+        ctx.operand_traits.push((
+            arg.clone(),
+            ASSERTION_COMPARABLE.to_string(),
+            origin.clone(),
+        ));
     }
 
     // `String.from(x)` shows `x` as interpolating it would: x needs Display.

@@ -334,10 +334,34 @@ pub struct ClusteredRouteWrapperMetadata {
 
 // ── TypeckResult ────────────────────────────────────────────────────────
 
+/// The test assertions whose direct calls the compiler expands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TestAssertion {
+    Assert,
+    Equal,
+    NotEqual,
+    Raises,
+    FailMessage,
+}
+
+impl TestAssertion {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Assert => "assert",
+            Self::Equal => "assert_eq",
+            Self::NotEqual => "assert_ne",
+            Self::Raises => "assert_raises",
+            Self::FailMessage => "test_fail_msg",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum FunctionReference {
     Defined(String),
     Imported(String),
+    /// A direct reference to a registered test assertion, not a user function.
+    TestAssertion(TestAssertion),
     /// An explicitly selected, already checked law-only helper's exact MIR symbol.
     LawHelper(String),
 }
@@ -346,6 +370,7 @@ impl FunctionReference {
     pub fn name(&self) -> &str {
         match self {
             Self::Defined(name) | Self::Imported(name) | Self::LawHelper(name) => name,
+            Self::TestAssertion(assertion) => assertion.name(),
         }
     }
 }
@@ -361,7 +386,7 @@ pub struct TypeckResult {
     // Nominal/variant pairs whose complete layouts were retained but whose
     // conflicting lexical bindings were withheld in an isolated law.
     pub(crate) layout_only_nominal_constructors: Vec<(String, String)>,
-    /// References resolved to a top-level function and its selected arity.
+    /// References resolved to a top-level function, selected arity or direct test assertion.
     pub function_references: FxHashMap<TextRange, FunctionReference>,
     /// Each name reference bound by a named let, mapped to that declaration.
     pub let_references: FxHashMap<TextRange, TextRange>,
