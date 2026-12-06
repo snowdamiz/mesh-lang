@@ -120,7 +120,7 @@ async function startClient(meshcPath: string, context: ExtensionContext) {
     args: ["lsp"],
   };
 
-  const watcher = workspace.createFileSystemWatcher("**/{*.mpl,*.law,mesh.toml}");
+  const watcher = workspace.createFileSystemWatcher("**/{*.mpl,*.law,mesh.toml,mesh.lock}");
   context.subscriptions.push(watcher);
 
   const clientOptions: LanguageClientOptions = {

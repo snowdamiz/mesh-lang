@@ -504,12 +504,18 @@ runtime_roots = [
 if not vsix_path.is_file():
     raise SystemExit(f"VSIX is missing: {vsix_path}")
 
+errors = []
 with zipfile.ZipFile(vsix_path) as archive:
     entries = sorted(info.filename for info in archive.infolist())
+    if "extension/out/extension.js" in entries:
+        watcher_call = b'createFileSystemWatcher("**/{*.mpl,*.law,mesh.toml,mesh.lock}")'
+        if watcher_call not in archive.read("extension/out/extension.js"):
+            errors.append("packaged extension must watch .mpl, .law, mesh.toml and mesh.lock")
+        else:
+            print("ok: packaged extension watcher includes mesh.lock")
 
 manifest_path.write_text("\n".join(entries) + "\n")
 entry_set = set(entries)
-errors = []
 
 for required_entry in required_entries:
     if required_entry not in entry_set:
