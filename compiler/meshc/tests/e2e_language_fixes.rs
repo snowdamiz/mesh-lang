@@ -1447,6 +1447,116 @@ end
     assert_eq!(run(source), "5 7 7\n");
 }
 
+#[test]
+fn never_returning_list_callbacks_are_not_called_on_empty_lists() {
+    let source = r##"
+fn main() do
+  let xs :: List<Int> = []
+  let mapped = List.map(xs, fn x -> panic("unused map") end)
+  let filtered = List.filter(xs, fn x -> panic("unused filter") end)
+  let reduced = List.reduce(xs, 7, fn a, x -> panic("unused reduce") end)
+  let flattened = List.flat_map(xs, fn x -> panic("unused flat_map") end)
+  let found = List.find(xs, fn x -> panic("unused find") end)
+  let any = List.any(xs, fn x -> panic("unused any") end)
+  let all = List.all(xs, fn x -> panic("unused all") end)
+  let sorted = List.sort(xs, fn a, b -> panic("unused sort") end)
+  println("#{List.length(mapped)} #{filtered} #{reduced} #{List.length(flattened)} #{found} #{any} #{all} #{sorted}")
+  let normal = List.map([1, 2], fn x -> if x == 0 do panic("zero") else x * 10 end end)
+  println("#{normal}")
+end
+"##;
+    for opt in ["0", "2"] {
+        let built = build_with_args(source, &["--opt-level", opt]);
+        assert_eq!(run_built(&built), "0 [] 7 0 None false true []\n[10, 20]\n");
+    }
+}
+
+#[test]
+fn never_returning_range_callbacks_are_not_called_on_empty_ranges() {
+    let source = r##"
+fn main() do
+  let mapped = Range.map(2..2, fn x -> panic("unused map") end)
+  let filtered = Range.filter(2..2, fn x -> panic("unused filter") end)
+  println("#{List.length(mapped)} #{filtered}")
+  println("#{Range.map(1..3, fn x -> x * 10 end)} #{Range.filter(1..4, fn x -> x > 1 end)}")
+end
+"##;
+    for opt in ["0", "2"] {
+        let built = build_with_args(source, &["--opt-level", opt]);
+        assert_eq!(run_built(&built), "0 []\n[10, 20] [2, 3]\n");
+    }
+}
+
+#[test]
+fn never_returning_iter_callbacks_are_not_called_on_empty_iterators() {
+    let source = r##"
+fn main() do
+  let xs :: List<Int> = []
+  let mapped = List.collect(Iter.map(Iter.from(xs), fn x -> panic("unused map") end))
+  let filtered = List.collect(Iter.filter(Iter.from(xs), fn x -> panic("unused filter") end))
+  let reduced = Iter.reduce(Iter.from(xs), 7, fn a, x -> panic("unused reduce") end)
+  let found = Iter.find(Iter.from(xs), fn x -> panic("unused find") end)
+  let any = Iter.any(Iter.from(xs), fn x -> panic("unused any") end)
+  let all = Iter.all(Iter.from(xs), fn x -> panic("unused all") end)
+  println("#{List.length(mapped)} #{filtered} #{reduced} #{found} #{any} #{all}")
+  let normal = List.collect(Iter.map(Iter.from([1, 2]), fn x -> x * 10 end))
+  println("#{normal}")
+end
+"##;
+    for opt in ["0", "2"] {
+        let built = build_with_args(source, &["--opt-level", opt]);
+        assert_eq!(run_built(&built), "0 [] 7 None false true\n[10, 20]\n");
+    }
+}
+
+#[test]
+fn never_returning_callbacks_panic_when_called() {
+    for call in [
+        r#"List.map([1], fn x -> panic("taken callback") end)"#,
+        r#"Range.map(1..2, fn x -> panic("taken callback") end)"#,
+        r#"List.collect(Iter.map(Iter.from([1]), fn x -> panic("taken callback") end))"#,
+    ] {
+        let source = format!("fn main() do\n  println(\"before\")\n  let result = {call}\n  println(\"after\")\nend\n");
+        for opt in ["0", "2"] {
+            let (status, stdout, stderr) = run_status(&source, &["--opt-level", opt]);
+            assert_eq!(status, Some(101), "{call} -O{opt}: {stderr}");
+            assert_eq!(stdout, "before\n", "{call} -O{opt}");
+            assert!(
+                stderr.contains("R0001") && stderr.contains("taken callback"),
+                "{stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn never_returning_call_operands_preserve_evaluation_order() {
+    let source = r##"
+fn mark(label :: String) -> Int do
+  println(label)
+  1
+end
+
+fn mark_bool() -> Bool do
+  println("skipped")
+  true
+end
+
+fn choose() -> Int do
+  Math.max(mark("first"), return 42)
+end
+
+fn main() do
+  println("#{false && mark_bool()} #{true || mark_bool()}")
+  println("#{choose()}")
+end
+"##;
+    for opt in ["0", "2"] {
+        let built = build_with_args(source, &["--opt-level", opt]);
+        assert_eq!(run_built(&built), "false true\nfirst\n42\n");
+    }
+}
+
 // ── Actors ─────────────────────────────────────────────────────────────
 
 /// Lines of output, sorted: separate actors print in no fixed order.

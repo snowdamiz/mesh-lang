@@ -16676,8 +16676,16 @@ fn eager_operands(expr: &mut MirExpr) -> Vec<&mut MirExpr> {
         | MirExpr::ForInIterator {
             iterator: operand, ..
         } => vec![operand],
-        MirExpr::Call { func, args, .. }
-        | MirExpr::ClosureCall {
+        MirExpr::Call { func, args, .. } => {
+            // A bare callee name has no evaluation effects. In particular,
+            // an inline builtin is not a standalone function value.
+            if matches!(func.as_ref(), MirExpr::Var(..)) {
+                args.iter_mut().collect()
+            } else {
+                std::iter::once(&mut **func).chain(args).collect()
+            }
+        }
+        MirExpr::ClosureCall {
             closure: func,
             args,
             ..
