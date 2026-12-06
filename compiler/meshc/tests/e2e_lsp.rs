@@ -862,6 +862,372 @@ fn lsp_json_rpc_override_entry_flow() {
         session.failure_context("exit")
     );
 }
+fn a2_lsp_cli(project: &Path, args: &[&str], status: i32) -> std::process::Output {
+    let output = Command::new(meshc_bin())
+        .current_dir(project)
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(status), "{args:?}: {output:?}");
+    output
+}
+
+fn a2_ndjson(output: &std::process::Output) -> Vec<Value> {
+    assert!(output.stdout.is_empty(), "{output:?}");
+    std::str::from_utf8(&output.stderr)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn a2_codes(diagnostics: &[Value]) -> Vec<&str> {
+    let mut codes: Vec<_> = diagnostics
+        .iter()
+        .map(|d| d["code"].as_str().unwrap())
+        .collect();
+    codes.sort_unstable();
+    codes
+}
+
+fn a2_utf16_position(source: &str, byte: usize) -> Value {
+    let prefix = &source[..byte];
+    json!({
+        "line": prefix.matches('\n').count(),
+        "character": prefix.rsplit('\n').next().unwrap().encode_utf16().count(),
+    })
+}
+
+fn a2_byte_position(source: &str, position: &Value) -> usize {
+    let line = position["line"].as_u64().unwrap() as usize;
+    let character = position["character"].as_u64().unwrap() as usize;
+    let offset: usize = source.split_inclusive('\n').take(line).map(str::len).sum();
+    let mut units = 0;
+    let line_source = source.split_inclusive('\n').nth(line).unwrap();
+    for (byte, ch) in line_source.char_indices() {
+        if units == character {
+            return offset + byte;
+        }
+        assert!(
+            units < character,
+            "position must be at a character boundary"
+        );
+        units += ch.len_utf16();
+    }
+    assert_eq!(units, character);
+    offset + line_source.len()
+}
+
+fn a2_open(session: &mut LspSession, uri: &str, source: &str) {
+    session.notify(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {"uri": uri, "languageId": "mesh", "version": 1, "text": source}
+        }),
+    );
+}
+
+fn a2_change(session: &mut LspSession, uri: &str, version: u32, source: &str) {
+    session.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument": {"uri": uri, "version": version},
+            "contentChanges": [{"text": source}]
+        }),
+    );
+}
+
+fn a2_wait_codes(session: &mut LspSession, uri: &str, codes: &[&str]) -> Vec<Value> {
+    let message = session.recv_matching(&format!("diagnostics {codes:?} for {uri}"), |value| {
+        value["method"] == "textDocument/publishDiagnostics"
+            && value["params"]["uri"] == uri
+            && value["params"]["diagnostics"]
+                .as_array()
+                .is_some_and(|d| a2_codes(d) == codes)
+    });
+    message["params"]["diagnostics"].as_array().unwrap().clone()
+}
+
+fn a2_initialize(session: &mut LspSession, project: &Path) {
+    session.request(
+        "initialize",
+        json!({
+            "processId": Value::Null,
+            "rootUri": file_uri(project),
+            "capabilities": {},
+        }),
+    );
+    session.notify("initialized", json!({}));
+}
+
+#[test]
+fn a2_f10_lsp_cli_utf16_quickfix_overlay_and_execution() {
+    artifacts::ensure_mesh_rt_staticlib();
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    let start_path = project.join("lib/start.mpl");
+    let domain_path = project.join("lib/domain.mpl");
+    let start_uri = file_uri(&start_path);
+    let domain_uri = file_uri(&domain_path);
+    let start = r##"from Lib.Domain import Mode, evaluate
+from Lib.Extra import bonus
+
+fn score_text(ready :: Bool) -> Int do
+  let flag = if String.length("🚀 café") > 0 && ready == true do 1 else 0 end
+  let bad :: Int = if String.length("🚀 café") > 0 do "oops" else "nope" end
+  flag + bad
+end
+
+fn main() do
+  let s = evaluate(Safe(4), bonus())
+  println("#{s.label}:#{s.score}:#{score_text(true)}")
+end
+"##;
+    let domain = r##"pub type Mode do
+  Fast
+  Safe(Int)
+end
+
+pub struct Summary do
+  label :: String
+  score :: Int
+end
+
+pub fn apply_twice(f :: Fun(Int) -> Int, x :: Int) -> Int do
+  f(f(x))
+end
+
+pub fn evaluate(mode :: Mode, bonus :: Int) -> Summary do
+  let step = fn n -> n + 3 end
+  let total = case mode do
+    Safe(n) when n > 0 -> apply_twice(step, n) + bonus
+    Safe(_) -> bonus
+    Fast -> 10 + bonus
+  end
+  Summary { label: "ok", score: total }
+end
+"##;
+    write_file(
+        &project.join("mesh.toml"),
+        "[package]\nname = \"xbnd-parity\"\nversion = \"0.1.0\"\nentrypoint = \"lib/start.mpl\"\n",
+    )
+    .unwrap();
+    write_file(&start_path, start).unwrap();
+    write_file(&domain_path, domain).unwrap();
+    write_file(
+        &project.join("lib/extra.mpl"),
+        "pub fn bonus() -> Int do\n  5\nend\n",
+    )
+    .unwrap();
+    write_file(
+        &project.join("tests/domain.test.mpl"),
+        r##"from Lib.Domain import Mode, evaluate
+from Lib.Extra import bonus
+
+describe("multi-family domain") do
+  setup do
+    let b = bonus()
+  end
+  test("safe positive applies closure twice plus bonus") do
+    let s = evaluate(Safe(4), b)
+    assert_eq(s.label, "ok")
+    assert_eq(s.score, 15)
+  end
+  test("fast and safe zero branches") do
+    assert_eq(evaluate(Fast, b).score, 15)
+    assert_eq(evaluate(Safe(0), b).score, 5)
+  end
+end
+"##,
+    )
+    .unwrap();
+    let cli = [("check", "E0001"), ("lint", "L0004")].map(|(command, code)| {
+        let diagnostics = a2_ndjson(&a2_lsp_cli(project, &[command, "--json", "."], 1));
+        assert_eq!(a2_codes(&diagnostics), [code]);
+        diagnostics.into_iter().next().unwrap()
+    });
+
+    // Use a temporary trace directory owned by this test, rather than leaving
+    // new artifact directories behind under the checkout.
+    let trace = tempfile::tempdir().unwrap();
+    let mut session = LspSession::new(project, trace.path().to_owned(), "a2-f10");
+    a2_initialize(&mut session, project);
+    a2_open(&mut session, &start_uri, start);
+    let diagnostics = session.wait_for_diagnostics(&start_uri, "initial entry");
+    assert_eq!(a2_codes(&diagnostics), ["E0001", "L0004"]);
+
+    for (cli_diagnostic, code, range) in [
+        (
+            &cli[0],
+            "E0001",
+            json!({"start":{"line":5,"character":10},"end":{"line":5,"character":16}}),
+        ),
+        (
+            &cli[1],
+            "L0004",
+            json!({"start":{"line":4,"character":48},"end":{"line":4,"character":61}}),
+        ),
+    ] {
+        let diagnostic = diagnostics.iter().find(|d| d["code"] == code).unwrap();
+        assert_eq!(diagnostic["range"], range, "{diagnostic}");
+        assert!(
+            cli_diagnostic["file"]
+                .as_str()
+                .unwrap()
+                .ends_with("lib/start.mpl")
+                || cli_diagnostic["file"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("lib\\start.mpl")
+        );
+        let span = &cli_diagnostic["spans"][0];
+        assert_eq!(
+            json!({
+                "start": a2_utf16_position(start, span["start"].as_u64().unwrap() as usize),
+                "end": a2_utf16_position(start, span["end"].as_u64().unwrap() as usize),
+            }),
+            range
+        );
+    }
+    let lint = diagnostics.iter().find(|d| d["code"] == "L0004").unwrap();
+    assert_eq!(
+        lint["data"]["edits"][0]["applicability"],
+        "machine-applicable"
+    );
+    let response = session.request(
+        "textDocument/codeAction",
+        json!({
+            "textDocument": {"uri": start_uri},
+            "range": lint["range"],
+            "context": {"diagnostics": [lint]},
+        }),
+    );
+    let actions = response["result"].as_array().unwrap();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0]["kind"], "quickfix");
+    assert_eq!(actions[0]["isPreferred"], true);
+    let edits = actions[0]["edit"]["changes"][&start_uri]
+        .as_array()
+        .unwrap();
+    assert_eq!(edits.len(), 1);
+    let edit = &edits[0];
+    let begin = a2_byte_position(start, &edit["range"]["start"]);
+    let end = a2_byte_position(start, &edit["range"]["end"]);
+    assert_eq!(&start[begin..end], "ready == true");
+    assert_eq!(edit["newText"], "ready");
+    let mut fixed = start.to_owned();
+    fixed.replace_range(begin..end, edit["newText"].as_str().unwrap());
+    assert_eq!(fixed, start.replace("ready == true", "ready"));
+    fixed = fixed.replace("do \"oops\" else \"nope\" end", "do 10 else 0 end");
+    assert!(fixed.contains("🚀 café"));
+    a2_open(&mut session, &domain_uri, domain);
+    assert!(session
+        .wait_for_diagnostics(&domain_uri, "open imported module")
+        .is_empty());
+
+    let broken = domain.replace(
+        "bonus :: Int) -> Summary",
+        "bonus :: Int, extra :: Int) -> Summary",
+    );
+    a2_change(&mut session, &domain_uri, 2, &broken);
+    let changed = a2_wait_codes(
+        &mut session,
+        &start_uri,
+        &["E0001", "E0003", "E0070", "E0070", "L0004"],
+    );
+    assert!(changed.iter().any(|d| d["code"] == "E0003"));
+    assert_eq!(fs::read_to_string(&domain_path).unwrap(), domain);
+    session.pending.retain(|message| {
+        !(message["method"] == "textDocument/publishDiagnostics"
+            && message["params"]["uri"] == start_uri)
+    });
+    a2_change(&mut session, &domain_uri, 3, domain);
+    a2_wait_codes(&mut session, &start_uri, &["E0001", "L0004"]);
+
+    a2_change(&mut session, &start_uri, 2, &fixed);
+    a2_wait_codes(&mut session, &start_uri, &[]);
+    write_file(&start_path, &fixed).unwrap();
+    session.request_without_params("shutdown");
+    assert!(session.exits_within(Duration::from_secs(5)));
+    drop(session);
+
+    for args in [
+        vec!["check", "--json", "."],
+        vec!["check", "--tests", "--json", "."],
+        vec!["lint", "--json", "."],
+    ] {
+        assert!(a2_ndjson(&a2_lsp_cli(project, &args, 0)).is_empty());
+    }
+    // Safe(4) -> 4+3+3+5=15, true -> 1+10=11.
+    let output_dir = tempfile::tempdir().unwrap();
+    for opt in ["0", "2"] {
+        let executable = output_dir.path().join(if cfg!(windows) {
+            format!("app-{opt}.exe")
+        } else {
+            format!("app-{opt}")
+        });
+        a2_lsp_cli(
+            project,
+            &[
+                "build",
+                ".",
+                "--opt-level",
+                opt,
+                "-o",
+                executable.to_str().unwrap(),
+            ],
+            0,
+        );
+        let output = Command::new(executable).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"ok:15:11\n");
+        assert!(output.stderr.is_empty(), "{output:?}");
+    }
+    let tests = a2_lsp_cli(project, &["test", "."], 0);
+    let stdout = String::from_utf8(tests.stdout).unwrap();
+    assert!(
+        stdout.contains("2 passed") && stdout.contains("1 test file passed"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn a2_f10_lsp_test_support_and_stdio_usage_diagnostics() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    let usage = a2_ndjson(&a2_lsp_cli(project, &["lsp", "--stdio", "--json"], 2));
+    assert_eq!(a2_codes(&usage), ["X0001"]);
+    write_file(
+        &project.join("mesh.toml"),
+        "[package]\nname = \"support\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    write_file(
+        &project.join("account.mpl"),
+        "fn normalize_id(raw :: String) -> String do\n  String.trim(raw)\nend\n",
+    )
+    .unwrap();
+    write_file(
+        &project.join("account.test-support.mpl"),
+        "pub fn normalize_id_for_test(raw :: String) -> String do\n  normalize_id(raw)\nend\n",
+    )
+    .unwrap();
+    let source = "from Account import normalize_id_for_test\n\nfn main() do\n  println(normalize_id_for_test(\"  ada  \"))\nend\n";
+    let entry = project.join("main.mpl");
+    write_file(&entry, source).unwrap();
+    let cli = a2_ndjson(&a2_lsp_cli(project, &["build", "--json", "."], 1));
+    assert_eq!(a2_codes(&cli), ["E0004", "E0034"]);
+
+    let trace = tempfile::tempdir().unwrap();
+    let mut session = LspSession::new(project, trace.path().to_owned(), "a2-f10-support");
+    a2_initialize(&mut session, project);
+    let uri = file_uri(&entry);
+    a2_open(&mut session, &uri, source);
+    let diagnostics = session.wait_for_diagnostics(&uri, "test-only import from ordinary module");
+    assert_eq!(a2_codes(&diagnostics), ["E0004", "E0034"]);
+    session.request_without_params("shutdown");
+    assert!(session.exits_within(Duration::from_secs(5)));
+}
 
 #[test]
 fn lsp_build_declaration_diagnostics_follow_overlay() {

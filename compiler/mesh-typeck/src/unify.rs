@@ -8,7 +8,7 @@ use ena::unify::InPlaceUnificationTable;
 use rowan::TextRange;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::env::TypeEnv;
+use crate::env::{Binding, FunctionConstraintKey, TypeEnv};
 use crate::error::{ConstraintOrigin, TypeError};
 use crate::ty::{NatIndex, Scheme, Ty, TyCon, TyVar};
 use crate::{ClusteredRouteReplicationCount, ClusteredRouteWrapperMetadata};
@@ -149,8 +149,13 @@ pub struct InferCtx {
     pub current_interface: Option<String>,
     /// User-defined module namespaces for qualified access (e.g., Vector.add()).
     /// Populated during ImportDecl processing, read during field access resolution.
-    /// Key is the module namespace name, value maps function/type name to its scheme.
-    pub qualified_modules: FxHashMap<String, FxHashMap<String, Scheme>>,
+    /// Key is the module namespace name, value maps function/type name to its binding.
+    pub(crate) qualified_modules: FxHashMap<String, FxHashMap<String, Binding>>,
+    /// Constraint identity recorded at the same lookup that instantiated the
+    /// callee or function value, independent of later name resolution.
+    pub(crate) function_constraint_keys: FxHashMap<TextRange, FunctionConstraintKey>,
+    /// Which members of each qualified module are supervisor starters.
+    pub qualified_supervisors: FxHashMap<String, FxHashSet<String>>,
     /// Function names imported via `from Module import name1, name2`.
     /// Tracked so the MIR lowerer can skip trait dispatch for these.
     pub imported_functions: Vec<String>,

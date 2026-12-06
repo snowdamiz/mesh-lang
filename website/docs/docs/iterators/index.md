@@ -137,6 +137,8 @@ Use custom iterators with `for...in` or direct `next` calls. `Iter` functions ac
 | `Iterable` | its associated `Item` |
 | `Iterator` | its associated `Item` |
 
+Maps and sets iterate in insertion order.
+
 `when` filters before the body. The result is always `List<BodyType>`. See [For Loops](/docs/language-basics/#for-loops).
 
 ```mesh
@@ -191,7 +193,8 @@ end
 
 ### take and skip
 
-`Iter.take` yields at most N elements. `Iter.skip` discards the first N:
+`Iter.take` yields at most N elements (none when N is zero or negative).
+`Iter.skip` discards the first N (none when N is zero or negative):
 
 ```mesh
 fn main() do

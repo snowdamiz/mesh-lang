@@ -8,10 +8,12 @@ Lists, maps, sets, and queues are immutable. Update functions return the updated
 
 - `List.length` counts elements. `List.get` and `List.nth` use zero-based indices and panic out of bounds. `List.head`, `List.tail`, and `List.last` require a non-empty list. `List.find(xs, predicate)` returns `Some(first_match)` or `None`. `List.contains` tests membership, and `List.any` and `List.all` take predicates.
 - `List.map`, `List.filter`, `List.flat_map`, `List.flatten`, `List.reverse`, and `List.reduce` are eager. `List.reduce(xs, initial, fn acc, x -> ... end)` folds the list and allows a distinct accumulator type. The prelude also exposes `map`, `filter`, `reduce`, `head`, and `tail`.
-- `List.sort(xs, cmp)` takes a comparator returning a negative, zero, or positive `Int`. `List.take` and `List.drop` operate on a prefix. `List.zip(xs, ys)` pairs values up to the shorter length, and `List.enumerate(xs)` produces `(index, value)` pairs from index zero.
+- `List.sort(xs, cmp)` takes a comparator returning a negative, zero, or positive `Int`. `List.take` and `List.drop` operate on a prefix; negative counts clamp to zero. `List.zip(xs, ys)` pairs values up to the shorter length, and `List.enumerate(xs)` produces `(index, value)` pairs from index zero.
 - Tuples can mix types. `let (name, age) = pair` destructures one. `Tuple.first`, `Tuple.second`, `Tuple.nth(pair, index)`, and `Tuple.size(pair)` inspect tuples. `Tuple.first`, `Tuple.second`, and `Tuple.nth` return the selected element's type when the tuple type is known. With a known tuple type, a computed index requires all elements to share a type.
 
 ## Maps, sets, ranges, and queues
+
+Maps and sets preserve insertion order. Duplicate keys in map literals, `Map.from_list`, and `Map.collect` keep the last value.
 
 | Type | Construction and access |
 | --- | --- |
@@ -36,7 +38,7 @@ end
 
 ## Lazy iterators
 
-`Iter.from(source)` takes a list, map, set, or range. It produces an `Iter<T>` over elements, `(K, V)` tuples for maps, and `Int` values for ranges. `Iter.map`, `Iter.filter`, `Iter.take`, `Iter.skip`, `Iter.enumerate`, and `Iter.zip` produce lazy adapters.
+`Iter.from(source)` takes a list, map, set, or range. It produces an `Iter<T>` over elements, `(K, V)` tuples for maps, and `Int` values for ranges. `Iter.map`, `Iter.filter`, `Iter.take`, `Iter.skip`, `Iter.enumerate`, and `Iter.zip` produce lazy adapters. Negative counts for `Iter.take` and `Iter.skip` clamp to zero.
 
 An iterator is single-pass. `Iter.next` advances one element and returns `None` when exhausted. Terminals such as `Iter.count`, `Iter.sum` (integers), `Iter.reduce`, `Iter.any`, `Iter.all`, and `Iter.find` pull elements as needed. Unlike `List.reduce`, `Iter.reduce(iter, initial, fn acc, x -> ... end)` requires the accumulator to share the element type `T`. Create a fresh iterator to start over. `List.collect`, `Set.collect`, `Map.collect`, and `String.collect` materialize the remaining values. Map collection takes an iterator of pairs, and string collection takes an iterator of strings.
 

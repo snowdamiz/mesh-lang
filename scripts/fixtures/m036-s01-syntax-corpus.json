@@ -68,16 +68,16 @@
     {
       "id": "docs-language-basics-preferred-hash",
       "path": "website/docs/docs/language-basics/index.md",
-      "startLine": 215,
-      "endLine": 215,
+      "startLine": 217,
+      "endLine": 217,
       "expectedForms": ["hash"],
       "expectedStringKind": "double"
     },
     {
       "id": "docs-language-basics-heredoc-hash",
       "path": "website/docs/docs/language-basics/index.md",
-      "startLine": 251,
-      "endLine": 253,
+      "startLine": 253,
+      "endLine": 255,
       "expectedForms": ["hash"],
       "expectedStringKind": "triple"
     },

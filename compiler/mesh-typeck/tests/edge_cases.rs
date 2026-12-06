@@ -146,6 +146,25 @@ end
     );
 }
 
+#[test]
+fn a_computed_closure_call_result_keeps_one_type() {
+    let source = r##"fn make_id<B>() -> Fun(B) -> B do fn b -> b end end
+fn main() do
+  let f = make_id()
+  println(f("s"))
+  println("#{f(3)}")
+end
+"##;
+    assert!(mesh_parser::parse(source).errors().is_empty());
+    assert_eq!(
+        located_errors(source),
+        [(
+            "type mismatch: expected `String`, found `Int`".to_string(),
+            "3".to_string(),
+        )]
+    );
+}
+
 /// What a method returns of an associated type is the receiver's, and so,
 /// at each call, is what a generic function returns of one: a call taken
 /// for another type, directly (`Container.first(box)`) or through the
@@ -2428,6 +2447,31 @@ end
 }
 
 #[test]
+fn atom_literal_parameter_patterns_are_typechecked() {
+    let source = include_str!("../../../tests/e2e/atom_parameter_patterns.mpl");
+    let parsed = mesh_parser::parse(source);
+    assert!(parsed.ok(), "{:?}", parsed.errors());
+    assert_clean(source);
+
+    for source in [
+        "fn f(:ready :: Int) = 1\nfn f(_) = 0",
+        "fn f() do fn :ready :: Int -> 1 | _ -> 0 end end",
+        "fn f() do fn (:ready :: Int) -> 1 | (_) -> 0 end end",
+    ] {
+        let parsed = mesh_parser::parse(source);
+        assert!(parsed.ok(), "{source}: {:?}", parsed.errors());
+        assert_eq!(
+            located_errors(source),
+            [(
+                "type mismatch: expected `Int`, found `Atom`".to_string(),
+                ":ready".to_string()
+            )],
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn identifier_headed_parameter_patterns_are_typechecked() {
     let source = r#"
 fn alias(x as y) -> Int = x + y
@@ -2453,6 +2497,23 @@ end
             "or-pattern binding mismatch: expected [x], found [y]".to_string(),
             "x | y".to_string()
         )]
+    );
+}
+
+#[test]
+fn qualified_constructor_closure_parameters_are_typechecked() {
+    let source = include_str!("../../../tests/e2e/qualified_constructor_closure_parameters.mpl");
+    let parsed = mesh_parser::parse(source);
+    assert!(parsed.ok(), "{:?}", parsed.errors());
+    assert_clean(source);
+
+    let module = "pub type Shape do\n  Circle(Int)\n  Empty\nend\n";
+    let source = "import Shapes\nfn main() do\n  let f = fn Shapes.Circle(r) -> r | Shapes.Empty -> 0 end\n  f(Shapes.Circle(2))\nend\n";
+    let parsed = mesh_parser::parse(source);
+    assert!(parsed.ok(), "{:?}", parsed.errors());
+    assert_eq!(
+        errors_importing("Shapes", module, source),
+        Vec::<String>::new()
     );
 }
 
@@ -2952,6 +3013,45 @@ end
     );
 }
 
+#[test]
+fn public_types_are_available_unqualified_after_either_import_form() {
+    let geo = r#"pub struct Point do
+  x :: Int
+  y :: Int
+end
+
+pub type Shape do
+  Dot
+  Line(Int)
+end
+
+pub type Distance = Int
+pub fn origin() -> Int = 0
+"#;
+    for import in ["import Geo", "from Geo import origin"] {
+        let source = format!(
+            r#"{import}
+
+fn measure(p :: Point, s :: Shape, d :: Distance) -> Int do
+  case s do
+    Dot -> p.x + d
+    Line(n) -> p.y + n + d
+  end
+end
+
+fn main() do
+  measure(Point {{ x: 2, y: 3 }}, Line(5), 4)
+end
+"#
+        );
+        assert_eq!(
+            errors_importing("Geo", geo, &source),
+            Vec::<String>::new(),
+            "{import}"
+        );
+    }
+}
+
 /// What an import cannot bring in: a name a module does not export or
 /// keeps private, a function a standard module does not have (it was left
 /// out without a word), or anything of a module that does not exist. The
@@ -3435,4 +3535,229 @@ fn an_unfinished_supervisor_is_checked_as_far_as_it_goes() {
         assert!(!parse.ok(), "{source}");
         mesh_typeck::check(&parse);
     }
+}
+
+/// Duplicate parameter and pattern-binder names within one logical clause or
+/// closure scope are rejected with E0068 (plain parameters) or E0057 (when a
+/// pattern binder is involved), while distinct clauses, or-pattern
+/// alternatives, wildcards, and nested closures keep their own scopes.
+#[test]
+fn duplicate_clause_and_closure_parameters_are_rejected() {
+    let cases = [
+        (
+            "fn same(a, a) -> Int = a\n",
+            "E0068",
+            "parameter `a` is defined twice",
+            11usize,
+            "a",
+        ),
+        (
+            "fn same(a :: Int, a :: Int) -> Int = a\n",
+            "E0068",
+            "parameter `a` is defined twice",
+            18,
+            "a :: Int",
+        ),
+        (
+            "fn same(a :: Int, a) -> Int = a\n",
+            "E0068",
+            "parameter `a` is defined twice",
+            18,
+            "a",
+        ),
+        (
+            "fn same(a, a) -> Int do\n  a\nend\n",
+            "E0068",
+            "parameter `a` is defined twice",
+            11,
+            "a",
+        ),
+        (
+            "fn f(a, a) -> Int when a > 0 do\n  a\nend\n",
+            "E0068",
+            "parameter `a` is defined twice",
+            8,
+            "a",
+        ),
+        (
+            "fn f(0, 0) -> Int = 99\nfn f(a, a) = a\n",
+            "E0068",
+            "parameter `a` is defined twice",
+            31,
+            "a",
+        ),
+        (
+            "fn mixed(Some(a), a) -> Int = a\nfn mixed(None, a) = a\n",
+            "E0057",
+            "`a` is bound twice in one pattern",
+            18,
+            "a",
+        ),
+        (
+            "fn mixed(a, Some(a)) -> Int = a\nfn mixed(a, None) = a\n",
+            "E0057",
+            "`a` is bound twice in one pattern",
+            12,
+            "Some(a)",
+        ),
+        (
+            "fn mixed(Some(x) as a, a) -> Int = x + a\nfn mixed(None, a) = a\n",
+            "E0057",
+            "`a` is bound twice in one pattern",
+            23,
+            "a",
+        ),
+        (
+            "fn f(Some(a), a) -> Int do\n  a\nend\nfn f(None, a) do\n  a\nend\n",
+            "E0057",
+            "`a` is bound twice in one pattern",
+            14,
+            "a",
+        ),
+        (
+            "fn pick((a, _) | (_, a), a) -> Int = a\n",
+            "E0057",
+            "`a` is bound twice in one pattern",
+            25,
+            "a",
+        ),
+        (
+            "fn pick(a, (a, _) | (_, a)) -> Int = a\n",
+            "E0057",
+            "`a` is bound twice in one pattern",
+            11,
+            "(a, _) | (_, a)",
+        ),
+        (
+            "fn same(Some(a), Some(a)) -> Int = a\nfn same(_, _) = 0\n",
+            "E0057",
+            "`a` is bound twice in one pattern",
+            17,
+            "Some(a)",
+        ),
+        (
+            "fn main() do\n  let f = fn (a, a) -> a end\n  f(1, 2)\nend\n",
+            "E0068",
+            "parameter `a` is defined twice",
+            30,
+            "a",
+        ),
+        (
+            "fn main() do\n  let f = fn a, a -> a end\n  f(1, 2)\nend\n",
+            "E0068",
+            "parameter `a` is defined twice",
+            29,
+            "a",
+        ),
+        (
+            "fn main() do\n  let f = fn (a :: Int, a :: Int) -> a end\n  f(1, 2)\nend\n",
+            "E0068",
+            "parameter `a` is defined twice",
+            37,
+            "a :: Int",
+        ),
+        (
+            "fn main() do\n  let f = fn (a, a) do\n    a\n  end\n  f(1, 2)\nend\n",
+            "E0068",
+            "parameter `a` is defined twice",
+            30,
+            "a",
+        ),
+        (
+            "fn main() do\n  let f = fn (a, a) when a > 0 -> a end\n  f(1, 2)\nend\n",
+            "E0068",
+            "parameter `a` is defined twice",
+            30,
+            "a",
+        ),
+        (
+            "fn main() do\n  let f = fn 0, 0 -> 99 | a, a -> a end\n  f(1, 2)\nend\n",
+            "E0068",
+            "parameter `a` is defined twice",
+            42,
+            "a",
+        ),
+        (
+            "fn main() do\n  let f = fn Some(a), a -> a | None, a -> a end\n  f(Some(1), 2)\nend\n",
+            "E0057",
+            "`a` is bound twice in one pattern",
+            35,
+            "a",
+        ),
+        (
+            "fn apply(x :: Int, y :: Int, f :: Fun(Int, Int) -> Int) -> Int do\n  f(x, y)\nend\nfn main() do\n  apply(1, 2) do |a, a|\n    a\n  end\nend\n",
+            "E0068",
+            "parameter `a` is defined twice",
+            114,
+            "a",
+        ),
+    ];
+
+    for (source, expected_code, expected_msg, expected_start, expected_text) in cases {
+        let parse = mesh_parser::parse(source);
+        assert!(
+            parse.ok(),
+            "unexpected parse errors for {source}: {:?}",
+            parse.errors()
+        );
+        let checked = mesh_typeck::check(&parse);
+        let found: Vec<(String, String, usize, String)> = checked
+            .errors
+            .iter()
+            .map(|error| {
+                let range = error
+                    .span()
+                    .expect("duplicate diagnostic must carry a span");
+                (
+                    error.code().id().to_string(),
+                    error.to_string(),
+                    usize::from(range.start()),
+                    source[range].to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [(
+                expected_code.to_string(),
+                expected_msg.to_string(),
+                expected_start,
+                expected_text.to_string(),
+            )],
+            "{source}"
+        );
+    }
+
+    // Distinct clauses, or-pattern alternatives, wildcards, and nested closures
+    // do not conflict.
+    assert_clean(
+        r#"
+fn mixed(Some(a), b) -> Int = a + b
+fn mixed(None, a) = a
+
+fn pick((a, _) | (_, a), b) -> Int = a + b
+
+fn drop_eq(_, _) -> Int = 7
+fn drop_do(_, _) -> Int do
+  8
+end
+
+fn outer(a :: Int) -> Int do
+  let inner = fn (a :: Int) -> a + 1 end
+  inner(a)
+end
+
+fn apply(x :: Int, y :: Int, f :: Fun(Int, Int) -> Int) -> Int do
+  f(x, y)
+end
+
+fn main() do
+  let c1 = fn Some(a), b -> a + b | None, a -> a end
+  let c2 = fn (_, _) -> 9 end
+  let _ = mixed(Some(1), 2) + pick((1, 2), 3) + drop_eq(1, 2) + drop_do(1, 2) + outer(1) + c1(Some(1), 2) + c2(1, 2) + apply(1, 2) do |a, b|
+    a + b
+  end
+end
+"#,
+    );
 }

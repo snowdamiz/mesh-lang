@@ -1,5 +1,4 @@
-//! Regression tests for compiler and language fixes: each test is a program
-//! that once miscompiled, crashed, or was wrongly rejected.
+//! Regression and conformance tests for the compiler and language semantics.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -63,6 +62,110 @@ fn run_built(built: &Build) -> String {
     String::from_utf8_lossy(&output.stdout).to_string()
 }
 
+fn assert_apply_after_output(source: &str, expected: &str) {
+    for level in ["0", "2"] {
+        let built = build_with_args(source, &["--opt-level", level]);
+        assert!(built.ok, "O{level} build failed:\n{}", built.stderr);
+        let child = Command::new(built.dir.path().join("project/project"))
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("run binary");
+        let output = artifacts::wait_with_timeout(child, std::time::Duration::from_secs(5))
+            .expect("program should exit");
+        assert!(output.status.success(), "O{level}: {output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            expected,
+            "O{level}"
+        );
+        assert!(output.stderr.is_empty(), "O{level}: {output:?}");
+    }
+}
+
+#[test]
+fn pending_apply_after_does_not_run_at_idle_shutdown() {
+    assert_apply_after_output(
+        r#"
+fn main() do
+  Timer.apply_after(15_000, fn () -> println("unexpected_callback") end)
+  println("main_returning")
+end
+"#,
+        "main_returning\n",
+    );
+}
+
+#[test]
+fn apply_after_runs_while_channel_recv_keeps_program_alive() {
+    assert_apply_after_output(
+        r#"
+actor waiter(ch :: Channel<Int>) do
+  case Channel.recv(ch, 1_200_000_000) do
+    Ok(value) -> println("got=#{value}")
+    Err(err) -> println("err=#{err}")
+  end
+end
+
+fn run() -> Int!String do
+  let ch = Channel.bounded(2, :reject_newest)?
+  spawn(waiter, ch)
+  Timer.apply_after(250, fn () do
+    let _ = Channel.try_send(ch, 42)
+    0
+  end)
+  Ok(0)
+end
+
+fn main() do
+  case run() do
+    Ok(_) -> println("main_returning")
+    Err(err) -> println("setup=#{err}")
+  end
+end
+"#,
+        "main_returning\ngot=42\n",
+    );
+}
+
+#[test]
+fn apply_after_runs_while_actor_sleep_keeps_program_alive() {
+    assert_apply_after_output(
+        r#"
+actor sleeper() do
+  Timer.sleep(800)
+  println("sleeper_done")
+end
+
+fn main() do
+  spawn(sleeper)
+  Timer.apply_after(250, fn () -> println("timer_ran") end)
+  println("main_returning")
+end
+"#,
+        "main_returning\ntimer_ran\nsleeper_done\n",
+    );
+}
+
+#[test]
+fn apply_after_runs_while_job_sleep_keeps_program_alive() {
+    assert_apply_after_output(
+        r#"
+fn main() do
+  let _ = Job.async(fn () do
+    Timer.sleep(800)
+    println("job_done")
+    0
+  end)
+  Timer.apply_after(250, fn () -> println("timer_ran") end)
+  Timer.apply_after(15_000, fn () -> println("unexpected_callback") end)
+  println("main_returning")
+end
+"#,
+        "main_returning\ntimer_ran\njob_done\n",
+    );
+}
+
 /// Build and run, also returning the compiler's stderr (warnings).
 fn run_with_build_stderr(source: &str) -> (String, String) {
     let built = build(source, false);
@@ -86,6 +189,17 @@ fn build_error(source: &str) -> String {
 fn json_diagnostics(source: &str) -> Vec<serde_json::Value> {
     let built = build(source, true);
     parse_json_diagnostics(&built.stderr)
+}
+
+fn check_source(source: &str, json: bool) -> std::process::Output {
+    let project = tempfile::tempdir().expect("temp project");
+    std::fs::write(project.path().join("main.mpl"), source).expect("main.mpl");
+    let mut command = Command::new(find_meshc());
+    command.arg("check").arg(project.path()).arg("--no-color");
+    if json {
+        command.arg("--json");
+    }
+    command.output().expect("meshc check")
 }
 
 fn parse_json_diagnostics(stderr: &str) -> Vec<serde_json::Value> {
@@ -635,6 +749,64 @@ fn empty_match_arm_body_is_rejected() {
 }
 
 #[test]
+fn separatorless_case_arms_are_rejected_at_the_next_arm() {
+    let source = "fn main() do\n  let n = case true do true -> 1 false -> 0 end\nend\n";
+    let built = build(source, true);
+    assert!(!built.ok, "separatorless case unexpectedly built");
+    assert!(built.stdout.is_empty(), "{}", built.stdout);
+    let diagnostics = parse_json_diagnostics(&built.stderr);
+    let [diagnostic] = diagnostics.as_slice() else {
+        panic!("{diagnostics:?}");
+    };
+    assert_eq!(diagnostic["code"], "P0001");
+    assert_eq!(diagnostic["severity"], "error");
+    assert_eq!(
+        diagnostic["message"],
+        "expected a newline or `;` between case arms"
+    );
+    let start = source.find("false").unwrap();
+    assert_eq!(diagnostic["spans"][0]["start"], start);
+    assert_eq!(diagnostic["spans"][0]["end"], start + "false".len());
+}
+
+#[test]
+fn separated_case_arms_preserve_values_at_both_optimization_levels() {
+    let source = r##"
+fn classify(flag :: Bool) -> Int do
+  case flag do true -> 1; false -> 0 end
+end
+
+fn mixed(x :: Option<Int>) -> Int do
+  10 + (match x do
+    Some(n) when n > 2 -> do
+      n * 2
+    end
+    Some(n) ->
+      let next = n + 1
+      next
+    None -> 0
+  end)
+end
+
+fn keep(flag :: Bool) -> Bool do
+  case flag do true; false -> false end
+end
+
+fn main() do
+  println("#{classify(true)} #{classify(false)}")
+  println("#{mixed(Some(3))} #{mixed(Some(1))} #{mixed(None)}")
+  println("#{keep(true)} #{keep(false)}")
+end
+"##;
+    for level in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(source, &["--opt-level", level])),
+            "1 0\n16 12 10\ntrue false\n"
+        );
+    }
+}
+
+#[test]
 fn return_is_an_expression() {
     let source = r##"
 fn f(o :: Option<Int>) -> Int do
@@ -673,7 +845,7 @@ fn closure_parameter_annotations_keep_generic_arguments() {
     let source = r##"
 fn main() do
   let len = fn(xs :: List<Int>) -> List.length(xs) end
-  let show = fn(o :: Option<Int>) -> case o do Some(n) -> "S#{n}" None -> "N" end end
+  let show = fn(o :: Option<Int>) -> case o do Some(n) -> "S#{n}"; None -> "N" end end
   println("#{len([1, 2])} #{show(Some(1))}")
 end
 "##;
@@ -754,6 +926,341 @@ end
 }
 
 #[test]
+fn declared_bounds_on_compound_types_reject_the_wrong_call() {
+    let source = r##"
+interface Label do
+  fn label(self) -> String
+end
+impl Label for String do
+  fn label(self) -> String = self
+end
+fn count<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)
+fn first() -> Int = count(["ok"])
+fn second() -> Int = count([1])
+fn main() do
+  println("#{first()}")
+  println("#{second()}")
+end
+"##;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let project = dir.path().join("main.mpl");
+    std::fs::write(&project, source).expect("main.mpl");
+    let output = Command::new(find_meshc())
+        .args(["check", "--json"])
+        .arg(&project)
+        .output()
+        .expect("meshc check");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    let diagnostics = parse_json_diagnostics(&stderr);
+    assert_eq!(diagnostics.len(), 1, "{stderr}");
+    let error = &diagnostics[0];
+    assert_eq!(error["code"], "E0006", "{stderr}");
+    assert_eq!(
+        error["message"], "`Int` does not implement `Label`",
+        "{stderr}"
+    );
+    let start = source.find("count([1])").unwrap();
+    assert_eq!(error["spans"][0]["start"], start, "{stderr}");
+    assert_eq!(
+        error["spans"][0]["end"],
+        start + "count([1])".len(),
+        "{stderr}"
+    );
+
+    let valid = source.replace("count([1])", "count([\"next\", \"caller\"])");
+    for opt in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(&valid, &["--opt-level", opt])),
+            "1\n2\n"
+        );
+    }
+}
+
+#[test]
+fn final_signature_bounds_cross_module_instantiation() {
+    let module = r#"
+pub interface Label do
+  fn label(self) -> String
+end
+impl Label for String do
+  fn label(self) -> String = self
+end
+impl Label for Bool do
+  fn label(self) -> String = "bool"
+end
+pub fn count<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)
+fn label_check<T>(x :: T) -> Int where T: Label = 1
+pub fn second_label(p) = label_check(Tuple.second(p))
+fn empty<T>() -> List<T> where T: Label = []
+pub fn relay() = empty()
+pub fn make_counter() = fn xs -> count(xs) end
+pub fn count_nonempty<T>([]) -> Int where T: Label = 0
+fn count_nonempty(xs :: List<T>) = List.length(xs)
+pub fn neighbor(xs) = List.length(xs)
+pub fn count_nonempty(a, b) = a + b
+"#;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("bounds.mpl"), module).unwrap();
+    let main = project.join("main.mpl");
+    let source = |body: &str| {
+        format!(
+        "import Bounds\nfrom Bounds import count, second_label, relay, make_counter, count_nonempty, neighbor\nfn main() do\n  {body}\nend\n"
+    )
+    };
+    let check = |body| {
+        let source = source(body);
+        std::fs::write(&main, &source).unwrap();
+        let output = Command::new(find_meshc())
+            .args(["check", "--json"])
+            .arg(&project)
+            .output()
+            .expect("meshc check");
+        (source, output)
+    };
+    for (body, call) in [
+        ("Bounds.count([1])", "Bounds.count([1])"),
+        ("count([1])", "count([1])"),
+        (
+            "Bounds.second_label((\"ok\", 1))",
+            "Bounds.second_label((\"ok\", 1))",
+        ),
+        (
+            "second_label((1, 1, \"ok\"))",
+            "second_label((1, 1, \"ok\"))",
+        ),
+        ("let xs :: List<Int> = Bounds.relay()", "Bounds.relay()"),
+        ("let xs :: List<Int> = relay()", "relay()"),
+        (
+            "let f = Bounds.make_counter()\n f([1])",
+            "Bounds.make_counter()",
+        ),
+        ("let f = make_counter()\n f([1])", "make_counter()"),
+        ("Bounds.count_nonempty([1])", "Bounds.count_nonempty([1])"),
+        ("count_nonempty([1])", "count_nonempty([1])"),
+        ("let f = count\n f([true])\n f([1])", "count"),
+    ] {
+        let (source, output) = check(body);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{body}: {stderr}");
+        let diagnostics = parse_json_diagnostics(&stderr);
+        assert_eq!(diagnostics.len(), 1, "{body}: {stderr}");
+        let error = &diagnostics[0];
+        assert_eq!(error["code"], "E0006", "{body}: {stderr}");
+        assert_eq!(
+            error["message"], "`Int` does not implement `Label`",
+            "{body}: {stderr}"
+        );
+        let span = &error["spans"][0];
+        assert_eq!(span["file"], main.to_str().unwrap(), "{body}: {stderr}");
+        let start = span["start"].as_u64().unwrap() as usize;
+        let end = span["end"].as_u64().unwrap() as usize;
+        assert!(start >= source.find("fn main()").unwrap());
+        assert_eq!(&source[start..end], call, "{body}: {stderr}");
+    }
+
+    let (_, output) = check(
+        r#"
+  Bounds.count(["a"])
+  count([true])
+  Bounds.second_label((1, "a"))
+  second_label((1, true, 2))
+  let strings :: List<String> = Bounds.relay()
+  let bools :: List<Bool> = relay()
+  let f = Bounds.make_counter()
+  f(["ok"])
+  let g = make_counter()
+  g([true])
+  Bounds.count_nonempty(["a"])
+  count_nonempty([true])
+  neighbor([1])
+  Bounds.count_nonempty(2, 3)
+  let count = fn xs -> List.length(xs) end
+  count([1])
+"#,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let valid = source(
+        r##"
+  println("#{Bounds.count(["a", "b"])}")
+  println("#{second_label((1, "ok", 2))}")
+  println("#{count_nonempty([true])}")
+  println("#{neighbor([1, 2, 3])}")
+  println("#{Bounds.count_nonempty(2, 3)}")
+"##,
+    );
+    std::fs::write(&main, valid).unwrap();
+    for opt in ["0", "2"] {
+        let executable = dir.path().join(format!("out-O{opt}"));
+        let output = Command::new(find_meshc())
+            .args(["build", "--opt-level", opt, "-o"])
+            .arg(&executable)
+            .arg(&project)
+            .output()
+            .expect("meshc build");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let output = Command::new(executable).output().expect("run");
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "2\n1\n1\n3\n5\n");
+    }
+}
+
+#[test]
+fn named_signature_bounds_do_not_follow_shadowed_bindings() {
+    let module = r#"
+pub interface Label do
+  fn label(self) -> String
+end
+impl Label for String do
+  fn label(self) -> String = self
+end
+pub fn length<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)
+pub fn count<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)
+"#;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("bounds.mpl"), module).unwrap();
+    let main = project.join("main.mpl");
+    let check = |source: &str| {
+        std::fs::write(&main, source).unwrap();
+        let output = Command::new(find_meshc())
+            .args(["check", "--json"])
+            .arg(&project)
+            .output()
+            .expect("meshc check");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            matches!(output.status.code(), Some(0 | 1)),
+            "{source}: {stderr}"
+        );
+        (output.status.code(), parse_json_diagnostics(&stderr))
+    };
+    for body in [
+        "let count = fn x -> x end\nfn main() do count(1) end",
+        "let count = fn xs -> List.length(xs) end\nfn main() do count([1]) end",
+        "let count = fn x -> x end\nfn main() do let f = count\n f(1) end",
+    ] {
+        let source = format!("from Bounds import count\n{body}");
+        let (status, diagnostics) = check(&source);
+        // Project checking disallows module-level lets. The typechecker must
+        // not crash or add a trait failure from the now-shadowed declaration.
+        assert_eq!(status, Some(1), "{source}: {diagnostics:?}");
+        assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
+        assert_eq!(diagnostics[0]["code"], "E0080");
+    }
+    let imports = "import Bounds\nfrom Bounds import length\nfrom String import length";
+    let valid = format!("{imports}\nfn main() do length(\"hi\")\n Bounds.length([\"ok\"]) end");
+    assert_eq!(check(&valid), (Some(0), vec![]));
+    let invalid = valid.replace("Bounds.length([\"ok\"])", "Bounds.length([1])");
+    let (status, diagnostics) = check(&invalid);
+    assert_eq!(status, Some(1));
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0]["code"], "E0006");
+    assert_eq!(
+        diagnostics[0]["message"],
+        "`Int` does not implement `Label`"
+    );
+    let span = &diagnostics[0]["spans"][0];
+    assert_eq!(span["file"], main.to_str().unwrap());
+    assert_eq!(span["start"], invalid.find("Bounds.length([1])").unwrap());
+    assert_eq!(
+        span["end"],
+        invalid.find("Bounds.length([1])").unwrap() + "Bounds.length([1])".len()
+    );
+
+    std::fs::write(
+        project.join("other.mpl"),
+        "pub fn count(x :: Int) -> Int = x\n",
+    )
+    .unwrap();
+    let (status, diagnostics) =
+        check("from Bounds import count\nfrom Other import count\nfn main() do count(1) end");
+    assert_eq!(status, Some(1));
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0]["code"], "E0103");
+    assert_eq!(
+        diagnostics[0]["message"],
+        "public function `count` is defined in more than one module"
+    );
+}
+
+#[test]
+fn inline_module_later_clause_uses_its_own_generic_scope() {
+    let source = r#"
+interface Label do
+  fn label(self) -> String
+end
+impl Label for String do
+  fn label(self) -> String = self
+end
+module Bounds do
+  pub fn count_nonempty<T>([]) -> Int where T: Label = 0
+  fn count_nonempty(xs :: List<T>) = List.length(xs)
+end
+import Bounds
+fn main() do
+  Bounds.count_nonempty(["ok"])
+end
+"#;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let main = dir.path().join("main.mpl");
+    let check = |source: &str| {
+        std::fs::write(&main, source).unwrap();
+        let output = Command::new(find_meshc())
+            .args(["check", "--json"])
+            .arg(dir.path())
+            .output()
+            .expect("meshc check");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        (output.status.code(), parse_json_diagnostics(&stderr))
+    };
+    assert_eq!(check(source), (Some(0), vec![]));
+    let invalid = source.replace(
+        "Bounds.count_nonempty([\"ok\"])",
+        "Bounds.count_nonempty([1])",
+    );
+    let (status, diagnostics) = check(&invalid);
+    assert_eq!(status, Some(1));
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0]["code"], "E0006");
+    assert_eq!(
+        diagnostics[0]["message"],
+        "`Int` does not implement `Label`"
+    );
+    let span = &diagnostics[0]["spans"][0];
+    assert_eq!(span["file"], main.to_str().unwrap());
+    assert_eq!(
+        span["start"],
+        invalid.find("Bounds.count_nonempty([1])").unwrap()
+    );
+    assert_eq!(
+        span["end"],
+        invalid.find("Bounds.count_nonempty([1])").unwrap() + "Bounds.count_nonempty([1])".len()
+    );
+
+    let unknown = source
+        .replace("List<T>", "List<Misspelled>")
+        .replace("Bounds.count_nonempty([\"ok\"])", "1");
+    let (status, diagnostics) = check(&unknown);
+    assert_eq!(status, Some(1));
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0]["code"], "E0069");
+    assert_eq!(diagnostics[0]["message"], "unknown type `Misspelled`");
+}
+
+#[test]
 fn generic_function_specializes_per_source_type() {
     let source = r##"
 fn each<T>(xs :: List<T>) -> List<String> where T: Display do
@@ -768,7 +1275,7 @@ end
 
 #[test]
 fn pattern_bound_names_interpolate_inside_closures() {
-    let source = "fn main() do\n  let r = List.map([Some(1), None], fn o -> case o do Some(n) -> \"#{n}\" None -> \"-\" end end)\n  println(\"#{r}\")\nend\n";
+    let source = "fn main() do\n  let r = List.map([Some(1), None], fn o -> case o do Some(n) -> \"#{n}\"; None -> \"-\" end end)\n  println(\"#{r}\")\nend\n";
     assert_eq!(run(source), "[1, -]\n");
 }
 
@@ -924,7 +1431,7 @@ fn show(o :: Option<Int>) -> String do
   end
 end
 fn main() do
-  let pick = fn o -> case o do Some(n) -> "s#{n}" None -> "n" end end
+  let pick = fn o -> case o do Some(n) -> "s#{n}"; None -> "n" end end
   println(show(String.to_int("42")) <> show(String.to_int("x")) <> pick(String.to_int("7")))
 end
 "##;
@@ -1614,6 +2121,201 @@ end
     assert_eq!(run(source), "5 7 7\n");
 }
 
+#[test]
+fn never_returning_list_callbacks_are_not_called_on_empty_lists() {
+    let source = r##"
+fn main() do
+  let xs :: List<Int> = []
+  let mapped = List.map(xs, fn x -> panic("unused map") end)
+  let filtered = List.filter(xs, fn x -> panic("unused filter") end)
+  let reduced = List.reduce(xs, 7, fn a, x -> panic("unused reduce") end)
+  let flattened = List.flat_map(xs, fn x -> panic("unused flat_map") end)
+  let found = List.find(xs, fn x -> panic("unused find") end)
+  let any = List.any(xs, fn x -> panic("unused any") end)
+  let all = List.all(xs, fn x -> panic("unused all") end)
+  let sorted = List.sort(xs, fn a, b -> panic("unused sort") end)
+  println("#{List.length(mapped)} #{filtered} #{reduced} #{List.length(flattened)} #{found} #{any} #{all} #{sorted}")
+  let normal = List.map([1, 2], fn x -> if x == 0 do panic("zero") else x * 10 end end)
+  println("#{normal}")
+end
+"##;
+    for opt in ["0", "2"] {
+        let built = build_with_args(source, &["--opt-level", opt]);
+        assert_eq!(run_built(&built), "0 [] 7 0 None false true []\n[10, 20]\n");
+    }
+}
+
+#[test]
+fn never_returning_range_callbacks_are_not_called_on_empty_ranges() {
+    let source = r##"
+fn main() do
+  let mapped = Range.map(2..2, fn x -> panic("unused map") end)
+  let filtered = Range.filter(2..2, fn x -> panic("unused filter") end)
+  println("#{List.length(mapped)} #{filtered}")
+  println("#{Range.map(1..3, fn x -> x * 10 end)} #{Range.filter(1..4, fn x -> x > 1 end)}")
+end
+"##;
+    for opt in ["0", "2"] {
+        let built = build_with_args(source, &["--opt-level", opt]);
+        assert_eq!(run_built(&built), "0 []\n[10, 20] [2, 3]\n");
+    }
+}
+
+#[test]
+fn never_returning_iter_callbacks_are_not_called_on_empty_iterators() {
+    let source = r##"
+fn main() do
+  let xs :: List<Int> = []
+  let mapped = List.collect(Iter.map(Iter.from(xs), fn x -> panic("unused map") end))
+  let filtered = List.collect(Iter.filter(Iter.from(xs), fn x -> panic("unused filter") end))
+  let reduced = Iter.reduce(Iter.from(xs), 7, fn a, x -> panic("unused reduce") end)
+  let found = Iter.find(Iter.from(xs), fn x -> panic("unused find") end)
+  let any = Iter.any(Iter.from(xs), fn x -> panic("unused any") end)
+  let all = Iter.all(Iter.from(xs), fn x -> panic("unused all") end)
+  println("#{List.length(mapped)} #{filtered} #{reduced} #{found} #{any} #{all}")
+  let normal = List.collect(Iter.map(Iter.from([1, 2]), fn x -> x * 10 end))
+  println("#{normal}")
+end
+"##;
+    for opt in ["0", "2"] {
+        let built = build_with_args(source, &["--opt-level", opt]);
+        assert_eq!(run_built(&built), "0 [] 7 None false true\n[10, 20]\n");
+    }
+}
+
+#[test]
+fn never_returning_callbacks_panic_when_called() {
+    for call in [
+        r#"List.map([1], fn x -> panic("taken callback") end)"#,
+        r#"Range.map(1..2, fn x -> panic("taken callback") end)"#,
+        r#"List.collect(Iter.map(Iter.from([1]), fn x -> panic("taken callback") end))"#,
+    ] {
+        let source = format!("fn main() do\n  println(\"before\")\n  let result = {call}\n  println(\"after\")\nend\n");
+        for opt in ["0", "2"] {
+            let (status, stdout, stderr) = run_status(&source, &["--opt-level", opt]);
+            assert_eq!(status, Some(101), "{call} -O{opt}: {stderr}");
+            assert_eq!(stdout, "before\n", "{call} -O{opt}");
+            assert!(
+                stderr.contains("R0001") && stderr.contains("taken callback"),
+                "{stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn never_returning_call_operands_preserve_evaluation_order() {
+    let source = r##"
+fn mark(label :: String) -> Int do
+  println(label)
+  1
+end
+
+fn mark_bool() -> Bool do
+  println("skipped")
+  true
+end
+
+fn choose() -> Int do
+  Math.max(mark("first"), return 42)
+end
+
+fn main() do
+  println("#{false && mark_bool()} #{true || mark_bool()}")
+  println("#{choose()}")
+end
+"##;
+    for opt in ["0", "2"] {
+        let built = build_with_args(source, &["--opt-level", opt]);
+        assert_eq!(run_built(&built), "false true\nfirst\n42\n");
+    }
+}
+
+#[test]
+fn never_returning_captured_callee_does_not_prevent_compilation() {
+    let source = r##"
+fn run_unit(h :: Fun() -> ()) do
+  h()
+end
+
+fn main() do
+  if false do
+    let f = panic("unused")
+    run_unit(fn () -> f(1) end)
+  else
+    println("ok")
+  end
+end
+"##;
+    for opt in ["0", "2"] {
+        let built = build_with_args(source, &["--opt-level", opt]);
+        assert_eq!(run_built(&built), "ok\n");
+    }
+}
+
+#[test]
+fn never_returning_collection_elements_can_be_used_as_callees() {
+    let source = r##"
+fn main() do
+  let xs :: List<Int> = []
+  let ys = List.map(xs, fn x -> panic("unused") end)
+  let zs = List.map(ys, fn f -> f(1) end)
+  println("#{List.length(zs)}")
+end
+"##;
+    for opt in ["0", "2"] {
+        let built = build_with_args(source, &["--opt-level", opt]);
+        assert_eq!(run_built(&built), "0\n");
+    }
+}
+
+#[test]
+fn never_returning_computed_callee_operands_preserve_evaluation_order() {
+    let source = r##"
+fn mark(label :: String) -> Int do
+  println(label)
+  1
+end
+
+fn get_fn() -> Fun(Int) -> Int do
+  println("callee")
+  fn x -> x end
+end
+
+fn choose() -> Int do
+  (get_fn())(return 42)
+end
+
+fn skip() -> Int do
+  (return 43)(mark("skipped"))
+end
+
+fn main() do
+  println("#{choose()}")
+  println("#{skip()}")
+end
+"##;
+    for opt in ["0", "2"] {
+        let built = build_with_args(source, &["--opt-level", opt]);
+        assert_eq!(run_built(&built), "callee\n42\n43\n");
+    }
+}
+
+#[test]
+fn never_returning_job_and_timer_callbacks_compile() {
+    for source in [
+        r#"fn main() do let _job = Job.async(fn () -> panic("unused") end) end"#,
+        r#"fn main() do Timer.apply_after(100, fn () -> panic("unused") end) end"#,
+        r#"fn main() do let _job = Job.async(fn () -> 8 end) end"#,
+        r#"fn main() do Timer.apply_after(100, fn () -> println("normal") end) end"#,
+    ] {
+        for opt in ["0", "2"] {
+            let built = build_with_args(source, &["--opt-level", opt]);
+            assert!(built.ok, "{source} -O{opt}: {}", built.stderr);
+        }
+    }
+}
+
 // ── Actors ─────────────────────────────────────────────────────────────
 
 /// Lines of output, sorted: separate actors print in no fixed order.
@@ -2164,12 +2866,98 @@ end
     assert_eq!(run(source), "zero-x\nbig C 5 2\nsmall S z 9\nother 1 q\n");
 }
 
+// Each row has independently determined answers for every dispatch form.
+// Checking complete stdout avoids treating agreement between forms or
+// optimization levels as evidence of correctness on its own.
+fn assert_finite_guard_table(source: &str, expected: &str) {
+    for opt in ["0", "2"] {
+        let built = build_with_args(source, &["--opt-level", opt, "--json"]);
+        assert!(
+            built.ok && built.stderr.is_empty(),
+            "--opt-level {opt}: {}",
+            built.stderr
+        );
+        assert_eq!(run_built(&built), expected, "--opt-level {opt}");
+    }
+}
+
+#[test]
+fn finite_nested_option_match_guard_table() {
+    // All four Option<Option<Bool>> values, both guard bits, seven forms.
+    let source = include_str!("../../../tests/e2e/a2_nested_option_guards.mpl");
+    let expected = r#"None|false|case=arm8-n|match=arm8-n|ren=arm8-n|clause=arm8-n|clos=arm8-n|fall=none|oras=n
+None|true|case=arm7-n-g|match=arm7-n-g|ren=arm7-n-g|clause=arm7-n-g|clos=arm7-n-g|fall=none|oras=or-empty-g-None
+Some(None)|false|case=arm6-sn|match=arm6-sn|ren=arm6-sn|clause=arm6-sn|clos=arm6-sn|fall=spec-sn|oras=sn
+Some(None)|true|case=arm5-sn-g|match=arm5-sn-g|ren=arm5-sn-g|clause=arm5-sn-g|clos=arm5-sn-g|fall=wide-some-g|oras=or-empty-g-Some(None)
+Some(Some(false))|false|case=arm4-ssb-false|match=arm4-ssb-false|ren=arm4-ssb-false|clause=arm4-ssb-false|clos=arm4-ssb-false|fall=spec-ssf|oras=val-false
+Some(Some(false))|true|case=arm3-ssb-g-false|match=arm3-ssb-g-false|ren=arm3-ssb-g-false|clause=arm3-ssb-g-false|clos=arm3-ssb-g-false|fall=wide-some-g|oras=val-false
+Some(Some(true))|false|case=arm2-sst-ng|match=arm2-sst-ng|ren=arm2-sst-ng|clause=arm2-sst-ng|clos=arm2-sst-ng|fall=spec-sst|oras=val-true
+Some(Some(true))|true|case=arm1-sst-g|match=arm1-sst-g|ren=arm1-sst-g|clause=arm1-sst-g|clos=arm1-sst-g|fall=wide-some-g|oras=as-inner-Some(true)
+"#;
+    assert_finite_guard_table(source, expected);
+}
+
+#[test]
+fn finite_nested_sum_match_guard_table() {
+    // Fourteen selected Envelope representatives (not all Int/String values),
+    // both guard bits, and three paths including a generic closure call.
+    let source = include_str!("../../../tests/e2e/a2_nested_sum_guards.mpl");
+    let expected = r#"Blank|false|case=blank|clause=blank|wrap=blank
+Blank|true|case=blank-g|clause=blank-g|wrap=blank-g
+Single(Zero)|false|case=s-zero|clause=s-zero|wrap=s-zero
+Single(Zero)|true|case=zero-or-fnone-g|clause=zero-or-fnone-g|wrap=zero-or-fnone-g
+Single(One(0))|false|case=s-one-zero|clause=s-one-zero|wrap=s-one-zero
+Single(One(0))|true|case=s-one-zero|clause=s-one-zero|wrap=s-one-zero
+Single(One(5))|false|case=s-one-other:5|clause=s-one-other:5|wrap=s-one-other:5
+Single(One(5))|true|case=s-one-pos-g:5|clause=s-one-pos-g:5|wrap=s-one-pos-g:5
+Single(Two(false, "a"))|false|case=s-two:false:a|clause=s-two:false:a|wrap=s-two:false:a
+Single(Two(false, "a"))|true|case=s-two:false:a|clause=s-two:false:a|wrap=s-two:false:a
+Single(Two(true, "b"))|false|case=s-two:true:b|clause=s-two:true:b|wrap=s-two:true:b
+Single(Two(true, "b"))|true|case=s-two-tg:b|clause=s-two-tg:b|wrap=s-two-tg:b
+Tagged(false, None)|false|case=t-none:false|clause=t-none:false|wrap=t-none:false
+Tagged(false, None)|true|case=zero-or-fnone-g|clause=zero-or-fnone-g|wrap=zero-or-fnone-g
+Tagged(true, None)|false|case=t-none:true|clause=t-none:true|wrap=t-none:true
+Tagged(true, None)|true|case=t-none:true|clause=t-none:true|wrap=t-none:true
+Tagged(false, Some(Zero))|false|case=t-some:false:Z|clause=t-some:false:Z|wrap=t-some:false:Z
+Tagged(false, Some(Zero))|true|case=t-some:false:Z|clause=t-some:false:Z|wrap=t-some:false:Z
+Tagged(true, Some(Zero))|false|case=t-some:true:Z|clause=t-some:true:Z|wrap=t-some:true:Z
+Tagged(true, Some(Zero))|true|case=t-some:true:Z|clause=t-some:true:Z|wrap=t-some:true:Z
+Tagged(false, Some(One(0)))|false|case=t-some:false:O(0)|clause=t-some:false:O(0)|wrap=t-some:false:O(0)
+Tagged(false, Some(One(0)))|true|case=t-one-ag:false:0|clause=t-one-ag:false:0|wrap=t-one-ag:false:0
+Tagged(true, Some(One(5)))|false|case=t-one-ag:true:5|clause=t-one-ag:true:5|wrap=t-one-ag:true:5
+Tagged(true, Some(One(5)))|true|case=t-one-ag:true:5|clause=t-one-ag:true:5|wrap=t-one-ag:true:5
+Tagged(false, Some(Two(false, "a")))|false|case=t-some:false:T(false,a)|clause=t-some:false:T(false,a)|wrap=t-some:false:T(false,a)
+Tagged(false, Some(Two(false, "a")))|true|case=t-some:false:T(false,a)|clause=t-some:false:T(false,a)|wrap=t-some:false:T(false,a)
+Tagged(true, Some(Two(true, "b")))|false|case=t-some:true:T(true,b)|clause=t-some:true:T(true,b)|wrap=t-some:true:T(true,b)
+Tagged(true, Some(Two(true, "b")))|true|case=t-two-bg:b:T(true,b)|clause=t-two-bg:b:T(true,b)|wrap=t-two-bg:b:T(true,b)
+"#;
+    assert_finite_guard_table(source, expected);
+}
+
 // ── Function clauses ───────────────────────────────────────────────────
+
+#[test]
+fn atom_literal_parameter_patterns_execute() {
+    let source = include_str!("../../../tests/e2e/atom_parameter_patterns.mpl");
+    for opt_level in ["0", "2"] {
+        let built = build_with_args(source, &["--opt-level", opt_level]);
+        assert_eq!(run_built(&built), "1 0 2\n1 0 2\n1 0 2\n");
+    }
+}
 
 #[test]
 fn identifier_headed_parameter_patterns_execute() {
     let source = include_str!("../../../tests/e2e/identifier_pattern_parameters.mpl");
     assert_eq!(run(source), "6 5 6 100 8\n6 8 5 7\n0 8 -8 3 5\n");
+}
+
+#[test]
+fn qualified_constructor_closure_parameters_execute() {
+    let source = include_str!("../../../tests/e2e/qualified_constructor_closure_parameters.mpl");
+    for opt in ["0", "2"] {
+        let built = build_with_args(source, &["--opt-level", opt]);
+        assert_eq!(run_built(&built), "7 0\n7 0\n7 0\n14 -2 0\n1 1 0\n");
+    }
 }
 
 #[test]
@@ -2462,6 +3250,215 @@ end
         run(source),
         "1 true b false\n1 11 false\n1 [[2]]\n%{Al => 1, Bo => 2} true 2\n%{2 => b, 3 => c}\n1 y\ntrue 2\n1 2 true false\n2 2\ns n\n"
     );
+}
+
+#[test]
+fn atom_map_literals_compare_keys_by_content() {
+    let source = r##"
+fn ready() -> Atom do :ready end
+
+fn main() do
+  let m = %{:ready => 1, :waiting => 2}
+  println("#{Map.has_key(m, ready())} #{Map.has_key(m, :done)}")
+  println("#{Map.get(m, ready())} #{Map.get(m, :waiting)}")
+  let updated = Map.put(m, ready(), 3)
+  println("#{Map.size(updated)} #{Map.get(updated, :ready)} #{Map.get(m, :ready)}")
+  println("#{Map.size(Map.delete(updated, ready()))} #{Map.has_key(Map.delete(updated, ready()), :ready)}")
+  println("#{m == %{ready() => 1, :waiting => 2}} #{m == %{:done => 1, :waiting => 2}}")
+  let duplicate = %{:ready => 1, ready() => 9}
+  println("#{Map.size(duplicate)} #{Map.get(duplicate, :ready)}")
+end
+"##;
+    for opt in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(source, &["--opt-level", opt])),
+            "true false\n1 2\n2 3 1\n1 false\ntrue false\n1 9\n",
+            "O{opt}"
+        );
+    }
+}
+
+#[test]
+fn atom_map_from_list_compares_keys_by_content() {
+    let source = r##"
+fn ready() -> Atom do :ready end
+
+fn main() do
+  let m = Map.from_list([(:ready, 1), (:waiting, 2), (ready(), 3)])
+  println("#{Map.has_key(m, :ready)} #{Map.has_key(m, :done)}")
+  println("#{Map.size(m)} #{Map.get(m, ready())} #{Map.get(m, :waiting)}")
+  println("#{m == %{:ready => 3, :waiting => 2}}")
+end
+"##;
+    for opt in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(source, &["--opt-level", opt])),
+            "true false\n2 3 2\ntrue\n",
+            "O{opt}"
+        );
+    }
+}
+
+#[test]
+fn atom_map_collect_compares_keys_by_content() {
+    let source = r##"
+fn ready() -> Atom do :ready end
+
+fn main() do
+  let m = Iter.from([(:ready, 1), (:waiting, 2), (ready(), 3)]) |> Map.collect()
+  println("#{Map.has_key(m, :ready)} #{Map.has_key(m, :done)}")
+  println("#{Map.size(m)} #{Map.get(m, ready())} #{Map.get(m, :waiting)}")
+  println("#{m == %{:ready => 3, :waiting => 2}}")
+end
+"##;
+    for opt in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(source, &["--opt-level", opt])),
+            "true false\n2 3 2\ntrue\n",
+            "O{opt}"
+        );
+    }
+}
+
+#[test]
+fn atom_map_text_and_word_key_controls() {
+    let source = r##"
+fn ready() -> Atom do :ready end
+
+fn main() do
+  println("#{ready() == :ready} #{ready() == :waiting}")
+  let m = Map.put(Map.new(), :ready, 1)
+  println("#{Map.get(m, ready())} #{Map.has_key(m, :waiting)}")
+  let s = Set.from_list([:ready, ready(), :waiting])
+  println("#{Set.size(s)} #{Set.contains(s, ready())} #{Set.contains(s, :done)}")
+  let string_map = %{"ready" => 1, "waiting" => 2}
+  let string_list = Map.from_list([("ready", 1), ("ready", 3)])
+  println("#{Map.get(string_map, "ready")} #{Map.has_key(string_map, "done")} #{Map.size(string_list)} #{Map.get(string_list, "ready")}")
+  let int_map = %{1 => 1, 2 => 2}
+  let int_list = Map.from_list([(1, 1), (1, 3)])
+  println("#{Map.get(int_map, 1)} #{Map.has_key(int_map, 3)} #{Map.size(int_list)} #{Map.get(int_list, 1)}")
+end
+"##;
+    for opt in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(source, &["--opt-level", opt])),
+            "true false\n1 false\n2 true false\n1 false 1 3\n1 false 1 3\n",
+            "O{opt}"
+        );
+    }
+}
+
+#[test]
+fn map_merge_empty_string_maps_preserve_content_and_versions() {
+    let source = r##"
+fn fresh_empty<K, V>() -> Map<K, V> do
+  %{}
+end
+
+fn show(merged :: Map<String, Int>, source :: Map<String, Int>, key :: String) do
+  let updated = Map.put(merged, key, 99)
+  let deleted = Map.delete(merged, key)
+  println("#{Map.has_key(merged, key)} #{Map.get(merged, key)} #{Map.size(updated)} #{Map.get(updated, key)} #{Map.size(deleted)} #{merged == source} #{source == merged} #{Map.get(source, key)}")
+end
+
+fn main() do
+  let empty :: Map<String, Int> = Map.new()
+  let generic :: Map<String, Int> = fresh_empty()
+  let source = %{"alpha" => 10, "beta" => 20}
+  let k = "al" <> "pha"
+  show(Map.merge(empty, source), source, k)
+  show(Map.merge(generic, source), source, k)
+  show(Map.new() |> Map.merge(source), source, k)
+  println("#{Map.size(empty)} #{Map.size(generic)} #{Map.size(source)} #{Map.get(source, k)}")
+end
+"##;
+    let line = "true 10 2 99 1 true true 10\n";
+    let expected = format!("{line}{line}{line}0 0 2 10\n");
+    for level in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(source, &["--opt-level", level])),
+            expected,
+            "O{level}"
+        );
+    }
+}
+
+#[test]
+fn map_merge_empty_preserves_indexed_string_versions() {
+    let source = r##"
+fn main() do
+  let empty :: Map<String, Int> = Map.new()
+  let old = List.reduce(Range.to_list(0..12), %{}, fn acc, i -> Map.put(acc, "k#{i}", i) end)
+  let newer = Map.put(old, "k12", 12)
+  let merged = Map.merge(empty, old)
+  let key = "k" <> "5"
+  let updated = Map.put(merged, key, 500)
+  let deleted = Map.delete(merged, key)
+  println("#{Map.size(merged)} #{Map.get(merged, key)} #{Map.size(updated)} #{Map.get(updated, key)} #{Map.size(deleted)} #{Map.has_key(deleted, key)}")
+  println("#{old == merged} #{merged == old} #{Map.size(old)} #{Map.get(old, key)} #{Map.has_key(old, "k12")} #{Map.size(newer)} #{Map.get(newer, key)} #{Map.size(empty)}")
+end
+"##;
+    for level in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(source, &["--opt-level", level])),
+            "12 5 12 500 11 false\ntrue true 12 5 false 13 5 0\n",
+            "O{level}"
+        );
+    }
+}
+
+#[test]
+fn map_merge_empty_atom_map_from_put_preserves_keys() {
+    let source = r##"
+fn label() -> Atom do
+  :alpha
+end
+
+fn main() do
+  let empty :: Map<Atom, Int> = Map.new()
+  let source = Map.put(empty, label(), 10)
+  let merged = Map.merge(empty, source)
+  let updated = Map.put(merged, :alpha, 20)
+  println("#{Map.get(source, :alpha)} #{Map.has_key(merged, :alpha)} #{Map.size(updated)} #{Map.get(updated, :alpha)} #{Map.size(empty)}")
+end
+"##;
+    for level in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(source, &["--opt-level", level])),
+            "10 true 1 20 0\n",
+            "O{level}"
+        );
+    }
+}
+
+#[test]
+fn map_merge_retains_existing_typed_key_semantics() {
+    let source = r##"
+fn main() do
+  let key = "al" <> "pha"
+  let empty :: Map<String, Int> = %{}
+  let left = %{"alpha" => 1, "left" => 2}
+  let right = %{"alpha" => 10, "right" => 20}
+  let merged = Map.merge(left, right)
+  let removed = Map.delete(Map.delete(left, key), "left")
+  println("#{Map.get(Map.merge(empty, right), key)} #{Map.get(Map.merge(removed, right), key)} #{Map.get(Map.merge(right, empty), key)}")
+  println("#{Map.size(merged)} #{Map.get(merged, key)} #{Map.get(left, key)} #{Map.get(right, key)}")
+  let empty_int :: Map<Int, Int> = Map.new()
+  let ints = Map.merge(empty_int, %{1 => 10, 2 => 20})
+  let ints2 = Map.merge(ints, %{1 => 100})
+  println("#{Map.size(ints2)} #{Map.get(ints2, 1)} #{Map.get(ints, 1)} #{Map.size(empty_int)}")
+  let empty_tuple :: Map<(Int, String), Int> = Map.new()
+  let tuples = Map.merge(empty_tuple, %{(1, "alpha") => 10})
+  println("#{Map.get(tuples, (1, key))} #{Map.size(Map.put(tuples, (1, key), 20))}")
+end
+"##;
+    for level in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(source, &["--opt-level", level])),
+            "10 10 10\n3 10 1 10\n2 100 10 0\n10 1\n",
+            "O{level}"
+        );
+    }
 }
 
 #[test]
@@ -2908,6 +3905,199 @@ end
          Link(1, Link(2, End)) true false Greater\n\
          true true\n"
     );
+}
+
+#[test]
+fn float_compare_matches_ieee_total_order() {
+    let source = r##"
+fn main() do
+  let nan = Math.abs(0.0 / 0.0)
+  let values = [nan, 1.0, -nan, -1.0 / 0.0, -1.0e308, -2.0, -5.0e-324, -0.0, 0.0, 5.0e-324, 2.0, 1.0e308, 1.0 / 0.0]
+  for a in values do
+    for b in values do
+      println("#{compare(a, b)} #{a.compare(b)} #{Ord.compare(a, b)} #{a |> Ord.compare(b)} #{a == b} #{a != b} #{a < b} #{a <= b} #{a > b} #{a >= b}")
+    end
+  end
+end
+"##;
+    let values = [
+        f64::NAN.abs(),
+        1.0,
+        -f64::NAN.abs(),
+        f64::NEG_INFINITY,
+        -1.0e308,
+        -2.0,
+        -5.0e-324,
+        -0.0,
+        0.0,
+        5.0e-324,
+        2.0,
+        1.0e308,
+        f64::INFINITY,
+    ];
+    let mut expected = String::new();
+    for a in values {
+        for b in values {
+            let order = format!("{:?}", a.total_cmp(&b));
+            expected.push_str(&format!(
+                "{order} {order} {order} {order} {} {} {} {} {} {}\n",
+                a == b,
+                a != b,
+                a < b,
+                a <= b,
+                a > b,
+                a >= b,
+            ));
+        }
+    }
+
+    // Execute both configurations even when one disagrees with the oracle.
+    let actual =
+        ["0", "2"].map(|level| run_built(&build_with_args(source, &["--opt-level", level])));
+    for (level, output) in ["0", "2"].into_iter().zip(actual) {
+        assert_eq!(output.lines().count(), expected.lines().count());
+        for (index, (actual, expected)) in output.lines().zip(expected.lines()).enumerate() {
+            assert_eq!(
+                actual,
+                expected,
+                "O{level}: comparing {:?} and {:?}",
+                values[index / values.len()],
+                values[index % values.len()]
+            );
+        }
+    }
+}
+
+#[test]
+fn float_ord_propagates_to_derived_ordering_and_sort() {
+    let source = r##"
+struct Score do
+  value :: Float
+end deriving(Eq, Ord)
+
+struct Box<T> do
+  value :: T
+end deriving(Eq, Ord)
+
+type Metric do
+  Value(Float)
+  Empty
+end deriving(Eq, Ord)
+
+fn generic_compare<T>(a :: T, b :: T) -> Ordering where T: Ord do
+  compare(a, b)
+end
+
+fn generic_method<T>(a :: T, b :: T) -> Ordering where T: Ord do
+  a.compare(b)
+end
+
+fn generic_qualified<T>(a :: T, b :: T) -> Ordering where T: Ord do
+  Ord.compare(a, b)
+end
+
+fn generic_lt<T>(a :: T, b :: T) -> Bool where T: Ord do
+  a.lt(b)
+end
+
+fn generic_qualified_lt<T>(a :: T, b :: T) -> Bool where T: Ord do
+  Ord.lt(a, b)
+end
+
+fn generic_rel<T>(a :: T, b :: T) -> Bool where T: Ord do
+  a < b
+end
+
+fn compare_pair(a :: Float, b :: Float) do
+  println("#{lt(a, b)} #{a.lt(b)} #{Ord.lt(a, b)} #{generic_lt(a, b)} #{generic_qualified_lt(a, b)} #{generic_rel(a, b)}")
+  println("#{generic_compare(a, b)} #{generic_method(a, b)} #{generic_qualified(a, b)}")
+  let left = Score { value: a }
+  let right = Score { value: b }
+  println("#{compare(left, right)} #{left.compare(right)} #{Ord.compare(left, right)} #{generic_compare(left, right)} #{generic_lt(left, right)} #{generic_rel(left, right)}")
+  println("#{left == right} #{left < right} #{left <= right} #{left > right} #{left >= right}")
+  let left_box = Box { value: a }
+  let right_box = Box { value: b }
+  let left_result :: Result<Float, Int> = Ok(a)
+  let right_result :: Result<Float, Int> = Ok(b)
+  println("#{compare(left_box, right_box)} #{compare(Value(a), Value(b))} #{Ord.compare(Value(a), Value(b))} #{compare((a, 0), (b, 0))} #{compare(Some(a), Some(b))} #{compare(left_result, right_result)} #{compare([a], [b])}")
+  println("#{left_box == right_box} #{Value(a) == Value(b)} #{(a, 0) == (b, 0)} #{Some(a) == Some(b)} #{left_result == right_result} #{[a] == [b]}")
+end
+
+fn by_float(a :: Float, b :: Float) -> Int do
+  case compare(a, b) do
+    Less -> -1
+    Equal -> 0
+    Greater -> 1
+  end
+end
+
+fn main() do
+  let nan = Math.abs(0.0 / 0.0)
+  let inf = 1.0 / 0.0
+  for (a, b) in [(-nan, -inf), (-0.0, 0.0), (inf, nan), (nan, nan), (nan, 1.0), (1.0, -1.0)] do
+    compare_pair(a, b)
+    compare_pair(b, a)
+  end
+  let items = [nan, 2.0, 0.0, -inf, -0.0, -nan, -1.0, inf, 0.0]
+  for item in List.sort(items, by_float) do
+    if item != item do
+      println("#{compare(item, 0.0)} NaN")
+    else
+      if item == 0.0 do
+        println("zero #{1.0 / item}")
+      else
+        println("#{item}")
+      end
+    end
+  end
+end
+"##;
+    let nan = f64::NAN.abs();
+    let inf = f64::INFINITY;
+    let pairs = [
+        (-nan, -inf),
+        (-0.0, 0.0),
+        (inf, nan),
+        (nan, nan),
+        (nan, 1.0),
+        (1.0, -1.0),
+    ];
+    let mut expected = String::new();
+    for (a, b) in pairs.into_iter().flat_map(|(a, b)| [(a, b), (b, a)]) {
+        let cmp = a.total_cmp(&b);
+        let order = format!("{cmp:?}");
+        let lt = cmp.is_lt();
+        let eq = a == b;
+        expected.push_str(&format!(
+            "{lt} {lt} {lt} {lt} {lt} {}\n{order} {order} {order}\n{order} {order} {order} {order} {lt} {lt}\n{eq} {lt} {} {} {}\n{order} {order} {order} {order} {order} {order} {order}\n{eq} {eq} {eq} {eq} {eq} {eq}\n",
+            a < b,
+            cmp.is_le(),
+            cmp.is_gt(),
+            cmp.is_ge(),
+        ));
+    }
+    let mut items = [
+        (nan, "Greater NaN"),
+        (2.0, "2.0"),
+        (0.0, "zero inf"),
+        (-inf, "-inf"),
+        (-0.0, "zero -inf"),
+        (-nan, "Less NaN"),
+        (-1.0, "-1.0"),
+        (inf, "inf"),
+        (0.0, "zero inf"),
+    ];
+    items.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, label) in items {
+        expected.push_str(&format!("{label}\n"));
+    }
+    for level in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(source, &["--opt-level", level])),
+            expected,
+            "O{level}"
+        );
+    }
 }
 
 #[test]
@@ -3960,6 +5150,57 @@ fn non_ascii_text_does_not_move_later_diagnostics() {
     let source = "# コメント コメント コメント\nfn main() do\n  let n = 1 + \"x\"\n  println(\"#{n}\")\nend\n";
     let err = build_error(source);
     assert!(err.contains("main.mpl:3:11"), "{err}");
+
+    let source = "\nfn main() do\n  println(\"é🎉\"); println(nope)\nend\n";
+    let start = source.find("nope").unwrap();
+    let end = start + "nope".len();
+    let line_col = |offset| {
+        let prefix = &source[..offset];
+        (
+            prefix.matches('\n').count() + 1,
+            prefix.rsplit('\n').next().unwrap().chars().count() + 1,
+        )
+    };
+    assert_eq!((start, end), (43, 47));
+    assert_eq!(line_col(start), (3, 26));
+    assert_eq!(line_col(end), (3, 30));
+
+    let output = check_source(source, true);
+    assert_eq!(output.status.code(), Some(1));
+    let diagnostics = parse_json_diagnostics(&String::from_utf8(output.stderr).unwrap());
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    let diagnostic = &diagnostics[0];
+    assert_eq!(diagnostic["code"], "E0004");
+    assert_eq!(diagnostic["severity"], "error");
+    assert_eq!(diagnostic["message"], "undefined variable `nope`");
+    let span = &diagnostic["spans"][0];
+    let actual_start = span["start"].as_u64().unwrap() as usize;
+    let actual_end = span["end"].as_u64().unwrap() as usize;
+    assert_eq!((actual_start, actual_end), (start, end));
+    assert_eq!(&source[actual_start..actual_end], "nope");
+    let (line, col) = line_col(start);
+    let (end_line, end_col) = line_col(end);
+    assert_eq!(span["line"], line);
+    assert_eq!(span["col"], col);
+    assert_eq!(span["end_line"], end_line);
+    assert_eq!(span["end_col"], end_col);
+    assert_eq!(diagnostic["line"], line);
+    assert_eq!(diagnostic["col"], col);
+    assert_eq!(span["file"], diagnostic["file"]);
+    let file = std::path::Path::new(span["file"].as_str().unwrap());
+    assert_eq!(file.file_name().unwrap(), "main.mpl");
+
+    let human = check_source(source, false);
+    assert_eq!(human.status.code(), Some(1));
+    let stderr = String::from_utf8(human.stderr).unwrap();
+    assert!(
+        stderr.contains(&format!("main.mpl:{line}:{col}")),
+        "{stderr}"
+    );
+
+    let valid = check_source(&source.replace("nope", "\"ok\""), true);
+    assert_eq!(valid.status.code(), Some(0), "{valid:?}");
+    assert!(valid.stderr.is_empty(), "{valid:?}");
 }
 
 fn mismatches(source: &str) -> Vec<(String, usize)> {
@@ -4013,6 +5254,71 @@ end
     );
     let err = build_error("fn main() do\n  let y :: String = 5\nend\n");
     assert!(err.contains("expected `String`, found `Int`"), "{err}");
+}
+
+#[test]
+fn named_function_return_mismatches_locate_the_body_expression() {
+    let check = |source: &str| {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("main.mpl"), source).expect("main.mpl");
+        Command::new(find_meshc())
+            .arg("check")
+            .arg(dir.path())
+            .args(["--no-color", "--json"])
+            .output()
+            .expect("meshc")
+    };
+
+    let valid = "fn before() -> Int = 3\nfn café() -> Int = 5\ndef later() -> Int = 4\n";
+    let output = check(valid);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+
+    let cases = [
+        ("fn g() -> Int do\n  \"str\"\nend\n", 19, 24, 2, 3, 8),
+        ("fn g() -> Int = \"str\"\n", 16, 21, 1, 17, 22),
+        ("def g() -> Int = \"str\"\n", 17, 22, 1, 18, 23),
+        ("# é🎉\nfn g() -> Int = \"str\"\n", 25, 30, 2, 17, 22),
+        (
+            "fn before() -> Int = 3\nfn café() -> Int = \"str\"\ndef later() -> Int = 4\n",
+            43,
+            48,
+            2,
+            20,
+            25,
+        ),
+    ];
+    for (source, start, end, line, col, end_col) in cases {
+        assert_eq!(&source[start..end], "\"str\"");
+        let output = check(source);
+        assert_eq!(output.status.code(), Some(1), "{source}\n{output:?}");
+        let stderr = String::from_utf8(output.stderr).expect("UTF-8 diagnostics");
+        let diagnostics = parse_json_diagnostics(&stderr);
+        assert_eq!(diagnostics.len(), 1, "{source}\n{stderr}");
+        let diagnostic = &diagnostics[0];
+        assert_eq!(diagnostic["code"], "E0001");
+        assert_eq!(diagnostic["severity"], "error");
+        assert_eq!(
+            diagnostic["message"],
+            "type mismatch: expected `Int`, found `String`"
+        );
+        assert_eq!(
+            diagnostic["spans"],
+            serde_json::json!([{
+                "start": start,
+                "end": end,
+                "label": "expected Int, found String",
+                "file": diagnostic["file"],
+                "line": line,
+                "col": col,
+                "end_line": line,
+                "end_col": end_col
+            }]),
+            "{source}\n{stderr}"
+        );
+        assert_eq!(diagnostic["line"], line);
+        assert_eq!(diagnostic["col"], col);
+    }
 }
 
 #[test]
@@ -4228,6 +5534,157 @@ end
             ),
         ]
     );
+}
+
+#[test]
+fn duplicate_parameters_are_rejected_across_clauses_and_closures() {
+    let cases = [
+        (
+            "fn same(a, a) -> Int = a\n\nfn main() do\n  println(\"#{same(1, 2)}\")\nend\n",
+            "E0068",
+            "parameter `a` is defined twice",
+            ", a)",
+            2usize,
+            1usize,
+        ),
+        (
+            "fn same(a, a) -> Int do\n  a\nend\n\nfn main() do\n  println(\"#{same(1, 2)}\")\nend\n",
+            "E0068",
+            "parameter `a` is defined twice",
+            ", a)",
+            2,
+            1,
+        ),
+        (
+            "fn mixed(Some(a), a) -> Int = a\nfn mixed(None, a) = a\n\nfn main() do\n  println(\"#{mixed(Some(10), 20)} #{mixed(None, 30)}\")\nend\n",
+            "E0057",
+            "`a` is bound twice in one pattern",
+            ", a)",
+            2,
+            1,
+        ),
+        (
+            "fn mixed(a, Some(a)) -> Int = a\nfn mixed(a, None) = a\n\nfn main() do\n  println(\"#{mixed(10, Some(20))} #{mixed(30, None)}\")\nend\n",
+            "E0057",
+            "`a` is bound twice in one pattern",
+            "Some(a)",
+            0,
+            7,
+        ),
+        (
+            "fn f(a, a) -> Int when a > 0 do\n  a\nend\n\nfn main() do\n  println(\"#{f(1, 2)}\")\nend\n",
+            "E0068",
+            "parameter `a` is defined twice",
+            ", a)",
+            2,
+            1,
+        ),
+        (
+            "fn f(0, 0) -> Int = 99\nfn f(a, a) = a\n\nfn main() do\n  println(\"#{f(0, 0)} #{f(1, 2)}\")\nend\n",
+            "E0068",
+            "parameter `a` is defined twice",
+            ", a)",
+            2,
+            1,
+        ),
+        (
+            "fn main() do\n  let f = fn (a, a) -> a end\n  println(\"#{f(1, 2)}\")\nend\n",
+            "E0068",
+            "parameter `a` is defined twice",
+            ", a)",
+            2,
+            1,
+        ),
+        (
+            "fn main() do\n  let f = fn 0, 0 -> 99 | a, a -> a end\n  println(\"#{f(0, 0)} #{f(1, 2)}\")\nend\n",
+            "E0068",
+            "parameter `a` is defined twice",
+            ", a ->",
+            2,
+            1,
+        ),
+        (
+            "fn main() do\n  let f = fn Some(a), a -> a | None, a -> a end\n  println(\"#{f(Some(10), 20)} #{f(None, 30)}\")\nend\n",
+            "E0057",
+            "`a` is bound twice in one pattern",
+            ", a ->",
+            2,
+            1,
+        ),
+        (
+            "fn apply(x :: Int, y :: Int, f :: Fun(Int, Int) -> Int) -> Int do\n  f(x, y)\nend\n\nfn main() do\n  let r = apply(1, 2) do |a, a|\n    a\n  end\n  println(\"#{r}\")\nend\n",
+            "E0068",
+            "parameter `a` is defined twice",
+            ", a|",
+            2,
+            1,
+        ),
+    ];
+
+    for (source, expected_code, expected_message, anchor, offset, len) in cases {
+        let built = build(source, true);
+        assert!(
+            !built.ok,
+            "expected duplicate parameter rejection for:\n{source}\nstdout: {}\nstderr: {}",
+            built.stdout, built.stderr
+        );
+        let diags = parse_json_diagnostics(&built.stderr);
+        let errors: Vec<(&str, &str, usize, usize)> = diags
+            .iter()
+            .filter(|d| d["severity"] == "error")
+            .map(|d| {
+                (
+                    d["code"].as_str().unwrap(),
+                    d["message"].as_str().unwrap(),
+                    d["spans"][0]["start"].as_u64().unwrap() as usize,
+                    d["spans"][0]["end"].as_u64().unwrap() as usize,
+                )
+            })
+            .collect();
+        let expected_start = source.find(anchor).expect("anchor") + offset;
+        assert_eq!(
+            errors,
+            [(
+                expected_code,
+                expected_message,
+                expected_start,
+                expected_start + len,
+            )],
+            "{source}\n{}",
+            built.stderr
+        );
+    }
+
+    let valid = r##"
+fn mixed(Some(a), b) -> Int = a + b
+fn mixed(None, a) = a
+
+fn pick((a, _) | (_, a), b) -> Int = a + b
+
+fn drop_eq(_, _) -> Int = 7
+fn drop_do(_, _) -> Int do
+  8
+end
+
+fn outer(a :: Int) -> Int do
+  let inner = fn (a :: Int) -> a + 1 end
+  inner(a)
+end
+
+fn apply(x :: Int, y :: Int, f :: Fun(Int, Int) -> Int) -> Int do
+  f(x, y)
+end
+
+fn main() do
+  let c1 = fn Some(a), b -> a + b | None, a -> a end
+  let c2 = fn (_, _) -> 9 end
+  let c3 = apply(4, 5) do |a, b|
+    a + b
+  end
+  println("#{mixed(Some(10), 20)} #{mixed(None, 30)} #{pick((1, 2), 3)} #{drop_eq(1, 2)} #{drop_do(1, 2)} #{outer(41)} #{c1(Some(2), 3)} #{c1(None, 6)} #{c2(1, 2)} #{c3}")
+end
+"##;
+    assert_eq!(run(valid), "30 30 4 7 8 42 5 6 9 9\n");
 }
 
 #[test]
@@ -4656,6 +6113,43 @@ end
 }
 
 #[test]
+fn precedence_across_boolean_pipe_arithmetic_and_postfix() {
+    let source = r##"fn inv(b :: Bool) -> Bool = !b
+fn val() = 2
+
+fn main() do
+  println("#{true or false |> inv} #{true or (false |> inv)}")
+  println("#{true or false and false} #{(true or false) and false}")
+  println("#{false and true == false} #{(false and true)==false}")
+  println("#{false == 2<3}")
+  println("#{1+2*3} #{(1+2)*3}")
+  println("#{not (1==2)} #{-val()} #{-(val())}")
+end
+"##;
+    assert_eq!(
+        run(source),
+        "false true\ntrue false\nfalse true\nfalse\n7 9\ntrue -2 -2\n"
+    );
+
+    let ungrouped = "fn main() do\n  println(\"#{not 1 == 2}\")\nend\n";
+    let output = check_source(ungrouped, true);
+    assert_eq!(output.status.code(), Some(1));
+    let diagnostics = parse_json_diagnostics(&String::from_utf8(output.stderr).unwrap());
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    let diagnostic = &diagnostics[0];
+    assert_eq!(diagnostic["code"], "E0001");
+    assert_eq!(diagnostic["severity"], "error");
+    assert_eq!(
+        diagnostic["message"],
+        "type mismatch: expected `Bool`, found `Int`"
+    );
+    let start = ungrouped.find("not").unwrap();
+    let span = &diagnostic["spans"][0];
+    assert_eq!(span["start"], start);
+    assert_eq!(span["end"], start + "not".len());
+}
+
+#[test]
 fn numeric_literals_are_checked() {
     // Each of these compiled to 0; the smallest Int could not be written.
     let source = r##"
@@ -4666,15 +6160,55 @@ fn main() do
     _ -> "other"
   end
   println("#{r} #{0x7fffffffffffffff} #{1_000} #{0b101} #{0o17} #{1.5e3}")
+  println("#{0Xff} #{0B101} #{0O17} #{1e-3}")
+  println("#{0o777777777777777777777} #{0b111111111111111111111111111111111111111111111111111111111111111}")
 end
 "##;
     assert_eq!(
         run(source),
-        "-9223372036854775808\nINT_MIN 9223372036854775807 1000 5 15 1500.0\n"
+        "-9223372036854775808\nINT_MIN 9223372036854775807 1000 5 15 1500.0\n255 5 15 0.001\n9223372036854775807 9223372036854775807\n"
     );
-    let bad = "fn main() do\n  let a = 1e\n  let b = 2e+\n  let c = 0x\n  let d = 9223372036854775808\n  let e = 0xffffffffffffffff\n  let f = 1e999\n  let g = case 0 do\n    99999999999999999999 -> 1\n    _ -> 0\n  end\n  println(\"#{a} #{b} #{c} #{d} #{e} #{f} #{g}\")\nend\n";
-    let err = build_error(bad);
-    assert_eq!(err.matches("[E0072] Error").count(), 7, "{err}");
+    let bad = r##"fn main() do
+  let a = 1e
+  let b = 2e+
+  let c = 0x
+  let d = 9223372036854775808
+  let e = 0xffffffffffffffff
+  let f = 1e999
+  let g = case 0 do
+    99999999999999999999 -> 1
+    _ -> 0
+  end
+  let bin = 0b1000000000000000000000000000000000000000000000000000000000000000
+  let oct = 0o1000000000000000000000
+  println("#{a} #{b} #{c} #{d} #{e} #{f} #{g} #{bin} #{oct}")
+end
+"##;
+    let human = check_source(bad, false);
+    assert_eq!(human.status.code(), Some(1));
+    let err = String::from_utf8(human.stderr).unwrap();
+    assert_eq!(err.matches("[E0072] Error").count(), 9, "{err}");
+
+    let output = check_source(bad, true);
+    assert_eq!(output.status.code(), Some(1));
+    let diagnostics = parse_json_diagnostics(&String::from_utf8(output.stderr).unwrap());
+    assert_eq!(diagnostics.len(), 9, "{diagnostics:?}");
+    assert!(diagnostics
+        .iter()
+        .all(|d| d["code"] == "E0072" && d["severity"] == "error"));
+    for literal in [
+        "0b1000000000000000000000000000000000000000000000000000000000000000",
+        "0o1000000000000000000000",
+    ] {
+        let start = bad.find(literal).unwrap();
+        let end = start + literal.len();
+        let diagnostic = diagnostics
+            .iter()
+            .find(|d| d["code"] == "E0072" && d["spans"][0]["start"] == start)
+            .expect("out-of-range radix literal diagnostic");
+        assert_eq!(diagnostic["severity"], "error");
+        assert_eq!(diagnostic["spans"][0]["end"], end);
+    }
     assert!(err.contains("expected digits after the exponent"), "{err}");
     assert!(err.contains("expected digits after `0x`"), "{err}");
     assert!(
@@ -6288,6 +7822,40 @@ end
     assert_eq!(run(source), "1:one\n2:two\n3:three\n4:p4\n7:p7\n14:c\n");
 }
 
+#[test]
+fn list_map_preserves_tuple_callback_results() {
+    let source = r##"
+fn describe(s :: String) -> (Int, String) do
+  (String.length(s), s)
+end
+
+fn main() do
+  let direct = describe("ab")
+  println("direct #{Tuple.first(direct)}:#{Tuple.second(direct)}")
+  let scalars = List.map(["x", "abc"], fn s -> String.length(s) end)
+  println("scalar #{scalars}")
+  let words = List.map(["x", "abc"], describe)
+  println("length #{List.length(words)}")
+  for (n, s) in words do
+    println("#{n}:#{s}")
+  end
+  let pairs = List.map([2, 4], fn n -> (n, "n#{n}") end)
+  println("length #{List.length(pairs)}")
+  for (n, s) in pairs do
+    println("#{n}:#{s}")
+  end
+end
+"##;
+    for opt in ["0", "2"] {
+        let built = build_with_args(source, &["--opt-level", opt]);
+        assert_eq!(
+            run_built(&built),
+            "direct 2:ab\nscalar [1, 3]\nlength 2\n1:x\n3:abc\nlength 2\n2:n2\n4:n4\n",
+            "--opt-level {opt}"
+        );
+    }
+}
+
 /// A runtime function that takes a function, used as a value, is a Mesh
 /// function value: bound, passed and called like any other. Called through
 /// the value it took its function argument as two pointers, where the value
@@ -7192,4 +8760,1781 @@ end
         "1 2 2 7
 "
     );
+}
+
+#[test]
+fn overwritten_function_exports_check_with_the_replacement_signature() {
+    let prelude = r#"
+pub interface Label do
+  fn label(self) -> String
+end
+impl Label for String do
+  fn label(self) -> String = self
+end
+"#;
+    let overloads = "pub fn foo<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)\npub fn foo(a :: Int, b :: Int) -> Int = a + b\n";
+    let dir = tempfile::tempdir().expect("temp dir");
+    let project = dir.path();
+    let bounds = project.join("bounds.mpl");
+    let main = project.join("main.mpl");
+    let check = |module: &str, source: &str| {
+        std::fs::write(&bounds, module).unwrap();
+        std::fs::write(&main, source).unwrap();
+        let output = Command::new(find_meshc())
+            .args(["check", "--json"])
+            .arg(project)
+            .output()
+            .expect("meshc check");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            matches!(output.status.code(), Some(0 | 1)),
+            "{module}\n{source}: {stderr}"
+        );
+        (output.status.code(), parse_json_diagnostics(&stderr))
+    };
+    for (replacement, arg) in [
+        (
+            "pub fn foo__1(xs :: List<Int>) -> Int = List.length(xs)",
+            "[1]",
+        ),
+        ("pub fn foo__1(x :: Int) -> Int = x", "1"),
+    ] {
+        let module = format!("{prelude}{overloads}{replacement}");
+        for (import, name) in [
+            ("from Bounds import foo__1", "foo__1"),
+            ("from Bounds import foo", "foo"),
+            ("import Bounds", "Bounds.foo"),
+        ] {
+            let source = format!("{import}\nfn main() do {name}({arg}) end");
+            assert_eq!(check(&module, &source), (Some(0), vec![]), "{source}");
+        }
+    }
+    let module =
+        format!("{prelude}pub fn foo__1(xs :: List<Int>) -> Int = List.length(xs)\n{overloads}");
+    let source = "import Bounds\nfn main() do Bounds.foo([\"ok\"]) end";
+    assert_eq!(check(&module, source), (Some(0), vec![]));
+    let invalid = source.replace("[\"ok\"]", "[1]");
+    let (status, diagnostics) = check(&module, &invalid);
+    assert_eq!(status, Some(1));
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0]["code"], "E0006");
+    assert_eq!(
+        diagnostics[0]["message"],
+        "`Int` does not implement `Label`"
+    );
+    let span = &diagnostics[0]["spans"][0];
+    let call = "Bounds.foo([1])";
+    assert_eq!(span["file"], main.to_str().unwrap());
+    assert_eq!(span["start"], invalid.find(call).unwrap());
+    assert_eq!(span["end"], invalid.find(call).unwrap() + call.len());
+
+    for (replacement, arg) in [
+        (
+            "pub fn count(xs :: List<Int>) -> Int = List.length(xs)",
+            "[1]",
+        ),
+        ("pub fn count(x :: Int) -> Int = x", "1"),
+    ] {
+        let module = format!("{prelude}pub fn count<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)\nfn sep() = 0\n{replacement}");
+        let source = format!("from Bounds import count\nfn main() do count({arg}) end");
+        let (status, diagnostics) = check(&module, &source);
+        assert_eq!(status, Some(1));
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0]["code"], "E0023");
+        assert_eq!(diagnostics[0]["spans"][0]["file"], bounds.to_str().unwrap());
+    }
+}
+
+#[test]
+fn grouped_default_calls_preserve_type_directed_dispatch() {
+    let source = r##"
+struct Cfg do
+  n :: Int
+end
+
+impl Default for Cfg do
+  fn default() -> Cfg = Cfg { n: 7 }
+end
+
+fn main() do
+  let direct :: Int = default()
+  let grouped :: Int = (default)()
+  let nested :: Int = ((default))()
+  let cfg :: Cfg = (default)()
+  println("#{direct} #{grouped} #{nested} #{cfg.n}")
+end
+"##;
+    for opt in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(source, &["--opt-level", opt])),
+            "0 0 0 7\n",
+            "-O{opt}"
+        );
+    }
+}
+
+#[test]
+fn grouped_compare_calls_preserve_structural_dispatch() {
+    let source = r##"
+fn main() do
+  let direct = compare([1, 2], [1, 3])
+  let grouped = (compare)([1, 2], [1, 3])
+  let nested = ((compare))((1, 3), (1, 2))
+  let equal = (compare)([1, 2], [1, 2])
+  println("#{direct} #{grouped} #{nested} #{equal}")
+end
+"##;
+    for opt in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(source, &["--opt-level", opt])),
+            "Less Less Greater Equal\n",
+            "-O{opt}"
+        );
+    }
+}
+
+#[test]
+fn local_callable_shadows_trait_methods_and_preserves_lexical_resolution() {
+    let run_opt = |source: &str, opt: &str| -> String {
+        run_built(&build_with_args(source, &["--opt-level", opt]))
+    };
+
+    let run_project_opt = |files: &[(&str, &str)], opt: &str| -> String {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).expect("project dir");
+        for (path, content) in files {
+            std::fs::write(project.join(path), content).expect("write project file");
+        }
+        let bin = dir.path().join(format!("project_o{opt}"));
+        let built = Command::new(find_meshc())
+            .args(["build"])
+            .arg(&project)
+            .args(["--opt-level", opt, "--no-color", "-o"])
+            .arg(&bin)
+            .output()
+            .expect("meshc build");
+        assert!(
+            built.status.success(),
+            "project build -O{opt} failed:\n{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let output = Command::new(&bin).output().expect("run project binary");
+        assert!(
+            output.status.success(),
+            "project binary -O{opt} failed ({:?}):\nstdout: {}\nstderr: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).to_string()
+    };
+
+    // Original and reduced Family 4 F-FUN-2 reproducers plus alpha-equivalent controls.
+    let positive_cases: &[(&str, &str, &str)] = &[
+        (
+            "r18k-min-method-name",
+            "fn main() do\n  let add = fn n -> n + 1 end\n  println(\"#{add(1)}\")\nend\n",
+            "2\n",
+        ),
+        (
+            "r18l-min-rename",
+            "fn main() do\n  let inc = fn n -> n + 1 end\n  println(\"#{inc(1)}\")\nend\n",
+            "2\n",
+        ),
+        (
+            "r18c-capture-name",
+            "fn main() do\n  let value = 10\n  let add = fn x -> x + value end\n  println(\"#{add(1)}\")\nend\n",
+            "11\n",
+        ),
+        (
+            "r18f-renamed-f",
+            "fn main() do\n  let k = 10\n  let f = fn x -> x + k end\n  println(\"#{f(1)}\")\nend\n",
+            "11\n",
+        ),
+        (
+            "r18-lexical",
+            "fn main() do\n  let value = 10\n  let add = fn x -> x + value end\n  let value = 20\n  let rename = fn arg -> arg + value end\n  let dispatch = fn 0 -> 12 | n -> n + 2 end\n  println(\"#{add(1)} #{rename(1)} #{dispatch(0)} #{dispatch(4)}\")\nend\n",
+            "11 21 12 6\n",
+        ),
+        (
+            "user-trait-method-collision",
+            r##"
+interface Double do
+  fn double(self) -> Int
+end
+
+impl Double for Int do
+  fn double(self) -> Int do
+    self * 2
+  end
+end
+
+fn main() do
+  let double = fn n -> n + 100 end
+  println("#{double(5)} #{5.double()} #{Double.double(5)}")
+end
+"##,
+            "105 10 10\n",
+        ),
+        (
+            "builtin-trait-name-collisions",
+            r##"
+fn main() do
+  let default = fn -> 42 end
+  let compare = fn (a :: Int, b :: Int) -> a + b end
+  let to_string = fn (s :: String) -> "local:" <> s end
+  let inspect = fn (xs :: List<Int>) -> "inspected=#{List.length(xs)}" end
+  println("#{default()} #{compare(10, 20)} #{to_string("hi")} #{inspect([1, 2])}")
+  println("#{(default)()} #{((compare))(10, 20)} #{(to_string)("hi")} #{(inspect)([1, 2])}")
+end
+"##,
+            "42 30 local:hi inspected=2\n42 30 local:hi inspected=2\n",
+        ),
+        (
+            "to-string-local-on-list",
+            r##"
+fn main() do
+  let to_string = fn (xs :: List<Int>) -> "len=#{List.length(xs)}" end
+  println(to_string([10, 20, 30]))
+end
+"##,
+            "len=3\n",
+        ),
+        (
+            "param-capture-paren-pattern-poly",
+            r##"
+fn apply_param(add :: Fun(Int) -> Int, x :: Int) -> Int do
+  add(x)
+end
+
+fn main() do
+  let add = fn n -> n + 1 end
+  let wrap = fn x -> add(x) end
+  let r1 = apply_param(fn n -> n + 40 end, 2)
+  let r2 = wrap(41)
+  let r3 = (add)(1)
+  let (sub, _) = (fn n -> n + 10 end, 0)
+  let r4 = sub(1)
+  let suffix = "!"
+  let poly_add = fn x -> x end
+  let to_string = fn x -> "#{x}#{suffix}" end
+  println("#{r1} #{r2} #{r3} #{r4} #{poly_add(7)} #{poly_add("ok")} #{to_string(1)} #{to_string("s")}")
+end
+"##,
+            "42 42 2 11 7 ok 1! s!\n",
+        ),
+        (
+            "pub-fn-shadow-and-pipe",
+            r##"
+pub fn helper(x :: Int) -> Int = x + 1
+fn inc(n :: Int) -> Int = n + 10
+
+pub fn helper_tail(x :: Int) -> Int do
+  let helper_tail = fn (n :: Int) -> n + 50 end
+  helper_tail(x)
+end
+
+fn main() do
+  let first = helper(5)
+  let helper = fn (x :: Int) -> x + 100 end
+  let second = helper(5)
+  let piped = 5 |> helper
+  let tail = helper_tail(5)
+  let add = inc
+  let from_alias = add(1)
+  println("#{first} #{second} #{piped} #{tail} #{from_alias}")
+end
+"##,
+            "6 105 105 55 11\n",
+        ),
+        (
+            "grouped-free-local-and-conditional-calls",
+            r##"
+fn inc(n :: Int) -> Int = n + 1
+
+fn main() do
+  let add = fn n :: Int -> n + 10 end
+  let free = (inc)(1)
+  let local = ((add))(1)
+  let branch = (if true do add else inc end)(1)
+  let block = (if true do
+    let n = 20
+    fn x :: Int -> x + n end
+  else
+    add
+  end)(1)
+  println("#{free} #{local} #{branch} #{block}")
+end
+"##,
+            "2 11 11 21\n",
+        ),
+        (
+            "ordinary-trait-and-free-controls",
+            r##"
+interface Double do
+  fn double(self) -> Int
+end
+
+impl Double for Int do
+  fn double(self) -> Int do
+    self * 2
+  end
+end
+
+interface Versioned do
+  fn version() -> Int
+end
+
+struct App do
+  id :: Int
+end
+
+impl Versioned for App do
+  fn version() -> Int do
+    7
+  end
+end
+
+fn greet(n :: Int) -> Int = n + 3
+
+fn main() do
+  let d :: Int = default()
+  let c = case compare(1, 2) do
+    Less -> "lt"
+    Equal -> "eq"
+    Greater -> "gt"
+  end
+  println("#{to_string(42)} #{inspect("a")} #{c} #{d} #{double(5)} #{5.double()} #{Double.double(5)} #{version()} #{greet(4)}")
+end
+"##,
+            "42 \"a\" lt 0 10 10 10 7 7\n",
+        ),
+    ];
+
+    for (label, source, expected) in positive_cases {
+        for opt in ["0", "2"] {
+            assert_eq!(
+                run_opt(source, opt),
+                *expected,
+                "case `{label}` disagreed at -O{opt}"
+            );
+        }
+    }
+
+    // Cross-module interaction: local `add` shadows imported `Ops.add` while
+    // `Ops.add` remains callable both before and after binding local `add`,
+    // and `Ops.apply_add` invokes its `add` parameter rather than `pub fn add`.
+    let module_files = [
+        (
+            "ops.mpl",
+            r##"
+pub fn add(a :: Int, b :: Int) -> Int do
+  a + b
+end
+
+pub fn apply_add(add :: Fun(Int) -> Int, x :: Int) -> Int do
+  add(x)
+end
+
+pub fn make_adder(k :: Int) -> Fun(Int) -> Int do
+  fn n -> n + k end
+end
+
+pub fn default() -> Int = 67
+pub fn compare(a :: Int, b :: Int) -> Int = a + b
+pub fn to_string(n :: Int) -> String = "module:#{n}"
+"##,
+        ),
+        (
+            "main.mpl",
+            r##"
+import Ops
+from Ops import add
+
+fn use_imported() -> Int do
+  add(1, 2)
+end
+
+fn use_local_add() -> Int do
+  let add = fn n -> n + 10 end
+  add(1)
+end
+
+fn main() do
+  let local_res = use_local_add()
+  let qual_before = Ops.add(1, 2)
+  let imp_res = use_imported()
+  let param_res = Ops.apply_add(fn n -> n * 3 end, 4)
+  let add = Ops.make_adder(20)
+  let closure_res = add(5)
+  let qual_after = Ops.add(3, 4)
+  println("#{local_res} #{qual_before} #{imp_res} #{param_res} #{closure_res} #{qual_after}")
+  println("#{Ops.default()} #{(Ops.default)()} #{Ops.compare(3, 4)} #{(Ops.compare)(3, 4)} #{Ops.to_string(5)} #{(Ops.to_string)(5)}")
+  let default = fn -> 18 end
+  let compare = fn (a :: Int, b :: Int) -> a * b end
+  let to_string = fn n :: Int -> "local:#{n}" end
+  println("#{(default)()} #{(compare)(3, 4)} #{(to_string)(5)}")
+  println("#{(Ops.default)()} #{(Ops.compare)(3, 4)} #{(Ops.to_string)(5)}")
+end
+"##,
+        ),
+    ];
+    for opt in ["0", "2"] {
+        assert_eq!(
+            run_project_opt(&module_files, opt),
+            "11 3 3 12 25 7\n67 67 7 7 module:5 module:5\n18 12 local:5\n67 7 module:5\n",
+            "module interaction disagreed at -O{opt}"
+        );
+    }
+
+    // Nearest invalid controls stay rejected with exact diagnostic codes.
+    let err_non_callable =
+        build_error("fn main() do\n  let add = 123\n  println(\"#{add(1)}\")\nend\n");
+    assert!(err_non_callable.contains("[E0005]"), "{err_non_callable}");
+
+    let err_bad_arg = build_error(
+        "fn main() do\n  let add = fn n :: Int -> n + 1 end\n  println(\"#{add(\"bad\")}\")\nend\n",
+    );
+    assert!(err_bad_arg.contains("[E0001]"), "{err_bad_arg}");
+
+    let err_bad_arity = build_error(
+        "fn main() do\n  let add = fn n -> n + 1 end\n  println(\"#{add(1, 2)}\")\nend\n",
+    );
+    assert!(err_bad_arity.contains("[E0003]"), "{err_bad_arity}");
+
+    let err_missing_trait = build_error(
+        "struct Boxed do\n  x :: Int\nend deriving()\n\nfn main() do\n  println(to_string(Boxed { x: 1 }))\nend\n",
+    );
+    assert!(err_missing_trait.contains("[E0006]"), "{err_missing_trait}");
+}
+
+#[test]
+fn family7_ordinary_value_joins_and_calls() {
+    for level in ["0", "2"] {
+        let built = build_with_args(
+            include_str!("../../../tests/e2e/family7/joins.mpl"),
+            &["--opt-level", level],
+        );
+        assert_eq!(run_built(&built), "if 1 one\nindirect 1 one\nclosure 1 one\nif 2 two\nindirect 2 two\nclosure 2 two\ncase 0 0\ncase 3 9\ncase -2 4\n");
+    }
+    assert_eq!(
+        run(include_str!("../../../tests/e2e/family7/eval-once.mpl")),
+        "eval 1\neval 2\n2\neval -3\n3\nfloat 1.5\nfloat 0.5\n0.5\nfloat 2.0\nfloat 3.0\n8.0\n"
+    );
+    assert_eq!(
+        run(include_str!("../../../tests/e2e/family7/runtime-bool.mpl")),
+        "true yes false\nfalse no true\nyes\nno\n"
+    );
+    assert_eq!(
+        run(include_str!(
+            "../../../tests/e2e/family7/callback-scalar-controls.mpl"
+        )),
+        "[3.0, 5.0]\n[1, 3]\n[1, 0]\n0\n"
+    );
+}
+
+#[test]
+fn family7_persistent_queue_branches() {
+    assert_eq!(run(include_str!("../../../tests/e2e/family7/queue.mpl")), "inv:v=1|a=1,1|b=2,1|c=1,2\nempty:true,0|f1=1,f2=2\nq1=[1]|q2=[1, 2]|c=[2]|q3=[1, 3]\nq4=[1, 2, 4]|r1=[2, 4]|q5=[2, 4, 5]|r2=[4, 5]|q6=[1, 2, 4, 6]\nstr:sf=é|sq1=[é]|sq2=[é, α]|sq3=[é, β]|srest=[α]\n");
+}
+
+fn run_family7_local_io(
+    source: &str,
+    input: &[u8],
+    setup: impl FnOnce(&std::path::Path),
+    check: impl FnOnce(&std::path::Path),
+) -> String {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let built = build(source, false);
+    assert!(built.ok, "build failed: {}", built.stderr);
+    // The child only reads/writes tiny files in this test's owned directory.
+    let cwd = built.dir.path();
+    setup(cwd);
+    let mut child = Command::new(cwd.join("project/project"))
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run binary");
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "binary failed: {:?}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    check(cwd);
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn family7_ordinary_local_file_contracts() {
+    assert_eq!(
+        run_family7_local_io(
+            include_str!("../../../tests/e2e/family7/file-utf8.mpl"),
+            b"",
+            |cwd| {
+                std::fs::write(cwd.join("utf8.txt"), "é".as_bytes()).unwrap();
+                std::fs::write(cwd.join("bad_utf8.bin"), b"\xff\xfe\x80").unwrap();
+                std::fs::create_dir(cwd.join("subdir")).unwrap();
+            },
+            |cwd| {
+                assert_eq!(std::fs::read(cwd.join("multi.txt")).unwrap(), "héllo\n世界\n".as_bytes());
+                assert_eq!(std::fs::read(cwd.join("empty.txt")).unwrap(), b"");
+                assert!(!cwd.join("cycle.txt").exists());
+            },
+        ),
+        "read_e:ok:é\nrw_multi:ok:héllo\n世界\n|size:14\nempty:ok:|size:0\nappend:ok:AB|exists_before:true|exists_after:false\nmissing:err\ninvalid_utf8:err\ndir_size:err:path is not a regular file\ndel_missing:err\n"
+    );
+    assert_eq!(
+        run_family7_local_io(
+            include_str!("../../../tests/e2e/family7/file-eof.mpl"),
+            b"",
+            |cwd| {
+                std::fs::write(cwd.join("sample.bin"), b"\xff\xfe\x01").unwrap();
+            },
+            |_| {},
+        ),
+        "all:ok:fffe01:len=3\nnear_eof:ok:01:len=1\nat_eof:ok::len=0\npast_eof:ok::len=0\nmissing:err\n"
+    );
+    assert_eq!(
+        run_family7_local_io(
+            include_str!("../../../tests/e2e/family7/file-range.mpl"),
+            b"",
+            |cwd| {
+                std::fs::write(cwd.join("sample.bin"), b"\x01\x02\x03").unwrap();
+            },
+            |cwd| {
+                assert!(!cwd.join("should_not_create.bin").exists());
+            },
+        ),
+        "min_valid:ok:01\nr_len0:err:invalid binary file range\nw_empty:err:invalid binary file range\n"
+    );
+    assert_eq!(
+        run_family7_local_io(
+            include_str!("../../../tests/e2e/family7/file-write.mpl"),
+            b"",
+            |_| {},
+            |cwd| {
+                assert_eq!(std::fs::read(cwd.join("w.bin")).unwrap(), b"\xaa\xbb");
+                assert_eq!(std::fs::read(cwd.join("w2.bin")).unwrap(), b"");
+            },
+        ),
+        "init:010203:sz=3\npatch:010903:sz=3\ngap:0109030005:sz=5\nbad_trunc_off1:err:invalid binary file write|still:0109030005\nbad_trunc_empty:err:invalid binary file range|still:0109030005\ntrunc0:aabb:sz=2\nempty_via_write:sz=0\n"
+    );
+    assert_eq!(
+        run_family7_local_io(
+            include_str!("../../../tests/e2e/family7/file-rename.mpl"),
+            b"",
+            |_| {},
+            |cwd| {
+                assert_eq!(std::fs::read(cwd.join("dest.txt")).unwrap(), "new-data-é".as_bytes());
+                assert_eq!(std::fs::read(cwd.join("b.txt")).unwrap(), b"fresh");
+                assert!(!cwd.join("src.txt").exists());
+                assert!(!cwd.join("a.txt").exists());
+            },
+        ),
+        "sync_src:ok\nrename_replace:ok\ndest:new-data-é|src_exists:false\nrename_fresh:ok|b:fresh|a_exists:false\nmissing_rename:err|dest_preserved:new-data-é\nmissing_sync:err\n"
+    );
+    let built = build(
+        include_str!("../../../tests/e2e/family7/reject-io.mpl"),
+        true,
+    );
+    assert!(!built.ok, "{}", built.stderr);
+    assert!(parse_json_diagnostics(&built.stderr)
+        .iter()
+        .any(|d| d["code"] == "E0001"));
+}
+
+#[test]
+fn family7_io_read_line_contracts() {
+    assert_eq!(run_family7_local_io(include_str!("../../../tests/e2e/family7/line-variants.mpl"), "crlf\r\nlf\n\ncafé\nlast".as_bytes(), |_| {}, |_| {}), "0:Ok(crlf)|len=4\n1:Ok(lf)|len=2\n2:Ok()|len=0\n3:Ok(café)|len=4\n4:Ok(last)|len=4\n5:Err(end of input)\ntotal=5\n");
+    assert_eq!(
+        run_family7_local_io(
+            include_str!("../../../tests/e2e/family7/line-eof.mpl"),
+            b"",
+            |_| {},
+            |_| {}
+        ),
+        "Err(end of input)\n"
+    );
+    assert_eq!(
+        run_family7_local_io(
+            include_str!("../../../tests/e2e/family7/line-invalid.mpl"),
+            b"\xff\xfe\n",
+            |_| {},
+            |_| {}
+        ),
+        "Err_nonempty=true\n"
+    );
+}
+
+// Ordinary local coordination. The program-level receives are bounded, and
+// the process has an independent timeout so a missing reply cannot hang CI.
+fn run_local_coordination(source: &str, level: &str, workers: Option<&str>) -> String {
+    let built = build_with_args(source, &["--opt-level", level]);
+    assert!(built.ok, "build failed:\n{}", built.stderr);
+    let mut command = Command::new(built.dir.path().join("project/project"));
+    if let Some(workers) = workers {
+        command
+            .env("MESH_SCHEDULER_MIN_WORKERS", workers)
+            .env("MESH_SCHEDULER_MAX_WORKERS", workers);
+    }
+    let child = command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("run binary");
+    let output = artifacts::wait_with_timeout(child, std::time::Duration::from_secs(12))
+        .unwrap_or_else(|timed_out| panic!("{timed_out}"));
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "level {level}: {}",
+        artifacts::command_output_text(&output)
+    );
+    String::from_utf8(output.stdout).expect("UTF-8 output")
+}
+
+const LOCAL_TYPED: &str = r##"actor echo(r :: Pid<Int>) do
+  receive do
+    n -> send(r, n + 1)
+    after 2000 -> panic("echo timeout")
+  end
+end
+actor coordinator() do
+  let a = spawn(echo, self())
+  let b = spawn(echo, self())
+  println("#{a} #{b} #{a == a} #{a != b}")
+  send(a, 41)
+  let v = receive do n -> n + 0 after 2000 -> -1 end
+  println("first=#{v}")
+  send(b, 9)
+  let x = receive do n -> n + 0 after 2000 -> -1 end
+  println("second=#{x}")
+end
+fn main() do
+  spawn(coordinator)
+end
+"##;
+
+const LOCAL_FIFO_SINGLE: &str = r##"actor collector(parent :: Pid<Int>, acc :: Int, count :: Int) do
+  receive do
+    n ->
+      if count == 3 do
+        send(parent, acc * 10 + n)
+      else
+        collector(parent, acc * 10 + n, count + 1)
+      end
+    after 2000 -> send(parent, -1)
+  end
+end
+actor driver() do
+  let p = spawn(collector, self(), 0, 1)
+  let a = send(p, 1)
+  let b = p |> send(2)
+  let c = 3 |2> send(p)
+  let v = receive do n -> n + 0 after 2000 -> -2 end
+  println("#{a} #{b} #{c} #{v}")
+end
+fn main() do
+  spawn(driver)
+end
+"##;
+
+const LOCAL_FIFO_MULTI_V2: &str = r##"actor collector(parent :: Pid<Int>, remaining :: Int) do
+  receive do
+    n ->
+      send(parent, n + 0)
+      if remaining > 1 do
+        collector(parent, remaining - 1)
+      end
+    after 2000 ->
+      send(parent, -1)
+      ()
+  end
+end
+actor sender(target :: Pid<Int>, a :: Int, b :: Int) do
+  send(target, a)
+  send(target, b)
+end
+actor driver() do
+  let p = spawn(collector, self(), 4)
+  spawn(sender, p, 1, 2)
+  spawn(sender, p, 10, 20)
+  let a = receive do n -> n + 0 after 2000 -> -1 end
+  let b = receive do n -> n + 0 after 2000 -> -2 end
+  let c = receive do n -> n + 0 after 2000 -> -3 end
+  let d = receive do n -> n + 0 after 2000 -> -4 end
+  println("#{a} #{b} #{c} #{d}")
+end
+fn main() do
+  spawn(driver)
+end
+"##;
+
+const LOCAL_GROUPED: &str = r##"actor child(parent :: Pid<Int>) do
+  receive do
+    n -> send(parent, n + 1)
+    after 2000 -> send(parent, -1)
+  end
+end
+actor pair(parent :: Pid<Int>) do
+  let peer = spawn grouped(child, self())
+  send(peer, 41)
+  let n = receive do x -> x + 0 after 2000 -> -2 end
+  send(parent, n)
+  send(parent, if peer != self() do 1 else 0 end)
+end
+actor coordinator() do
+  let p = spawn grouped(pair, self())
+  let v = receive do n -> n + 0 after 2000 -> -3 end
+  let x = receive do n -> n + 0 after 2000 -> -4 end
+  println("#{v} #{x} #{p != self()}")
+end
+fn main() do
+  spawn(coordinator)
+end
+"##;
+
+const LOCAL_JOBS: &str = r##"fn fmt_int(r :: Result<Int, String>) -> String do
+  case r do
+    Ok(n) -> "ok:#{n}"
+    Err(e) -> "err:#{e}"
+  end
+end
+
+fn main() do
+  let first = Job.async(fn () -> 1 end)
+  let second = Job.async(fn () -> 2 end)
+  println("first=#{fmt_int(Job.await(first))}")
+  println("second=#{fmt_int(Job.await_timeout(second, 3000))}")
+  let mapped = Job.map([1, 2, 3], fn (x) -> x * 10 end)
+  println("map=#{String.join(List.map(mapped, fn (r) -> fmt_int(r) end), ",")}")
+  let empty :: List<Int> = []
+  println("empty_len=#{List.length(Job.map(empty, fn (x) -> x + 1 end))}")
+end
+"##;
+
+const LOCAL_TIMERS: &str = r##"actor sleeper(done :: Channel<String>) do
+  send(self(), 17)
+  Timer.send_after(self(), 5, 23)
+  let start = Monotonic.now_nanos()
+  let result = receive do
+    after 30 -> 42
+  end
+  let elapsed = Monotonic.now_nanos() - start
+  let first = receive do n -> n + 0 after 1000 -> -1 end
+  let second = receive do n -> n + 0 after 1000 -> -1 end
+  let start2 = Monotonic.now_nanos()
+  let third = receive do n -> n + 0 after 20 -> 77 end
+  let elapsed2 = Monotonic.now_nanos() - start2
+  let _ = Channel.try_send(done, "#{result} #{first} #{second} #{elapsed >= 30000000} #{third} #{elapsed2 >= 20000000}")
+end
+
+actor reminder(start_ns :: Int, done :: Channel<String>) do
+  let msg = receive do
+    m -> m
+    after 3000 -> "timeout"
+  end
+  let elapsed = Monotonic.now_nanos() - start_ns
+  let _ = Channel.try_send(done, "send_after=#{msg}:#{elapsed >= 35000000}")
+end
+
+actor plain_target(done :: Channel<String>) do
+  let msg = receive do
+    m -> m
+    after 3000 -> "timeout"
+  end
+  let _ = Channel.try_send(done, "plain_fn=#{msg}")
+end
+
+fn notify_plain() -> Int do
+  send(Process.whereis("ordinary-timer-target"), "from_plain_fn")
+end
+
+fn run() -> Int!String do
+  let done = Channel.bounded(2, :reject_newest)?
+  let start = Monotonic.now_nanos()
+  Timer.sleep(30)
+  println("sleep_ok=#{Monotonic.now_nanos() - start >= 30000000}")
+
+  let _ = spawn(sleeper, done)
+  println(Channel.recv(done, 3_000_000_000)?)
+
+  let t0 = Monotonic.now_nanos()
+  let target :: Pid<String> = spawn(reminder, t0, done)
+  Timer.send_after(target, 35, "ping-#{1 + 2}")
+  println(Channel.recv(done, 3_000_000_000)?)
+
+  let plain :: Pid<String> = spawn(plain_target, done)
+  let registered = Process.register("ordinary-timer-target", plain)
+  println("registered=#{registered}")
+  Timer.apply_after(10, notify_plain)
+  println(Channel.recv(done, 3_000_000_000)?)
+  Ok(0)
+end
+
+fn main() do
+  case run() do
+    Ok(_) -> println("done")
+    Err(e) -> println("err=#{e}")
+  end
+end
+"##;
+
+const LOCAL_CHANNELS: &str = r##"fn run() -> Int!String do
+  let fifo = Channel.bounded(4, :reject_newest)?
+  let first_status = Channel.try_send(fifo, 10)?
+  let second_status = Channel.try_send(fifo, 20)?
+  println("fifo_status=#{first_status},#{second_status}")
+  println("fifo_depth=#{Channel.depth(fifo)},#{Channel.byte_depth(fifo)},#{Channel.dropped(fifo)}")
+  let first = Channel.recv(fifo, 0)?
+  let second = Channel.recv(fifo, 0)?
+  println("fifo_out=#{first},#{second}")
+  println("fifo_after=#{Channel.depth(fifo)},#{Channel.dropped(fifo)}")
+
+  let latest = Channel.bounded(3, :latest_only)?
+  let _ = Channel.try_send(latest, "x")?
+  let _ = Channel.try_send(latest, "y")?
+  let _ = Channel.try_send(latest, "z")?
+  println("latest_depth=#{Channel.depth(latest)},#{Channel.byte_depth(latest)},#{Channel.dropped(latest)}")
+  let timeout = Duration.millis(10)?
+  let value = Channel.recv(latest, timeout)?
+  println("latest_out=#{value}")
+  println("latest_after=#{Channel.depth(latest)},#{Channel.byte_depth(latest)},#{Channel.dropped(latest)}")
+  Ok(0)
+end
+
+fn main() do
+  case run() do
+    Ok(_) -> println("done")
+    Err(e) -> println("err=#{e}")
+  end
+end
+"##;
+
+const LOCAL_RANDOM: &str = r##"fn main() do
+  let lowest = -9223372036854775807 - 1
+  let highest = 9223372036854775807
+  let s42 = Random.seed(42)
+  let s0 = Random.seed(0)
+  let sneg = Random.seed(-1)
+  println("seed42=#{s42} seed0=#{s0} seedneg=#{sneg}")
+
+  let (s1, v1) = Random.next_int(s42, 1, 100)
+  let (s1b, v1b) = Random.next_int(s42, 1, 100)
+  println("step1=#{s1} #{v1} same=#{s1 == s1b && v1 == v1b}")
+
+  let (s2, v_single) = Random.next_int(s1, 5, 5)
+  let (s3, v_neg_single) = Random.next_int(s2, -7, -7)
+  println("single=#{s2} #{v_single} neg_single=#{s3} #{v_neg_single}")
+
+  let (s4, v_neg_range) = Random.next_int(s3, -100, -50)
+  println("neg_range=#{s4} #{v_neg_range} in_bounds=#{v_neg_range >= -100 && v_neg_range <= -50}")
+
+  let (s5, v_full) = Random.next_int(s42, lowest, highest)
+  println("full=#{s5} #{v_full} in_bounds=#{v_full >= lowest && v_full <= highest}")
+
+  let (s0_a, v0_a) = Random.next_int(0, 0, highest)
+  let (s0_b, v0_b) = Random.next_int(s0, 0, highest)
+  println("zero_raw=#{s0_a} #{v0_a} eq_seeded=#{s0_a == s0_b && v0_a == v0_b}")
+
+  let (p1_s, p1_v) = Random.next_unit_ppm(s42)
+  let (p2_s, p2_v) = Random.next_unit_ppm(p1_s)
+  let (p3_s, p3_v) = Random.next_unit_ppm(p2_s)
+  println("ppm1=#{p1_s} #{p1_v} ok=#{p1_v >= 0 && p1_v < 1000000}")
+  println("ppm2=#{p2_s} #{p2_v} ok=#{p2_v >= 0 && p2_v < 1000000}")
+  println("ppm3=#{p3_s} #{p3_v} ok=#{p3_v >= 0 && p3_v < 1000000}")
+end
+"##;
+
+#[test]
+fn local_actor_typed_pids_and_single_sender_fifo() {
+    for level in ["0", "2"] {
+        let output = run_local_coordination(LOCAL_TYPED, level, None);
+        let lines: Vec<_> = output.lines().collect();
+        assert_eq!(lines.len(), 3, "{output}");
+        let fields: Vec<_> = lines[0].split_whitespace().collect();
+        assert_eq!(fields.len(), 4, "{output}");
+        for pid in &fields[..2] {
+            let id = pid
+                .strip_prefix("<0.")
+                .and_then(|id| id.strip_suffix('>'))
+                .and_then(|id| id.parse::<u64>().ok())
+                .expect("local PID");
+            assert_ne!(id, 0, "{output}");
+        }
+        assert_ne!(fields[0], fields[1], "{output}");
+        assert_eq!(&fields[2..], ["true", "true"], "{output}");
+        assert_eq!(&lines[1..], ["first=42", "second=10"], "{output}");
+
+        assert_eq!(
+            run_local_coordination(LOCAL_FIFO_SINGLE, level, None),
+            "0 0 0 123\n"
+        );
+        assert_eq!(
+            run_local_coordination(LOCAL_GROUPED, level, None),
+            "42 1 true\n"
+        );
+    }
+}
+
+#[test]
+fn local_actor_fifo_is_per_sender_not_global() {
+    for level in ["0", "2"] {
+        for workers in [None, Some("1")] {
+            let output = run_local_coordination(LOCAL_FIFO_MULTI_V2, level, workers);
+            let messages: Vec<i32> = output
+                .split_whitespace()
+                .map(|n| n.parse().expect("integer reply"))
+                .collect();
+            let mut sorted = messages.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, [1, 2, 10, 20], "{output}");
+            let position = |n| messages.iter().position(|&value| value == n).unwrap();
+            assert!(position(1) < position(2), "{output}");
+            assert!(position(10) < position(20), "{output}");
+        }
+    }
+}
+
+#[test]
+fn ordinary_local_jobs_return_results_in_input_order() {
+    for level in ["0", "2"] {
+        assert_eq!(
+            run_local_coordination(LOCAL_JOBS, level, None),
+            concat!(
+                "first=ok:1\n",
+                "second=ok:2\n",
+                "map=ok:10,ok:20,ok:30\n",
+                "empty_len=0\n",
+            )
+        );
+    }
+}
+
+#[test]
+fn live_local_timers_deliver_and_preserve_queued_messages() {
+    for level in ["0", "2"] {
+        assert_eq!(
+            run_local_coordination(LOCAL_TIMERS, level, None),
+            concat!(
+                "sleep_ok=true\n",
+                "42 17 23 true 77 true\n",
+                "send_after=ping-3:true\n",
+                "registered=0\n",
+                "plain_fn=from_plain_fn\n",
+                "done\n",
+            )
+        );
+    }
+}
+
+#[test]
+fn local_channel_fifo_and_latest_only_without_capacity_pressure() {
+    for level in ["0", "2"] {
+        assert_eq!(
+            run_local_coordination(LOCAL_CHANNELS, level, None),
+            concat!(
+                "fifo_status=0,0\n",
+                "fifo_depth=2,16,0\n",
+                "fifo_out=10,20\n",
+                "fifo_after=0,0\n",
+                "latest_depth=1,8,2\n",
+                "latest_out=z\n",
+                "latest_after=0,0,2\n",
+                "done\n",
+            )
+        );
+    }
+}
+
+#[test]
+fn deterministic_random_state_and_unit_draws_match_golden_values() {
+    for level in ["0", "2"] {
+        assert_eq!(
+            run_local_coordination(LOCAL_RANDOM, level, None),
+            concat!(
+                "seed42=42 seed0=-7046029254386353131 seedneg=-1\n",
+                "step1=1409286176 1 same=true\n",
+                "single=47299340976525346 5 neg_single=142435135655313518 -7\n",
+                "neg_range=4637185482584944939 -78 in_bounds=true\n",
+                "full=1409286176 -2968352952645082208 in_bounds=true\n",
+                "zero_raw=285734347287933762 973819730272012410 eq_seeded=true\n",
+                "ppm1=1409286176 693600 ok=true\n",
+                "ppm2=47299340976525346 505498 ok=true\n",
+                "ppm3=142435135655313518 217846 ok=true\n",
+            )
+        );
+    }
+}
+
+// Ordinary values, collections, numerics, and errors.
+
+fn assert_family6_rejection(source: &str, code: &str) {
+    let built = build(source, true);
+    assert!(!built.ok, "unexpected success: {source}");
+    let diagnostics = parse_json_diagnostics(&built.stderr);
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d["code"] == code && d["severity"] == "error"),
+        "{source}: {diagnostics:?}"
+    );
+}
+
+#[test]
+fn family6_option_result_combinators_try_early_return_and_json_panic() {
+    assert_eq!(
+        run(r##"fn opt(o :: Int?) -> String do
+  case o do
+    Some(x) -> "Some(#{x})"
+    None -> "None"
+  end
+end
+
+fn res(r :: Int!String) -> String do
+  case r do
+    Ok(x) -> "Ok(#{x})"
+    Err(e) -> "Err(#{e})"
+  end
+end
+
+fn resi(r :: Int!Int) -> String do
+  case r do
+    Ok(x) -> "Ok(#{x})"
+    Err(e) -> "Err(#{e})"
+  end
+end
+
+fn inactive_int(x :: Int) -> Int do
+  println("unexpected int callback")
+  0
+end
+
+fn inactive_string(s :: String) -> Int do
+  println("unexpected string callback")
+  0
+end
+
+fn inactive_opt(n :: Int) -> Int? do
+  println("unexpected option callback")
+  None
+end
+
+fn inactive_res(n :: Int) -> Int!String do
+  println("unexpected result callback")
+  Err("unexpected")
+end
+
+fn no_option(n :: Int) -> Int? do
+  None
+end
+
+fn res_fail(n :: Int) -> Int!String do
+  Err("callback-fail")
+end
+
+fn default_opt() -> Int do
+  println("opt-default")
+  9
+end
+
+fn default_res() -> Int do
+  println("res-default")
+  8
+end
+
+fn main() do
+  let s :: Int? = Some(2)
+  let n :: Int? = None
+  let ok :: Int!String = Ok(2)
+  let err :: Int!String = Err("bad")
+  let ok1 :: Int!String = Ok(1)
+  println("OPT-MAP:#{opt(Option.map(s, fn x -> x*3 end))}")
+  println("OPT-MAP:#{opt(Option.map(n, inactive_int))}")
+  println("OPT-AND:#{opt(Option.and_then(s, fn x -> Some(x+1) end))}")
+  println("OPT-AND:#{opt(Option.and_then(s, no_option))}")
+  println("OPT-AND:#{opt(Option.and_then(n, inactive_opt))}")
+  let nested :: Option<Option<Int>> = Some(Some(3))
+  let nested_none :: Option<Option<Int>> = Some(None)
+  println("OPT-AND-NESTED:#{opt(nested |> Option.and_then(fn inner -> inner end))}")
+  println("OPT-AND-NESTED:#{opt(nested_none.and_then(fn inner -> inner end))}")
+  println("OPT-OR:#{Option.unwrap_or(Some(3), 0)}")
+  println("OPT-OR:#{Option.unwrap_or(n, 0)}")
+  println("OPT-TEST:#{Option.is_some(s)},#{Option.is_none(s)}")
+  println("OPT-TEST:#{Option.is_some(n)},#{Option.is_none(n)}")
+  println("OPT-OK-OR:#{res(Option.ok_or(Some(1), "bad"))}")
+  println("OPT-OK-OR:#{res(Option.ok_or(n, "bad"))}")
+  println("RESULT-MAP:#{res(Result.map(ok, fn x -> x+1 end))}")
+  println("RESULT-MAP:#{res(Result.map(err, inactive_int))}")
+  println("RESULT-MAP-ERR:#{resi(Result.map_err(err, fn e -> String.length(e) end))}")
+  println("RESULT-MAP-ERR:#{resi(Result.map_err(ok1, inactive_string))}")
+  println("RESULT-AND:#{res(Result.and_then(ok1, fn n -> Ok(n+1) end))}")
+  println("RESULT-AND:#{res(Result.and_then(ok1, res_fail))}")
+  println("RESULT-AND:#{res(Result.and_then(err, inactive_res))}")
+  let nok :: Result<Option<Int>, String> = Ok(Some(4))
+  let nnone :: Result<Option<Int>, String> = Ok(None)
+  let nested_err :: Result<Option<Int>, String> = Err("")
+  let flat = fn (o :: Int?) do
+    Option.ok_or(o, "none")
+  end
+  println("RESULT-AND-NESTED:#{res(nok.and_then(flat))}")
+  println("RESULT-AND-NESTED:#{res(nnone.and_then(flat))}")
+  println("RESULT-AND-NESTED:#{res(nested_err.and_then(flat))}")
+  let ok3 :: Int!String = Ok(3)
+  println("RESULT-OR:#{Result.unwrap_or(ok3, 0)}")
+  println("RESULT-OR:#{Result.unwrap_or(err, 0)}")
+  println("RESULT-TEST:#{Result.is_ok(ok1)},#{Result.is_err(ok1)}")
+  println("RESULT-TEST:#{Result.is_ok(err)},#{Result.is_err(err)}")
+  println("RESULT-OK:#{opt(Result.ok(ok1))}")
+  println("RESULT-OK:#{opt(Result.ok(err))}")
+  println("EAGER-OPT:#{Option.unwrap_or(s, default_opt())}")
+  println("EAGER-OPT:#{Option.unwrap_or(n, default_opt())}")
+  println("EAGER-RESULT:#{Result.unwrap_or(ok, default_res())}")
+  println("EAGER-RESULT:#{Result.unwrap_or(err, default_res())}")
+end
+"##),
+        concat!(
+            "OPT-MAP:Some(6)\n",
+            "OPT-MAP:None\n",
+            "OPT-AND:Some(3)\n",
+            "OPT-AND:None\n",
+            "OPT-AND:None\n",
+            "OPT-AND-NESTED:Some(3)\n",
+            "OPT-AND-NESTED:None\n",
+            "OPT-OR:3\n",
+            "OPT-OR:0\n",
+            "OPT-TEST:true,false\n",
+            "OPT-TEST:false,true\n",
+            "OPT-OK-OR:Ok(1)\n",
+            "OPT-OK-OR:Err(bad)\n",
+            "RESULT-MAP:Ok(3)\n",
+            "RESULT-MAP:Err(bad)\n",
+            "RESULT-MAP-ERR:Err(3)\n",
+            "RESULT-MAP-ERR:Ok(1)\n",
+            "RESULT-AND:Ok(2)\n",
+            "RESULT-AND:Err(callback-fail)\n",
+            "RESULT-AND:Err(bad)\n",
+            "RESULT-AND-NESTED:Ok(4)\n",
+            "RESULT-AND-NESTED:Err(none)\n",
+            "RESULT-AND-NESTED:Err()\n",
+            "RESULT-OR:3\n",
+            "RESULT-OR:0\n",
+            "RESULT-TEST:true,false\n",
+            "RESULT-TEST:false,true\n",
+            "RESULT-OK:Some(1)\n",
+            "RESULT-OK:None\n",
+            "opt-default\n",
+            "EAGER-OPT:2\n",
+            "opt-default\n",
+            "EAGER-OPT:9\n",
+            "res-default\n",
+            "EAGER-RESULT:2\n",
+            "res-default\n",
+            "EAGER-RESULT:8\n",
+        )
+    );
+    assert_eq!(
+        run(r##"struct AppError do
+  message :: String
+end
+
+impl From<String> for AppError do
+  fn from(msg :: String) -> AppError do
+    println("convert")
+    AppError { message: msg }
+  end
+end
+
+fn opt(o :: Int?) -> String do
+  case o do
+    Some(x) -> "Some(#{x})"
+    None -> "None"
+  end
+end
+
+fn res(r :: Int!String) -> String do
+  case r do
+    Ok(x) -> "Ok(#{x})"
+    Err(e) -> "Err(#{e})"
+  end
+end
+
+fn app(r :: Int!AppError) -> String do
+  case r do
+    Ok(x) -> "Ok(#{x})"
+    Err(e) -> "Err(#{e.message})"
+  end
+end
+
+fn try_result(r :: Int!String) -> Int!String do
+  let n = r?
+  println("result-after")
+  Ok(n+1)
+end
+
+fn try_option(o :: Int?) -> Int? do
+  let n = o?
+  println("option-after")
+  Some(n+1)
+end
+
+fn try_nested(o :: Option<Option<Int>>) -> Int? do
+  let inner = o?
+  println("outer-present")
+  let value = inner?
+  println("inner-present")
+  Some(value+1)
+end
+
+fn try_infer(r :: Int!String) do
+  let n = r?
+  println("infer-after")
+  Ok(n+1)
+end
+
+fn convert(r :: Int!String) -> Int!AppError do
+  let n = r?
+  println("convert-after")
+  Ok(n)
+end
+
+fn pipe_try(s :: String) -> Int? do
+  let x = s |> String.to_int()?
+  println("pipe-after")
+  Some(x)
+end
+
+fn pipe_equiv(s :: String) -> Int? do
+  let x = (s |> String.to_int())?
+  println("equiv-after")
+  Some(x)
+end
+
+fn ret(c :: Bool) -> Int do
+  if c do
+    return 7
+  end
+  println("return-after")
+  8
+end
+
+fn ret_case(o :: Int?) -> Int do
+  let v = case o do
+    Some(n) -> n
+    None -> return -1
+  end
+  println("case-after")
+  v*2
+end
+
+fn ret_unit(c :: Bool) -> Unit do
+  if c do
+    return
+  end
+  println("unit-after")
+end
+
+fn panic_branch(o :: Int?) -> Int do
+  case o do
+    Some(n) -> n
+    None -> panic("missing")
+  end
+end
+
+fn main() do
+  let ok :: Int!String = Ok(1)
+  let err :: Int!String = Err("bad")
+  let s :: Int? = Some(1)
+  let n :: Int? = None
+  println("TRY-RESULT:#{res(try_result(ok))}")
+  println("TRY-RESULT:#{res(try_result(err))}")
+  println("TRY-OPTION:#{opt(try_option(s))}")
+  println("TRY-OPTION:#{opt(try_option(n))}")
+  println("TRY-NESTED:#{opt(try_nested(Some(Some(4))))}")
+  println("TRY-NESTED:#{opt(try_nested(Some(None)))}")
+  println("TRY-NESTED:#{opt(try_nested(None))}")
+  println("TRY-INFER:#{res(try_infer(ok))}")
+  println("TRY-INFER:#{res(try_infer(err))}")
+  let clos = fn (r :: Int!String) do
+    let n = r?
+    println("closure-after")
+    Ok(n*3)
+  end
+  println("TRY-CLOSURE:#{res(clos(ok))}")
+  println("TRY-CLOSURE:#{res(clos(err))}")
+  println("TRY-FROM:#{app(convert(ok))}")
+  println("TRY-FROM:#{app(convert(err))}")
+  println("TRY-PIPE:#{opt(pipe_try("2"))}")
+  println("TRY-PIPE:#{opt(pipe_try("bad"))}")
+  println("TRY-EQUIV:#{opt(pipe_equiv("2"))}")
+  println("TRY-EQUIV:#{opt(pipe_equiv("bad"))}")
+  println("RETURN:#{ret(false)}")
+  println("RETURN:#{ret(true)}")
+  println("RETURN-CASE:#{ret_case(Some(3))}")
+  println("RETURN-CASE:#{ret_case(None)}")
+  ret_unit(false)
+  println("UNIT-RETURNED:false")
+  ret_unit(true)
+  println("UNIT-RETURNED:true")
+  println("PANIC-TYPE:#{panic_branch(s)}")
+  println("DONE")
+end
+"##),
+        concat!(
+            "result-after\n",
+            "TRY-RESULT:Ok(2)\n",
+            "TRY-RESULT:Err(bad)\n",
+            "option-after\n",
+            "TRY-OPTION:Some(2)\n",
+            "TRY-OPTION:None\n",
+            "outer-present\n",
+            "inner-present\n",
+            "TRY-NESTED:Some(5)\n",
+            "outer-present\n",
+            "TRY-NESTED:None\n",
+            "TRY-NESTED:None\n",
+            "infer-after\n",
+            "TRY-INFER:Ok(2)\n",
+            "TRY-INFER:Err(bad)\n",
+            "closure-after\n",
+            "TRY-CLOSURE:Ok(3)\n",
+            "TRY-CLOSURE:Err(bad)\n",
+            "convert-after\n",
+            "TRY-FROM:Ok(1)\n",
+            "convert\n",
+            "TRY-FROM:Err(bad)\n",
+            "pipe-after\n",
+            "TRY-PIPE:Some(2)\n",
+            "TRY-PIPE:None\n",
+            "equiv-after\n",
+            "TRY-EQUIV:Some(2)\n",
+            "TRY-EQUIV:None\n",
+            "return-after\n",
+            "RETURN:8\n",
+            "RETURN:7\n",
+            "case-after\n",
+            "RETURN-CASE:6\n",
+            "RETURN-CASE:-1\n",
+            "unit-after\n",
+            "UNIT-RETURNED:false\n",
+            "UNIT-RETURNED:true\n",
+            "PANIC-TYPE:1\n",
+            "DONE\n",
+        )
+    );
+
+    let source = r##"fn main() do
+  println("before")
+  panic("stop")
+  println("after")
+end
+"##;
+    for level in ["0", "2"] {
+        let built = build_with_args(source, &["--opt-level", level]);
+        assert!(built.ok, "{}", built.stderr);
+        let binary = built.dir.path().join("project/project");
+        let plain = Command::new(&binary)
+            .env_remove("MESH_DIAGNOSTICS")
+            .output()
+            .expect("run panic control");
+        assert_eq!(plain.status.code(), Some(101));
+        assert_eq!(plain.stdout, b"before\n");
+        assert!(String::from_utf8_lossy(&plain.stderr).contains("R0001"));
+        let json = Command::new(binary)
+            .env("MESH_DIAGNOSTICS", "json")
+            .output()
+            .expect("run JSON panic control");
+        assert_eq!(json.status.code(), Some(101));
+        assert_eq!(json.stdout, b"before\n");
+        let diagnostics = parse_json_diagnostics(&String::from_utf8_lossy(&json.stderr));
+        assert_eq!(diagnostics.len(), 1);
+        let diagnostic = &diagnostics[0];
+        assert_eq!(diagnostic["code"], "R0001");
+        assert_eq!(diagnostic["message"], "stop");
+        assert_eq!(diagnostic["line"], 3);
+        assert_eq!(diagnostic["col"], 3);
+    }
+}
+
+#[test]
+fn family6_try_and_return_type_rejections() {
+    for (source, code) in [
+        (
+            r##"fn f(o :: Int?) -> Int!String do
+  let n = o?
+  Ok(n)
+end
+
+fn main() do
+  println("unreachable")
+end
+"##,
+            "E0036",
+        ),
+        (
+            r##"fn f(r :: Int!String) -> Int? do
+  let n = r?
+  Some(n)
+end
+
+fn main() do
+  println("unreachable")
+end
+"##,
+            "E0036",
+        ),
+        (
+            r##"fn f() -> Int!String do
+  Ok(1)
+end
+
+fn main() do
+  let n = f()?
+  println("#{n}")
+end
+"##,
+            "E0036",
+        ),
+        (
+            r##"struct AppError do
+  message :: String
+end
+
+fn convert(r :: Int!String) -> Int!AppError do
+  let n = r?
+  Ok(n)
+end
+
+fn main() do
+  println("unreachable")
+end
+"##,
+            "E0036",
+        ),
+        (
+            r##"fn f() -> Int do
+  return
+end
+
+fn main() do
+  println("unreachable")
+end
+"##,
+            "E0001",
+        ),
+    ] {
+        assert_family6_rejection(source, code);
+    }
+}
+
+#[test]
+fn family6_list_access_flatten_and_iterator_demand() {
+    assert_eq!(
+        run(r##"fn main() do
+  let xs = [10, 20, 30]
+  let view = List.tail(xs)
+  println("last:#{List.last(xs)},#{List.last([7])},#{List.last(view)}")
+  println("nth:#{List.nth(xs, 0)},#{List.nth([7], 0)},#{List.nth(view, 1)}")
+  let empty :: List<Int> = []
+  println("flatten:#{List.flatten([[1, 2], [], [3]])}|#{List.flatten([empty, empty])}|#{List.flatten([["a"], ["é"]])}|#{List.flatten([[[1]], [[2], [3]]])}")
+
+  let zero = Iter.from([1, 2]) |> Iter.map(fn n do
+    println("unexpected:#{n}")
+    n
+  end) |> Iter.take(0) |> List.collect()
+  println("zero:#{zero}")
+  let two = Iter.from([1, 2, 3, 4, 5]) |> Iter.map(fn n do
+    println("take:#{n}")
+    n
+  end) |> Iter.take(2) |> List.collect()
+  println("two:#{two}")
+  let window = Iter.from(1..11) |> Iter.skip(2) |> Iter.take(5) |> List.collect()
+  println("window:#{window}")
+
+  let any = Iter.from([1, 2, 3])
+  let got_any = Iter.any(any, fn x do
+    println("any:#{x}")
+    x == 1
+  end)
+  println("any:#{got_any}|#{Iter.count(any)}|#{Iter.any(Iter.from(empty), fn x -> true end)}")
+  let all = Iter.from([0, 2, 3])
+  let got_all = Iter.all(all, fn x do
+    println("all:#{x}")
+    x > 0
+  end)
+  println("all:#{got_all}|#{Iter.count(all)}|#{Iter.all(Iter.from(empty), fn x -> false end)}")
+  let find = Iter.from([1, 2, 3])
+  let got_find = Iter.find(find, fn x do
+    println("find:#{x}")
+    x > 1
+  end)
+  println("find:#{got_find}|#{Iter.count(find)}")
+
+  println("negative:#{List.take(xs, -1)}|#{List.drop(xs, -1)}|#{List.collect(Iter.take(Iter.from(xs), -1))}|#{List.collect(Iter.skip(Iter.from(xs), -1))}")
+
+  let lit_dup = %{"a" => 1, "a" => 2}
+  let from_dup = Map.from_list([("a", 1), ("a", 2)])
+  let collect_dup = Map.collect(Iter.from([("a", 1), ("a", 2)]))
+  println("duplicates:#{Map.size(lit_dup)},#{Map.get(lit_dup, "a")}|#{Map.size(from_dup)},#{Map.get(from_dup, "a")}|#{Map.size(collect_dup)},#{Map.get(collect_dup, "a")}")
+  let entries = %{"b" => 2, "a" => 1, "c" => 3}
+  let updated = Map.put(Map.delete(entries, "a"), "d", 4)
+  println("order:#{Map.keys(entries)}|#{Map.to_list(entries)}|#{Set.to_list(Set.from_list([3, 1, 2]))}|#{Map.keys(updated)}")
+end
+"##),
+        concat!(
+            "last:30,7,30\n",
+            "nth:10,7,30\n",
+            "flatten:[1, 2, 3]|[]|[a, é]|[[1], [2], [3]]\n",
+            "zero:[]\n",
+            "take:1\n",
+            "take:2\n",
+            "two:[1, 2]\n",
+            "window:[3, 4, 5, 6, 7]\n",
+            "any:1\n",
+            "any:true|2|false\n",
+            "all:0\n",
+            "all:false|2|true\n",
+            "find:1\n",
+            "find:2\n",
+            "find:Some(2)|1\n",
+            "negative:[]|[10, 20, 30]|[]|[10, 20, 30]\n",
+            "duplicates:1,2|1,2|1,2\n",
+            "order:[b, a, c]|[(b, 2), (a, 1), (c, 3)]|[3, 1, 2]|[b, c, d]\n",
+        )
+    );
+    for (source, stdout, message) in [
+        (
+            r##"fn main() do
+  let e :: List<Int> = []
+  println("#{List.last(e)}")
+end
+"##,
+            "",
+            "List.last",
+        ),
+        (
+            r##"fn main() do
+  println("#{List.nth([1, 2], 2)}")
+end
+"##,
+            "",
+            "out of bounds",
+        ),
+    ] {
+        let (status, out, err) = run_status(source, &[]);
+        assert_eq!(status, Some(101), "{err}");
+        assert_eq!(out, stdout);
+        assert!(err.contains("R0001") && err.contains(message), "{err}");
+    }
+    for (source, code) in [(
+        r##"fn main() do
+  let x = List.flatten([1, 2])
+  println("#{x}")
+end
+"##,
+        "E0001",
+    )] {
+        assert_family6_rejection(source, code);
+    }
+}
+
+#[test]
+fn family6_float_thresholds_and_checked_arithmetic_boundaries() {
+    assert_eq!(run(r##"fn show_r(r :: Result<Int, String>) -> String do
+  case r do
+    Ok(v) -> "Ok(#{v})"
+    Err(_) -> "Err"
+  end
+end
+
+fn show_exact(r :: Result<Int, String>) -> String do
+  case r do
+    Ok(v) -> "Ok(#{v})"
+    Err(e) -> "Err(#{e})"
+  end
+end
+
+fn main() do
+  let max_i = 9223372036854775807
+  let min_i = -9223372036854775808
+  let inf = 1.0 / 0.0
+  let ninf = -1.0 / 0.0
+  let nan = 0.0 / 0.0
+  println("special:#{inf}|#{ninf}|#{nan}|#{0.0 == -0.0}|#{inf != 1.0 / -0.0}")
+  println("edge:#{Float.to_int(9223372036854774784.0)}|#{Float.to_int(9223372036854775808.0)}|#{Float.to_int(-9223372036854775808.0)}|#{Float.to_int(-9223372036854777856.0)}")
+  println("format:#{1.5}|#{2.0}|#{1.0e15}|#{1.0e16}|#{1.0e-4}|#{9.9e-5}|#{1.5e-7}|#{Float.to_string(0.0)}|#{Float.to_string(-0.0)}")
+  println("ties:#{Int.to_float(9007199254740992) == 9007199254740992.0}|#{Int.to_float(9007199254740993) == 9007199254740992.0}|#{Float.from(9007199254740995) == 9007199254740996.0}")
+  println("remainder:#{7.0 % 4.0}|#{-7.0 % 4.0}|#{7.0 % -4.0}|#{1.0 % 0.0}")
+  println("round:#{Math.round(2.5)}|#{Math.round(-2.5)}|#{Math.abs(min_i)}")
+  println("minmax:#{Math.min(nan, 2.0)}|#{Math.min(2.0, nan)}|#{Math.max(nan, 2.0)}|#{Math.max(2.0, nan)}|#{Math.min(nan, nan)}|#{Math.max(nan, nan)}")
+  println("zero ties:#{Math.min(-0.0, 0.0) == 0.0}|#{Math.max(0.0, -0.0) == 0.0}")
+  println("ADD:#{show_r(Checked.add(1, 2))}|#{show_r(Checked.add(max_i, 0))}|#{show_r(Checked.add(max_i, -1))}|#{show_r(Checked.add(min_i, 1))}|#{show_r(Checked.add(max_i, 1))}|#{show_r(Checked.add(min_i, -1))}")
+  println("SUB:#{show_r(Checked.sub(2, 1))}|#{show_r(Checked.sub(min_i, 0))}|#{show_r(Checked.sub(max_i, max_i))}|#{show_r(Checked.sub(min_i, 1))}|#{show_r(Checked.sub(max_i, -1))}|#{show_r(Checked.sub(0, min_i))}")
+  println("MUL:#{show_r(Checked.mul(2, 3))}|#{show_r(Checked.mul(max_i, 0))}|#{show_r(Checked.mul(max_i, 1))}|#{show_r(Checked.mul(min_i, 1))}|#{show_r(Checked.mul(max_i, 2))}|#{show_r(Checked.mul(min_i, -1))}|#{show_r(Checked.mul(min_i, 2))}")
+  println("DIV:#{show_r(Checked.div(-7, 2))}|#{show_r(Checked.div(7, -2))}|#{show_r(Checked.div(-7, -2))}|#{show_r(Checked.div(min_i, 1))}|#{show_r(Checked.div(min_i, 2))}|#{show_r(Checked.div(1, 0))}|#{show_r(Checked.div(0, 0))}|#{show_r(Checked.div(min_i, -1))}")
+  println("ABS:#{show_r(Checked.abs(-5))}|#{show_r(Checked.abs(5))}|#{show_r(Checked.abs(0))}|#{show_r(Checked.abs(-9223372036854775807))}|#{show_r(Checked.abs(min_i))}")
+  println("MULDIV:#{show_r(Checked.mul_div(max_i, 2, 2, :toward_zero))}|#{show_r(Checked.mul_div(min_i, -1, 2, :toward_zero))}|#{show_r(Checked.mul_div(max_i, max_i, max_i, :toward_zero))}|#{show_r(Checked.mul_div(1, 1, 0, :floor))}|#{show_r(Checked.mul_div(max_i, 2, 1, :toward_zero))}|#{show_r(Checked.mul_div(min_i, -1, 1, :toward_zero))}")
+  println("RND_P25:#{show_r(Checked.mul_div(5, 1, 2, :toward_zero))}|#{show_r(Checked.mul_div(5, 1, 2, :floor))}|#{show_r(Checked.mul_div(5, 1, 2, :ceil))}|#{show_r(Checked.mul_div(5, 1, 2, :half_away_from_zero))}|#{show_r(Checked.mul_div(5, 1, 2, :half_even))}")
+  println("RND_N25:#{show_r(Checked.mul_div(-5, 1, 2, :toward_zero))}|#{show_r(Checked.mul_div(-5, 1, 2, :floor))}|#{show_r(Checked.mul_div(-5, 1, 2, :ceil))}|#{show_r(Checked.mul_div(-5, 1, 2, :half_away_from_zero))}|#{show_r(Checked.mul_div(-5, 1, 2, :half_even))}")
+  println("BAD_MODE:#{show_exact(Checked.mul_div(4, 1, 2, :half_even))}|#{show_exact(Checked.mul_div(4, 1, 2, :bogus))}|#{show_exact(Checked.rescale(10, 1, 1, :half_even))}|#{show_exact(Checked.rescale(10, 1, 1, :bogus))}")
+  println("RESCALE_A:#{show_r(Checked.rescale(123, 2, 3, :toward_zero))}|#{show_r(Checked.rescale(123, 2, 2, :toward_zero))}|#{show_r(Checked.rescale(125, 2, 1, :half_even))}|#{show_r(Checked.rescale(135, 2, 1, :half_even))}|#{show_r(Checked.rescale(125, 2, 1, :half_away_from_zero))}")
+  println("RESCALE_ERR:#{show_r(Checked.rescale(max_i, 0, 1, :toward_zero))}|#{show_r(Checked.rescale(123, -1, 2, :toward_zero))}|#{show_r(Checked.rescale(123, 2, -1, :toward_zero))}")
+  let a = 4294967295
+  let b = 4294967297
+  println("MAX_HALF:#{show_r(Checked.mul_div(a, b, 2, :toward_zero))}|#{show_r(Checked.mul_div(a, b, 2, :floor))}|#{show_r(Checked.mul_div(a, b, 2, :ceil))}|#{show_r(Checked.mul_div(a, b, 2, :half_away_from_zero))}|#{show_r(Checked.mul_div(a, b, 2, :half_even))}")
+  let c = -274177
+  let d = 67280421310721
+  println("MIN_HALF:#{show_r(Checked.mul_div(c, d, 2, :toward_zero))}|#{show_r(Checked.mul_div(c, d, 2, :ceil))}|#{show_r(Checked.mul_div(c, d, 2, :half_even))}|#{show_r(Checked.mul_div(c, d, 2, :floor))}|#{show_r(Checked.mul_div(c, d, 2, :half_away_from_zero))}")
+
+  println("json:#{Json.encode(json { v: nan })}|#{Json.encode(inf)}|#{Json.encode(ninf)}")
+end
+"##), concat!(
+            "special:inf|-inf|NaN|true|true\n",
+            "edge:9223372036854774784|9223372036854775807|-9223372036854775808|-9223372036854775808\n",
+            "format:1.5|2.0|1000000000000000.0|1.0e16|0.0001|9.9e-5|1.5e-7|0.0|-0.0\n",
+            "ties:true|true|true\n",
+            "remainder:3.0|-3.0|3.0|NaN\n",
+            "round:3|-3|-9223372036854775808\n",
+            "minmax:2.0|2.0|2.0|2.0|NaN|NaN\n",
+            "zero ties:true|true\n",
+            "ADD:Ok(3)|Ok(9223372036854775807)|Ok(9223372036854775806)|Ok(-9223372036854775807)|Err|Err\n",
+            "SUB:Ok(1)|Ok(-9223372036854775808)|Ok(0)|Err|Err|Err\n",
+            "MUL:Ok(6)|Ok(0)|Ok(9223372036854775807)|Ok(-9223372036854775808)|Err|Err|Err\n",
+            "DIV:Ok(-3)|Ok(-3)|Ok(3)|Ok(-9223372036854775808)|Ok(-4611686018427387904)|Err|Err|Err\n",
+            "ABS:Ok(5)|Ok(5)|Ok(0)|Ok(9223372036854775807)|Err\n",
+            "MULDIV:Ok(9223372036854775807)|Ok(4611686018427387904)|Ok(9223372036854775807)|Err|Err|Err\n",
+            "RND_P25:Ok(2)|Ok(2)|Ok(3)|Ok(3)|Ok(2)\n",
+            "RND_N25:Ok(-2)|Ok(-3)|Ok(-2)|Ok(-3)|Ok(-2)\n",
+            "BAD_MODE:Ok(2)|Err(invalid rounding mode)|Ok(10)|Err(invalid rounding mode)\n",
+            "RESCALE_A:Ok(1230)|Ok(123)|Ok(12)|Ok(14)|Ok(13)\n",
+            "RESCALE_ERR:Err|Err|Err\n",
+            "MAX_HALF:Ok(9223372036854775807)|Ok(9223372036854775807)|Err|Err|Err\n",
+            "MIN_HALF:Ok(-9223372036854775808)|Ok(-9223372036854775808)|Ok(-9223372036854775808)|Err|Err\n",
+            "json:{\"v\":null}|null|null\n",
+        ));
+    for (source, code) in [
+        (
+            r##"fn main() do
+  println("#{2 + 0.5}")
+end
+"##,
+            "E0001",
+        ),
+        (
+            r##"fn main() do
+  println("#{1 == 1.0}")
+end
+"##,
+            "E0001",
+        ),
+    ] {
+        assert_family6_rejection(source, code);
+    }
+}
+
+#[test]
+fn family6_unicode_strings_atom_inspection_and_tuple_bounds() {
+    assert_eq!(
+        run(r##"fn main() do
+  println("VR-STR-LENGTH|#{String.length("é🎉")}|#{String.length("e\u{301}")}|#{String.length("")}|#{String.length("é")}")
+  println("VR-STR-SLICE|#{String.slice("aé🎉z",1,3)}|#{String.slice("aé🎉z",2,2)}|#{String.slice("é",0,1)}")
+  println("VR-STR-CLAMP|#{String.slice("abc",0,99)}|#{String.slice("abc",-4,2)}|#{String.slice("",0,5)}")
+  println("VR-STR-TRIM|#{String.trim("  a b\t")}|#{String.trim(" \n\t")}|#{String.trim("é")}")
+  println("VR-STR-TRIM-START|#{String.trim_start(" a ")}|#{String.trim_start("a ")}")
+  println("VR-STR-TRIM-END|#{String.trim_end(" a ")}|#{String.trim_end(" a")}")
+  println("VR-STR-REPEAT|#{String.repeat("é",3)}|#{String.repeat("é",-1)}|#{String.repeat("é",0)}|#{String.repeat("é",1)}")
+  println("VR-STR-UPPER|#{String.to_upper("é")}|#{String.to_upper("ß")}")
+  println("VR-STR-LOWER|#{String.to_lower("É")}|#{String.to_lower("")}")
+  println("VR-STR-REPLACE|#{String.replace("a a a","a","é")}|#{String.replace("abc","z","!")}")
+  println("VR-STR-SPLIT|#{inspect(String.split("a.b.c","."))}|#{inspect(String.split("abc","."))}|#{inspect(String.split("a..b","."))}")
+  println("VR-STR-JOIN|#{String.join(["a","é"],"/")}|#{String.join([],"/")}|#{String.join(["é"],"/")}")
+  println("VR-STR-INT|#{String.to_int(" -42 ")}|#{String.to_int("9223372036854775808")}|#{String.to_int("abc")}|#{String.to_int("")}|#{String.to_int("-9223372036854775808")}")
+  println("VR-STR-FLOAT|#{String.to_float(" 1.25 ")}|#{String.to_float("abc")}|#{String.to_float("")}")
+  println("reversed:#{String.slice("abc", 2, 1)}")
+  println("empty delimiter:#{inspect(String.split("ab", ""))}")
+  println("nonfinite:#{String.to_float("inf")}|#{String.to_float("NaN")}|#{String.to_float("1e999")}")
+
+  let ok :: Int!String = Ok(1)
+  println("tag order:#{None < Some(1)}|#{ok < Err("x")}")
+end
+"##),
+        concat!(
+            "VR-STR-LENGTH|2|2|0|1\n",
+            "VR-STR-SLICE|é🎉||é\n",
+            "VR-STR-CLAMP|abc|ab|\n",
+            "VR-STR-TRIM|a b||é\n",
+            "VR-STR-TRIM-START|a |a \n",
+            "VR-STR-TRIM-END| a| a\n",
+            "VR-STR-REPEAT|ééé|||é\n",
+            "VR-STR-UPPER|É|SS\n",
+            "VR-STR-LOWER|é|\n",
+            "VR-STR-REPLACE|é é é|abc\n",
+            "VR-STR-SPLIT|[\"a\", \"b\", \"c\"]|[\"abc\"]|[\"a\", \"\", \"b\"]\n",
+            "VR-STR-JOIN|a/é||é\n",
+            "VR-STR-INT|Some(-42)|None|None|None|Some(-9223372036854775808)\n",
+            "VR-STR-FLOAT|Some(1.25)|None|None\n",
+            "reversed:\n",
+            "empty delimiter:[\"\", \"a\", \"b\", \"\"]\n",
+            "nonfinite:Some(inf)|Some(NaN)|Some(inf)\n",
+            "tag order:false|true\n",
+        )
+    );
+    assert_eq!(
+        run(r##"fn main() do
+  println(inspect(:ready))
+  println(:ready.inspect())
+  println(inspect([:ready]))
+  println(inspect(Some(:ready)))
+end
+"##),
+        concat!("\"ready\"\n", "\"ready\"\n", "[ready]\n", "Some(ready)\n",)
+    );
+    for (source, stdout, message) in [(
+        r##"fn pick(i :: Int) do
+  Tuple.nth((1,2),i)
+end
+fn main() do
+  println("before")
+  println("#{pick(2)}")
+  println("after")
+end
+"##,
+        "before\n",
+        "Tuple.nth",
+    )] {
+        let (status, out, err) = run_status(source, &[]);
+        assert_eq!(status, Some(101), "{err}");
+        assert_eq!(out, stdout);
+        assert!(err.contains("R0001") && err.contains(message), "{err}");
+    }
+    for (source, code) in [
+        (
+            r##"fn pick(t,i) do
+  Tuple.nth(t,i)
+end
+fn main() do
+  let text :: String = pick(("a","b"),1)
+  println(text)
+end
+"##,
+            "E0001",
+        ),
+        (
+            r##"fn main() do
+  let f = fn x -> x+1 end
+  println("#{Some(f)==Some(f)}")
+end
+"##,
+            "E0006",
+        ),
+    ] {
+        assert_family6_rejection(source, code);
+    }
 }

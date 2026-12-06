@@ -25,7 +25,7 @@ meshc test --quiet my-app
 The path defaults to the current directory and can identify a project,
 subdirectory, or one `*.test.mpl` file. The project root is the nearest
 enclosing directory containing `mesh.toml`. Without one, the run fails with
-"Could not resolve a Mesh project root".
+`M0001` ("Could not resolve a Mesh project root").
 
 The runner discovers `*.test.mpl` files under the path, skips hidden
 directories and `target/`, and runs files in path order. It compiles each
@@ -51,7 +51,7 @@ Standard error includes diagnostics at the failing test's line:
 
 | Code | Failure |
 | --- | --- |
-| `T0001` | `assert` |
+| `T0001` | `assert`, or `assert_eq` / `assert_ne` on an `Eq`-only type without `Display` or `Debug` |
 | `T0002` | `assert_eq` |
 | `T0003` | `assert_ne` |
 | `T0004` | `assert_raises` |

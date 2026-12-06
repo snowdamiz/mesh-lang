@@ -8,8 +8,8 @@ use inkwell::basic_block::BasicBlock;
 use inkwell::intrinsics::Intrinsic;
 use inkwell::types::{BasicMetadataTypeEnum, BasicType, StructType};
 use inkwell::values::{
-    BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, IntValue, PointerValue,
-    StructValue,
+    BasicMetadataValueEnum, BasicValue, BasicValueEnum, FloatValue, FunctionValue, IntValue,
+    PointerValue, StructValue,
 };
 use inkwell::IntPredicate;
 use mesh_diagnostics::{Code, Diagnostic, LineCol};
@@ -952,6 +952,51 @@ impl<'ctx> CodeGen<'ctx> {
         };
         result.map_err(Diagnostic::internal)
     }
+    /// IEEE 754 totalOrder: transform binary64 sign-magnitude encodings into
+    /// signed integer keys, reversing the low 63 bits for negative values.
+    /// This distinguishes signed zeros and orders NaNs without floating-point
+    /// comparisons. Raw equality and relational operators are separate.
+    fn codegen_float_total_cmp(
+        &self,
+        lhs: FloatValue<'ctx>,
+        rhs: FloatValue<'ctx>,
+    ) -> Result<IntValue<'ctx>, Diagnostic> {
+        let i64_ty = self.context.i64_type();
+        let key = |value| {
+            let bits = self
+                .builder
+                .build_bit_cast(value, i64_ty, "float_bits")?
+                .into_int_value();
+            let sign = self.builder.build_right_shift(
+                bits,
+                i64_ty.const_int(63, false),
+                true,
+                "float_sign",
+            )?;
+            let mask = self.builder.build_right_shift(
+                sign,
+                i64_ty.const_int(1, false),
+                false,
+                "float_order_mask",
+            )?;
+            self.builder.build_xor(bits, mask, "float_order_key")
+        };
+        let lhs = key(lhs).map_err(Diagnostic::internal)?;
+        let rhs = key(rhs).map_err(Diagnostic::internal)?;
+        let sign = |predicate| {
+            let bit = self
+                .builder
+                .build_int_compare(predicate, lhs, rhs, "float_order")?;
+            self.builder
+                .build_int_z_extend(bit, i64_ty, "float_order_int")
+        };
+        let greater = sign(IntPredicate::SGT).map_err(Diagnostic::internal)?;
+        let less = sign(IntPredicate::SLT).map_err(Diagnostic::internal)?;
+        self.builder
+            .build_int_sub(greater, less, "float_total_cmp")
+            .map_err(Diagnostic::internal)
+    }
+
     fn codegen_short_circuit_and(
         &mut self,
         lhs: &MirExpr,
@@ -970,7 +1015,13 @@ impl<'ctx> CodeGen<'ctx> {
 
         // RHS block
         self.builder.position_at_end(rhs_bb);
-        let rhs_val = self.codegen_expr(rhs)?.into_int_value();
+        let rhs_val = self.codegen_expr(rhs)?;
+        let false_val = self.context.bool_type().const_int(0, false);
+        if !self.block_is_open() {
+            self.builder.position_at_end(merge_bb);
+            return Ok(false_val.into());
+        }
+        let rhs_val = rhs_val.into_int_value();
         let rhs_end_bb = self.builder.get_insert_block().unwrap();
         self.builder
             .build_unconditional_branch(merge_bb)
@@ -983,7 +1034,6 @@ impl<'ctx> CodeGen<'ctx> {
             .build_phi(self.context.bool_type(), "and_result")
             .map_err(Diagnostic::internal)?;
 
-        let false_val = self.context.bool_type().const_int(0, false);
         phi.add_incoming(&[(&false_val, lhs_end_bb), (&rhs_val, rhs_end_bb)]);
 
         Ok(phi.as_basic_value())
@@ -1008,7 +1058,13 @@ impl<'ctx> CodeGen<'ctx> {
 
         // RHS block
         self.builder.position_at_end(rhs_bb);
-        let rhs_val = self.codegen_expr(rhs)?.into_int_value();
+        let rhs_val = self.codegen_expr(rhs)?;
+        let true_val = self.context.bool_type().const_int(1, false);
+        if !self.block_is_open() {
+            self.builder.position_at_end(merge_bb);
+            return Ok(true_val.into());
+        }
+        let rhs_val = rhs_val.into_int_value();
         let rhs_end_bb = self.builder.get_insert_block().unwrap();
         self.builder
             .build_unconditional_branch(merge_bb)
@@ -1021,7 +1077,6 @@ impl<'ctx> CodeGen<'ctx> {
             .build_phi(self.context.bool_type(), "or_result")
             .map_err(Diagnostic::internal)?;
 
-        let true_val = self.context.bool_type().const_int(1, false);
         phi.add_incoming(&[(&true_val, lhs_end_bb), (&rhs_val, rhs_end_bb)]);
 
         Ok(phi.as_basic_value())
@@ -1151,6 +1206,11 @@ impl<'ctx> CodeGen<'ctx> {
                     .build_signed_int_to_float(int_val, self.context.f64_type(), "int_to_float")
                     .map_err(Diagnostic::internal)?
                     .into()
+            }
+            "__mesh_float_total_cmp" => {
+                let lhs = self.codegen_expr(&args[0])?.into_float_value();
+                let rhs = self.codegen_expr(&args[1])?.into_float_value();
+                self.codegen_float_total_cmp(lhs, rhs)?.into()
             }
             "mesh_float_to_int" => {
                 let float_val = self.codegen_expr(&args[0])?.into_float_value();

@@ -652,3 +652,75 @@ end
         "type mismatch",
     );
 }
+
+#[test]
+fn family9_proof_erasure_preserves_evaluation_order_at_o0_and_o2() {
+    let source = r#"logic do
+  pub theorem two() do 2 == 2 end
+  proof two do refl end
+  pub theorem both(n :: Nat, first :: n == n, m :: Nat, second :: m == m) do n == n end
+  proof both do exact first end
+end
+struct Box<T> do
+  witness :: T
+  number :: Int
+end
+fn evidence(label :: String) -> Proof<NatEq<2, 2>> do
+  println(label)
+  two
+end
+fn make(label :: String) -> Box<Proof<NatEq<2, 2>>> do
+  Box { witness: evidence(label), number: 42 }
+end
+fn consume(witness :: Proof<NatEq<2, 2>>) -> Int = 42
+fn through(f :: Fun() -> Proof<NatEq<2, 2>>) -> Int = consume(f())
+fn pair(x :: (Proof<NatEq<2, 2>>, Int)) -> Int do
+  let (_, number) = x
+  number
+end
+fn main() do
+  println("${consume(both(2, make("first").witness, 2, evidence("second")))}")
+  let b = make("third")
+  println("${consume(b.witness)}")
+  println("${b.number}")
+  println("${pair((evidence("fourth"), 5))}")
+  println("${through(fn() -> evidence("fifth") end)}")
+end
+"#;
+    let dir = project(source);
+    let root = dir.path();
+    let verdict = report(&verify(root).arg("--verdict").output().unwrap());
+    let laws = verdict["laws"].as_array().unwrap();
+    assert_eq!(laws.len(), 2, "{verdict}");
+    for law in laws {
+        assert_eq!(law["status"], "verified", "{law}");
+        assert_eq!(law["backend"], "native", "{law}");
+        assert_eq!(law["assurance"], "native_second_checker", "{law}");
+    }
+
+    artifacts::ensure_mesh_rt_staticlib();
+    for opt in ["0", "2"] {
+        let target = binary(root, &format!("evidence-o{opt}"));
+        let mut command = on_cli("build", root);
+        command.args(["--opt-level", opt, "--output"]).arg(&target);
+        if opt == "0" {
+            command.arg("--emit-llvm");
+        }
+        success(&command.output().unwrap());
+        let native = Command::new(&target).output().unwrap();
+        success(&native);
+        assert_eq!(
+            native.stdout, b"first\nsecond\n42\nthird\n42\n42\nfourth\n5\nfifth\n42\n",
+            "O{opt}"
+        );
+        if opt == "0" {
+            let ir = fs::read_to_string(target.with_extension("ll")).unwrap();
+            assert!(ir
+                .lines()
+                .any(|line| line.starts_with("define {} @Main__evidence(ptr")));
+            assert!(ir
+                .lines()
+                .any(|line| line.starts_with("define i64 @Main__consume({}")));
+        }
+    }
+}
