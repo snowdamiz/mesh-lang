@@ -8,11 +8,12 @@
 use mesh_common::work_control::{WorkControl, WorkStopped};
 use mesh_diagnostics::SourceFile;
 use mesh_lsp::{
-    DeepSnapshot, DeepValidation, DeepValidator, SourceCoverage, SourceStop, SourceValidator,
-    SourceWork, ValidationOutcome,
+    CapturedSource, CapturedSourceOrigin, DeepReadSet, DeepSnapshot, DeepValidation, DeepValidator,
+    OverlayScope, ProjectAnchor, SourceCoverage, SourceStop, SourceValidator, SourceWork,
+    ValidationOutcome,
 };
 use mesh_pkg::frontend::{self, Analysis, FrozenCheckError, FrozenStage, FrozenTarget};
-use mesh_pkg::project::snapshot::{CaptureError, FrozenProject};
+use mesh_pkg::project::snapshot::{CaptureError, FrozenPackage, FrozenProject, FrozenReadSetError};
 
 pub(crate) struct Validator;
 
@@ -155,7 +156,49 @@ impl DeepValidator for Validator {
             Ok(frontend) if frontend.analysis.is_none() => "Deep diagnostics incomplete: frozen frontend registration failed; no checked deep analysis or native proof checks.",
             Ok(_) => "Deep diagnostics incomplete: checked frozen frontend findings are not admitted for deep publication; MIR and native proof checks not run.",
         };
-        Ok(incomplete_capture(coverage))
+        let read_set = match frozen.read_set(work) {
+            Ok(read_set) => read_set,
+            Err(FrozenReadSetError::Stopped(reason)) => return Err(reason),
+            Err(FrozenReadSetError::ConflictingInput(_)) => {
+                return Ok(incomplete_capture(
+                    "Deep diagnostics incomplete: conflicting captured project inputs.",
+                ));
+            }
+        };
+        let mut sources = Vec::with_capacity(read_set.inputs().len());
+        for input in read_set.inputs() {
+            work.charge(1)?;
+            sources.push(CapturedSource {
+                path: input.canonical_path().to_path_buf(),
+                scope: match input.package() {
+                    FrozenPackage::Root => OverlayScope::Root,
+                    FrozenPackage::PathDependency { package_root } => {
+                        OverlayScope::PathDependency {
+                            package_root: package_root.clone(),
+                        }
+                    }
+                },
+                origin: if input.is_overlay() {
+                    CapturedSourceOrigin::Overlay
+                } else {
+                    CapturedSourceOrigin::SavedDisk
+                },
+                text: input.shared_text(),
+            });
+        }
+        work.checkpoint()?;
+        Ok(DeepValidation {
+            read_set: Some(DeepReadSet {
+                project_anchor: Some(ProjectAnchor::Manifest {
+                    path: read_set.manifest_path().to_path_buf(),
+                    text: read_set.shared_manifest_text(),
+                }),
+                sources,
+                revalidated: true,
+            }),
+            phases: Vec::new(),
+            coverage: SourceCoverage::Partial(coverage),
+        })
     }
 }
 
@@ -309,6 +352,169 @@ mod tests {
         assert_eq!(captured_helper.text(), saved);
         assert_eq!(fs::read_to_string(helper).unwrap(), saved);
         assert!(!dep.join("preview.mpl").exists());
+    }
+
+    #[test]
+    fn validate_projects_revalidated_read_set_without_admitting_deeper_phases() {
+        use mesh_lsp::{analysis::DocumentKind, OpenSource};
+        use mesh_pkg::lockfile::{LockedPackage, Lockfile};
+        use std::fs;
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let app = base.join("app");
+        let dep = base.join("dep");
+        fs::create_dir(&app).unwrap();
+        fs::create_dir(&dep).unwrap();
+        let app_manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ndep = { path = \"../dep\" }\n";
+        let dep_manifest = "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n";
+        let lock = Lockfile::new(vec![LockedPackage {
+            name: "dep".into(),
+            version: String::new(),
+            source: "../dep".into(),
+            revision: "local".into(),
+            sha256: None,
+        }])
+        .to_string()
+        .unwrap();
+        let main = "fn main() do nil end\n";
+        let law = "from Helper import identity\nlaw identity(n :: Int) -> Int do n end\n";
+        let open_law =
+            "# identity\nfrom Helper import identity\nlaw identity(n :: Int) -> Int do n end\n";
+        let helper = "pub fn identity(n :: Int) -> Int do n end\n";
+        let open_helper = "pub fn identity(n :: Int) -> Int do n + 0 end\n";
+        let util = "pub fn one() -> Int do 1 end\n";
+        let files = [
+            (app.join("identity.law"), law),
+            (app.join("main.mpl"), main),
+            (app.join("mesh.lock"), lock.as_str()),
+            (app.join("mesh.toml"), app_manifest),
+            (dep.join("helper.mpl"), helper),
+            (dep.join("mesh.toml"), dep_manifest),
+            (dep.join("util.mpl"), util),
+        ];
+        for (path, text) in &files {
+            fs::write(path, text).unwrap();
+        }
+        let dependency = OverlayScope::PathDependency {
+            package_root: dep.clone(),
+        };
+        let overlay = |path: std::path::PathBuf, kind, scope, text: &str| OpenSource {
+            uri: format!("file://{}", path.display()).parse().unwrap(),
+            path,
+            version: 1,
+            text_generation: 1,
+            kind,
+            scope,
+            text: text.into(),
+        };
+        let mut snapshot = DeepSnapshot {
+            root: app.clone(),
+            generation: 1,
+            dependency_roots: vec![dep.clone()],
+            dependency_roots_complete: true,
+            overlays: vec![
+                overlay(
+                    app.join("identity.law"),
+                    DocumentKind::Law,
+                    OverlayScope::Root,
+                    open_law,
+                ),
+                overlay(
+                    dep.join("helper.mpl"),
+                    DocumentKind::Mesh,
+                    dependency.clone(),
+                    open_helper,
+                ),
+            ],
+        };
+        let cancelled = AtomicBool::new(false);
+        let validate = |snapshot: &DeepSnapshot| {
+            let work = WorkControl::editor(
+                &cancelled,
+                Instant::now() + Duration::from_secs(5),
+                512 * 1024,
+            );
+            let outcome = Validator.validate(snapshot, &work).unwrap();
+            assert!(outcome.phases.is_empty());
+            outcome
+        };
+        let source = |path, scope, origin, text: &str| CapturedSource {
+            path,
+            scope,
+            origin,
+            text: text.into(),
+        };
+        use CapturedSourceOrigin::{Overlay, SavedDisk};
+        let expected = Some(DeepReadSet {
+            project_anchor: Some(ProjectAnchor::Manifest {
+                path: app.join("mesh.toml"),
+                text: app_manifest.into(),
+            }),
+            sources: vec![
+                source(
+                    app.join("identity.law"),
+                    OverlayScope::Root,
+                    Overlay,
+                    open_law,
+                ),
+                source(app.join("main.mpl"), OverlayScope::Root, SavedDisk, main),
+                source(app.join("mesh.lock"), OverlayScope::Root, SavedDisk, &lock),
+                source(
+                    app.join("mesh.toml"),
+                    OverlayScope::Root,
+                    SavedDisk,
+                    app_manifest,
+                ),
+                source(
+                    dep.join("helper.mpl"),
+                    dependency.clone(),
+                    Overlay,
+                    open_helper,
+                ),
+                source(
+                    dep.join("mesh.toml"),
+                    dependency.clone(),
+                    SavedDisk,
+                    dep_manifest,
+                ),
+                source(dep.join("util.mpl"), dependency, SavedDisk, util),
+            ],
+            revalidated: true,
+        });
+        let outcome = validate(&snapshot);
+        assert_eq!(outcome.read_set, expected);
+        assert_eq!(outcome.coverage, SourceCoverage::Partial("Deep diagnostics incomplete: frozen original-entry and path dependency file modules registered and source, dependency and law inputs revalidated; parsing, graph linking, type checking, MIR and native proof checks not run."));
+
+        let dirty = format!("# unsaved comment\n{app_manifest}");
+        snapshot.overlays.push(overlay(
+            app.join("mesh.toml"),
+            DocumentKind::Mesh,
+            OverlayScope::Root,
+            &dirty,
+        ));
+        let outcome = validate(&snapshot);
+        assert_eq!(outcome.read_set, expected);
+        assert_eq!(outcome.coverage, SourceCoverage::Partial("Deep diagnostics incomplete: frozen original-entry and path dependency file modules registered and source, dependency and law inputs revalidated; some open documents are outside captured membership. Parsing, graph linking, type checking, MIR and native proof checks not run."));
+
+        let changed = SourceCoverage::Partial("Deep diagnostics incomplete: saved project inputs changed during capture or frontend registration.");
+        snapshot.dependency_roots_complete = false;
+        let outcome = validate(&snapshot);
+        assert_eq!(outcome.read_set, None);
+        assert_eq!(outcome.coverage, changed);
+        snapshot.dependency_roots_complete = true;
+        snapshot.dependency_roots.clear();
+        let outcome = validate(&snapshot);
+        assert_eq!(outcome.read_set, None);
+        assert_eq!(outcome.coverage, changed);
+
+        assert_eq!(fs::read_dir(&app).unwrap().count(), 4);
+        assert_eq!(fs::read_dir(&dep).unwrap().count(), 3);
+        for (path, text) in files {
+            assert_eq!(fs::read_to_string(path).unwrap(), text);
+        }
     }
 
     #[test]
