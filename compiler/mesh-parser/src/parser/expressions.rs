@@ -1372,6 +1372,7 @@ fn parse_closure_body_block(p: &mut Parser) {
 /// - MINUS followed by INT_LITERAL/FLOAT_LITERAL (negative literal pattern)
 /// - IDENT `_` (wildcard)
 /// - Uppercase IDENT followed by `(` (constructor pattern like `Some(x)`)
+/// - Uppercase qualified constructor, with or without arguments (`Option.Some(x)`, `Option.None`)
 fn looks_like_bare_closure_params(p: &Parser) -> bool {
     match p.current() {
         // Regular identifier param
@@ -1384,7 +1385,10 @@ fn looks_like_bare_closure_params(p: &Parser) -> bool {
             // pattern, also module-qualified (`Shape.Circle(r)`, `Geo.Point { x }`)
             if text.starts_with(|c: char| c.is_uppercase())
                 && (matches!(p.nth(1), SyntaxKind::L_PAREN | SyntaxKind::L_BRACE)
-                    || super::patterns::at_destructuring_pattern(p))
+                    || super::patterns::at_destructuring_pattern(p)
+                    || (p.nth(1) == SyntaxKind::DOT
+                        && p.nth(2) == SyntaxKind::IDENT
+                        && p.nth_text(2).starts_with(|c: char| c.is_uppercase())))
             {
                 return true;
             }

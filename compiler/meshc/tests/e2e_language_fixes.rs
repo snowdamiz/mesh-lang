@@ -2286,6 +2286,15 @@ fn identifier_headed_parameter_patterns_execute() {
 }
 
 #[test]
+fn qualified_constructor_closure_parameters_execute() {
+    let source = include_str!("../../../tests/e2e/qualified_constructor_closure_parameters.mpl");
+    for opt in ["0", "2"] {
+        let built = build_with_args(source, &["--opt-level", opt]);
+        assert_eq!(run_built(&built), "7 0\n7 0\n7 0\n14 -2 0\n1 1 0\n");
+    }
+}
+
+#[test]
 fn clause_parameters_match_constructors_tuples_and_or_patterns() {
     let source = r##"
 type Sh do
