@@ -1,0 +1,48 @@
+name: Focused fileless LSP anchor
+on:
+  push:
+    branches: [audit/ci-lsp-server-anchor-focused-6edf]
+permissions:
+  contents: read
+jobs:
+  anchor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ae17880cafc24e8e12769b63a957ee78ccb9e9f2
+          persist-credentials: false
+      - name: Verify exact source identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/anchor-receipt"
+          test "$(git rev-parse HEAD)" = ae17880cafc24e8e12769b63a957ee78ccb9e9f2
+          test "$(git rev-parse 'HEAD^{tree}')" = c35245e3cafbdb519ca621d1e1f018505d553df4
+          test -z "$(git status --porcelain)"
+          git show -s --format='%H%n%T' HEAD > "$RUNNER_TEMP/anchor-receipt/source.txt"
+          sha256sum Cargo.lock > "$RUNNER_TEMP/anchor-receipt/lock.txt"
+      - name: Run exact ordinary server anchor test
+        shell: bash
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_TEST_DEBUG: line-tables-only
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.99.0 --no-self-update --profile minimal
+          export RUSTUP_TOOLCHAIN=1.99.0
+          rustc --version --verbose | tee "$RUNNER_TEMP/anchor-receipt/rustc.txt"
+          grep -Fx 'release: 1.99.0' "$RUNNER_TEMP/anchor-receipt/rustc.txt"
+          cargo test --locked -p mesh-lsp --test server deep_phase_closed_file_and_manifest_anchor_publish_dedup_and_clear_on_close -- --exact --test-threads=1 2>&1 | tee "$RUNNER_TEMP/anchor-receipt/server.log"
+          grep -F 'test deep_phase_closed_file_and_manifest_anchor_publish_dedup_and_clear_on_close ... ok' "$RUNNER_TEMP/anchor-receipt/server.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/anchor-receipt/server.log"
+          test -z "$(git status --porcelain)"
+      - name: Retain exact evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: focused-lsp-anchor-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/anchor-receipt/
+          if-no-files-found: error
+          retention-days: 14
