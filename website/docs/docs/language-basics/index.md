@@ -1187,6 +1187,8 @@ from Geometry import (
 
 Glob imports are not supported. Private names cannot be imported.
 
+Public interfaces from other project modules can be used without an import. Mesh adds an implicit dependency on the interface's module so it can check that module first. If the dependency would create a cycle, Mesh skips the edge. An `impl` whose interface is then unavailable reports E0071 at the interface name. Move the interface to a module that does not depend on the implementing module, or remove the reverse dependency. Cycles made of explicit imports report M0201 instead.
+
 Public function names, plus all struct, sum type, interface, actor, service, and supervisor names (even private), are project-wide. Conflicts report both definitions. Identical structs or sum types in different modules are allowed.
 
 Declare an explicit module with `module...do...end` and export names with `pub`:

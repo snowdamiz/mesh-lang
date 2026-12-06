@@ -2123,9 +2123,9 @@ end
 
 **unknown-interface** · error · semantic · guide: `meshc guide traits`
 
-An `impl` names an interface that is not defined, imported, or built in.
+An `impl` names an interface that is unavailable. Public interfaces in other project modules need no import, but the compiler skips an implicit dependency on an interface's module if that edge would create a cycle.
 
-**Repair:** Correct the spelling, declare the interface, or import the module that defines it.
+**Repair:** Correct the spelling or declare the interface. If its module cannot be checked before the impl because of a cycle, move the interface to a separate module or remove the reverse dependency.
 
 **Example**
 ```mesh

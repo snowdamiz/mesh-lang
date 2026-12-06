@@ -55,7 +55,11 @@ or the native runtime. [Getting started](https://meshlang.dev/docs/getting-start
 imports collide when two modules share the last segment (such as `A.Utils` and
 `B.Utils`), so use selective `from ... import ...` there. Circular and
 self-imports are rejected. Declare a function `pub` to make it importable.
-Built-in modules such as `List` need no import.
+Built-in modules such as `List` need no import. Neither do public interfaces
+in other project modules. If an implicit interface dependency would form a
+cycle, Mesh skips it; an `impl` whose interface is then unavailable reports
+[E0071](diagnostics.md#e0071). Move the interface to a module that does not
+depend on the implementing module, or remove the reverse dependency.
 
 Project discovery rejects visible symlinks, skips hidden directories and
 top-level `tests/`, and stops at nested `mesh.toml` directories. `module Name do ... end`
