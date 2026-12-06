@@ -843,6 +843,38 @@ fn let_and_for_pattern_binders_reach_semantic_validation() {
 }
 
 #[test]
+fn binding_patterns_require_uppercase_qualifiers() {
+    for source in [
+        "let foo.Point { x } = point",
+        "let foo.Point { x } :: Point = point",
+        "let foo.Point { x } :: Int = point",
+        "for foo.Point { x } in points do x end",
+    ] {
+        let parsed = parse(source);
+        assert!(!parsed.ok(), "{source}: unexpectedly parsed");
+    }
+
+    for (source, kind) in [
+        ("let Geo.Point { x } = point", SyntaxKind::STRUCT_PAT),
+        (
+            "for Geo.Point { x } in points do x end",
+            SyntaxKind::STRUCT_PAT,
+        ),
+        ("let Geo.Point { x } :: Point = point", SyntaxKind::CONS_PAT),
+    ] {
+        let parsed = parse(source);
+        assert!(parsed.ok(), "{source}: {:?}", parsed.errors());
+        assert!(
+            parsed
+                .syntax()
+                .descendants()
+                .any(|node| node.kind() == kind),
+            "{source}: missing {kind:?}"
+        );
+    }
+}
+
+#[test]
 fn case_with_tuple_patterns() {
     assert_snapshot!(parse_and_debug(
         "case point do\n  (0, 0) -> \"origin\"\n  (x, y) -> \"other\"\nend"

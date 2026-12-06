@@ -42,7 +42,6 @@ pub(crate) fn at_binding_pattern(p: &Parser, allow_cons: bool) -> bool {
     match p.current() {
         SyntaxKind::IDENT => {
             p.current_text().starts_with(char::is_uppercase)
-                || (p.nth(1) == SyntaxKind::DOT && p.nth(2) == SyntaxKind::IDENT)
                 || p.nth(1) == SyntaxKind::BAR
                 || (p.nth(1) == SyntaxKind::IDENT && p.nth_text(1) == "as")
                 || (allow_cons && p.nth(1) == SyntaxKind::COLON_COLON)

@@ -9355,7 +9355,8 @@ fn validate_map_entry_binding(binding: &DestructureBinding) -> Result<(), TypeEr
         let span = name.syntax().text_range();
         if text.starts_with(char::is_uppercase) {
             return Err(TypeError::InvalidLetPattern {
-                reason: "the names a pattern binds must start with a lowercase letter".to_string(),
+                reason: "the names a pattern binds must not start with an uppercase letter"
+                    .to_string(),
                 span,
             });
         }

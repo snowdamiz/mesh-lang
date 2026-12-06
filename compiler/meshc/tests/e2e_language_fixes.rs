@@ -1153,6 +1153,70 @@ end
 }
 
 #[test]
+fn lowercase_qualified_binding_patterns_report_p0002() {
+    for (body, expected) in [
+        ("let foo.Point { x } = Point { x: 2 }", "="),
+        ("let foo.Point { x } :: Point = Point { x: 2 }", "="),
+        ("let foo.Point { x } :: Int = Point { x: 2 }", "="),
+        (
+            "let xs = for foo.Point { x } in [Point { x: 2 }] do x end",
+            "in",
+        ),
+    ] {
+        let source = format!("struct Point do\n  x :: Int\nend\nfn main() do\n  {body}\nend");
+        let dot = source.find(".Point").unwrap();
+        for opt_level in ["0", "2"] {
+            let built = build_with_args(&source, &["--json", "--opt-level", opt_level]);
+            assert!(!built.ok, "{source}: unexpectedly built at O{opt_level}");
+            let diagnostics = parse_json_diagnostics(&built.stderr);
+            assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
+            let diagnostic = &diagnostics[0];
+            assert_eq!(diagnostic["code"], "P0002", "{source}");
+            assert_eq!(diagnostic["severity"], "error", "{source}");
+            assert_eq!(
+                diagnostic["message"],
+                format!("expected `{expected}`, found `.`"),
+                "{source}"
+            );
+            assert_eq!(diagnostic["spans"][0]["start"], dot, "{source}");
+            assert_eq!(diagnostic["spans"][0]["end"], dot + 1, "{source}");
+        }
+    }
+}
+
+#[test]
+fn uppercase_qualified_binding_patterns_preserve_existing_grammar() {
+    let source = r##"
+struct Point do
+  x :: Int
+end
+fn main() do
+  let Geo.Point { x } = Point { x: 2 }
+  let xs = for Geo.Point { x } in [Point { x: 3 }] do x end
+  println("#{x} #{xs}")
+end
+"##;
+    let typed = source.replace("Geo.Point { x } = ", "Geo.Point { x } :: Point = ");
+    let pattern = "Geo.Point { x } :: Point";
+    let start = typed.find(pattern).unwrap();
+    for opt_level in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(source, &["--opt-level", opt_level])),
+            "2 [3]\n"
+        );
+        let built = build_with_args(&typed, &["--json", "--opt-level", opt_level]);
+        assert!(!built.ok, "unexpectedly built at O{opt_level}");
+        let diagnostics = parse_json_diagnostics(&built.stderr);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        let diagnostic = &diagnostics[0];
+        assert_eq!(diagnostic["code"], "E0054");
+        assert_eq!(diagnostic["severity"], "error");
+        assert_eq!(diagnostic["spans"][0]["start"], start);
+        assert_eq!(diagnostic["spans"][0]["end"], start + pattern.len());
+    }
+}
+
+#[test]
 fn valid_top_level_let_and_for_patterns_still_bind_values() {
     let source = r##"
 struct Point do

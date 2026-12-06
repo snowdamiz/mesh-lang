@@ -186,9 +186,9 @@ fn invalid_top_level_let_and_for_patterns_are_rejected_at_the_pattern() {
 #[test]
 fn for_map_entry_bindings_reject_constructors_and_repeated_names() {
     for (binding, rejected, reason) in [
-        ("k, None", "None", "lowercase"),
-        ("Foo, Bar", "Foo", "lowercase"),
-        ("k, Bar", "Bar", "lowercase"),
+        ("k, None", "None", "must not start with an uppercase letter"),
+        ("Foo, Bar", "Foo", "must not start with an uppercase letter"),
+        ("k, Bar", "Bar", "must not start with an uppercase letter"),
         ("k, k", "k", "unique"),
     ] {
         let source = format!("for {{{binding}}} in %{{1 => Some(42)}} do 0 end");
