@@ -13,7 +13,7 @@ VS Code is a **first-class** editor host in the public Mesh tooling contract. Se
 - Line and nested-block comment commands, bracket matching, auto-closing pairs, and indentation and folding for multiline `do`/`end` blocks.
 - Automatic `meshc lsp` startup for `.mpl` programs, with diagnostics, quick fixes, hover, same-file go-to-definition, completion, document symbols, formatting, and signature help.
 
-Standalone `.law` files use language ID `mesh-law` and attach the LSP for written syntax diagnostics only, including unsaved law buffers. Run `meshc verify .` for standalone law discovery, binding, and native verification.
+Standalone `.law` files use language ID `mesh-law` and attach the LSP, including unsaved law buffers. The server checks written law syntax. A bounded project pass can also discover, bind, and check supported plain standalone laws with the native checker. The editor reports partial coverage. Run `meshc verify .` for authoritative results.
 
 Highlighting is lexical. The TextMate grammar is shared with the documentation site and covers the compiler's keywords and visible punctuation, Unicode identifiers, strings and interpolation, regular expressions, decorators, declarations, patterns, and proof syntax. It recognizes qualified calls without a fixed API name list.
 
