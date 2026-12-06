@@ -1943,6 +1943,75 @@ fn compile_multifile_and_run(files: &[(&str, &str)]) -> String {
     String::from_utf8_lossy(&run_output.stdout).to_string()
 }
 
+fn assert_root_main_import_error(main: &str, util: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("main.mpl"), main).unwrap();
+    let importer = dir.path().join("util.mpl");
+    std::fs::write(&importer, util).unwrap();
+    let result = Command::new(find_meshc())
+        .args(["check", "--json"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(1), "{stderr}");
+    let diagnostics: Vec<serde_json::Value> = stderr
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let diagnostic = &diagnostics[0];
+    assert_eq!(diagnostic["code"], "E0031", "{stderr}");
+    assert!(
+        diagnostic["message"].as_str().unwrap().contains("Main"),
+        "{stderr}"
+    );
+    assert_eq!(diagnostic["file"], importer.to_str().unwrap(), "{stderr}");
+    assert_eq!(diagnostic["line"], 1, "{stderr}");
+    assert_eq!(
+        diagnostic["fix"],
+        "Move shared definitions into a named module and import that module instead.",
+        "{stderr}"
+    );
+}
+
+#[test]
+fn e2e_root_main_selective_import_rejected() {
+    assert_root_main_import_error(
+        "pub fn entry_value() -> Int = 5\nfn main() do nil end\n",
+        "from Main import entry_value\npub fn one() -> Int = entry_value()\n",
+    );
+}
+
+#[test]
+fn e2e_root_main_whole_import_rejected() {
+    assert_root_main_import_error(
+        "fn main() do nil end\n",
+        "import Main\npub fn answer() -> Int = 1\n",
+    );
+}
+
+#[test]
+fn e2e_root_main_back_import_rejected() {
+    assert_root_main_import_error(
+        "import Util\nfn main() do println(\"#{Util.answer()}\") end\n",
+        "import Main\npub fn answer() -> Int = 1\n",
+    );
+}
+
+#[test]
+fn e2e_root_main_path_segments_are_importable() {
+    let output = compile_multifile_and_run(&[
+        (
+            "main.mpl",
+            "import Lib.Main\nfrom Main.Format import formatted\nfrom Helpers import helper\nfn main() do println(\"#{Main.value() + formatted() + helper()}\") end\n",
+        ),
+        ("lib/main.mpl", "pub fn value() -> Int = 1\n"),
+        ("main/format.mpl", "pub fn formatted() -> Int = 2\n"),
+        ("helpers.mpl", "pub fn helper() -> Int = 4\n"),
+    ]);
+    assert_eq!(output, "7\n");
+}
+
 /// Only an actor is spawned, and a module's function is none (a module's
 /// actors are its own): the error said "expected `()`, found `Pid<_>`".
 #[test]

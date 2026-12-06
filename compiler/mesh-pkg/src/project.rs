@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 
-use mesh_common::module_graph::{self, CycleError, ModuleGraph, ModuleId};
+use mesh_common::module_graph::{self, CycleError, ModuleGraph, ModuleId, ModuleInfo};
 use mesh_common::span::Span;
 use mesh_diagnostics::{Code, Diagnostic, SourceFile};
 use mesh_parser::ast::item::{Item, SourceFile as SyntaxFile};
@@ -56,6 +56,12 @@ fn project_module_name(root: &Path, relative_path: &Path) -> Result<String, Diag
         )
         .with_repair("Rename the file and its parent directories to UTF-8 names that form a Mesh module name.")
     })
+}
+
+/// The synthetic name for root `main.mpl` (or a standalone source), not a
+/// named module whose path happens to contain a `Main` segment.
+pub(crate) fn is_unnamed_main(module: &ModuleInfo) -> bool {
+    module.name == "Main" && (module.is_entry || module.path == Path::new(DEFAULT_ENTRYPOINT))
 }
 
 /// Convert a relative file path to a PascalCase module name.
@@ -751,10 +757,14 @@ fn link(
     // Phase 2: Build dependency edges from import declarations.
     for (index, parse) in module_parses.iter().enumerate() {
         let id = ModuleId(index as u32);
-        let imports = extract_imports(&parse.tree());
+        let tree = parse.tree();
         let module_name = graph.get(id).name.clone();
         let mut qualifiers = std::collections::BTreeMap::new();
-        for path in whole_module_imports(parse).filter(|path| graph.resolve(path).is_some()) {
+        for path in whole_module_imports(parse).filter(|path| {
+            graph
+                .resolve(path)
+                .is_some_and(|dep_id| !is_unnamed_main(graph.get(dep_id)))
+        }) {
             let qualifier = path.rsplit('.').next().unwrap_or(&path).to_string();
             if let Some(previous) = qualifiers.insert(qualifier.clone(), path.clone()) {
                 if previous != path {
@@ -766,11 +776,14 @@ fn link(
             }
         }
 
-        for import_name in imports {
+        for import_name in extract_imports(&tree) {
             match graph.resolve(&import_name) {
                 None => {
                     // Unknown import (stdlib or typo) -- skip silently.
                 }
+                // Like an unknown import, the unnamed entry is not an
+                // ordinary dependency. The frontend reports it after parsing.
+                Some(dep_id) if is_unnamed_main(graph.get(dep_id)) => {}
                 Some(dep_id) if dep_id == id => {
                     return Err(module_cycle_diagnostic(
                         root,
@@ -1010,7 +1023,7 @@ pub fn build_import_context(
     parse: &mesh_parser::Parse,
 ) -> mesh_typeck::ImportContext {
     let mut ctx = mesh_typeck::ImportContext::empty();
-    // `Main`, the entry module, is not importable.
+    // Do not suggest importing the internal entry module name.
     ctx.project_modules = graph
         .modules
         .iter()
@@ -1027,6 +1040,7 @@ pub fn build_import_context(
         // A module not in the graph is reported by the type checker.
         let Some(Some(exports)) = graph
             .resolve(&module_name)
+            .filter(|&dep_id| !is_unnamed_main(graph.get(dep_id)))
             .and_then(|dep_id| all_exports.get(dep_id.0 as usize))
         else {
             continue;
@@ -1568,6 +1582,78 @@ from Baz.Qux import { name1, name2 }
             .map(|id| graph.get(*id).name.as_str())
             .collect();
         assert_eq!(names, vec!["Utils", "Main"]);
+    }
+
+    #[test]
+    fn root_main_is_not_an_import_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for (main, import) in [
+            (
+                "pub fn value() -> Int = 5\nfn main() do nil end\n",
+                "import Main",
+            ),
+            (
+                "pub fn value() -> Int = 5\nfn main() do nil end\n",
+                "from Main import value",
+            ),
+            ("import Utils\nfn main() do nil end\n", "import Main"),
+        ] {
+            fs::write(root.join("main.mpl"), main).unwrap();
+            fs::write(root.join("utils.mpl"), format!("{import}\n")).unwrap();
+            let (graph, _) = build_module_graph(root).unwrap();
+            let util = graph.resolve("Utils").unwrap();
+            assert!(graph.get(util).dependencies.is_empty());
+            let frontend = crate::frontend::check(
+                crate::frontend::Target::Project { root },
+                &crate::frontend::CheckOptions::cli(),
+            );
+            let [diagnostic] = frontend.diagnostics.as_slice() else {
+                panic!("{:?}", frontend.diagnostics);
+            };
+            assert_eq!(diagnostic.code().id(), "E0031", "{diagnostic:?}");
+            assert_eq!(diagnostic.file().unwrap().path(), root.join("utils.mpl"));
+            assert_eq!(diagnostic.line(), Some(1));
+        }
+    }
+
+    #[test]
+    fn main_in_an_ordinary_module_path_is_importable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir(root.join("lib")).unwrap();
+        fs::create_dir(root.join("main")).unwrap();
+        fs::write(root.join("lib/main.mpl"), "pub fn value() -> Int = 5\n").unwrap();
+        fs::write(root.join("main/helpers.mpl"), "pub fn other() -> Int = 7\n").unwrap();
+        fs::write(
+            root.join("main.mpl"),
+            "import Lib.Main\nfrom Main.Helpers import other\nfn main() do println(\"#{Main.value() + other()}\") end\n",
+        ).unwrap();
+        let project = build_project(root).unwrap();
+        let main = project.graph.resolve("Main").unwrap();
+        assert!(project.graph.get(main).is_entry);
+        assert_eq!(project.graph.get(main).dependencies.len(), 2);
+        let checked = check_project(&project, false);
+        assert!(checked.typeck.iter().all(|result| result.errors.is_empty()));
+    }
+
+    #[test]
+    fn named_custom_entry_remains_importable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("app.mpl"),
+            "pub fn answer() -> Int = 12\nfn main() do nil end\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("util.mpl"),
+            "from App import answer\npub fn wrap() -> Int = answer()\n",
+        )
+        .unwrap();
+        let project = build_project_with_entrypoint(root, Path::new("app.mpl")).unwrap();
+        let checked = check_project(&project, false);
+        assert!(checked.typeck.iter().all(|result| result.errors.is_empty()));
     }
 
     #[test]
