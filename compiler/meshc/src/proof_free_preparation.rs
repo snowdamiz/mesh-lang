@@ -1,5 +1,5 @@
 //! Ordinary original and selected-test source preparation for the isolated child.
-//! This owner has no transport, publication, proof or emission entry point.
+//! Ordinary embedded diagnostics use only the explicitly admitted native build computation.
 
 use std::collections::HashMap;
 
@@ -14,7 +14,8 @@ use mesh_pkg::manifest::DEFAULT_ENTRYPOINT;
 use mesh_pkg::project::snapshot::FrozenProject;
 use serde::{Deserialize, Serialize};
 
-use crate::{mir_preparation, source_lowering, BuildArtifact, BuildDeclarations};
+use crate::{mir_preparation, source_lowering, verify, BuildArtifact, BuildDeclarations};
+use verify::{EmbeddedBuildConfig, EmbeddedBuildError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -24,6 +25,8 @@ pub(crate) enum DeferredReason {
     MissingBuildEntrypoint,
     AnalysisUnavailable,
     EmbeddedProofOrProofSource,
+    EmbeddedNativeConfiguration,
+    EmbeddedNativeScope,
     AutonomousConfiguration,
     AmbiguousArtifactIntent,
     StandaloneLawInputs,
@@ -37,6 +40,8 @@ pub(crate) enum Status {
     /// This is not a complete editor project phase, standalone law check or
     /// build result.
     ProofFreeSourcePrepared,
+    EmbeddedNativeChecked,
+    EmbeddedNativeBlocked,
     BlockedBySource,
     Deferred(DeferredReason),
 }
@@ -72,6 +77,7 @@ pub(crate) enum SelectedObservation {
 enum Incomplete {
     Deferred(DeferredReason),
     Diagnostic(Diagnostic),
+    EmbeddedDiagnostic(Diagnostic),
     Stopped(WorkStopped),
 }
 
@@ -108,8 +114,9 @@ impl From<mir_preparation::PreparationError> for Incomplete {
 pub(crate) fn prepare_original(
     frozen: &FrozenProject,
     work: &WorkControl<'_>,
+    embedded: Option<EmbeddedBuildConfig>,
 ) -> Result<OriginalObservation, WorkStopped> {
-    prepare_with_intent(frozen, work, |analysis| {
+    prepare_with_intent(frozen, work, embedded, |analysis| {
         ordinary_artifact(frozen, analysis, work)
     })
 }
@@ -117,6 +124,7 @@ pub(crate) fn prepare_original(
 fn prepare_with_intent(
     frozen: &FrozenProject,
     work: &WorkControl<'_>,
+    embedded: Option<EmbeddedBuildConfig>,
     artifact_intent: impl FnOnce(&Analysis) -> Result<BuildArtifact, Incomplete>,
 ) -> Result<OriginalObservation, WorkStopped> {
     let frontend = match frontend::analyze_frozen_worker_original(frozen, work) {
@@ -137,7 +145,13 @@ fn prepare_with_intent(
             .analysis
             .ok_or(DeferredReason::AnalysisUnavailable)?;
         let artifact = artifact_intent(&analysis)?;
-        prepare_checked(&mut analysis, artifact, work, diagnostics)
+        prepare_checked(
+            &mut analysis,
+            artifact,
+            work,
+            diagnostics,
+            embedded.map(|config| (frozen, config)),
+        )
     })?;
     Ok(OriginalObservation::FrontendFinished {
         diagnostics: frontend.diagnostics,
@@ -171,7 +185,7 @@ pub(crate) fn prepare_selected(
             .as_mut()
             .ok_or(DeferredReason::AnalysisUnavailable)?;
         ordinary_selected(frozen, analysis, work)?;
-        prepare_checked(analysis, BuildArtifact::Executable, work, diagnostics)
+        prepare_checked(analysis, BuildArtifact::Executable, work, diagnostics, None)
     })?;
     if let Some(analysis) = analysis {
         preparation.diagnostics = preparation
@@ -322,7 +336,7 @@ fn prepare(
     artifact: BuildArtifact,
     work: &WorkControl<'_>,
 ) -> Result<Observation, WorkStopped> {
-    match prepare_with_intent(frozen, work, |_| {
+    match prepare_with_intent(frozen, work, None, |_| {
         if !frozen.pending().is_empty() {
             return Err(DeferredReason::PendingMembership.into());
         }
@@ -351,16 +365,20 @@ fn prepare(
 
 fn observe(
     work: &WorkControl<'_>,
-    compute: impl FnOnce(&mut Vec<Diagnostic>) -> Result<(), Incomplete>,
+    compute: impl FnOnce(&mut Vec<Diagnostic>) -> Result<Status, Incomplete>,
 ) -> Result<Observation, WorkStopped> {
     let mut diagnostics = Vec::new();
     let status = match compute(&mut diagnostics) {
-        Ok(()) => Status::ProofFreeSourcePrepared,
+        Ok(status) => status,
         Err(Incomplete::Deferred(reason)) => Status::Deferred(reason),
         Err(Incomplete::Diagnostic(diagnostic)) => {
             // The lowering sink leaves its terminal error for the caller.
             diagnostics.push(diagnostic);
             Status::BlockedBySource
+        }
+        Err(Incomplete::EmbeddedDiagnostic(diagnostic)) => {
+            diagnostics.push(diagnostic);
+            Status::EmbeddedNativeBlocked
         }
         Err(Incomplete::Stopped(reason)) => return Err(reason),
     };
@@ -376,7 +394,8 @@ fn prepare_checked(
     artifact: BuildArtifact,
     work: &WorkControl<'_>,
     diagnostics: &mut Vec<Diagnostic>,
-) -> Result<(), Incomplete> {
+    embedded: Option<(&FrozenProject, EmbeddedBuildConfig)>,
+) -> Result<Status, Incomplete> {
     let Analysis {
         manifest,
         entry,
@@ -400,19 +419,28 @@ fn prepare_checked(
         })
         .ok_or(DeferredReason::AnalysisUnavailable)?;
 
-    // Conservatively establish the empty-inventory ordinary branch without
-    // invoking the proof inventory/verification pipeline. Even an embedded
-    // block with no theorem is deferred. The typed predicate is also the
-    // ordinary lowering precondition; the written Proof name covers source
-    // declarations that need not appear among inferred expression types.
-    for parse in &project.module_parses {
+    // Keep the original proof-valued and selected-test exclusions. Only
+    // ordinary original root embedded logic can enter the new continuation.
+    let mut has_embedded = false;
+    for (index, parse) in project.module_parses.iter().enumerate() {
         work.charge(1)?;
         for element in parse.syntax().descendants_with_tokens() {
             work.charge(1)?;
-            if element.kind() == SyntaxKind::LOGIC_BLOCK
-                || element.into_token().is_some_and(|token| {
-                    token.kind() == SyntaxKind::IDENT && token.text() == "Proof"
-                })
+            if element.kind() == SyntaxKind::LOGIC_BLOCK {
+                if embedded.is_none()
+                    || project
+                        .graph
+                        .modules
+                        .get(index)
+                        .is_none_or(|module| module.dependency_root.is_some())
+                {
+                    return Err(DeferredReason::EmbeddedProofOrProofSource.into());
+                }
+                has_embedded = true;
+            }
+            if element
+                .into_token()
+                .is_some_and(|token| token.kind() == SyntaxKind::IDENT && token.text() == "Proof")
             {
                 return Err(DeferredReason::EmbeddedProofOrProofSource.into());
             }
@@ -448,8 +476,43 @@ fn prepare_checked(
     let BuildDeclarations {
         clustered_route_handler_plan,
         library_exports,
-    } = crate::prepare_build_declarations(project, checked, files, replicas)?;
+    } = crate::prepare_build_declarations(project, checked, files, replicas).map_err(
+        |diagnostic| {
+            if has_embedded {
+                // The verifier inventory has not established the admitted
+                // scope yet. Preserve original frontend-only coverage.
+                Incomplete::Deferred(DeferredReason::EmbeddedNativeScope)
+            } else {
+                Incomplete::Diagnostic(diagnostic)
+            }
+        },
+    )?;
     work.checkpoint()?;
+
+    if has_embedded {
+        let (frozen, config) = embedded.ok_or(DeferredReason::EmbeddedNativeScope)?;
+        verify::diagnose_frozen_embedded_build(
+            frozen,
+            project,
+            checked,
+            files,
+            config,
+            work,
+            |diagnostic| diagnostics.push(diagnostic),
+        )
+        .map_err(|error| match error {
+            EmbeddedBuildError::DeferredScope => DeferredReason::EmbeddedNativeScope.into(),
+            EmbeddedBuildError::DeferredConfiguration => {
+                DeferredReason::EmbeddedNativeConfiguration.into()
+            }
+            EmbeddedBuildError::Diagnostic(diagnostic) => {
+                Incomplete::EmbeddedDiagnostic(diagnostic)
+            }
+            EmbeddedBuildError::Stopped(reason) => reason.into(),
+        })?;
+        // Only the named pre-merge native diagnostic stage ran.
+        return Ok(Status::EmbeddedNativeChecked);
+    }
 
     let mut sources = HashMap::new();
     for (index, parse) in project.module_parses.iter().enumerate() {
@@ -504,7 +567,7 @@ fn prepare_checked(
             work,
         )?;
     }
-    Ok(())
+    Ok(Status::ProofFreeSourcePrepared)
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! Private one-shot original-project diagnostics. The parent owns
-//! revalidation and publication; ordinary proof-free preparation and the
-//! independently captured ordinary selected-test preparation and standalone native
+//! revalidation and publication; ordinary preparation, restricted original
+//! embedded native diagnostics, selected-test preparation and standalone native
 //! laws are diagnostic-only continuations.
 
 mod process;
@@ -29,9 +29,12 @@ use std::{
 };
 
 use crate::proof_free_preparation::{self, OriginalObservation, SelectedObservation, Status};
-use crate::verify::{diagnose_frozen_worker_original_laws, FrozenLawCollectError, FrozenLawStage};
+use crate::verify::{
+    diagnose_frozen_worker_original_laws, EmbeddedBuildConfig, FrozenLawCollectError,
+    FrozenLawStage,
+};
 
-const PROTOCOL: u32 = 6;
+const PROTOCOL: u32 = 7;
 // The existing scheduler's whole-job allowance, not a new admission budget.
 const MAX_GRANT: usize = 512 * 1024;
 
@@ -65,6 +68,7 @@ struct WorkerRequest {
     identity: Identity,
     grant: NonZeroU32,
     reply_limit: NonZeroU32,
+    embedded_config: EmbeddedBuildConfig,
     bundle: FrozenBundle,
 }
 
@@ -122,8 +126,19 @@ pub(crate) enum NativeLawOutcome<D> {
 pub(crate) enum PreparationOutcome<D> {
     Prepared(Vec<D>),
     Blocked(Vec<D>),
+    EmbeddedNativeChecked(Vec<D>),
+    EmbeddedNativeBlocked(Vec<D>),
     Deferred(proof_free_preparation::DeferredReason),
     DiagnosticUnavailable,
+}
+
+impl<D> PreparationOutcome<D> {
+    fn is_embedded(&self) -> bool {
+        matches!(
+            self,
+            Self::EmbeddedNativeChecked(_) | Self::EmbeddedNativeBlocked(_)
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -410,6 +425,7 @@ struct WorkerAttempt<'p, 'w, 'c> {
     identity: Identity,
     grant: NonZeroU32,
     reply_limit: NonZeroU32,
+    embedded_config: EmbeddedBuildConfig,
     sources: SourceTable,
 }
 
@@ -450,11 +466,17 @@ impl<'p, 'w, 'c> WorkerAttempt<'p, 'w, 'c> {
             job,
             stage,
         };
+        let embedded_config = if stage == Stage::CheckOriginalAndPrepareOrdinary {
+            EmbeddedBuildConfig::from_parent()
+        } else {
+            EmbeddedBuildConfig::Deferred
+        };
         let request = Payload::encode(
             &WorkerRequest {
                 identity,
                 grant,
                 reply_limit: parent_reserve.reply_bytes,
+                embedded_config,
                 bundle,
             },
             parent_reserve.request_bytes.get() as usize,
@@ -475,6 +497,7 @@ impl<'p, 'w, 'c> WorkerAttempt<'p, 'w, 'c> {
                 identity,
                 grant,
                 reply_limit: parent_reserve.reply_bytes,
+                embedded_config,
                 sources,
             },
             request,
@@ -507,6 +530,17 @@ impl<'p, 'w, 'c> WorkerAttempt<'p, 'w, 'c> {
                             | WorkerStatus::Stopped(_)
                     )
             {
+                return Err(AttemptError::IdentityMismatch);
+            }
+            if let WorkerStatus::OriginalPreparation { preparation, .. } = &reply.status {
+                if preparation.is_embedded()
+                    && (self.identity.stage != Stage::CheckOriginalAndPrepareOrdinary
+                        || !matches!(self.embedded_config, EmbeddedBuildConfig::Native { .. }))
+                {
+                    return Err(AttemptError::IdentityMismatch);
+                }
+            }
+            if matches!(&reply.selected, Some(SelectedTestOutcome::Preparation { preparation, .. }) if preparation.is_embedded()) {
                 return Err(AttemptError::IdentityMismatch);
             }
             if reply.native_laws.is_some()
@@ -650,6 +684,18 @@ impl<'p, 'w, 'c> WorkerAttempt<'p, 'w, 'c> {
                 Some(diagnostics) => PreparationOutcome::Blocked(diagnostics),
                 None => PreparationOutcome::DiagnosticUnavailable,
             },
+            PreparationOutcome::EmbeddedNativeChecked(values) => {
+                match self.restore_diagnostics(values, false)? {
+                    Some(diagnostics) => PreparationOutcome::EmbeddedNativeChecked(diagnostics),
+                    None => PreparationOutcome::DiagnosticUnavailable,
+                }
+            }
+            PreparationOutcome::EmbeddedNativeBlocked(values) => {
+                match self.restore_diagnostics(values, true)? {
+                    Some(diagnostics) => PreparationOutcome::EmbeddedNativeBlocked(diagnostics),
+                    None => PreparationOutcome::DiagnosticUnavailable,
+                }
+            }
             PreparationOutcome::Deferred(reason) => PreparationOutcome::Deferred(reason),
             PreparationOutcome::DiagnosticUnavailable => PreparationOutcome::DiagnosticUnavailable,
         })
@@ -773,10 +819,13 @@ fn project_preparation(
     Ok(match preparation.status {
         Status::Deferred(reason) => PreparationOutcome::Deferred(reason),
         status => match project_diagnostics(preparation.diagnostics, sources, work)? {
-            Some(values) if status == Status::BlockedBySource => {
-                PreparationOutcome::Blocked(values)
-            }
-            Some(values) => PreparationOutcome::Prepared(values),
+            Some(values) => match status {
+                Status::BlockedBySource => PreparationOutcome::Blocked(values),
+                Status::ProofFreeSourcePrepared => PreparationOutcome::Prepared(values),
+                Status::EmbeddedNativeChecked => PreparationOutcome::EmbeddedNativeChecked(values),
+                Status::EmbeddedNativeBlocked => PreparationOutcome::EmbeddedNativeBlocked(values),
+                Status::Deferred(reason) => PreparationOutcome::Deferred(reason),
+            },
             None => PreparationOutcome::DiagnosticUnavailable,
         },
     })
@@ -896,6 +945,7 @@ fn run_once(
         identity,
         grant,
         reply_limit,
+        embedded_config,
         bundle,
     } = request.decode()?;
     if identity.protocol != PROTOCOL || identity != expected {
@@ -957,7 +1007,13 @@ fn run_once(
             },
             Stage::CheckOriginalAndPrepareOrdinary | Stage::CheckOriginalAndSelectedOrdinary => {
                 project_original(
-                    proof_free_preparation::prepare_original(&frozen, &work)?,
+                    proof_free_preparation::prepare_original(
+                        &frozen,
+                        &work,
+                        (matches!(location, WorkerLocation::IsolatedChild)
+                            && identity.stage == Stage::CheckOriginalAndPrepareOrdinary)
+                            .then_some(embedded_config),
+                    )?,
                     &sources,
                     &work,
                 )?
@@ -1067,7 +1123,10 @@ fn run_once(
             };
             if !matches!(
                 preparation,
-                PreparationOutcome::Prepared(_) | PreparationOutcome::Blocked(_)
+                PreparationOutcome::Prepared(_)
+                    | PreparationOutcome::Blocked(_)
+                    | PreparationOutcome::EmbeddedNativeChecked(_)
+                    | PreparationOutcome::EmbeddedNativeBlocked(_)
             ) {
                 return Err(error);
             }

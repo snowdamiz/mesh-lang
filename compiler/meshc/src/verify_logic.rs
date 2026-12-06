@@ -460,6 +460,13 @@ impl Program {
         native::evidence(self)
     }
 
+    pub(super) fn is_closed_first_order(&self) -> bool {
+        self.imports.is_empty()
+            && self.entry_model.is_none()
+            && self.entry_dependent_model.is_none()
+            && !self.requires_dependent_native()
+    }
+
     /// Select the calculus from the declared syntax, never by retrying a
     /// proof rejected by another checker.
     pub(super) fn requires_dependent_native(&self) -> bool {
