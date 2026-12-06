@@ -10,7 +10,6 @@ import platform
 import pty
 import re
 import select
-import shlex
 import shutil
 import signal
 import subprocess
@@ -175,10 +174,13 @@ exec "$MESH_BOOTSTRAP_REAL_CURL" "$@"
 
 
 def run_terminal(env, args=(), dialogue=()):
-    command = f"cat {shlex.quote(str(SCRIPT))} | sh -s -- {shlex.join(args)}"
     pid, fd = pty.fork()
     if pid == 0:
-        os.execve("/bin/sh", ["sh", "-c", command], env)
+        # Wait for the installer itself, not a pipeline shell that can die on
+        # terminal SIGINT before reporting the installer's cancellation status.
+        with SCRIPT.open("rb") as script:
+            os.dup2(script.fileno(), 0)
+        os.execve("/bin/sh", ["sh", "-s", "--", *args], env)
 
     transcript = b""
     cursor = 0
