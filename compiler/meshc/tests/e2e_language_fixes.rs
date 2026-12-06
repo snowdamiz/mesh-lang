@@ -2298,6 +2298,119 @@ end
 }
 
 #[test]
+fn map_merge_empty_string_maps_preserve_content_and_versions() {
+    let source = r##"
+fn fresh_empty<K, V>() -> Map<K, V> do
+  %{}
+end
+
+fn show(merged :: Map<String, Int>, source :: Map<String, Int>, key :: String) do
+  let updated = Map.put(merged, key, 99)
+  let deleted = Map.delete(merged, key)
+  println("#{Map.has_key(merged, key)} #{Map.get(merged, key)} #{Map.size(updated)} #{Map.get(updated, key)} #{Map.size(deleted)} #{merged == source} #{source == merged} #{Map.get(source, key)}")
+end
+
+fn main() do
+  let empty :: Map<String, Int> = Map.new()
+  let generic :: Map<String, Int> = fresh_empty()
+  let source = %{"alpha" => 10, "beta" => 20}
+  let k = "al" <> "pha"
+  show(Map.merge(empty, source), source, k)
+  show(Map.merge(generic, source), source, k)
+  show(Map.new() |> Map.merge(source), source, k)
+  println("#{Map.size(empty)} #{Map.size(generic)} #{Map.size(source)} #{Map.get(source, k)}")
+end
+"##;
+    let line = "true 10 2 99 1 true true 10\n";
+    let expected = format!("{line}{line}{line}0 0 2 10\n");
+    for level in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(source, &["--opt-level", level])),
+            expected,
+            "O{level}"
+        );
+    }
+}
+
+#[test]
+fn map_merge_empty_preserves_indexed_string_versions() {
+    let source = r##"
+fn main() do
+  let empty :: Map<String, Int> = Map.new()
+  let old = List.reduce(Range.to_list(0..12), %{}, fn acc, i -> Map.put(acc, "k#{i}", i) end)
+  let newer = Map.put(old, "k12", 12)
+  let merged = Map.merge(empty, old)
+  let key = "k" <> "5"
+  let updated = Map.put(merged, key, 500)
+  let deleted = Map.delete(merged, key)
+  println("#{Map.size(merged)} #{Map.get(merged, key)} #{Map.size(updated)} #{Map.get(updated, key)} #{Map.size(deleted)} #{Map.has_key(deleted, key)}")
+  println("#{old == merged} #{merged == old} #{Map.size(old)} #{Map.get(old, key)} #{Map.has_key(old, "k12")} #{Map.size(newer)} #{Map.get(newer, key)} #{Map.size(empty)}")
+end
+"##;
+    for level in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(source, &["--opt-level", level])),
+            "12 5 12 500 11 false\ntrue true 12 5 false 13 5 0\n",
+            "O{level}"
+        );
+    }
+}
+
+#[test]
+fn map_merge_empty_atom_map_from_put_preserves_keys() {
+    let source = r##"
+fn label() -> Atom do
+  :alpha
+end
+
+fn main() do
+  let empty :: Map<Atom, Int> = Map.new()
+  let source = Map.put(empty, label(), 10)
+  let merged = Map.merge(empty, source)
+  let updated = Map.put(merged, :alpha, 20)
+  println("#{Map.get(source, :alpha)} #{Map.has_key(merged, :alpha)} #{Map.size(updated)} #{Map.get(updated, :alpha)} #{Map.size(empty)}")
+end
+"##;
+    for level in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(source, &["--opt-level", level])),
+            "10 true 1 20 0\n",
+            "O{level}"
+        );
+    }
+}
+
+#[test]
+fn map_merge_retains_existing_typed_key_semantics() {
+    let source = r##"
+fn main() do
+  let key = "al" <> "pha"
+  let empty :: Map<String, Int> = %{}
+  let left = %{"alpha" => 1, "left" => 2}
+  let right = %{"alpha" => 10, "right" => 20}
+  let merged = Map.merge(left, right)
+  let removed = Map.delete(Map.delete(left, key), "left")
+  println("#{Map.get(Map.merge(empty, right), key)} #{Map.get(Map.merge(removed, right), key)} #{Map.get(Map.merge(right, empty), key)}")
+  println("#{Map.size(merged)} #{Map.get(merged, key)} #{Map.get(left, key)} #{Map.get(right, key)}")
+  let empty_int :: Map<Int, Int> = Map.new()
+  let ints = Map.merge(empty_int, %{1 => 10, 2 => 20})
+  let ints2 = Map.merge(ints, %{1 => 100})
+  println("#{Map.size(ints2)} #{Map.get(ints2, 1)} #{Map.get(ints, 1)} #{Map.size(empty_int)}")
+  let empty_tuple :: Map<(Int, String), Int> = Map.new()
+  let tuples = Map.merge(empty_tuple, %{(1, "alpha") => 10})
+  println("#{Map.get(tuples, (1, key))} #{Map.size(Map.put(tuples, (1, key), 20))}")
+end
+"##;
+    for level in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(source, &["--opt-level", level])),
+            "10 10 10\n3 10 1 10\n2 100 10 0\n10 1\n",
+            "O{level}"
+        );
+    }
+}
+
+#[test]
 fn iterators_carry_their_element_types() {
     let source = r##"
 struct P do
