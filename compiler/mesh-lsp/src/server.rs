@@ -11,7 +11,7 @@
 //! - textDocument/signatureHelp (parameter info and active parameter tracking)
 //! - Server capabilities advertisement
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -28,9 +28,12 @@ use mesh_parser::ast::item::ImplDef;
 use mesh_parser::ast::AstNode;
 use mesh_parser::SyntaxKind;
 use mesh_parser::SyntaxNode;
+use mesh_pkg::project::snapshot::{discover_saved_path_dependencies, PathDependencyScan};
 
 use crate::analysis::{self, AnalysisResult, DocumentKind};
-use crate::deep::{DeepResult, DeepScheduler, DeepSnapshot, DeepValidator, Intent, OpenSource};
+use crate::deep::{
+    DeepResult, DeepScheduler, DeepSnapshot, DeepValidator, Intent, OpenSource, OverlayScope,
+};
 use crate::diagnostics::{self, PublishedDiagnostic};
 use crate::syntax::name_child_text;
 use crate::{SourceCoverage, SourceValidator};
@@ -61,11 +64,98 @@ struct Documents {
     last_revision: u64,
     last_generation: u64,
     last_deep_generation: u64,
-    deep_generations: HashMap<PathBuf, u64>,
+    deep_index: DeepProjectIndex,
     stopped: bool,
 }
 
-#[derive(Clone, Eq, Hash, PartialEq)]
+#[derive(Default)]
+struct DeepProjectOwner {
+    generation: Option<u64>,
+    dependency_roots: BTreeSet<PathBuf>,
+    dependencies_complete: bool,
+    published_overlays: Vec<(Url, u64)>,
+}
+
+#[derive(Default)]
+struct DeepProjectIndex {
+    projects: BTreeMap<PathBuf, DeepProjectOwner>,
+    reverse_deps: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+}
+
+impl DeepProjectIndex {
+    fn ensure_project(&mut self, root: &Path) {
+        self.projects.entry(root.to_path_buf()).or_default();
+    }
+
+    fn apply_dependency_scan(&mut self, root: &Path, scan: &PathDependencyScan) {
+        let owner = self.projects.get_mut(root).expect("active deep owner");
+        let (complete, roots) = match scan {
+            PathDependencyScan::Complete {
+                dependency_roots, ..
+            } => (true, dependency_roots),
+            PathDependencyScan::Incomplete { reached, .. } => (false, reached),
+        };
+        let mut next = if complete {
+            BTreeSet::new()
+        } else {
+            owner.dependency_roots.clone()
+        };
+        next.extend(roots.iter().filter(|dep| dep.as_path() != root).cloned());
+        for dep in owner.dependency_roots.difference(&next) {
+            let readers = self.reverse_deps.get_mut(dep).expect("reverse edge");
+            readers.remove(root);
+            if readers.is_empty() {
+                self.reverse_deps.remove(dep);
+            }
+        }
+        for dep in next.difference(&owner.dependency_roots) {
+            self.reverse_deps
+                .entry(dep.clone())
+                .or_default()
+                .insert(root.to_path_buf());
+        }
+        owner.dependency_roots = next;
+        owner.dependencies_complete = complete;
+    }
+
+    fn remove_project(&mut self, root: &Path) {
+        if let Some(owner) = self.projects.remove(root) {
+            for dep in owner.dependency_roots {
+                let readers = self.reverse_deps.get_mut(&dep).expect("reverse edge");
+                readers.remove(root);
+                if readers.is_empty() {
+                    self.reverse_deps.remove(&dep);
+                }
+            }
+        }
+    }
+}
+
+fn is_dependency_module_path(root: &Path, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    relative != Path::new("main.mpl")
+        && !relative.starts_with("tests")
+        && !relative
+            .components()
+            .any(|part| part.as_os_str().to_string_lossy().starts_with('.'))
+        && relative
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.ends_with(".mpl")
+                    && !name.ends_with(".test.mpl")
+                    && !name.ends_with(".test-support.mpl")
+            })
+}
+
+fn is_dependency_overlay_candidate(root: &Path, path: &Path, kind: DocumentKind) -> bool {
+    path == root.join("mesh.toml")
+        || (kind == DocumentKind::Mesh && is_dependency_module_path(root, path))
+}
+
+#[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
 enum DiagnosticScope {
     Project(PathBuf),
     Loose(Url),
@@ -376,6 +466,9 @@ impl Documents {
         state.text_generation = generation;
         let scope = state.scope.clone();
         let owner = state.owner.clone();
+        if let Some(root) = &state.deep_root {
+            self.deep_index.ensure_project(root);
+        }
         let mut pending = vec![self.start_analysis(uri, generation, true)];
         pending.extend(self.dependent_pending(&scope, &owner, generation));
         pending
@@ -547,33 +640,62 @@ impl Documents {
             .collect()
     }
 
-    /// Deep ownership is project-wide even when the only open document
-    /// has its own independent law syntax scope.
+    /// An editor overlay belongs to its nearest package, not every enclosing
+    /// path. Only eligible dependency overlays affect that package's readers.
+    fn affected_open_deep_roots(&self, uri: &Url) -> Vec<PathBuf> {
+        let Some(state) = self.open.get(uri) else {
+            return vec![];
+        };
+        let Some(root) = &state.deep_root else {
+            return vec![];
+        };
+        let mut roots = BTreeSet::from([root.clone()]);
+        if state
+            .path
+            .as_ref()
+            .is_some_and(|path| is_dependency_overlay_candidate(root, path, state.kind))
+        {
+            if let Some(readers) = self.deep_index.reverse_deps.get(root) {
+                roots.extend(readers.iter().cloned());
+            }
+        }
+        roots.into_iter().collect()
+    }
+
+    // Preserve the existing saved-file watcher routing until saved-path
+    // classification and didSave are implemented together.
     fn affected_deep_roots(&self, paths: &[PathBuf]) -> Vec<PathBuf> {
-        let mut roots = HashSet::new();
-        for state in self.open.values() {
-            let Some(root) = &state.deep_root else {
-                continue;
-            };
-            let known = self
-                .diagnostics
-                .get(&state.scope)
-                .and_then(|scope| scope.owners.get(&state.owner));
+        let mut roots = BTreeSet::new();
+        for (root, owner) in &self.deep_index.projects {
             if paths.iter().any(|path| {
                 path.starts_with(root)
-                    || known.is_some_and(|owner| {
+                    || owner
+                        .dependency_roots
+                        .iter()
+                        .any(|dep| path.starts_with(dep))
+            }) {
+                roots.insert(root.clone());
+            }
+        }
+        for state in self.open.values() {
+            if let Some(root) = &state.deep_root {
+                let known = self
+                    .diagnostics
+                    .get(&state.scope)
+                    .and_then(|scope| scope.owners.get(&state.owner));
+                if paths.iter().any(|path| {
+                    known.is_some_and(|owner| {
                         owner
                             .dependency_roots
                             .iter()
                             .any(|dep| path.starts_with(dep))
                     })
-            }) {
-                roots.insert(root.clone());
+                }) {
+                    roots.insert(root.clone());
+                }
             }
         }
-        let mut roots: Vec<_> = roots.into_iter().collect();
-        roots.sort();
-        roots
+        roots.into_iter().collect()
     }
 
     fn invalidate_deep(&mut self, roots: &[PathBuf]) -> Vec<DiagnosticScope> {
@@ -590,45 +712,74 @@ impl Documents {
             }
         }
         for root in roots {
-            self.deep_generations.remove(root);
+            if let Some(owner) = self.deep_index.projects.get_mut(root) {
+                owner.generation = None;
+                owner.published_overlays.clear();
+            }
         }
         changed
     }
 
     fn next_deep_intent(&mut self, root: PathBuf) -> Option<Intent> {
-        if self.stopped
-            || !self
-                .open
-                .values()
-                .any(|state| state.deep_root.as_ref() == Some(&root))
-        {
+        if self.stopped {
             return None;
         }
+        let owner = self.deep_index.projects.get_mut(&root)?;
         self.last_deep_generation += 1;
         let generation = self.last_deep_generation;
-        self.deep_generations.insert(root.clone(), generation);
+        owner.generation = Some(generation);
         Some(Intent { root, generation })
     }
 
     fn current_deep(&self, intent: &Intent) -> bool {
-        !self.stopped && self.deep_generations.get(&intent.root) == Some(&intent.generation)
+        !self.stopped
+            && self
+                .deep_index
+                .projects
+                .get(&intent.root)
+                .is_some_and(|owner| owner.generation == Some(intent.generation))
     }
 
     fn capture_deep(
-        &self,
+        &mut self,
         intent: &Intent,
+        scan: &PathDependencyScan,
         work: &WorkControl<'_>,
     ) -> std::result::Result<DeepSnapshot, WorkStopped> {
         if !self.current_deep(intent) {
             return Err(WorkStopped::Cancelled);
         }
+        work.checkpoint()?;
+        let (scan_root, dependency_roots, complete) = match scan {
+            PathDependencyScan::Complete {
+                root,
+                dependency_roots,
+            } => (root, dependency_roots, true),
+            PathDependencyScan::Incomplete { root, reached } => (root, reached, false),
+        };
+        if scan_root != &intent.root {
+            return Err(WorkStopped::Cancelled);
+        }
+        // Install edges before releasing the documents lock: an eligible
+        // edit during validation must invalidate this reading generation.
+        self.deep_index.apply_dependency_scan(&intent.root, scan);
         let mut overlays = Vec::new();
         for (uri, state) in &self.open {
             work.charge(1)?;
-            if state.deep_root.as_ref() != Some(&intent.root) {
+            let (Some(root), Some(path)) = (&state.deep_root, &state.path) else {
                 continue;
-            }
-            let Some(path) = &state.path else { continue };
+            };
+            let scope = if root == &intent.root {
+                OverlayScope::Root
+            } else if dependency_roots.contains(root)
+                && is_dependency_overlay_candidate(root, path, state.kind)
+            {
+                OverlayScope::PathDependency {
+                    package_root: root.clone(),
+                }
+            } else {
+                continue;
+            };
             work.charge(state.source.len())?;
             overlays.push(OpenSource {
                 uri: uri.clone(),
@@ -636,33 +787,47 @@ impl Documents {
                 version: state.version,
                 text_generation: state.text_generation,
                 kind: state.kind,
+                scope,
                 text: state.source.clone(),
             });
         }
-        // Capture only bounded immutable references under the documents lock.
         work.checkpoint()?;
         Ok(DeepSnapshot {
             root: intent.root.clone(),
             generation: intent.generation,
+            dependency_roots: dependency_roots.iter().cloned().collect(),
+            dependency_roots_complete: complete,
             overlays,
         })
     }
 
     fn finish_deep(&mut self, intent: &Intent, result: DeepResult) -> Option<Vec<Publication>> {
-        if !self.current_deep(intent) || result.coverage == SourceCoverage::Cancelled {
+        if !self.current_deep(intent)
+            || result.coverage == SourceCoverage::Cancelled
+            || !result.captured_overlays.iter().all(|(uri, generation)| {
+                self.open
+                    .get(uri)
+                    .is_some_and(|state| state.text_generation == *generation)
+            })
+            || !result.diagnostics.keys().all(|uri| {
+                self.open
+                    .get(uri)
+                    .is_some_and(|state| state.deep_root.as_ref() == Some(&intent.root))
+            })
+        {
             return None;
         }
         let mut changed = self.invalidate_deep(std::slice::from_ref(&intent.root));
         // Keep this generation current until the next editor invalidation.
-        self.deep_generations
-            .insert(intent.root.clone(), intent.generation);
+        let owner = self
+            .deep_index
+            .projects
+            .get_mut(&intent.root)
+            .expect("current owner");
+        owner.generation = Some(intent.generation);
+        owner.published_overlays = result.captured_overlays;
         for (uri, diagnostics) in result.diagnostics {
-            let Some(state) = self.open.get(&uri) else {
-                continue;
-            };
-            if state.deep_root.as_ref() != Some(&intent.root) {
-                continue;
-            }
+            let state = &self.open[&uri];
             let key = &state.scope;
             let scope = self
                 .diagnostics
@@ -681,6 +846,7 @@ impl Documents {
             }
         }
         let mut updates = Vec::new();
+        changed.sort();
         for key in changed {
             self.diagnostics
                 .get_mut(&key)
@@ -691,7 +857,8 @@ impl Documents {
         Some(updates)
     }
 
-    fn flush_deep_clears(&mut self, changed: Vec<DiagnosticScope>) -> Vec<Publication> {
+    fn flush_deep_clears(&mut self, mut changed: Vec<DiagnosticScope>) -> Vec<Publication> {
+        changed.sort();
         changed
             .into_iter()
             .filter(|key| self.diagnostics.contains_key(key))
@@ -703,7 +870,10 @@ impl Documents {
 
     fn cancel_all(&mut self) {
         self.stopped = true;
-        self.deep_generations.clear();
+        for owner in self.deep_index.projects.values_mut() {
+            owner.generation = None;
+            owner.published_overlays.clear();
+        }
         for scope in self.diagnostics.values() {
             for owner in scope.owners.values() {
                 owner.cancelled.store(true, Ordering::Relaxed);
@@ -715,6 +885,15 @@ impl Documents {
         let Some(state) = self.open.remove(uri) else {
             return (vec![], vec![]);
         };
+        if let Some(root) = &state.deep_root {
+            if !self
+                .open
+                .values()
+                .any(|other| other.deep_root.as_ref() == Some(root))
+            {
+                self.deep_index.remove_project(root);
+            }
+        }
         if let Some(owner) = self
             .diagnostics
             .get(&state.scope)
@@ -1094,10 +1273,13 @@ impl MeshBackend {
         let deep = deep_validator.map(|validator| {
             let documents = documents.clone();
             DeepScheduler::new(move |intent, work| {
-                let mut snapshot = documents.lock().unwrap().capture_deep(intent, work)?;
-                snapshot
-                    .overlays
-                    .sort_by(|a, b| a.uri.as_str().cmp(b.uri.as_str()));
+                let scan = discover_saved_path_dependencies(&intent.root, work)?;
+                work.checkpoint()?;
+                let mut snapshot = documents
+                    .lock()
+                    .unwrap()
+                    .capture_deep(intent, &scan, work)?;
+                snapshot.normalize();
                 work.checkpoint()?;
                 crate::deep::validate_snapshot(&snapshot, validator.as_ref(), work)
             })
@@ -1190,12 +1372,7 @@ impl MeshBackend {
                 let pending = documents.edit_document(&uri, version, source, language_id);
                 let mut clears = vec![];
                 if !pending.is_empty() && self.deep.is_some() {
-                    let roots = documents
-                        .open
-                        .get(&uri)
-                        .and_then(|state| state.path.as_ref())
-                        .map(|path| documents.affected_deep_roots(std::slice::from_ref(path)))
-                        .unwrap_or_default();
+                    let roots = documents.affected_open_deep_roots(&uri);
                     let changed = self.invalidate_deep(&mut documents, &roots);
                     self.schedule_deep(&mut documents, roots);
                     clears = documents.flush_deep_clears(changed);
@@ -1373,12 +1550,7 @@ impl LanguageServer for MeshBackend {
                 let mut documents = self.documents.lock().unwrap();
                 let uri = &params.text_document.uri;
                 let roots = if self.deep.is_some() {
-                    documents
-                        .open
-                        .get(uri)
-                        .and_then(|state| state.path.as_ref())
-                        .map(|path| documents.affected_deep_roots(std::slice::from_ref(path)))
-                        .unwrap_or_default()
+                    documents.affected_open_deep_roots(uri)
                 } else {
                     vec![]
                 };
@@ -1892,6 +2064,237 @@ mod tests {
     }
 
     #[test]
+    fn deep_project_index_maintains_transpose_retention_and_close_cleanup() {
+        let (app1, app2, a, b, c) = (
+            PathBuf::from("/app1"),
+            PathBuf::from("/app2"),
+            PathBuf::from("/a"),
+            PathBuf::from("/b"),
+            PathBuf::from("/c"),
+        );
+        let mut index = DeepProjectIndex::default();
+        let assert_transpose = |index: &DeepProjectIndex| {
+            let mut expected = BTreeMap::<PathBuf, BTreeSet<PathBuf>>::new();
+            for (root, owner) in &index.projects {
+                assert!(!owner.dependency_roots.contains(root));
+                for dep in &owner.dependency_roots {
+                    expected
+                        .entry(dep.clone())
+                        .or_default()
+                        .insert(root.clone());
+                }
+            }
+            assert_eq!(index.reverse_deps, expected);
+        };
+        for app in [&app1, &app2] {
+            index.ensure_project(app);
+            index.apply_dependency_scan(
+                app,
+                &PathDependencyScan::Complete {
+                    root: app.clone(),
+                    dependency_roots: BTreeSet::from([a.clone()]),
+                },
+            );
+            assert_transpose(&index);
+        }
+        assert_eq!(
+            index.reverse_deps[&a],
+            BTreeSet::from([app1.clone(), app2.clone()])
+        );
+        for app in [&app1, &app2] {
+            index.apply_dependency_scan(
+                app,
+                &PathDependencyScan::Complete {
+                    root: app.clone(),
+                    dependency_roots: BTreeSet::from([b.clone()]),
+                },
+            );
+            assert_transpose(&index);
+        }
+        assert!(!index.reverse_deps.contains_key(&a));
+        index.apply_dependency_scan(
+            &app1,
+            &PathDependencyScan::Incomplete {
+                root: app1.clone(),
+                reached: BTreeSet::from([app1.clone(), c.clone()]),
+            },
+        );
+        assert_transpose(&index);
+        assert_eq!(
+            index.projects[&app1].dependency_roots,
+            BTreeSet::from([b.clone(), c.clone()])
+        );
+        assert!(!index.projects[&app1].dependencies_complete);
+        assert!(index.projects[&app2].dependencies_complete);
+        index.remove_project(&app1);
+        assert_transpose(&index);
+        assert!(!index.reverse_deps.contains_key(&c));
+        index.remove_project(&app2);
+        assert_transpose(&index);
+        assert!(index.projects.is_empty());
+        assert!(index.reverse_deps.is_empty());
+    }
+
+    #[test]
+    fn dependency_overlay_capture_filters_excluded_files_and_tracks_nested_subdir_deps() {
+        let source = "pub fn identity(n :: Int) -> Int do n end\n";
+        let manifest = |name: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let app = base.join("app");
+        let dep = base.join("dep");
+        let sub = app.join("libs/sub");
+        let other = base.join("other");
+        for (root, name) in [
+            (&app, "app"),
+            (&dep, "dep"),
+            (&sub, "sub"),
+            (&other, "other"),
+        ] {
+            std::fs::create_dir_all(root).unwrap();
+            std::fs::write(root.join("mesh.toml"), manifest(name)).unwrap();
+        }
+        std::fs::write(
+            app.join("mesh.toml"),
+            manifest("app")
+                + "[dependencies]\ndep = { path = \"../dep\" }\nsub = { path = \"libs/sub\" }\n",
+        )
+        .unwrap();
+
+        let mut docs = Documents::default();
+        let mut included = BTreeMap::new();
+        for (root, name, text, scope) in [
+            (
+                &app,
+                "main.mpl",
+                "fn main() do nil end\n",
+                Some(OverlayScope::Root),
+            ),
+            (
+                &dep,
+                "helper.mpl",
+                source,
+                Some(OverlayScope::PathDependency {
+                    package_root: dep.clone(),
+                }),
+            ),
+            (&dep, "main.mpl", "fn main() do nil end\n", None),
+            (
+                &dep,
+                "identity.law",
+                "law identity(n :: Int) -> Int do n end\n",
+                None,
+            ),
+            (
+                &dep,
+                "tests/t.test.mpl",
+                "test(\"a\") do assert(1 == 1) end\n",
+                None,
+            ),
+            (&dep, "unit.test-support.mpl", source, None),
+            (&dep, ".hidden/helper.mpl", source, None),
+            (
+                &sub,
+                "util.mpl",
+                source,
+                Some(OverlayScope::PathDependency {
+                    package_root: sub.clone(),
+                }),
+            ),
+            (&sub, "main.mpl", "fn main() do nil end\n", None),
+            (&other, "main.mpl", "fn main() do nil end\n", None),
+        ] {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            let uri = Url::from_file_path(&path).unwrap();
+            docs.edit(&uri, 1, text.to_string());
+            if let Some(scope) = scope {
+                included.insert(path, (uri, scope, text.len()));
+            }
+        }
+        // An unrelated editor alias must not taint the reading project's snapshot.
+        let mut unrelated = Url::from_file_path(other.join("main.mpl")).unwrap();
+        unrelated.set_query(Some("editor=2"));
+        docs.edit(&unrelated, 1, "fn main() do nil end\n".into());
+        let intent = docs.next_deep_intent(app.clone()).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let scan = discover_saved_path_dependencies(
+            &app,
+            &WorkControl::editor(&cancelled, deadline, 4096),
+        )
+        .unwrap();
+        let units = docs.open.len() + included.values().map(|(_, _, len)| len).sum::<usize>();
+        let work = WorkControl::editor(&cancelled, deadline, units);
+        let mut snapshot = docs.capture_deep(&intent, &scan, &work).unwrap();
+        snapshot.normalize();
+        assert_eq!(work.remaining_allowance(), Some(0));
+        assert_eq!(snapshot.dependency_roots, vec![sub.clone(), dep.clone()]);
+        assert!(snapshot.dependency_roots_complete);
+        assert_eq!(
+            snapshot
+                .overlays
+                .iter()
+                .map(|source| (&source.path, &source.uri, &source.scope))
+                .collect::<Vec<_>>(),
+            included
+                .iter()
+                .map(|(path, (uri, scope, _))| (path, uri, scope))
+                .collect::<Vec<_>>()
+        );
+        let helper = Url::from_file_path(dep.join("helper.mpl")).unwrap();
+        assert_eq!(
+            docs.affected_open_deep_roots(&helper),
+            vec![app.clone(), dep.clone()]
+        );
+        assert_eq!(
+            docs.affected_open_deep_roots(&Url::from_file_path(sub.join("main.mpl")).unwrap()),
+            vec![sub.clone()]
+        );
+        let outcome = || {
+            let mut result =
+                DeepResult::incomplete(SourceCoverage::Partial("fake diagnostic-only phase"));
+            result.captured_overlays = snapshot
+                .overlays
+                .iter()
+                .map(|source| (source.uri.clone(), source.text_generation))
+                .collect();
+            result
+        };
+        assert!(docs.finish_deep(&intent, outcome()).is_some());
+        assert_eq!(
+            docs.deep_index.projects[&app].published_overlays,
+            outcome().captured_overlays
+        );
+        // Isolate the overlay-epoch guard from scheduler generation invalidation.
+        docs.close(&helper);
+        docs.edit(&helper, 1, source.into());
+        assert!(docs.current_deep(&intent));
+        assert!(docs.finish_deep(&intent, outcome()).is_none());
+        docs.edit(&helper, 2, source.into());
+        assert!(docs.finish_deep(&intent, outcome()).is_none());
+        // A complete scan for a superseded intent must not install edges.
+        docs.invalidate_deep(std::slice::from_ref(&app));
+        let replacement = docs.next_deep_intent(app.clone()).unwrap();
+        let work = WorkControl::editor(&cancelled, deadline, 4096);
+        let stale = PathDependencyScan::Complete {
+            root: app.clone(),
+            dependency_roots: BTreeSet::new(),
+        };
+        assert!(matches!(
+            docs.capture_deep(&intent, &stale, &work),
+            Err(WorkStopped::Cancelled)
+        ));
+        assert!(docs.current_deep(&replacement));
+        assert!(docs.deep_index.reverse_deps[&dep].contains(&app));
+        docs.close(&Url::from_file_path(app.join("main.mpl")).unwrap());
+        assert!(!docs.deep_index.projects.contains_key(&app));
+        assert!(!docs.deep_index.reverse_deps.contains_key(&dep));
+        assert!(!docs.deep_index.reverse_deps.contains_key(&sub));
+    }
+
+    #[test]
     fn completed_deep_result_is_stale_after_law_edit_and_reopen() {
         let law_text = "from Helper import identity\nlaw identity(n :: Int) -> Int do n end\n";
         let (_temp, uris) = test_project(&[
@@ -1917,7 +2320,8 @@ mod tests {
             std::time::Instant::now() + std::time::Duration::from_secs(10),
             4096,
         );
-        let snapshot = docs.capture_deep(&old, &work).unwrap();
+        let scan = discover_saved_path_dependencies(&root, &work).unwrap();
+        let snapshot = docs.capture_deep(&old, &scan, &work).unwrap();
         assert_eq!(snapshot.overlays.len(), 2);
         assert!(snapshot
             .overlays
@@ -1941,7 +2345,7 @@ mod tests {
                 .as_ref(),
             law_text
         );
-        let next = docs.capture_deep(&new, &work).unwrap();
+        let next = docs.capture_deep(&new, &scan, &work).unwrap();
         assert_eq!(
             next.overlays
                 .iter()

@@ -35,7 +35,7 @@ use tower_service::Service;
 
 use server::MeshBackend;
 
-pub use deep::{DeepSnapshot, DeepValidator, OpenSource};
+pub use deep::{DeepSnapshot, DeepValidator, OpenSource, OverlayScope};
 
 /// Read-only, source diagnostic preparation provided by the compiler host.
 /// The editor cannot ask it to emit artifacts or run a command.

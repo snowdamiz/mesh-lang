@@ -658,3 +658,259 @@ async fn deep_project_worker_does_not_block_frontend_and_rejects_old_generation(
     .await
     .expect("ordinary project scheduling, publications and shutdown finish");
 }
+
+#[tokio::test]
+async fn dependency_overlay_edits_and_close_fan_out_to_all_reading_projects() {
+    use mesh_common::work_control::{WorkControl, WorkStopped};
+    use mesh_diagnostics::{Code, Diagnostic, SourceFile};
+    use mesh_lsp::{DeepSnapshot, DeepValidator, OverlayScope, SourceCoverage, ValidationOutcome};
+    use std::path::PathBuf;
+    use std::sync::{mpsc, Arc};
+
+    struct Started {
+        root: PathBuf,
+        generation: u64,
+        helper: Option<(i32, String, OverlayScope)>,
+        release: mpsc::Sender<()>,
+    }
+    struct Barrier {
+        starts: tokio::sync::mpsc::UnboundedSender<Started>,
+        stops: tokio::sync::mpsc::UnboundedSender<(u64, Result<(), WorkStopped>)>,
+        app1: PathBuf,
+        dep: PathBuf,
+    }
+    impl DeepValidator for Barrier {
+        fn validate(
+            &self,
+            snapshot: &DeepSnapshot,
+            work: &WorkControl<'_>,
+        ) -> Result<ValidationOutcome, WorkStopped> {
+            let (release, gate) = mpsc::channel();
+            let helper = snapshot
+                .overlays
+                .iter()
+                .find(|source| source.path == self.dep.join("helper.mpl"));
+            self.starts
+                .send(Started {
+                    root: snapshot.root.clone(),
+                    generation: snapshot.generation,
+                    helper: helper.map(|s| (s.version, s.text.to_string(), s.scope.clone())),
+                    release,
+                })
+                .unwrap();
+            let stop = loop {
+                if let Err(reason) = work.checkpoint() {
+                    break Err(reason);
+                }
+                match gate.recv_timeout(Duration::from_millis(2)) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break work.checkpoint(),
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                }
+            };
+            self.stops.send((snapshot.generation, stop)).unwrap();
+            stop?;
+            let diagnostics = if snapshot.root == self.app1 {
+                let root = snapshot
+                    .overlays
+                    .iter()
+                    .find(|s| s.scope == OverlayScope::Root)
+                    .unwrap();
+                vec![Diagnostic::in_file(
+                    Code::ExportSymbolCollision,
+                    &SourceFile::new(&root.path, root.text.as_ref()),
+                    "fake reader finding",
+                )]
+            } else {
+                vec![]
+            };
+            Ok(ValidationOutcome {
+                diagnostics,
+                coverage: SourceCoverage::Partial("fake deep phase"),
+            })
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let app1 = base.join("app1");
+    let app2 = base.join("app2");
+    let dep = base.join("dep");
+    let main_text = "fn main() do nil end\n";
+    let law_text = "law identity(n :: Int) -> Int do n end\n";
+    let helper_disk = "pub fn identity(n :: Int) -> Int do n end\n";
+    let helper_v1 = "pub fn identity(n :: Int) -> Int do n + 0 end\n";
+    let helper_v2 = "pub fn identity(n :: Int) -> Int do 0 + n end\n";
+    for (root, name) in [(&app1, "app1"), (&app2, "app2"), (&dep, "dep")] {
+        fs::create_dir(root).unwrap();
+        let mut manifest = format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+        if root != &dep {
+            manifest += "[dependencies]\ndep = { path = \"../dep\" }\n";
+        }
+        fs::write(root.join("mesh.toml"), manifest).unwrap();
+        fs::write(root.join("main.mpl"), main_text).unwrap();
+    }
+    fs::write(app2.join("identity.law"), law_text).unwrap();
+    fs::write(dep.join("identity.law"), law_text).unwrap();
+    fs::write(dep.join("helper.mpl"), helper_disk).unwrap();
+    let uri =
+        |root: &PathBuf, name: &str| Url::from_file_path(root.join(name)).unwrap().to_string();
+    let main = uri(&app1, "main.mpl");
+    let law = uri(&app2, "identity.law");
+    let helper = uri(&dep, "helper.mpl");
+    let dep_main = uri(&dep, "main.mpl");
+    let dep_law = uri(&dep, "identity.law");
+    let (starts, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let (stops, mut stopped) = tokio::sync::mpsc::unbounded_channel();
+    let validator = Arc::new(Barrier {
+        starts,
+        stops,
+        app1: app1.clone(),
+        dep: dep.clone(),
+    });
+    let mut client = Client::start_with(move |client| {
+        mesh_lsp::server::MeshBackend::with_validators(client, None, Some(validator))
+    });
+    let dependency_scope = OverlayScope::PathDependency {
+        package_root: dep.clone(),
+    };
+    let expect_helper = |job: &Started, root: &PathBuf, version, text: &str| {
+        assert_eq!(&job.root, root);
+        let scope = if root == &dep {
+            OverlayScope::Root
+        } else {
+            dependency_scope.clone()
+        };
+        assert_eq!(job.helper, Some((version, text.to_string(), scope)));
+    };
+    tokio::time::timeout(Duration::from_secs(15), async {
+        client
+            .request("initialize", json!({"capabilities": {}}))
+            .await;
+        client.notify("initialized", json!({})).await;
+        open(&mut client, &main, 1, main_text).await;
+        assert!(client.diagnostics(&main, 1).await.is_empty());
+        let first = started.recv().await.unwrap();
+        assert_eq!(first.root, app1);
+        assert!(first.helper.is_none());
+        first.release.send(()).unwrap();
+        assert_eq!(stopped.recv().await.unwrap(), (first.generation, Ok(())));
+        assert_eq!(client.diagnostics(&main, 1).await[0]["code"], "E0108");
+
+        // The law-only reader learns its dependencies without a frontend project analysis.
+        open(&mut client, &law, 1, law_text).await;
+        assert!(client.diagnostics(&law, 1).await.is_empty());
+        let cold = started.recv().await.unwrap();
+        assert_eq!(cold.root, app2);
+        assert!(cold.helper.is_none());
+
+        open(&mut client, &helper, 1, helper_v1).await;
+        assert_eq!(
+            stopped.recv().await.unwrap(),
+            (cold.generation, Err(WorkStopped::Cancelled))
+        );
+        assert!(client.diagnostics(&main, 1).await.is_empty());
+        let _ = client.diagnostics(&helper, 1).await;
+        let first_v1 = started.recv().await.unwrap();
+        expect_helper(&first_v1, &app1, 1, helper_v1);
+        assert!(first_v1.generation > first.generation);
+        first_v1.release.send(()).unwrap();
+        assert_eq!(stopped.recv().await.unwrap(), (first_v1.generation, Ok(())));
+        assert_eq!(client.diagnostics(&main, 1).await[0]["code"], "E0108");
+        let second_v1 = started.recv().await.unwrap();
+        expect_helper(&second_v1, &app2, 1, helper_v1);
+        assert!(second_v1.generation > cold.generation);
+
+        // The single worker is in app2; app1 already published. One dependency
+        // edit must cancel app2 and clear app1 before either is rescheduled.
+        change(&mut client, &helper, 2, helper_v2).await;
+        assert_eq!(
+            stopped.recv().await.unwrap(),
+            (second_v1.generation, Err(WorkStopped::Cancelled))
+        );
+        assert!(client.diagnostics(&main, 1).await.is_empty());
+        let _ = client.diagnostics(&helper, 2).await;
+        let first_v2 = started.recv().await.unwrap();
+        expect_helper(&first_v2, &app1, 2, helper_v2);
+        assert!(first_v2.generation > first_v1.generation);
+        first_v2.release.send(()).unwrap();
+        assert_eq!(stopped.recv().await.unwrap(), (first_v2.generation, Ok(())));
+        assert_eq!(client.diagnostics(&main, 1).await[0]["code"], "E0108");
+        let second_v2 = started.recv().await.unwrap();
+        expect_helper(&second_v2, &app2, 2, helper_v2);
+        assert!(second_v2.generation > second_v1.generation);
+
+        // Root-only dependency files are not read by app1 or app2. While app2
+        // holds the worker, their ordinary open/change/close must affect dep only.
+        open(&mut client, &dep_main, 1, main_text).await;
+        let _ = client.diagnostics(&dep_main, 1).await;
+        change(&mut client, &dep_main, 2, "fn main() do 1 end\n").await;
+        let _ = client.diagnostics(&dep_main, 2).await;
+        open(&mut client, &dep_law, 1, law_text).await;
+        let _ = client.diagnostics(&dep_law, 1).await;
+        change(
+            &mut client,
+            &dep_law,
+            2,
+            "law identity(n :: Int) -> Int do n + 0 end\n",
+        )
+        .await;
+        let _ = client.diagnostics(&dep_law, 2).await;
+        second_v2.release.send(()).unwrap();
+        assert_eq!(
+            stopped.recv().await.unwrap(),
+            (second_v2.generation, Ok(()))
+        );
+        let dep_v2 = started.recv().await.unwrap();
+        expect_helper(&dep_v2, &dep, 2, helper_v2);
+        dep_v2.release.send(()).unwrap();
+        assert_eq!(stopped.recv().await.unwrap(), (dep_v2.generation, Ok(())));
+
+        // Close the root-only files first so helper is the last document in dep.
+        for closed in [&dep_main, &dep_law] {
+            client
+                .notify(
+                    "textDocument/didClose",
+                    json!({"textDocument": {"uri": closed}}),
+                )
+                .await;
+        }
+        let finishing_dep = started.recv().await.unwrap();
+        expect_helper(&finishing_dep, &dep, 2, helper_v2);
+        client
+            .notify(
+                "textDocument/didClose",
+                json!({"textDocument": {"uri": helper}}),
+            )
+            .await;
+        assert_eq!(
+            stopped.recv().await.unwrap(),
+            (finishing_dep.generation, Err(WorkStopped::Cancelled))
+        );
+        assert!(client.diagnostics(&main, 1).await.is_empty());
+        loop {
+            let clear = published(&mut client).await;
+            if clear["uri"] == helper && clear["version"].is_null() {
+                assert_eq!(clear["diagnostics"], json!([]));
+                break;
+            }
+        }
+        for reader in [&app1, &app2] {
+            let next = started.recv().await.unwrap();
+            assert_eq!(&next.root, reader);
+            assert!(next.generation > second_v2.generation);
+            assert!(next.helper.is_none());
+            next.release.send(()).unwrap();
+            assert_eq!(stopped.recv().await.unwrap(), (next.generation, Ok(())));
+        }
+        assert_eq!(client.diagnostics(&main, 1).await[0]["code"], "E0108");
+        assert_eq!(
+            fs::read_to_string(dep.join("helper.mpl")).unwrap(),
+            helper_disk
+        );
+        assert!(client.request("shutdown", json!(null)).await.is_null());
+        assert!(started.try_recv().is_err());
+        client.notify("exit", json!(null)).await;
+    })
+    .await
+    .expect("ordinary multi-reader scheduling, publications and shutdown finish");
+}
