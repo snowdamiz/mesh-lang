@@ -1015,7 +1015,13 @@ impl<'ctx> CodeGen<'ctx> {
 
         // RHS block
         self.builder.position_at_end(rhs_bb);
-        let rhs_val = self.codegen_expr(rhs)?.into_int_value();
+        let rhs_val = self.codegen_expr(rhs)?;
+        let false_val = self.context.bool_type().const_int(0, false);
+        if !self.block_is_open() {
+            self.builder.position_at_end(merge_bb);
+            return Ok(false_val.into());
+        }
+        let rhs_val = rhs_val.into_int_value();
         let rhs_end_bb = self.builder.get_insert_block().unwrap();
         self.builder
             .build_unconditional_branch(merge_bb)
@@ -1028,7 +1034,6 @@ impl<'ctx> CodeGen<'ctx> {
             .build_phi(self.context.bool_type(), "and_result")
             .map_err(Diagnostic::internal)?;
 
-        let false_val = self.context.bool_type().const_int(0, false);
         phi.add_incoming(&[(&false_val, lhs_end_bb), (&rhs_val, rhs_end_bb)]);
 
         Ok(phi.as_basic_value())
@@ -1053,7 +1058,13 @@ impl<'ctx> CodeGen<'ctx> {
 
         // RHS block
         self.builder.position_at_end(rhs_bb);
-        let rhs_val = self.codegen_expr(rhs)?.into_int_value();
+        let rhs_val = self.codegen_expr(rhs)?;
+        let true_val = self.context.bool_type().const_int(1, false);
+        if !self.block_is_open() {
+            self.builder.position_at_end(merge_bb);
+            return Ok(true_val.into());
+        }
+        let rhs_val = rhs_val.into_int_value();
         let rhs_end_bb = self.builder.get_insert_block().unwrap();
         self.builder
             .build_unconditional_branch(merge_bb)
@@ -1066,7 +1077,6 @@ impl<'ctx> CodeGen<'ctx> {
             .build_phi(self.context.bool_type(), "or_result")
             .map_err(Diagnostic::internal)?;
 
-        let true_val = self.context.bool_type().const_int(1, false);
         phi.add_incoming(&[(&true_val, lhs_end_bb), (&rhs_val, rhs_end_bb)]);
 
         Ok(phi.as_basic_value())
