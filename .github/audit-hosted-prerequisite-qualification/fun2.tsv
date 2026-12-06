@@ -1,0 +1,4 @@
+mir-grouped-default	mesh-codegen	lib	mir::lower::tests::grouped_default_dispatches_to_primitive_literal
+mir-grouped-compare	mesh-codegen	lib	mir::lower::tests::grouped_compare_dispatches_to_structural_ordering
+e2e-grouped-default	meshc	e2e_language_fixes	grouped_default_calls_preserve_type_directed_dispatch
+e2e-grouped-compare	meshc	e2e_language_fixes	grouped_compare_calls_preserve_structural_dispatch
