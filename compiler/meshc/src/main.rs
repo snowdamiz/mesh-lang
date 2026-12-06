@@ -43,6 +43,7 @@ mod explain;
 mod guide;
 mod library_bindings;
 mod migrate;
+mod mir_preparation;
 mod plaintext_report;
 mod proof;
 mod proof_gates;
@@ -64,6 +65,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 // Test programs link the archive; the compiler calls none of its entry points.
 use mesh_test_rt as _;
 
+use mesh_common::work_control::WorkControl;
 use mesh_parser::ast::AstNode;
 use mesh_pkg::frontend::{self, Analysis, CheckOptions, Target};
 use mesh_pkg::manifest::ClusteredExecutionMetadata;
@@ -887,24 +889,18 @@ pub(crate) fn build_with_report(
     announce: bool,
 ) -> Result<(), Failed> {
     let mut prepared = prepare_project_build(dir, test_entries, reporter)?;
-    // Without an entry function codegen emits no C `main`, and the linker's
-    // "_main not found" is all the user would see.
-    if artifact == BuildArtifact::Executable && prepared.merged_mir.entry_function.is_none() {
-        let message = format!(
-            "{} has no `fn main()`: an executable starts there",
-            prepared.entry_relative_path.display()
-        );
-        let entry = prepared
-            .files
-            .iter()
-            .find(|file| file.path().ends_with(&prepared.entry_relative_path));
-        let error = match entry {
-            Some(file) => Diagnostic::in_file(Code::ArtifactEntryMissing, file, message),
-            None => Diagnostic::new(Code::ArtifactEntryMissing, message),
-        };
-        return Err(reporter.fail(error.with_repair(
-            "Define `fn main()` in the entrypoint, or build a library with `--artifact staticlib` or `--artifact cdylib` from `@export` functions.",
-        )));
+    // Preserve the native build's diagnostic ordering. Library export
+    // requirements are checked at the existing library codegen entry.
+    if artifact == BuildArtifact::Executable {
+        mir_preparation::check_artifact_entry(
+            artifact,
+            &prepared.merged_mir,
+            &prepared.entry_relative_path,
+            &prepared.library_exports,
+            &prepared.files,
+            &WorkControl::cli(),
+        )
+        .map_err(|error| reporter.fail(error.into_cli_diagnostic()))?;
     }
     let declared_handler_plan = prepare_declared_handler_plan(
         &prepared.clustered_execution_plan,
@@ -1101,18 +1097,15 @@ pub(crate) fn prepare_project_build(
         .iter()
         .position(|id| project.graph.get(*id).is_entry)
         .expect("checked project has an entry module");
-    let declared_executable_symbols = clustered_execution_plan
-        .iter()
-        .map(|entry| entry.executable_symbol.clone())
-        .chain(
-            clustered_route_handler_plan
-                .iter()
-                .map(|entry| entry.executable_symbol.clone()),
-        )
-        .chain(library_exports.iter().map(|export| export.function.clone()))
-        .collect::<Vec<_>>();
-    let merged_mir =
-        mesh_codegen::merge_mir_modules(mir_modules, entry_mir_idx, &declared_executable_symbols);
+    let merged_mir = mir_preparation::merge(
+        mir_modules,
+        entry_mir_idx,
+        &clustered_execution_plan,
+        &clustered_route_handler_plan,
+        &library_exports,
+        &WorkControl::cli(),
+    )
+    .expect("CLI work cannot stop");
 
     Ok(PreparedBuild {
         merged_mir,

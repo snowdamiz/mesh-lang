@@ -42,6 +42,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use inkwell::context::Context;
+use mesh_common::work_control::{WorkControl, WorkStopped};
 use mesh_diagnostics::{Code, Diagnostic, SourceFile};
 
 use codegen::CodeGen;
@@ -394,6 +395,21 @@ fn finish_trace(result: Result<(), Diagnostic>) -> Result<(), Diagnostic> {
         .inspect_err(build_trace::record_error)
 }
 
+/// The artifact's source-only entry requirement. Also used by the compiler's
+/// diagnostic-only preparation, without constructing CodegenInput.
+pub fn require_library_exports(exports: &[LibraryExport]) -> Result<(), Diagnostic> {
+    if exports.is_empty() {
+        return Err(Diagnostic::new(
+            Code::ArtifactEntryMissing,
+            "library artifacts require at least one `@export` function",
+        )
+        .with_repair(
+            "Mark a public function `@export(\"symbol\")` for a host to call, or build an executable from a program with `fn main()`.",
+        ));
+    }
+    Ok(())
+}
+
 pub fn compile_mir_to_library(
     input: CodegenInput<'_>,
     artifact: LibraryArtifact,
@@ -403,15 +419,7 @@ pub fn compile_mir_to_library(
     rt_lib_path: Option<&Path>,
     native_archives: &[PathBuf],
 ) -> Result<(), Diagnostic> {
-    if input.library_exports.is_empty() {
-        return Err(Diagnostic::new(
-            Code::ArtifactEntryMissing,
-            "library artifacts require at least one `@export` function",
-        )
-        .with_repair(
-            "Mark a public function `@export(\"symbol\")` for a host to call, or build an executable from a program with `fn main()`.",
-        ));
-    }
+    require_library_exports(input.library_exports)?;
     let obj_path = output.with_extension("o");
     build_trace::set_compile_context(output, &obj_path, target_triple);
     let link_plan = link::prepare_link_with_native(target_triple, rt_lib_path, native_archives)?;
@@ -462,8 +470,24 @@ pub fn merge_mir_modules(
     entry_module_idx: usize,
     extra_reachable_fns: &[String],
 ) -> mir::MirModule {
-    use std::collections::HashSet;
+    merge_mir_modules_with_work(
+        modules,
+        entry_module_idx,
+        extra_reachable_fns,
+        &WorkControl::cli(),
+    )
+    .expect("CLI work cannot stop")
+}
 
+/// Merge already-lowered modules, without emission. On stop, discard the
+/// owned intermediate program rather than expose partially merged/pruned MIR.
+pub fn merge_mir_modules_with_work(
+    mut modules: Vec<mir::MirModule>,
+    entry_module_idx: usize,
+    extra_reachable_fns: &[String],
+    work: &WorkControl<'_>,
+) -> Result<mir::MirModule, WorkStopped> {
+    work.checkpoint()?;
     let mut merged = mir::MirModule {
         functions: Vec::new(),
         native_functions: Vec::new(),
@@ -483,76 +507,87 @@ pub fn merge_mir_modules(
     // Layouts belong to the declaring modules, not to the entry module.
     // Importers can also emit layouts (including generic specializations);
     // keep the first definition in dependency order.
-    for module in &modules {
-        for s in &module.structs {
+    for module in &mut modules {
+        work.charge(1)?;
+        for s in std::mem::take(&mut module.structs) {
+            work.charge(1)?;
             if seen_structs.insert(s.name.clone()) {
-                merged.structs.push(s.clone());
+                merged.structs.push(s);
             }
         }
-        for st in &module.sum_types {
+        for st in std::mem::take(&mut module.sum_types) {
+            work.charge(1)?;
             if seen_sum_types.insert(st.name.clone()) {
-                merged.sum_types.push(st.clone());
+                merged.sum_types.push(st);
             }
         }
     }
 
     // Process entry module first so its lowered `mesh_main` wins if multiple
     // modules define a source-level `fn main()`.
-    if let Some(entry) = modules.get(entry_module_idx) {
-        merged.entry_function = entry.entry_function.clone();
+    if let Some(entry) = modules.get_mut(entry_module_idx) {
+        merged.entry_function = entry.entry_function.take();
     }
 
-    let mut merge_module = |module: &mir::MirModule| {
-        for func in &module.functions {
+    let mut merge_module = |module: &mut mir::MirModule| -> Result<(), WorkStopped> {
+        work.charge(1)?;
+        for func in std::mem::take(&mut module.functions) {
+            work.charge(1)?;
             if seen_functions.insert(func.name.clone()) {
-                merged.functions.push(func.clone());
+                merged.functions.push(func);
             }
         }
-        for function in &module.native_functions {
+        for function in std::mem::take(&mut module.native_functions) {
+            work.charge(1)?;
             if seen_native_functions.insert(function.name.clone()) {
-                merged.native_functions.push(function.clone());
+                merged.native_functions.push(function);
             }
         }
-        for (key, value) in &module.service_dispatch {
-            merged
-                .service_dispatch
-                .entry(key.clone())
-                .or_insert_with(|| value.clone());
+        for (key, value) in std::mem::take(&mut module.service_dispatch) {
+            work.charge(1)?;
+            merged.service_dispatch.entry(key).or_insert(value);
         }
-        merged.actors.extend(module.actors.iter().cloned());
-        for (name, symbol) in &module.symbols {
-            merged
-                .symbols
-                .entry(name.clone())
-                .or_insert_with(|| symbol.clone());
+        for actor in std::mem::take(&mut module.actors) {
+            work.charge(1)?;
+            merged.actors.push(actor);
         }
+        for (name, symbol) in std::mem::take(&mut module.symbols) {
+            work.charge(1)?;
+            merged.symbols.entry(name).or_insert(symbol);
+        }
+        Ok(())
     };
 
-    if let Some(entry) = modules.get(entry_module_idx) {
-        merge_module(entry);
+    if let Some(entry) = modules.get_mut(entry_module_idx) {
+        merge_module(entry)?;
     }
 
-    for (idx, module) in modules.iter().enumerate() {
+    for (idx, module) in modules.iter_mut().enumerate() {
+        work.charge(1)?;
         if idx == entry_module_idx {
             continue;
         }
-        merge_module(module);
+        merge_module(module)?;
     }
 
     // Imported grouped spawns must certify the same callbacks as local spawns.
     let mut actors = std::collections::HashMap::new();
+    let mut has_callback = false;
     for actor in &merged.actors {
-        actors
+        work.charge(1)?;
+        let callback = actors
             .entry(actor.entry.as_str())
             .or_insert(actor.terminate.as_ref());
+        has_callback |= callback.is_some();
     }
-    if actors.values().any(Option::is_some) {
-        let mut expressions: Vec<_> = merged
-            .functions
-            .iter_mut()
-            .map(|function| &mut function.body)
-            .collect();
+    if has_callback {
+        let mut expressions = Vec::new();
+        for function in &mut merged.functions {
+            work.charge(1)?;
+            expressions.push(&mut function.body);
+        }
         while let Some(expr) = expressions.pop() {
+            work.charge(1)?;
             if let mir::MirExpr::ActorSpawn {
                 func,
                 placement: mir::SpawnPlacement::Grouped,
@@ -575,7 +610,10 @@ pub fn merge_mir_modules(
                     )));
                 }
             }
-            expressions.extend(expr.children_mut());
+            for child in expr.children_mut_with_work(work)? {
+                work.charge(1)?;
+                expressions.push(child);
+            }
         }
     }
 
@@ -585,9 +623,9 @@ pub fn merge_mir_modules(
     // Keep manifest-declared executable symbols alive even if the local Mesh
     // entrypoint never references them directly; declared-handler preparation
     // runs after merge and still needs those lowered functions available.
-    crate::mir::mono::monomorphize_with_roots(&mut merged, extra_reachable_fns);
-
-    merged
+    crate::mir::mono::prune_with_work(&mut merged, extra_reachable_fns, work)?;
+    work.checkpoint()?;
+    Ok(merged)
 }
 
 #[cfg(test)]
