@@ -1,12 +1,139 @@
-//! The checked project's initial inferred-use collection. A successful result
-//! is only the input to specialization closure, not a lowered module.
+//! Source-to-MIR lowering of the checked project, including inferred-use
+//! collection and specialization closure.
 
 use std::collections::{HashMap, HashSet};
 
+use mesh_codegen::mir::{MirModule, MirSourceId};
 use mesh_common::work_control::{WorkControl, WorkStopped};
+use mesh_diagnostics::{Diagnostic, Severity, SourceFile};
 use mesh_parser::{Parse, SyntaxNode};
+use mesh_pkg::project::{CheckedProject, ProjectData};
 use mesh_typeck::ty::{NatIndex, Ty};
 use mesh_typeck::{ExportedSymbols, FunctionReference, TypeckResult};
+
+/// Lower checked modules in compilation order, before pruning (verification
+/// also needs unused function bodies). Deliver owned diagnostics to the
+/// caller's sink, with non-errors before errors in each module. The last
+/// error of a module (or a direct lowering error) is returned, not sent to
+/// the sink.
+/// `files` is indexed by the `MirSourceId` assigned by `source_id`.
+/// This is ordinary unrestricted lowering; it does not admit an editor phase.
+pub(crate) fn lower_checked_modules(
+    project: &ProjectData,
+    checked: &mut CheckedProject,
+    source_id: impl Fn(&Parse) -> Option<MirSourceId>,
+    files: &[SourceFile],
+    mut verification: Option<&mut crate::VerificationLowering>,
+    mut emit: impl FnMut(Diagnostic),
+) -> Result<Vec<MirModule>, Diagnostic> {
+    let CheckedProject {
+        typeck: all_typeck,
+        exports: all_exports,
+    } = checked;
+    let work = WorkControl::cli();
+    let mut inferred_fn_usage_types = collect_initial_usage_types(
+        &project.module_parses,
+        all_typeck,
+        all_exports,
+        verification
+            .as_ref()
+            .map(|verification| &verification.requested),
+        &work,
+    )
+    .expect("CLI work cannot stop");
+
+    // A module is checked before the modules that come later, so its trait
+    // registry lacks their impls (it has its own and the earlier modules').
+    // Lowering specializes its generic functions for the types those modules
+    // use them at (`show_it(Rect)`, `where T: Display`, with `Rect` declared
+    // later), so the later modules' impls are added for it. (Adding an impl
+    // twice would make a lookup see two.)
+    let order = &project.compilation_order;
+    for (position, &id) in order.iter().enumerate() {
+        let later_impls: Vec<_> = order[position + 1..]
+            .iter()
+            .filter_map(|later| all_exports[later.0 as usize].as_ref())
+            .flat_map(|exports| exports.trait_impls.iter().cloned())
+            .collect();
+        for impl_def in later_impls {
+            let _ = all_typeck[id.0 as usize]
+                .trait_registry
+                .register_impl(impl_def);
+        }
+    }
+
+    // Pub function names, for module-qualified naming (Phase 41).
+    let pub_fns_of = |idx: usize| -> HashSet<String> {
+        all_exports[idx]
+            .as_ref()
+            .map(|e| e.functions.keys().cloned().collect())
+            .unwrap_or_default()
+    };
+
+    // A generic function called from another module's generic function
+    // needs a specialization for each type that one is specialized at.
+    for &id in project.compilation_order.iter().rev() {
+        let idx = id.0 as usize;
+        let requests = mesh_codegen::imported_specializations(
+            &project.module_parses[idx],
+            &all_typeck[idx],
+            &project.graph.get(id).name,
+            &pub_fns_of(idx),
+            &inferred_fn_usage_types,
+        );
+        for (name, tys) in requests {
+            for ty in &tys {
+                push_usage_type(&mut inferred_fn_usage_types, &name, ty, &work)
+                    .expect("CLI work cannot stop");
+            }
+        }
+    }
+
+    let mut mir_modules = Vec::new();
+    for &id in &project.compilation_order {
+        let idx = id.0 as usize;
+        let parse = &project.module_parses[idx];
+        let typeck = &all_typeck[idx];
+        let module_name = &project.graph.get(id).name;
+        let pub_fns = pub_fns_of(idx);
+
+        let other_modules: Vec<_> = project
+            .module_parses
+            .iter()
+            .zip(all_typeck.iter())
+            .enumerate()
+            .filter(|(other, _)| *other != idx)
+            .map(|(_, modules)| modules)
+            .collect();
+        let lowered = mesh_codegen::mir::lower::lower_module_with_diagnostics(
+            parse,
+            typeck,
+            module_name,
+            &pub_fns,
+            &inferred_fn_usage_types,
+            &other_modules,
+            &source_id,
+            files,
+            verification.is_some(),
+        )?;
+        let (mut errors, others): (Vec<_>, Vec<_>) = lowered
+            .diagnostics
+            .into_iter()
+            .partition(|diagnostic| diagnostic.severity() == Severity::Error);
+        let last_error = errors.pop();
+        for diagnostic in others.into_iter().chain(errors) {
+            emit(diagnostic);
+        }
+        if let Some(error) = last_error {
+            return Err(error);
+        }
+        if let Some(verification) = verification.as_deref_mut() {
+            verification.signatures.push(lowered.signatures);
+        }
+        mir_modules.push(lowered.module);
+    }
+    Ok(mir_modules)
+}
 
 pub(crate) fn collect_initial_usage_types(
     parses: &[Parse],
@@ -223,7 +350,7 @@ fn copy_index(index: &NatIndex, work: &WorkControl<'_>) -> Result<NatIndex, Work
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mesh_codegen::mir::{MirSourceId, MirType};
+    use mesh_codegen::mir::MirType;
     use mesh_pkg::frontend::{self, Analysis, CheckOptions, Target};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Barrier;
@@ -274,6 +401,46 @@ end
             None,
             work,
         )
+    }
+
+    #[test]
+    fn ordinary_lowering_with_owned_diagnostics_preserves_modules() {
+        let (_dir, mut analysis) = fixture();
+        let project = &analysis.project;
+        let source_id = |parse: &Parse| {
+            project
+                .module_parses
+                .iter()
+                .position(|candidate| std::ptr::eq(candidate, parse))
+                .map(MirSourceId)
+        };
+        let mut diagnostics = Vec::new();
+        let modules = lower_checked_modules(
+            project,
+            &mut analysis.checked,
+            source_id,
+            &analysis.files,
+            None,
+            |diagnostic| diagnostics.push(diagnostic),
+        )
+        .unwrap();
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(modules.len(), project.compilation_order.len());
+        for (module, &id) in modules.iter().zip(&project.compilation_order) {
+            assert_eq!(
+                module.entry_function.is_some(),
+                project.graph.get(id).is_entry
+            );
+        }
+        let variants: Vec<_> = modules
+            .iter()
+            .flat_map(|module| &module.functions)
+            .filter(|function| function.name.starts_with("identity__spec__"))
+            .collect();
+        assert_eq!(variants.len(), 3);
+        assert!(variants.iter().any(|f| f.return_type == MirType::Int));
+        assert!(variants.iter().any(|f| f.return_type == MirType::String));
+        assert!(variants.iter().any(|f| f.return_type == MirType::Ptr));
     }
 
     #[test]
