@@ -1562,29 +1562,43 @@ end
 
 #[test]
 fn short_circuit_skips_diverging_rhs() {
-    for (op, skip, take) in [
-        ("and", "false", "true"),
-        ("&&", "false", "true"),
-        ("or", "true", "false"),
-        ("||", "true", "false"),
+    for (op, mixed, skip, take) in [
+        ("and", "or", "false", "true"),
+        ("&&", "||", "false", "true"),
+        ("or", "and", "true", "false"),
+        ("||", "&&", "true", "false"),
     ] {
         let source = r##"fn f(a :: Bool) -> Bool do
   a OP panic("unreachable")
+end
+fn boom() do
+  panic("unreachable call")
+end
+fn call_never(a :: Bool) -> Bool do
+  a OP boom()
+end
+fn nested(a :: Bool, b :: Bool) -> Bool do
+  a OP (b OP panic("nested"))
+end
+fn mixed(a :: Bool, b :: Bool) -> Bool do
+  a OP (b MIX panic("mixed"))
 end
 fn main() do
   let r = SKIP OP panic("unreachable")
   println("#{r} #{f(SKIP)}")
   println("#{(f(SKIP) OP panic("outer")) OP panic("last")}")
   println("#{SKIP OP (TAKE OP panic("nested"))}")
+  println("#{nested(TAKE, SKIP)} #{mixed(TAKE, TAKE)} #{call_never(SKIP)}")
 end
 "##
         .replace("OP", op)
+        .replace("MIX", mixed)
         .replace("SKIP", skip)
         .replace("TAKE", take);
         for opt in ["0", "2"] {
             assert_eq!(
                 compile_and_run_with(&source, &["--opt-level", opt]),
-                format!("{skip} {skip}\n{skip}\n{skip}\n"),
+                format!("{skip} {skip}\n{skip}\n{skip}\n{skip} {take} {skip}\n"),
                 "{op} at O{opt}"
             );
         }
@@ -1650,6 +1664,14 @@ fn partial(a :: Bool, b :: Bool) -> Int do
   let r = a OP (if b do return 42 else TAKE end)
   if r do 1 else 0 end
 end
+fn partial_skip(a :: Bool, b :: Bool) -> Int do
+  let r = a OP (if b do return 42 else SKIP end)
+  if r do 1 else 0 end
+end
+fn compound(a :: Bool, b :: Bool) -> Int do
+  let _ = a OP (if b do return 42 else return 43 end)
+  7
+end
 fn mark(b :: Bool) -> Bool do
   println("effect")
   b
@@ -1657,6 +1679,8 @@ end
 fn main() do
   println("#{early(SKIP)} #{early(TAKE)}")
   println("#{partial(SKIP, true)} #{partial(TAKE, false)} #{partial(TAKE, true)}")
+  println("#{partial_skip(TAKE, false)} #{partial_skip(TAKE, true)}")
+  println("#{compound(SKIP, true)} #{compound(TAKE, true)} #{compound(TAKE, false)}")
   for a in [SKIP, TAKE, SKIP] do
     let _ = a OP break
     println("before break")
@@ -1677,7 +1701,7 @@ end
             assert_eq!(
                 compile_and_run_with(&source, &["--opt-level", opt]),
                 format!(
-                    "7 42\n{skipped} {taken} 42\nbefore break\nnot continued\nnot continued\n{skip}\neffect\n{skip}\n"
+                    "7 42\n{skipped} {taken} 42\n{skipped} 42\n7 42 43\nbefore break\nnot continued\nnot continued\n{skip}\neffect\n{skip}\n"
                 ),
                 "{op} at O{opt}"
             );
