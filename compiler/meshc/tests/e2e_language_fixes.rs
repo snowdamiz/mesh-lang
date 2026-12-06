@@ -8790,3 +8790,168 @@ end
     );
     assert!(err_missing_trait.contains("[E0006]"), "{err_missing_trait}");
 }
+
+#[test]
+fn family7_ordinary_value_joins_and_calls() {
+    for level in ["0", "2"] {
+        let built = build_with_args(
+            include_str!("../../../tests/e2e/family7/joins.mpl"),
+            &["--opt-level", level],
+        );
+        assert_eq!(run_built(&built), "if 1 one\nindirect 1 one\nclosure 1 one\nif 2 two\nindirect 2 two\nclosure 2 two\ncase 0 0\ncase 3 9\ncase -2 4\n");
+    }
+    assert_eq!(
+        run(include_str!("../../../tests/e2e/family7/eval-once.mpl")),
+        "eval 1\neval 2\n2\neval -3\n3\nfloat 1.5\nfloat 0.5\n0.5\nfloat 2.0\nfloat 3.0\n8.0\n"
+    );
+    assert_eq!(
+        run(include_str!("../../../tests/e2e/family7/runtime-bool.mpl")),
+        "true yes false\nfalse no true\nyes\nno\n"
+    );
+    assert_eq!(
+        run(include_str!(
+            "../../../tests/e2e/family7/callback-scalar-controls.mpl"
+        )),
+        "[3.0, 5.0]\n[1, 3]\n[1, 0]\n0\n"
+    );
+}
+
+#[test]
+fn family7_persistent_queue_branches() {
+    assert_eq!(run(include_str!("../../../tests/e2e/family7/queue.mpl")), "inv:v=1|a=1,1|b=2,1|c=1,2\nempty:true,0|f1=1,f2=2\nq1=[1]|q2=[1, 2]|c=[2]|q3=[1, 3]\nq4=[1, 2, 4]|r1=[2, 4]|q5=[2, 4, 5]|r2=[4, 5]|q6=[1, 2, 4, 6]\nstr:sf=é|sq1=[é]|sq2=[é, α]|sq3=[é, β]|srest=[α]\n");
+}
+
+fn run_family7_local_io(
+    source: &str,
+    input: &[u8],
+    setup: impl FnOnce(&std::path::Path),
+    check: impl FnOnce(&std::path::Path),
+) -> String {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let built = build(source, false);
+    assert!(built.ok, "build failed: {}", built.stderr);
+    // The child only reads/writes tiny files in this test's owned directory.
+    let cwd = built.dir.path();
+    setup(cwd);
+    let mut child = Command::new(cwd.join("project/project"))
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run binary");
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "binary failed: {:?}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    check(cwd);
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn family7_ordinary_local_file_contracts() {
+    assert_eq!(
+        run_family7_local_io(
+            include_str!("../../../tests/e2e/family7/file-utf8.mpl"),
+            b"",
+            |cwd| {
+                std::fs::write(cwd.join("utf8.txt"), "é".as_bytes()).unwrap();
+                std::fs::write(cwd.join("bad_utf8.bin"), b"\xff\xfe\x80").unwrap();
+                std::fs::create_dir(cwd.join("subdir")).unwrap();
+            },
+            |cwd| {
+                assert_eq!(std::fs::read(cwd.join("multi.txt")).unwrap(), "héllo\n世界\n".as_bytes());
+                assert_eq!(std::fs::read(cwd.join("empty.txt")).unwrap(), b"");
+                assert!(!cwd.join("cycle.txt").exists());
+            },
+        ),
+        "read_e:ok:é\nrw_multi:ok:héllo\n世界\n|size:14\nempty:ok:|size:0\nappend:ok:AB|exists_before:true|exists_after:false\nmissing:err\ninvalid_utf8:err\ndir_size:err:path is not a regular file\ndel_missing:err\n"
+    );
+    assert_eq!(
+        run_family7_local_io(
+            include_str!("../../../tests/e2e/family7/file-eof.mpl"),
+            b"",
+            |cwd| {
+                std::fs::write(cwd.join("sample.bin"), b"\xff\xfe\x01").unwrap();
+            },
+            |_| {},
+        ),
+        "all:ok:fffe01:len=3\nnear_eof:ok:01:len=1\nat_eof:ok::len=0\npast_eof:ok::len=0\nmissing:err\n"
+    );
+    assert_eq!(
+        run_family7_local_io(
+            include_str!("../../../tests/e2e/family7/file-range.mpl"),
+            b"",
+            |cwd| {
+                std::fs::write(cwd.join("sample.bin"), b"\x01\x02\x03").unwrap();
+            },
+            |cwd| {
+                assert!(!cwd.join("should_not_create.bin").exists());
+            },
+        ),
+        "min_valid:ok:01\nr_len0:err:invalid binary file range\nw_empty:err:invalid binary file range\n"
+    );
+    assert_eq!(
+        run_family7_local_io(
+            include_str!("../../../tests/e2e/family7/file-write.mpl"),
+            b"",
+            |_| {},
+            |cwd| {
+                assert_eq!(std::fs::read(cwd.join("w.bin")).unwrap(), b"\xaa\xbb");
+                assert_eq!(std::fs::read(cwd.join("w2.bin")).unwrap(), b"");
+            },
+        ),
+        "init:010203:sz=3\npatch:010903:sz=3\ngap:0109030005:sz=5\nbad_trunc_off1:err:invalid binary file write|still:0109030005\nbad_trunc_empty:err:invalid binary file range|still:0109030005\ntrunc0:aabb:sz=2\nempty_via_write:sz=0\n"
+    );
+    assert_eq!(
+        run_family7_local_io(
+            include_str!("../../../tests/e2e/family7/file-rename.mpl"),
+            b"",
+            |_| {},
+            |cwd| {
+                assert_eq!(std::fs::read(cwd.join("dest.txt")).unwrap(), "new-data-é".as_bytes());
+                assert_eq!(std::fs::read(cwd.join("b.txt")).unwrap(), b"fresh");
+                assert!(!cwd.join("src.txt").exists());
+                assert!(!cwd.join("a.txt").exists());
+            },
+        ),
+        "sync_src:ok\nrename_replace:ok\ndest:new-data-é|src_exists:false\nrename_fresh:ok|b:fresh|a_exists:false\nmissing_rename:err|dest_preserved:new-data-é\nmissing_sync:err\n"
+    );
+    let built = build(
+        include_str!("../../../tests/e2e/family7/reject-io.mpl"),
+        true,
+    );
+    assert!(!built.ok, "{}", built.stderr);
+    assert!(parse_json_diagnostics(&built.stderr)
+        .iter()
+        .any(|d| d["code"] == "E0001"));
+}
+
+#[test]
+fn family7_io_read_line_contracts() {
+    assert_eq!(run_family7_local_io(include_str!("../../../tests/e2e/family7/line-variants.mpl"), "crlf\r\nlf\n\ncafé\nlast".as_bytes(), |_| {}, |_| {}), "0:Ok(crlf)|len=4\n1:Ok(lf)|len=2\n2:Ok()|len=0\n3:Ok(café)|len=4\n4:Ok(last)|len=4\n5:Err(end of input)\ntotal=5\n");
+    assert_eq!(
+        run_family7_local_io(
+            include_str!("../../../tests/e2e/family7/line-eof.mpl"),
+            b"",
+            |_| {},
+            |_| {}
+        ),
+        "Err(end of input)\n"
+    );
+    assert_eq!(
+        run_family7_local_io(
+            include_str!("../../../tests/e2e/family7/line-invalid.mpl"),
+            b"\xff\xfe\n",
+            |_| {},
+            |_| {}
+        ),
+        "Err_nonempty=true\n"
+    );
+}

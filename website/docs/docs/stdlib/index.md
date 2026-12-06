@@ -88,14 +88,16 @@ end
 ```
 
 Byte functions do not decode UTF-8. Each call requests 1 byte to 64 KiB at
-a non-negative offset, ending within the first 16 MiB. Other ranges return
-`Err("invalid binary file range")`.
+a non-negative offset, ending within the first 16 MiB. Out-of-range requests
+return `Err("invalid binary file range")`, subject to the truncation check below.
 
 - `File.read_bytes` returns fewer bytes near the end of the file and empty
   `Bytes` at or past it.
 - `File.write_bytes` preserves later bytes and fills gaps past the end with zeros.
-  `truncate = true` empties the file first and requires offset `0`. To empty
-  a file without writing bytes, use `File.write(path, "")`.
+  For a valid write, `truncate = true` empties the file before writing. It
+  requires offset `0`. A nonzero offset, including a negative offset, returns
+  `Err("invalid binary file write")` before range validation without changing
+  the file. To empty a file without writing bytes, use `File.write(path, "")`.
 - `File.size` rejects non-regular files, including directories.
 
 ```mesh

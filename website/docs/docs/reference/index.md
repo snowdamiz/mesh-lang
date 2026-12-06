@@ -419,8 +419,10 @@ fn load() -> Account!AppError do
 end
 ```
 
-`?` unwraps `Some` or `Ok` and returns `None` or `Err` early, converting
-errors through `From` if necessary. See [The Try Operator](/docs/language-basics/#the-try-operator)
+In functions and closures, `?` unwraps `Some` or `Ok` and returns
+`None` or `Err` early, converting errors through `From` if necessary.
+Inside an actor body, `?` unwraps `Some` or `Ok` and continues. On
+`None` or `Err`, it ends the actor normally. See [The Try Operator](/docs/language-basics/#the-try-operator)
 for propagation and explicit handling with `case` or `match`.
 
 `panic(message)` (`String -> Never`) reports the message as an `R0001`

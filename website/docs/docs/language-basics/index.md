@@ -1097,7 +1097,9 @@ end
 
 After a pipe, `?` applies to the entire call. `x |> step1()?` is `(x |> step1())?`. Chain calls as `x |> step1()? |> step2()?`.
 
-The enclosing function must return the same kind of container (`Result` or `Option`). `main` returns Unit, so handle errors there with `case`. Using `?` on a `Result` in a function or closure without a declared return type infers `Result`, so other returns must also be `Ok(...)` or `Err(...)`.
+The enclosing function or closure must return the same kind of container (`Result` or `Option`). `main` returns Unit, so handle errors there with `case`. Using `?` on a `Result` in a function or closure without a declared return type infers `Result`, so other returns must also be `Ok(...)` or `Err(...)`.
+
+Inside an actor body, `?` unwraps `Some` or `Ok` and continues. On `None` or `Err`, it ends the actor normally without running later statements.
 
 For a different enclosing error type, Mesh converts the error through a matching `From<SourceError>` implementation. See [From/Into Conversion](/docs/type-system/#from-into-conversion).
 
