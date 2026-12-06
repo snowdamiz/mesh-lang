@@ -70,12 +70,91 @@ impl FrozenSource {
         &self.text
     }
 
+    /// Zero-copy shared handle to the captured text.
+    pub fn shared_text(&self) -> Arc<str> {
+        Arc::clone(&self.text)
+    }
+
     pub fn is_overlay(&self) -> bool {
         self.open
     }
 
     pub fn source_file(&self) -> SourceFile {
         SourceFile::new(&self.canonical_path, self.text.clone())
+    }
+}
+
+/// Package ownership of one captured input inside `FrozenProject`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FrozenPackage {
+    Root,
+    PathDependency { package_root: PathBuf },
+}
+
+/// One captured source file with exact package ownership and shared text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrozenInput {
+    canonical_path: PathBuf,
+    package: FrozenPackage,
+    open: bool,
+    text: Arc<str>,
+}
+
+impl FrozenInput {
+    pub fn canonical_path(&self) -> &Path {
+        &self.canonical_path
+    }
+    pub fn package(&self) -> &FrozenPackage {
+        &self.package
+    }
+    pub fn is_overlay(&self) -> bool {
+        self.open
+    }
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+    pub fn shared_text(&self) -> Arc<str> {
+        Arc::clone(&self.text)
+    }
+}
+
+/// Immutable captured inputs, sorted and deduplicated by canonical path,
+/// with the saved root manifest anchor. No disk reads or text copies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrozenReadSet {
+    root: PathBuf,
+    manifest_path: PathBuf,
+    manifest_text: Arc<str>,
+    inputs: Vec<FrozenInput>,
+}
+
+impl FrozenReadSet {
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+    pub fn manifest_path(&self) -> &Path {
+        &self.manifest_path
+    }
+    pub fn manifest_text(&self) -> &str {
+        &self.manifest_text
+    }
+    pub fn shared_manifest_text(&self) -> Arc<str> {
+        Arc::clone(&self.manifest_text)
+    }
+    pub fn inputs(&self) -> &[FrozenInput] {
+        &self.inputs
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FrozenReadSetError {
+    Stopped(WorkStopped),
+    ConflictingInput(PathBuf),
+}
+
+impl From<WorkStopped> for FrozenReadSetError {
+    fn from(reason: WorkStopped) -> Self {
+        Self::Stopped(reason)
     }
 }
 
@@ -461,6 +540,81 @@ impl FrozenProject {
             law_roots: self.laws.roots.clone(),
             portable_law_roots,
             files,
+        })
+    }
+
+    /// Project already-captured membership, ownership and saved manifest bytes.
+    /// No filesystem reads or parsing take place here.
+    pub fn read_set(&self, work: &WorkControl<'_>) -> Result<FrozenReadSet, FrozenReadSetError> {
+        work.checkpoint()?;
+        let manifest_path = self.root.join("mesh.toml");
+        let manifest = self
+            .inputs
+            .get(&manifest_path)
+            .expect("captured root manifest");
+        let mut by_path = BTreeMap::new();
+        let mut insert = |path: &Path, package: FrozenPackage| -> Result<(), FrozenReadSetError> {
+            work.charge(1)?;
+            let source = self.inputs.get(path).expect("captured input");
+            let input = FrozenInput {
+                canonical_path: source.canonical_path.clone(),
+                package,
+                open: source.is_overlay(),
+                text: source.shared_text(),
+            };
+            match by_path.entry(source.canonical_path.clone()) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(input);
+                }
+                std::collections::btree_map::Entry::Occupied(entry) => {
+                    if entry.get() != &input {
+                        return Err(FrozenReadSetError::ConflictingInput(entry.key().clone()));
+                    }
+                }
+            }
+            Ok(())
+        };
+        insert(&manifest_path, FrozenPackage::Root)?;
+        for dep in self.dependency_roots() {
+            insert(
+                &dep.join("mesh.toml"),
+                FrozenPackage::PathDependency {
+                    package_root: dep.to_path_buf(),
+                },
+            )?;
+        }
+        let lock = self.root.join("mesh.lock");
+        if self.inputs.contains_key(&lock) {
+            insert(&lock, FrozenPackage::Root)?;
+        }
+        for (package, rels) in &self.modules {
+            let owner = if package == &self.root {
+                FrozenPackage::Root
+            } else {
+                FrozenPackage::PathDependency {
+                    package_root: package.clone(),
+                }
+            };
+            for rel in rels {
+                insert(&package.join(rel), owner.clone())?;
+            }
+        }
+        if let Some(test) = &self.test {
+            for rel in test.modules() {
+                insert(&self.root.join(rel), FrozenPackage::Root)?;
+            }
+            insert(&self.root.join(test.path()), FrozenPackage::Root)?;
+        }
+        for rel in &self.laws.paths {
+            insert(&self.root.join(rel), FrozenPackage::Root)?;
+        }
+        let inputs = by_path.into_values().collect();
+        work.checkpoint()?;
+        Ok(FrozenReadSet {
+            root: self.root.clone(),
+            manifest_path: manifest.canonical_path.clone(),
+            manifest_text: manifest.shared_text(),
+            inputs,
         })
     }
 
@@ -1057,6 +1211,157 @@ mod tests {
             frozen.law_inputs(&work),
             Err(FrozenLawInputError::Stopped(WorkStopped::Cancelled))
         );
+    }
+
+    #[test]
+    fn frozen_read_set_projects_manifest_anchor_root_and_dependency_ownership_without_disk_reads() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().canonicalize().unwrap();
+        let root = workspace.join("app");
+        let dep = workspace.join("dep");
+        let sub = root.join("libs/sub");
+        let manifest = "# proj 😀\n[package]\nname = \"app_pkg\"\nversion = \"0.1.0\"\n[dependencies]\ndep = { path = \"../dep\" }\nsub = { path = \"libs/sub\" }\n[verify]\nlaw_roots = [\"laws\"]\n";
+        let dep_manifest = "[package]\nname = \"dep_pkg\"\nversion = \"0.1.0\"\n";
+        let sub_manifest = "[package]\nname = \"sub_pkg\"\nversion = \"0.1.0\"\n";
+        let lock = format!(
+            "version = 1\n[[packages]]\nname = \"dep\"\nsource = \"{}\"\nrevision = \"local\"\n[[packages]]\nname = \"sub\"\nsource = \"{}\"\nrevision = \"local\"\n",
+            dep.display(),
+            sub.display(),
+        );
+        let main = "fn main() do\n  println(\"hello\")\nend\n";
+        let edited_module = "# edited 😀\npub fn keep(x :: Bool) -> Bool do x end\n";
+        let edited_law =
+            "# note 😃\nfrom Flags import keep\nlaw keep(x :: Bool) -> Bool do x end\n";
+        let selected = "test(\"one\") do\n  assert(true)\nend\n";
+        write(&root, "mesh.toml", manifest);
+        write(&root, "mesh.lock", &lock);
+        write(&root, "main.mpl", main);
+        write(&root, "flags.mpl", MODULE);
+        write(&root, "laws/keep.law", LAW);
+        write(&root, "laws/open.law", LAW);
+        write(&root, "tests/support.mpl", MODULE);
+        write(&root, "tests/one.test.mpl", selected);
+        write(&dep, "mesh.toml", dep_manifest);
+        write(&dep, "closed.mpl", MODULE);
+        write(&dep, "helper.mpl", MODULE);
+        write(&sub, "mesh.toml", sub_manifest);
+        write(&sub, "util.mpl", MODULE);
+        let overlays = BTreeMap::from([
+            (
+                root.join("mesh.toml"),
+                Arc::from(format!("# unsaved\n{manifest}")),
+            ),
+            (root.join("laws/open.law"), Arc::from(edited_law)),
+            (root.join("laws/virtual.law"), Arc::from(LAW)),
+            (dep.join("helper.mpl"), Arc::from(edited_module)),
+        ]);
+        let cli = WorkControl::cli();
+        let original = FrozenProject::capture(&root, &overlays, &cli).unwrap();
+        let test =
+            FrozenProject::capture_test(&root, Path::new("tests/one.test.mpl"), &overlays, &cli)
+                .unwrap();
+
+        let root_owner = FrozenPackage::Root;
+        let dep_owner = FrozenPackage::PathDependency {
+            package_root: dep.clone(),
+        };
+        let sub_owner = FrozenPackage::PathDependency {
+            package_root: sub.clone(),
+        };
+        let expected_original = [
+            (root.join("flags.mpl"), &root_owner, false, MODULE),
+            (root.join("laws/keep.law"), &root_owner, false, LAW),
+            (root.join("laws/open.law"), &root_owner, true, edited_law),
+            (root.join("laws/virtual.law"), &root_owner, true, LAW),
+            (sub.join("mesh.toml"), &sub_owner, false, sub_manifest),
+            (sub.join("util.mpl"), &sub_owner, false, MODULE),
+            (root.join("main.mpl"), &root_owner, false, main),
+            (root.join("mesh.lock"), &root_owner, false, lock.as_str()),
+            (root.join("mesh.toml"), &root_owner, false, manifest),
+            (dep.join("closed.mpl"), &dep_owner, false, MODULE),
+            (dep.join("helper.mpl"), &dep_owner, true, edited_module),
+            (dep.join("mesh.toml"), &dep_owner, false, dep_manifest),
+        ];
+        let mut expected_test = expected_original.to_vec();
+        expected_test.extend([
+            (
+                root.join("tests/one.test.mpl"),
+                &root_owner,
+                false,
+                selected,
+            ),
+            (root.join("tests/support.mpl"), &root_owner, false, MODULE),
+        ]);
+        expected_test.sort_by(|left, right| left.0.cmp(&right.0));
+        let cancelled = AtomicBool::new(false);
+        for (frozen, expected, units) in [
+            (&original, expected_original.as_slice(), 12),
+            (&test, expected_test.as_slice(), 16),
+        ] {
+            frozen.revalidate(&overlays, &cli).unwrap();
+            let work = editor_work(&cancelled, units);
+            let read_set = frozen.read_set(&work).unwrap();
+            assert_eq!(work.remaining_allowance(), Some(0));
+            assert_eq!(read_set.root(), root);
+            assert_eq!(read_set.manifest_path(), root.join("mesh.toml"));
+            assert_eq!(read_set.manifest_text(), manifest);
+            assert!(Arc::ptr_eq(
+                &read_set.shared_manifest_text(),
+                &frozen
+                    .input(read_set.manifest_path())
+                    .unwrap()
+                    .shared_text(),
+            ));
+            assert_eq!(read_set.inputs().len(), expected.len());
+            for (input, (path, package, open, text)) in read_set.inputs().iter().zip(expected) {
+                assert_eq!(input.canonical_path(), path);
+                assert_eq!(input.package(), *package);
+                assert_eq!(input.is_overlay(), *open);
+                assert_eq!(input.text(), *text);
+                assert!(Arc::ptr_eq(
+                    &input.shared_text(),
+                    &frozen.input(path).unwrap().shared_text(),
+                ));
+            }
+            let short = editor_work(&cancelled, units - 1);
+            assert_eq!(
+                frozen.read_set(&short),
+                Err(FrozenReadSetError::Stopped(WorkStopped::Allowance))
+            );
+            assert_eq!(short.checkpoint(), Err(WorkStopped::Allowance));
+            assert_eq!(
+                frozen.read_set(&short),
+                Err(FrozenReadSetError::Stopped(WorkStopped::Allowance))
+            );
+            let expired = WorkControl::editor(&cancelled, Instant::now(), units);
+            assert_eq!(
+                frozen.read_set(&expired),
+                Err(FrozenReadSetError::Stopped(WorkStopped::Deadline))
+            );
+            assert_eq!(expired.checkpoint(), Err(WorkStopped::Deadline));
+            cancelled.store(true, Ordering::Release);
+            let work = editor_work(&cancelled, units);
+            assert_eq!(
+                frozen.read_set(&work),
+                Err(FrozenReadSetError::Stopped(WorkStopped::Cancelled))
+            );
+            cancelled.store(false, Ordering::Release);
+            assert_eq!(work.checkpoint(), Err(WorkStopped::Cancelled));
+        }
+        let before = original.read_set(&cli).unwrap();
+        let before_test = test.read_set(&cli).unwrap();
+        write(&root, "flags.mpl", edited_module);
+        fs::remove_file(dep.join("closed.mpl")).unwrap();
+        assert_eq!(original.read_set(&cli), Ok(before));
+        assert_eq!(test.read_set(&cli), Ok(before_test));
+        assert!(matches!(
+            original.revalidate(&overlays, &cli),
+            Err(CaptureError::Changed)
+        ));
+        assert!(matches!(
+            test.revalidate(&overlays, &cli),
+            Err(CaptureError::Changed)
+        ));
     }
 
     #[test]
