@@ -1,5 +1,7 @@
 #[path = "support/test_artifacts.rs"]
 mod artifacts;
+#[path = "support/seeded_scalar.rs"]
+mod seeded_scalar;
 
 use serde_json::Value;
 use std::fs;

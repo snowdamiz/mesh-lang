@@ -377,6 +377,10 @@ jobs:
           cargo test --locked -p meshc --bin meshc
           cargo test --locked -p meshc --test e2e_scalar_audit \
             native_scalar_laws_and_every_reported_witness_agree_with_compiled_results -- --exact
+          cargo test --locked -p meshc --test e2e_scalar_audit \
+            seeded_scalar::native_seeded_scalar_expressions_match_independent_evaluator -- --exact
+          cargo test --locked -p meshc --test e2e_scalar_audit \
+            seeded_scalar::native_seeded_scalar_laws_replay_against_independent_evaluator -- --exact
 
   # Keep explicit compiler reference audits and trusted-base policy
   # preservation on pinned tools, independent of the ordinary workspace.
