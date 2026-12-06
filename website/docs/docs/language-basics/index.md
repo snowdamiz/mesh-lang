@@ -328,6 +328,29 @@ Operators, from lowest to highest precedence:
 
 `Float` follows IEEE 754. `0.0 / 0.0` is NaN, `1.0 / 0.0` is infinity, and NaN is unequal to every value, including itself. `Float.to_int`, `Math.floor`, `Math.ceil`, and `Math.round` saturate to the nearest `Int` limit for out-of-range inputs and return `0` for NaN.
 
+**Float comparison.** The operators `==`, `!=`, `<`, `<=`, `>`, and `>=`
+on two `Float` values retain IEEE semantics: signed zeros are equal, and
+all four relational operators return false if either operand is NaN.
+
+In contrast, `compare(a, b)`, `a.compare(b)`, and `Ord.compare(a, b)` use
+IEEE 754 total ordering. From least to greatest, values are ordered as
+negative NaNs, negative infinity, negative finite values, `-0.0`, `0.0`,
+positive finite values, positive infinity, and positive NaNs. NaNs of
+each sign are ordered by their signaling/quiet bit and payload (ascending
+for positive NaNs, descending for negative NaNs).
+`compare(a, b) == Equal` means the binary64 encodings are identical.
+`lt(a, b)`, `a.lt(b)`, and `Ord.lt(a, b)` test whether `a` precedes `b`
+in this total order.
+
+This is a compatibility change: previously direct `compare` collapsed
+NaNs and signed zeros, and qualified `Ord.compare` disagreed on NaNs.
+For example, `compare(-0.0, 0.0)` now returns `Less`, even though
+`-0.0 == 0.0` is true. A NaN compares `Equal` to itself, even though it
+is not equal to itself under `==`. Use `compare` rather than raw Float
+relational operators when an algorithm needs total ordering. Equality
+and hashing are unchanged. [Derived and generic ordering](/docs/type-system/#built-in-traits)
+uses the same total comparison for Float fields.
+
 ## Functions
 
 Declare a function with `fn`, a name, parameters, and a `do...end` body:

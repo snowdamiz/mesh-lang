@@ -2744,6 +2744,199 @@ end
 }
 
 #[test]
+fn float_compare_matches_ieee_total_order() {
+    let source = r##"
+fn main() do
+  let nan = Math.abs(0.0 / 0.0)
+  let values = [nan, 1.0, -nan, -1.0 / 0.0, -1.0e308, -2.0, -5.0e-324, -0.0, 0.0, 5.0e-324, 2.0, 1.0e308, 1.0 / 0.0]
+  for a in values do
+    for b in values do
+      println("#{compare(a, b)} #{a.compare(b)} #{Ord.compare(a, b)} #{a |> Ord.compare(b)} #{a == b} #{a != b} #{a < b} #{a <= b} #{a > b} #{a >= b}")
+    end
+  end
+end
+"##;
+    let values = [
+        f64::NAN.abs(),
+        1.0,
+        -f64::NAN.abs(),
+        f64::NEG_INFINITY,
+        -1.0e308,
+        -2.0,
+        -5.0e-324,
+        -0.0,
+        0.0,
+        5.0e-324,
+        2.0,
+        1.0e308,
+        f64::INFINITY,
+    ];
+    let mut expected = String::new();
+    for a in values {
+        for b in values {
+            let order = format!("{:?}", a.total_cmp(&b));
+            expected.push_str(&format!(
+                "{order} {order} {order} {order} {} {} {} {} {} {}\n",
+                a == b,
+                a != b,
+                a < b,
+                a <= b,
+                a > b,
+                a >= b,
+            ));
+        }
+    }
+
+    // Execute both configurations even when one disagrees with the oracle.
+    let actual =
+        ["0", "2"].map(|level| run_built(&build_with_args(source, &["--opt-level", level])));
+    for (level, output) in ["0", "2"].into_iter().zip(actual) {
+        assert_eq!(output.lines().count(), expected.lines().count());
+        for (index, (actual, expected)) in output.lines().zip(expected.lines()).enumerate() {
+            assert_eq!(
+                actual,
+                expected,
+                "O{level}: comparing {:?} and {:?}",
+                values[index / values.len()],
+                values[index % values.len()]
+            );
+        }
+    }
+}
+
+#[test]
+fn float_ord_propagates_to_derived_ordering_and_sort() {
+    let source = r##"
+struct Score do
+  value :: Float
+end deriving(Eq, Ord)
+
+struct Box<T> do
+  value :: T
+end deriving(Eq, Ord)
+
+type Metric do
+  Value(Float)
+  Empty
+end deriving(Eq, Ord)
+
+fn generic_compare<T>(a :: T, b :: T) -> Ordering where T: Ord do
+  compare(a, b)
+end
+
+fn generic_method<T>(a :: T, b :: T) -> Ordering where T: Ord do
+  a.compare(b)
+end
+
+fn generic_qualified<T>(a :: T, b :: T) -> Ordering where T: Ord do
+  Ord.compare(a, b)
+end
+
+fn generic_lt<T>(a :: T, b :: T) -> Bool where T: Ord do
+  a.lt(b)
+end
+
+fn generic_qualified_lt<T>(a :: T, b :: T) -> Bool where T: Ord do
+  Ord.lt(a, b)
+end
+
+fn generic_rel<T>(a :: T, b :: T) -> Bool where T: Ord do
+  a < b
+end
+
+fn compare_pair(a :: Float, b :: Float) do
+  println("#{lt(a, b)} #{a.lt(b)} #{Ord.lt(a, b)} #{generic_lt(a, b)} #{generic_qualified_lt(a, b)} #{generic_rel(a, b)}")
+  println("#{generic_compare(a, b)} #{generic_method(a, b)} #{generic_qualified(a, b)}")
+  let left = Score { value: a }
+  let right = Score { value: b }
+  println("#{compare(left, right)} #{left.compare(right)} #{Ord.compare(left, right)} #{generic_compare(left, right)} #{generic_lt(left, right)} #{generic_rel(left, right)}")
+  println("#{left == right} #{left < right} #{left <= right} #{left > right} #{left >= right}")
+  let left_box = Box { value: a }
+  let right_box = Box { value: b }
+  let left_result :: Result<Float, Int> = Ok(a)
+  let right_result :: Result<Float, Int> = Ok(b)
+  println("#{compare(left_box, right_box)} #{compare(Value(a), Value(b))} #{Ord.compare(Value(a), Value(b))} #{compare((a, 0), (b, 0))} #{compare(Some(a), Some(b))} #{compare(left_result, right_result)} #{compare([a], [b])}")
+  println("#{left_box == right_box} #{Value(a) == Value(b)} #{(a, 0) == (b, 0)} #{Some(a) == Some(b)} #{left_result == right_result} #{[a] == [b]}")
+end
+
+fn by_float(a :: Float, b :: Float) -> Int do
+  case compare(a, b) do
+    Less -> -1
+    Equal -> 0
+    Greater -> 1
+  end
+end
+
+fn main() do
+  let nan = Math.abs(0.0 / 0.0)
+  let inf = 1.0 / 0.0
+  for (a, b) in [(-nan, -inf), (-0.0, 0.0), (inf, nan), (nan, nan), (nan, 1.0), (1.0, -1.0)] do
+    compare_pair(a, b)
+    compare_pair(b, a)
+  end
+  let items = [nan, 2.0, 0.0, -inf, -0.0, -nan, -1.0, inf, 0.0]
+  for item in List.sort(items, by_float) do
+    if item != item do
+      println("#{compare(item, 0.0)} NaN")
+    else
+      if item == 0.0 do
+        println("zero #{1.0 / item}")
+      else
+        println("#{item}")
+      end
+    end
+  end
+end
+"##;
+    let nan = f64::NAN.abs();
+    let inf = f64::INFINITY;
+    let pairs = [
+        (-nan, -inf),
+        (-0.0, 0.0),
+        (inf, nan),
+        (nan, nan),
+        (nan, 1.0),
+        (1.0, -1.0),
+    ];
+    let mut expected = String::new();
+    for (a, b) in pairs.into_iter().flat_map(|(a, b)| [(a, b), (b, a)]) {
+        let cmp = a.total_cmp(&b);
+        let order = format!("{cmp:?}");
+        let lt = cmp.is_lt();
+        let eq = a == b;
+        expected.push_str(&format!(
+            "{lt} {lt} {lt} {lt} {lt} {}\n{order} {order} {order}\n{order} {order} {order} {order} {lt} {lt}\n{eq} {lt} {} {} {}\n{order} {order} {order} {order} {order} {order} {order}\n{eq} {eq} {eq} {eq} {eq} {eq}\n",
+            a < b,
+            cmp.is_le(),
+            cmp.is_gt(),
+            cmp.is_ge(),
+        ));
+    }
+    let mut items = [
+        (nan, "Greater NaN"),
+        (2.0, "2.0"),
+        (0.0, "zero inf"),
+        (-inf, "-inf"),
+        (-0.0, "zero -inf"),
+        (-nan, "Less NaN"),
+        (-1.0, "-1.0"),
+        (inf, "inf"),
+        (0.0, "zero inf"),
+    ];
+    items.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, label) in items {
+        expected.push_str(&format!("{label}\n"));
+    }
+    for level in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(source, &["--opt-level", level])),
+            expected,
+            "O{level}"
+        );
+    }
+}
+
+#[test]
 fn compare_and_inspect_work_on_any_ordered_or_shown_type() {
     let source = r##"
 fn main() do

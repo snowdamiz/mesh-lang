@@ -294,7 +294,9 @@ join strings or lists of the same type.
 
 `Int` division truncates toward zero and `%` takes the dividend's sign.
 Division or remainder by zero panics; `-9223372036854775808 / -1` wraps.
-`Float` follows IEEE 754. Conversions to `Int` saturate and turn NaN into `0`.
+`Float` follows IEEE 754 for arithmetic and raw equality and relational
+operators. `compare` and `Ord` use IEEE 754 total ordering, including
+signed zeros and NaNs. Conversions to `Int` saturate and turn NaN into `0`.
 See [Integer and Float Arithmetic](/docs/language-basics/#integer-and-float-arithmetic).
 
 ## Structs, sum types, and aliases
