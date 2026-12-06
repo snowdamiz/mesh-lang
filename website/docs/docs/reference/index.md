@@ -240,6 +240,9 @@ An arm body is an expression, a `-> do ... end` block, or indented statements
 on the following lines. `return` is an expression, so
 `None -> return -1` leaves the function.
 
+Separate adjacent `case` or `match` arms with a newline or `;`. Arms on the
+same line without a separator are a parse error (P0001).
+
 `when` guards on `case`, `match`, `receive`, function clauses, and multi-clause
 closures accept any `Bool` expression.
 

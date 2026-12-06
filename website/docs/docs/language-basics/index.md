@@ -612,7 +612,7 @@ fn main() do
 end
 ```
 
-`_` matches anything. Use one arm per line or separate arms with `;`: `case x do 0 -> "zero"; _ -> "other" end`.
+`_` matches anything. Adjacent `case` or `match` arms must be separated by a newline or `;`: `case x do 0 -> "zero"; _ -> "other" end`. If an older compiler accepted arms on the same line without a separator, insert a newline or `;` before each following arm.
 
 The compiler rejects non-exhaustive matches and warns about redundant arms. Guarded arms do not count toward exhaustiveness. For sum types, E0012 names missing variants. Match each variant explicitly to catch future additions, or use `_` to cover them too.
 
