@@ -3572,6 +3572,16 @@ fn e2e_iter_terminals() {
     assert_eq!(output, "5\n15\ntrue\nfalse\ntrue\nfalse\n120\n15\n");
 }
 
+#[test]
+fn e2e_iter_sum_wrap() {
+    let source = read_fixture("iter_sum_wrap.mpl");
+    let output = compile_and_run(&source);
+    assert_eq!(
+        output,
+        "-9223372036854775808\n-9223372036854775808\n0\n-5\n-9223372036854775808\n9223372036854775807\n9223372036854775807\n"
+    );
+}
+
 /// Phase 78 COMB-06 + SC4: Multi-combinator pipeline with short-circuit.
 /// map->filter->take->count, filter->map->sum, skip->take->count (windowing),
 /// closure capturing local variable in pipeline.
