@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use mesh_common::span::Span;
+use mesh_common::work_control::{WorkControl, WorkStopped};
 use mesh_diagnostics::{Code, Diagnostic};
 use mesh_parser::ast::expr::{
     BinaryExpr, CallExpr, CaseExpr, ClosureExpr, Expr, FieldAccess, ForInExpr, IfExpr, JsonExpr,
@@ -16609,29 +16610,68 @@ const INLINE_BUILTINS: &[&str] = &[
 /// `continue`, or a call that never returns) ends what uses it: the rest
 /// never runs, and codegen would put it after the block's end. Such an
 /// expression becomes a block of its operands up to that one.
-fn stop_at_never(expr: &mut MirExpr) {
-    for child in expr.children_mut() {
-        stop_at_never(child);
+fn stop_at_never(expr: &mut MirExpr, work: &WorkControl<'_>) -> Result<(), WorkStopped> {
+    work.charge(1)?;
+    for child in expr.children_mut_with_work(work)? {
+        stop_at_never(child, work)?;
     }
-    let mut operands = eager_operands(expr);
-    let Some(last) = operands.iter().position(|op| *op.ty() == MirType::Never) else {
-        return;
-    };
-    let run = operands
-        .drain(..=last)
-        .map(|op| std::mem::replace(op, MirExpr::Unit))
-        .collect();
-    *expr = MirExpr::Block(run, MirType::Never);
+    let mut operands = eager_operands(expr, work)?;
+    let mut last = None;
+    for (index, operand) in operands.iter().enumerate() {
+        work.charge(1)?;
+        // Shaped forwards the stored type to its enclosed value.
+        let mut value: &MirExpr = operand;
+        while let MirExpr::Shaped { value: inner, .. } = value {
+            work.charge(1)?;
+            value = inner;
+        }
+        if *value.ty() == MirType::Never {
+            last = Some(index);
+            break;
+        }
+    }
+    if let Some(last) = last {
+        let mut run = Vec::new();
+        for operand in operands.drain(..=last) {
+            work.charge(1)?;
+            run.push(std::mem::replace(operand, MirExpr::Unit));
+        }
+        *expr = MirExpr::Block(run, MirType::Never);
+    }
+    Ok(())
+}
+
+/// Work on owned functions only: a stop discards the partly rewritten result.
+fn normalize_never_operands(
+    mut functions: Vec<MirFunction>,
+    work: &WorkControl<'_>,
+) -> Result<Vec<MirFunction>, WorkStopped> {
+    work.checkpoint()?;
+    for function in &mut functions {
+        work.charge(1)?;
+        stop_at_never(&mut function.body, work)?;
+    }
+    work.checkpoint()?;
+    Ok(functions)
 }
 
 /// The operands `expr` evaluates, in order, before anything else it does.
-fn eager_operands(expr: &mut MirExpr) -> Vec<&mut MirExpr> {
+fn eager_operands<'a>(
+    expr: &'a mut MirExpr,
+    work: &WorkControl<'_>,
+) -> Result<Vec<&'a mut MirExpr>, WorkStopped> {
+    let mut operands = Vec::new();
+    let mut push = |operand: &'a mut MirExpr| {
+        work.charge(1)?;
+        operands.push(operand);
+        Ok::<_, WorkStopped>(())
+    };
     match expr {
         MirExpr::BinOp {
             op: BinOp::And | BinOp::Or,
             lhs,
             ..
-        } => vec![lhs],
+        } => push(lhs)?,
         MirExpr::BinOp { lhs, rhs, .. }
         | MirExpr::ActorSend {
             target: lhs,
@@ -16642,7 +16682,10 @@ fn eager_operands(expr: &mut MirExpr) -> Vec<&mut MirExpr> {
             start: lhs,
             end: rhs,
             ..
-        } => vec![lhs, rhs],
+        } => {
+            push(lhs)?;
+            push(rhs)?;
+        }
         MirExpr::UnaryOp { operand, .. }
         | MirExpr::FieldAccess {
             object: operand, ..
@@ -16675,7 +16718,7 @@ fn eager_operands(expr: &mut MirExpr) -> Vec<&mut MirExpr> {
         }
         | MirExpr::ForInIterator {
             iterator: operand, ..
-        } => vec![operand],
+        } => push(operand)?,
         MirExpr::Call { func, args, .. }
         | MirExpr::ClosureCall {
             closure: func,
@@ -16683,20 +16726,35 @@ fn eager_operands(expr: &mut MirExpr) -> Vec<&mut MirExpr> {
             ..
         }
         | MirExpr::ActorSpawn { func, args, .. } => {
-            std::iter::once(&mut **func).chain(args).collect()
+            push(func)?;
+            for arg in args {
+                push(arg)?;
+            }
         }
         MirExpr::StructUpdate {
             base, overrides, ..
-        } => std::iter::once(&mut **base)
-            .chain(overrides.iter_mut().map(|(_, value)| value))
-            .collect(),
-        MirExpr::StructLit { fields, .. } => fields.iter_mut().map(|(_, value)| value).collect(),
+        } => {
+            push(base)?;
+            for (_, value) in overrides {
+                push(value)?;
+            }
+        }
+        MirExpr::StructLit { fields, .. } => {
+            for (_, value) in fields {
+                push(value)?;
+            }
+        }
         MirExpr::ListLit { elements: args, .. }
         | MirExpr::ConstructVariant { fields: args, .. }
         | MirExpr::MakeClosure { captures: args, .. }
-        | MirExpr::TailCall { args, .. } => args.iter_mut().collect(),
-        _ => Vec::new(),
+        | MirExpr::TailCall { args, .. } => {
+            for arg in args {
+                push(arg)?;
+            }
+        }
+        _ => {}
     }
+    Ok(operands)
 }
 
 /// A builtin used as a value (`List.map(xs, Int.to_float)`, `let f =
@@ -17528,12 +17586,11 @@ fn lower_module_with_layout_context<'a>(
         lowerer.functions[index].body =
             lowerer.adapt_uniform_callback_call(body, TextRange::default());
     }
-    for function in &mut lowerer.functions {
-        stop_at_never(&mut function.body);
-    }
+    let functions = normalize_never_operands(lowerer.functions, &WorkControl::cli())
+        .expect("CLI work cannot stop");
 
     let mir = MirModule {
-        functions: lowerer.functions,
+        functions,
         native_functions: lowerer.native_functions,
         structs: lowerer.structs,
         sum_types: lowerer.sum_types,
@@ -17683,6 +17740,92 @@ mod tests {
         let empty_pub_fns = HashSet::new();
         lower_to_mir(&parse, &typeck, "", &empty_pub_fns, &HashMap::new())
             .expect("MIR lowering failed")
+    }
+
+    /// Run the existing source lowerer up to (but not including) its final
+    /// Never rewrite. No emitted code or runtime is used by these tests.
+    fn before_never_normalization() -> Vec<MirFunction> {
+        let parse = mesh_parser::parse(
+            r#"
+fn combine(a :: Int, b :: Int, c :: Int) -> Int = a + b + c
+fn finish() -> Int = combine(1, panic("stop"), 3)
+fn conditional(flag :: Bool) -> Bool = flag && panic("stop")
+"#,
+        );
+        assert!(parse.errors().is_empty(), "{:?}", parse.errors());
+        let typeck = mesh_typeck::check(&parse);
+        assert!(typeck.errors.is_empty(), "{:?}", typeck.errors);
+        let mut lowerer = Lowerer::new(
+            &typeck,
+            &parse,
+            "",
+            &HashSet::new(),
+            &HashMap::new(),
+            &typeck.type_registry,
+        );
+        lowerer.lower_source_file(parse.tree());
+        lowerer.functions
+    }
+
+    #[test]
+    fn cooperative_never_normalization_preserves_eager_and_conditional_order() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let functions = before_never_normalization();
+        let finish = functions.iter().find(|f| f.name == "finish").unwrap();
+        assert!(contains(&finish.body, |node| matches!(
+            node, MirExpr::Call { args, .. } if args.len() == 3 && *args[1].ty() == MirType::Never
+        )));
+
+        let cancelled = AtomicBool::new(false);
+        let work = WorkControl::editor(
+            &cancelled,
+            Instant::now() + Duration::from_secs(60),
+            100_000,
+        );
+        let functions = normalize_never_operands(functions, &work).unwrap();
+        let finish = functions.iter().find(|f| f.name == "finish").unwrap();
+        assert!(contains(&finish.body, |node| matches!(
+            node, MirExpr::Block(prefix, MirType::Never)
+                if prefix.len() == 3
+                    && matches!(&prefix[0], MirExpr::Var(name, _) if name == "combine")
+                    && matches!(prefix[1], MirExpr::IntLit(1, _))
+                    && *prefix[2].ty() == MirType::Never
+        )));
+        assert!(!contains(&finish.body, |node| matches!(
+            node,
+            MirExpr::IntLit(3, _)
+        )));
+        let conditional = functions.iter().find(|f| f.name == "conditional").unwrap();
+        assert!(contains(&conditional.body, |node| matches!(
+            node, MirExpr::BinOp { op: BinOp::And, rhs, .. } if *rhs.ty() == MirType::Never
+        )));
+        let cli =
+            normalize_never_operands(before_never_normalization(), &WorkControl::cli()).unwrap();
+        assert_eq!(format!("{functions:?}"), format!("{cli:?}"));
+    }
+
+    #[test]
+    fn cooperative_never_normalization_consumes_shared_work_inside_expression_walk() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+        const ALLOWANCE: usize = 100_000;
+
+        let cancelled = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let functions = before_never_normalization();
+        let work = WorkControl::editor(&cancelled, deadline, ALLOWANCE);
+        let normalized = normalize_never_operands(functions.clone(), &work).unwrap();
+        let used = ALLOWANCE - work.remaining_allowance().unwrap();
+        assert!(used > normalized.len() * 3);
+        let work = WorkControl::editor(&cancelled, deadline, used);
+        work.charge(1).unwrap();
+        assert!(matches!(
+            normalize_never_operands(functions, &work),
+            Err(WorkStopped::Allowance)
+        ));
+        assert_eq!(work.checkpoint(), Err(WorkStopped::Allowance));
     }
 
     #[test]
