@@ -309,3 +309,77 @@ impl Drop for OwnedExchange {
         let _ = self.close();
     }
 }
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+    use std::{os::unix::process::ExitStatusExt, sync::atomic::Ordering, sync::mpsc};
+
+    #[test]
+    fn active_child_cancellation_reaps_and_joins_pipe() {
+        // This unit harness is not the standalone meshc executable. Use a
+        // test-owned, single-process echo with no worker protocol involved.
+        let child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut owned = OwnedExchange {
+            child,
+            exit: None,
+            io: None,
+        };
+        let mut input = owned.child.stdin.take().unwrap();
+        let mut output = owned.child.stdout.take().unwrap();
+        let (ready, active) = mpsc::channel();
+        let (done, pipe_finished) = mpsc::channel();
+        owned.io = Some(thread::spawn(move || {
+            const LINE: &[u8] = b"ordinary child\n";
+            input.write_all(LINE).unwrap();
+            input.flush().unwrap();
+            let mut echoed = [0; LINE.len()];
+            output.read_exact(&mut echoed).unwrap();
+            assert_eq!(echoed.as_slice(), LINE);
+            ready.send(()).unwrap();
+
+            // Keep stdin open while reading stdout. The child cannot exit by
+            // ordinary input EOF; the owner's cancellation must end it.
+            assert_eq!(output.read(&mut [0]).unwrap(), 0);
+            drop(input);
+            drop(output);
+            done.send(()).unwrap();
+            Err(AttemptError::ProcessUnavailable)
+        }));
+
+        // Wait for positive evidence of ordinary child I/O, not a sleep or a
+        // guessed compute window. The timeout is only a readiness watchdog.
+        active.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(owned.child.try_wait().unwrap().is_none());
+        let cancelled = AtomicBool::new(false);
+        let work = WorkControl::editor(
+            &cancelled,
+            Instant::now() + Duration::from_secs(60),
+            MAX_GRANT,
+        );
+        assert_eq!(work.checkpoint(), Ok(()));
+
+        // Supersession and shutdown both set this job's cancellation flag.
+        cancelled.store(true, Ordering::Release);
+        assert!(matches!(
+            owned.finish(&work),
+            Err(AttemptError::Stopped(WorkStopped::Cancelled))
+        ));
+        owned.close().unwrap();
+
+        let exit = owned.exit.expect("cancelled child must be reaped");
+        assert_eq!(exit.signal(), Some(libc::SIGKILL));
+        assert_eq!(owned.child.try_wait().unwrap(), Some(exit));
+        assert!(owned.io.is_none());
+        assert_eq!(pipe_finished.try_recv(), Ok(()));
+        assert_eq!(
+            pipe_finished.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        );
+    }
+}
