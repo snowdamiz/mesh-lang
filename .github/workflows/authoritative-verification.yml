@@ -378,6 +378,14 @@ jobs:
           cargo test --locked -p meshc --bin meshc
           cargo test --locked -p meshc --test e2e_scalar_audit \
             native_scalar_laws_and_every_reported_witness_agree_with_compiled_results -- --exact
+          cargo test --locked -p meshc --test e2e_scalar_audit \
+            seeded_scalar::seeded_scalar_evaluator_controls -- --exact
+          cargo test --locked -p meshc --test e2e_scalar_audit \
+            seeded_scalar::native_seeded_scalar_expressions_match_independent_evaluator -- --exact
+          cargo test --locked -p meshc --test e2e_scalar_audit \
+            seeded_scalar::native_seeded_scalar_laws_replay_against_independent_evaluator -- --exact
+          cargo test --locked -p meshc --test e2e_scalar_audit \
+            seeded_scalar::native_seeded_scalar_proof_replays_only_matching_obligation -- --exact
 
   # Keep explicit compiler reference audits and trusted-base policy
   # preservation on pinned tools, independent of the ordinary workspace.
@@ -535,6 +543,12 @@ jobs:
           cargo test --locked -p meshc --bin meshc --test e2e_laws --test e2e_test_entry_proofs \
             --test e2e_law_inventory_audit --test e2e_proof_evidence_audit --test e2e_proof_model_audit \
             --test e2e_scalar_audit --test e2e_test_proof_packages -- --test-threads=2
+          cargo test --locked -p meshc --test e2e_scalar_audit \
+            automatic_scalar_laws_and_every_reported_witness_agree_with_native_results -- --ignored --exact
+          cargo test --locked -p meshc --test e2e_scalar_audit \
+            reference_math_pi_and_similarly_named_locals_have_distinct_native_and_law_values -- --ignored --exact
+          cargo test --locked -p meshc --test e2e_scalar_audit \
+            seeded_scalar::reference_seeded_scalar_laws_replay_against_independent_evaluator -- --ignored --exact
           cargo test --locked -p meshc --bin meshc verify_solver::tests::pinned_z3 -- --ignored
 
   # Development-time oracles and formal judgments remain authoritative
