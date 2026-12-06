@@ -1,0 +1,3 @@
+mesh-verify-core	scalar_reference	fixed_scalar_examples
+meshc	e2e_native_verification	native_scalar_model_matches_compiled_machine_arithmetic
+meshc	e2e_scalar_audit	native_scalar_laws_and_every_reported_witness_agree_with_compiled_results

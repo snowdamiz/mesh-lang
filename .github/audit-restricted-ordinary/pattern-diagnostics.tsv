@@ -1,0 +1,4 @@
+atom_named_wrong_type	1	6
+atom_closure_wrong_type	2	14
+atom_wrong_type	2	21
+parenthesized-wrong-type	2	15
