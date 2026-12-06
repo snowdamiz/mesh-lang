@@ -14,7 +14,7 @@ use mesh_parser::law::{
     LawContextImport, LawDeclaration, LawFile, LawImport, LawPremise, LawProof, ProofTerm,
 };
 use mesh_parser::{AstNode, SyntaxKind, SyntaxNode};
-use mesh_pkg::project::{laws, CheckedProject, ProjectData};
+use mesh_pkg::project::{laws, laws::portable_path, CheckedProject, ProjectData};
 use mesh_typeck::ty::Ty;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -36,6 +36,33 @@ mod logic;
 #[path = "verify_private_helpers.rs"]
 mod private_helpers;
 pub(crate) use logic::EntryLogic;
+
+/// Package names for owner metadata, selected independently of verification policy.
+#[derive(Clone, Copy)]
+pub(crate) enum OwnerManifestSource<'a> {
+    Disk,
+    // Stage 4 prerequisite only; no editor native phase selects this yet.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Frozen(&'a mesh_pkg::project::snapshot::FrozenProject),
+}
+
+impl OwnerManifestSource<'_> {
+    pub(crate) fn package_name(self, root: &Path) -> Result<String, Diagnostic> {
+        match self {
+            Self::Disk => mesh_pkg::Manifest::from_file(&root.join("mesh.toml"))
+                .map(|manifest| manifest.package.name),
+            Self::Frozen(project) => project
+                .manifest(root)
+                .map(|manifest| manifest.package.name.clone())
+                .ok_or_else(|| {
+                    Diagnostic::new(
+                        Code::ManifestUnreadable,
+                        format!("Missing captured package manifest for '{}'", root.display()),
+                    )
+                }),
+        }
+    }
+}
 
 pub(crate) enum BuildProofs<'a> {
     Native,
@@ -550,20 +577,29 @@ fn parse_law_files(
             let display = portable_path(path).reported_as(Code::PathNotFound, reporter)?;
             let full = project_dir.join(path);
             let text = mesh_pkg::project::read_file(&full).reported(reporter)?;
-            let parsed = if mesh_parser::logic::is_logic_file(&text) {
-                mesh_parser::logic::parse(&text).map(Parsed::Logic)
-            } else {
-                mesh_parser::law::parse(&text).map(Parsed::Laws)
-            };
             let file = SourceFile::new(full, text);
-            let parsed = parsed.map_err(|error| reporter.fail(error.to_diagnostic(&file)))?;
-            Ok(LawSource {
-                path: display,
-                file,
-                parsed,
-            })
+            parse_law_entry(display, file).reported(reporter)
         })
         .collect()
+}
+
+fn parse_law_entry(path: String, file: SourceFile) -> Result<LawSource, Diagnostic> {
+    let parsed = parse_law_source(&file)?;
+    Ok(LawSource { path, file, parsed })
+}
+
+fn parse_law_source(file: &SourceFile) -> Result<Parsed, Diagnostic> {
+    let text = file.text().expect("law source text");
+    let parsed = if mesh_parser::logic::is_logic_file(text) {
+        mesh_parser::logic::parse(text).map(Parsed::Logic)
+    } else {
+        mesh_parser::law::parse(text).map(Parsed::Laws)
+    };
+    parsed.map_err(|error| error.to_diagnostic(file))
+}
+
+pub(crate) fn law_syntax_diagnostics(file: &SourceFile) -> Vec<Diagnostic> {
+    parse_law_source(file).err().into_iter().collect()
 }
 
 fn named_proof_requirements(
@@ -675,6 +711,208 @@ fn named_dependent_requirements(
         .collect()
 }
 
+struct CollectedLawSources {
+    bound: BTreeMap<(String, String, usize), BoundLaw>,
+    logic: logic::PackagePrograms,
+    diagnostic_sources: BTreeMap<String, SourceFile>,
+}
+
+fn collect_law_sources(
+    package: &str,
+    project: &ProjectData,
+    checked: &CheckedProject,
+    module_files: &[SourceFile],
+    sources: Vec<LawSource>,
+) -> Result<CollectedLawSources, Diagnostic> {
+    let mut bound = BTreeMap::<_, BoundLaw>::new();
+    let mut logic = logic::PackagePrograms::default();
+    logic.add_project_blocks(project, checked, module_files)?;
+    let mut diagnostic_sources = project_sources(project, module_files);
+    for source in &sources {
+        diagnostic_sources.insert(source.path.clone(), source.file.clone());
+    }
+    for source in sources {
+        let laws = match source.parsed {
+            Parsed::Logic(file) => {
+                logic
+                    .root
+                    .add_file(project, checked, &source.path, &source.file, file)?;
+                continue;
+            }
+            Parsed::Laws(file) => file,
+        };
+        for law in bind_file(package, &source.path, &source.file, laws, project, checked)? {
+            let target = &law.entry.target;
+            let key = (target.module.clone(), target.function.clone(), target.arity);
+            if let Some(previous) = bound.get(&key) {
+                return Err(law_diagnostic(
+                    Code::LawBindingUnresolved,
+                    format!(
+                        "Duplicate law for `{target}` at {} and {}",
+                        previous.entry.location, law.entry.location
+                    ),
+                    Some(&law.entry.location),
+                    &diagnostic_sources,
+                ));
+            }
+            bound.insert(key, law);
+        }
+    }
+
+    Ok(CollectedLawSources {
+        bound,
+        logic,
+        diagnostic_sources,
+    })
+}
+
+// The frozen collection adapter is only exercised by owner golden tests.
+#[cfg(test)]
+use mesh_common::work_control::{WorkControl, WorkStopped};
+#[cfg(test)]
+use mesh_pkg::project::snapshot::{FrozenLawInputError, FrozenLawInputs, FrozenProject};
+
+#[cfg(test)]
+fn parse_frozen_law_files(inputs: &FrozenLawInputs) -> Result<Vec<LawSource>, Diagnostic> {
+    inputs
+        .files()
+        .iter()
+        .map(|file| parse_law_entry(file.portable_path().to_owned(), file.source_file()))
+        .collect()
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FrozenLawStage {
+    ParseAndBind,
+    TestAnalysisNotAllowed,
+    PackageManifestMismatch,
+    AnalysisProjectMismatch,
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) enum FrozenLawCollectError {
+    Stopped(WorkStopped),
+    Deferred(FrozenLawStage),
+    Diagnostic(Diagnostic),
+}
+
+#[cfg(test)]
+impl From<WorkStopped> for FrozenLawCollectError {
+    fn from(reason: WorkStopped) -> Self {
+        Self::Stopped(reason)
+    }
+}
+
+#[cfg(test)]
+impl From<FrozenLawInputError> for FrozenLawCollectError {
+    fn from(error: FrozenLawInputError) -> Self {
+        match error {
+            FrozenLawInputError::Stopped(reason) => Self::Stopped(reason),
+            FrozenLawInputError::InvalidPath(message) => {
+                Self::Diagnostic(Diagnostic::new(Code::PathNotFound, message))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<Diagnostic> for FrozenLawCollectError {
+    fn from(diagnostic: Diagnostic) -> Self {
+        Self::Diagnostic(diagnostic)
+    }
+}
+
+/// Captured sources and ordinary binding inputs, with no verification verdict.
+#[cfg(test)]
+pub(crate) struct FrozenLawBinding {
+    inputs: FrozenLawInputs,
+    collected: CollectedLawSources,
+}
+
+#[cfg(test)]
+impl FrozenLawBinding {
+    fn inputs(&self) -> &FrozenLawInputs {
+        &self.inputs
+    }
+    fn bound_laws(&self) -> &BTreeMap<(String, String, usize), BoundLaw> {
+        &self.collected.bound
+    }
+    fn diagnostic_sources(&self) -> &BTreeMap<String, SourceFile> {
+        &self.collected.diagnostic_sources
+    }
+    fn theorem_groups(&self) -> Result<Vec<logic::PackageTheorems<'_>>, Diagnostic> {
+        self.collected
+            .logic
+            .inventory_with_package_names(self.inputs.root_package_name(), |root| {
+                self.inputs
+                    .dependency_package_name(root)
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        format!("Missing captured package manifest for '{}'", root.display())
+                    })
+            })
+            .map_err(|message| Diagnostic::new(Code::LawBindingUnresolved, message))
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn collect_frozen_law_sources(
+    frozen: &FrozenProject,
+    analysis: &mesh_pkg::frontend::Analysis,
+    work: &WorkControl<'_>,
+) -> Result<FrozenLawBinding, FrozenLawCollectError> {
+    work.checkpoint()?;
+    if analysis.test_file.is_some() || analysis.test_entry.is_some() || analysis.test_map.is_some()
+    {
+        return Err(FrozenLawCollectError::Deferred(
+            FrozenLawStage::TestAnalysisNotAllowed,
+        ));
+    }
+    let inputs = frozen.law_inputs(work)?;
+    work.checkpoint()?;
+    if work.remaining_allowance().is_some() {
+        return Err(FrozenLawCollectError::Deferred(
+            FrozenLawStage::ParseAndBind,
+        ));
+    }
+    if analysis.manifest.as_ref().map(|m| m.package.name.as_str())
+        != Some(inputs.root_package_name())
+    {
+        return Err(FrozenLawCollectError::Deferred(
+            FrozenLawStage::PackageManifestMismatch,
+        ));
+    }
+    let modules = &analysis.project.graph.modules;
+    if modules.len() != analysis.files.len()
+        || modules
+            .iter()
+            .zip(&analysis.files)
+            .any(|(module, file)| match &module.dependency_root {
+                None => file.path() != inputs.project_root().join(&module.path),
+                Some(root) => {
+                    inputs.dependency_package_name(root).is_none() || file.path() != module.path
+                }
+            })
+    {
+        return Err(FrozenLawCollectError::Deferred(
+            FrozenLawStage::AnalysisProjectMismatch,
+        ));
+    }
+    let sources = parse_frozen_law_files(&inputs)?;
+    let collected = collect_law_sources(
+        inputs.root_package_name(),
+        &analysis.project,
+        &analysis.checked,
+        &analysis.files,
+        sources,
+    )?;
+    let binding = FrozenLawBinding { inputs, collected };
+    binding.theorem_groups()?;
+    Ok(binding)
+}
+
 fn verify_laws(
     project_dir: &Path,
     analysis: mesh_pkg::frontend::Analysis,
@@ -703,52 +941,12 @@ fn verify_laws(
         },
         |manifest| manifest.package.name.as_str(),
     );
-    let mut bound = BTreeMap::<_, BoundLaw>::new();
-    let mut logic = logic::PackagePrograms::default();
-    logic
-        .add_project_blocks(&project, &checked, &module_files)
+    let CollectedLawSources {
+        bound,
+        logic,
+        diagnostic_sources,
+    } = collect_law_sources(package, &project, &checked, &module_files, sources)
         .reported(reporter)?;
-    let mut diagnostic_sources = project_sources(&project, &module_files);
-    for source in &sources {
-        diagnostic_sources.insert(source.path.clone(), source.file.clone());
-    }
-    for source in sources {
-        let laws = match source.parsed {
-            Parsed::Logic(file) => {
-                logic
-                    .root
-                    .add_file(&project, &checked, &source.path, &source.file, file)
-                    .reported(reporter)?;
-                continue;
-            }
-            Parsed::Laws(file) => file,
-        };
-        for law in bind_file(
-            package,
-            &source.path,
-            &source.file,
-            laws,
-            &project,
-            &checked,
-        )
-        .reported(reporter)?
-        {
-            let target = &law.entry.target;
-            let key = (target.module.clone(), target.function.clone(), target.arity);
-            if let Some(previous) = bound.get(&key) {
-                return Err(reporter.fail(law_diagnostic(
-                    Code::LawBindingUnresolved,
-                    format!(
-                        "Duplicate law for `{target}` at {} and {}",
-                        previous.entry.location, law.entry.location
-                    ),
-                    Some(&law.entry.location),
-                    &diagnostic_sources,
-                )));
-            }
-            bound.insert(key, law);
-        }
-    }
 
     let groups = logic
         .inventory(package)
@@ -2499,13 +2697,6 @@ fn candidate_list(names: &[&str]) -> String {
     } else {
         format!("; candidates: {}", names.join(", "))
     }
-}
-
-fn portable_path(path: &Path) -> Result<String, String> {
-    let path = path
-        .to_str()
-        .ok_or_else(|| format!("Law path '{}' is not UTF-8", path.display()))?;
-    Ok(path.replace(std::path::MAIN_SEPARATOR, "/"))
 }
 
 fn digest(target: &Target, access: Access, function: &SyntaxNode) -> String {
@@ -5649,5 +5840,534 @@ end
             .reason
             .contains("checked declaration"));
         assert_ne!(admit(&signature.law, &signature).unwrap(), original);
+    }
+}
+
+#[cfg(test)]
+mod frozen_law_source_tests {
+    use super::*;
+    use mesh_pkg::frontend::{self, Analysis, CheckOptions, FrozenTarget};
+    use mesh_pkg::project::snapshot::FrozenLawOrigin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    const KEEP: &str = "from Flags import keep\nlaw keep(x :: Bool) -> Bool do x end\n";
+    const FLIP: &str = "from Flags import flip\nlaw flip(x :: Bool) -> Bool do !x end\n";
+    const FLAGS: &str =
+        "pub fn keep(x :: Bool) -> Bool do x end\npub fn flip(x :: Bool) -> Bool do !x end\n";
+    const EMBED: &str = "logic do\n  theorem embed_refl(n :: Nat) do n == n end\n  proof embed_refl do refl end\nend\n";
+    const DEP: &str = "pub fn id_int(n :: Int) -> Int do n end\nlogic do\n  theorem dep_refl(n :: Nat) do n == n end\n  proof dep_refl do refl end\nend\n";
+
+    fn write(root: &Path, file: &str, content: &str) {
+        let path = root.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    fn manifest(root: &Path, name: &str, extra: &str) {
+        write(
+            root,
+            "mesh.toml",
+            &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n{extra}"),
+        );
+    }
+
+    fn fixture(workspace: &Path) -> PathBuf {
+        let app = workspace.join("app");
+        let dep = workspace.join("dep");
+        manifest(&app, "app_pkg", "[dependencies]\ndep = { path = \"../dep\" }\n[verify]\nlaw_roots = [\"laws\", \"laws/nested\"]\n");
+        manifest(&dep, "dep_pkg", "");
+        write(&app, "flags.mpl", &format!("{FLAGS}{EMBED}"));
+        write(&dep, "helper.mpl", DEP);
+        write(&app, "laws/a/same.law", &format!("# note 😃\n{KEEP}"));
+        write(&app, "laws/b/same.law", FLIP);
+        write(
+            &app,
+            "laws/nested/props.law",
+            "logic\ntheorem props_refl(n :: Nat) do n == n end\nproof props_refl do refl end\n",
+        );
+        app
+    }
+
+    fn original(frozen: &FrozenProject) -> Analysis {
+        let result =
+            frontend::check_frozen(frozen, FrozenTarget::Original, &WorkControl::cli()).unwrap();
+        assert!(!result.has_errors(), "{:?}", result.diagnostics);
+        result.analysis.unwrap()
+    }
+
+    fn disk_collection(root: &Path) -> (Vec<String>, CollectedLawSources) {
+        let result = frontend::check(frontend::Target::Project { root }, &CheckOptions::cli());
+        assert!(!result.has_errors(), "{:?}", result.diagnostics);
+        let analysis = result.analysis.unwrap();
+        let inventory = laws::discover(root, analysis.manifest.as_ref()).unwrap();
+        let mut reporter = Reporter::stderr(mesh_diagnostics::Format::Json);
+        let parsed = parse_law_files(root, &inventory.paths, &mut reporter).unwrap();
+        let collected = collect_law_sources(
+            &analysis.manifest.as_ref().unwrap().package.name,
+            &analysis.project,
+            &analysis.checked,
+            &analysis.files,
+            parsed,
+        )
+        .unwrap();
+        (
+            inventory
+                .roots
+                .iter()
+                .map(|root| portable_path(root).unwrap())
+                .collect(),
+            collected,
+        )
+    }
+
+    fn relative_identity(path: &str, workspace: &Path) -> String {
+        let absolute = portable_path(workspace).unwrap();
+        path.strip_prefix(&format!("{absolute}/"))
+            .unwrap_or(path)
+            .to_owned()
+    }
+
+    fn location_identity(location: &Location, workspace: &Path) -> (String, u32, u32, u32, u32) {
+        (
+            relative_identity(&location.path, workspace),
+            location.line,
+            location.column,
+            location.start,
+            location.end,
+        )
+    }
+
+    fn entry_identity(
+        entry: &InventoryEntry,
+        workspace: &Path,
+    ) -> impl std::fmt::Debug + PartialEq {
+        (
+            entry.target.clone(),
+            entry.legacy_target.clone(),
+            entry.access.as_str(),
+            entry.requirement_digest.clone(),
+            location_identity(&entry.location, workspace),
+            location_identity(&entry.declaration, workspace),
+        )
+    }
+
+    fn same_inventory(
+        frozen: &FrozenLawBinding,
+        collected: &CollectedLawSources,
+        workspace: &Path,
+        saved_workspace: &Path,
+    ) {
+        assert_eq!(
+            frozen.bound_laws().keys().collect::<Vec<_>>(),
+            collected.bound.keys().collect::<Vec<_>>()
+        );
+        for (key, law) in frozen.bound_laws() {
+            let saved = &collected.bound[key];
+            assert_eq!(
+                entry_identity(&law.entry, workspace),
+                entry_identity(&saved.entry, saved_workspace)
+            );
+            assert_eq!(law.symbol, saved.symbol);
+            assert_eq!(law.source_symbol, saved.source_symbol);
+            assert_eq!(law.module_id, saved.module_id);
+        }
+        let actual = frozen.theorem_groups().unwrap();
+        let expected = collected
+            .logic
+            .inventory(frozen.inputs().root_package_name())
+            .unwrap();
+        assert_eq!(actual.len(), expected.len());
+        for (actual, expected) in actual.iter().zip(&expected) {
+            assert_eq!(actual.theorems.len(), expected.theorems.len());
+            for (actual, expected) in actual.theorems.iter().zip(&expected.theorems) {
+                assert_eq!(
+                    entry_identity(&actual.entry, workspace),
+                    entry_identity(&expected.entry, saved_workspace)
+                );
+                assert_eq!(
+                    actual
+                        .proof_location
+                        .as_ref()
+                        .map(|loc| location_identity(loc, workspace)),
+                    expected
+                        .proof_location
+                        .as_ref()
+                        .map(|loc| location_identity(loc, saved_workspace))
+                );
+            }
+        }
+        same_sources(
+            frozen.diagnostic_sources(),
+            &collected.diagnostic_sources,
+            workspace,
+            saved_workspace,
+        );
+    }
+
+    fn same_sources(
+        actual: &BTreeMap<String, SourceFile>,
+        expected: &BTreeMap<String, SourceFile>,
+        workspace: &Path,
+        saved_workspace: &Path,
+    ) {
+        assert_eq!(actual.len(), expected.len());
+        let expected: BTreeMap<_, _> = expected
+            .iter()
+            .map(|(key, file)| (relative_identity(key, saved_workspace), file))
+            .collect();
+        for (key, file) in actual {
+            let saved = expected[&relative_identity(key, workspace)];
+            assert_eq!(
+                file.path().strip_prefix(workspace).unwrap(),
+                saved.path().strip_prefix(saved_workspace).unwrap()
+            );
+            assert_eq!(file.text(), saved.text());
+            let text = file.text().unwrap();
+            for offset in text
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain(std::iter::once(text.len()))
+            {
+                assert_eq!(
+                    file.utf16_position(offset as u32),
+                    saved.utf16_position(offset as u32)
+                );
+            }
+        }
+    }
+
+    fn inventory_identity(
+        binding: &FrozenLawBinding,
+        workspace: &Path,
+    ) -> impl std::fmt::Debug + PartialEq {
+        (
+            binding
+                .bound_laws()
+                .values()
+                .map(|law| entry_identity(&law.entry, workspace))
+                .collect::<Vec<_>>(),
+            binding
+                .theorem_groups()
+                .unwrap()
+                .into_iter()
+                .map(|group| {
+                    group
+                        .theorems
+                        .into_iter()
+                        .map(|theorem| {
+                            (
+                                entry_identity(&theorem.entry, workspace),
+                                theorem
+                                    .proof_location
+                                    .as_ref()
+                                    .map(|loc| location_identity(loc, workspace)),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    #[test]
+    fn frozen_law_sources_match_cli_binding_inventory_and_need_no_disk_reread() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().canonicalize().unwrap();
+        let app = fixture(&workspace);
+        let work = WorkControl::cli();
+        let frozen = FrozenProject::capture(&app, &BTreeMap::new(), &work).unwrap();
+        let analysis = original(&frozen);
+        let binding = collect_frozen_law_sources(&frozen, &analysis, &work).unwrap();
+        let (roots, disk) = disk_collection(&app);
+        assert_eq!(binding.inputs().portable_law_roots(), roots);
+        same_inventory(&binding, &disk, &workspace, &workspace);
+        assert_eq!(
+            binding
+                .bound_laws()
+                .keys()
+                .map(|(_, name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            ["flip", "keep"]
+        );
+        let groups = binding.theorem_groups().unwrap();
+        assert_eq!(
+            groups
+                .iter()
+                .map(|group| group
+                    .theorems
+                    .iter()
+                    .map(|t| (
+                        t.entry.target.package.as_str(),
+                        t.entry.target.function.as_str()
+                    ))
+                    .collect::<Vec<_>>())
+                .collect::<Vec<_>>(),
+            [
+                vec![("app_pkg", "embed_refl"), ("app_pkg", "props_refl")],
+                vec![("dep_pkg", "dep_refl")]
+            ]
+        );
+        let source = &binding.diagnostic_sources()["laws/a/same.law"];
+        assert_eq!(
+            source.utf16_position("# note 😃".len() as u32),
+            Some((0, 9))
+        );
+
+        write(&app, "laws/a/same.law", KEEP);
+        fs::remove_file(app.join("laws/b/same.law")).unwrap();
+        fs::remove_file(workspace.join("dep/mesh.toml")).unwrap();
+        let manifests = OwnerManifestSource::Frozen(&frozen);
+        assert_eq!(manifests.package_name(&app).unwrap(), "app_pkg");
+        assert_eq!(
+            manifests.package_name(&workspace.join("dep")).unwrap(),
+            "dep_pkg"
+        );
+        let captured_groups = binding
+            .collected
+            .logic
+            .inventory_with_manifest_source("app_pkg", manifests)
+            .unwrap();
+        let group_targets = |groups: Vec<logic::PackageTheorems<'_>>| {
+            groups
+                .into_iter()
+                .map(|group| {
+                    group
+                        .theorems
+                        .into_iter()
+                        .map(|t| t.entry.target)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(group_targets(captured_groups), group_targets(groups));
+        let again = collect_frozen_law_sources(&frozen, &analysis, &work).unwrap();
+        assert_eq!(again.inputs(), binding.inputs());
+        assert_eq!(
+            inventory_identity(&again, &workspace),
+            inventory_identity(&binding, &workspace)
+        );
+        same_sources(
+            again.diagnostic_sources(),
+            binding.diagnostic_sources(),
+            &workspace,
+            &workspace,
+        );
+    }
+
+    #[test]
+    fn frozen_law_sources_overlay_and_virtual_law_match_saved_equivalent_without_disk_writes() {
+        let temp = tempfile::tempdir().unwrap();
+        let saved = tempfile::tempdir().unwrap();
+        let workspace = temp.path().canonicalize().unwrap();
+        let saved_workspace = saved.path().canonicalize().unwrap();
+        let app = fixture(&workspace);
+        let saved_app = fixture(&saved_workspace);
+        let flags = format!("# edited root\n{FLAGS}{EMBED}");
+        let dep = format!("# edited dependency\n{DEP}");
+        let keep = format!("# edited 😃\n# note 😃\n{KEEP}");
+        let virtual_law = "logic\n# note 😃\ntheorem virtual_refl(n :: Nat) do n == n end\nproof virtual_refl do refl end\n";
+        let edits = [
+            ("app/flags.mpl", flags.as_str()),
+            ("dep/helper.mpl", dep.as_str()),
+            ("app/laws/a/same.law", keep.as_str()),
+            ("app/laws/nested/virtual.law", virtual_law),
+        ];
+        let before: Vec<_> = edits
+            .iter()
+            .map(|(path, _)| fs::read_to_string(workspace.join(path)).ok())
+            .collect();
+        let overlays: BTreeMap<_, Arc<str>> = edits
+            .iter()
+            .map(|(path, text)| (workspace.join(path), Arc::from(*text)))
+            .collect();
+        for (path, text) in edits {
+            write(&saved_workspace, path, text);
+        }
+        let work = WorkControl::cli();
+        let frozen = FrozenProject::capture(&app, &overlays, &work).unwrap();
+        let binding = collect_frozen_law_sources(&frozen, &original(&frozen), &work).unwrap();
+        let (roots, disk) = disk_collection(&saved_app);
+        assert_eq!(binding.inputs().portable_law_roots(), roots);
+        same_inventory(&binding, &disk, &workspace, &saved_workspace);
+        assert_eq!(
+            binding
+                .inputs()
+                .files()
+                .iter()
+                .find(|file| file.portable_path() == "laws/a/same.law")
+                .unwrap()
+                .origin(),
+            FrozenLawOrigin::OpenOverlay
+        );
+        assert_eq!(
+            binding
+                .inputs()
+                .files()
+                .iter()
+                .find(|file| file.portable_path() == "laws/nested/virtual.law")
+                .unwrap()
+                .origin(),
+            FrozenLawOrigin::VirtualOverlay
+        );
+        assert_eq!(
+            binding.diagnostic_sources()["laws/a/same.law"]
+                .utf16_position("# edited 😃".len() as u32),
+            Some((0, 11))
+        );
+        assert_eq!(
+            before,
+            edits
+                .iter()
+                .map(|(path, _)| fs::read_to_string(workspace.join(path)).ok())
+                .collect::<Vec<_>>()
+        );
+        assert!(!app.join("laws/nested/virtual.law").exists());
+    }
+
+    #[test]
+    fn frozen_law_sources_preserve_ordinary_parse_bind_diagnostics_and_neutral_empty_inventory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        manifest(&root, "app_pkg", "");
+        write(&root, "flags.mpl", FLAGS);
+        let work = WorkControl::cli();
+        let empty = FrozenProject::capture(&root, &BTreeMap::new(), &work).unwrap();
+        let analysis = original(&empty);
+        let empty = collect_frozen_law_sources(&empty, &analysis, &work).unwrap();
+        assert!(empty.inputs().is_empty());
+        assert!(empty.bound_laws().is_empty());
+        assert!(empty.theorem_groups().unwrap().is_empty());
+
+        let mismatch = "# note 😃\nfrom Flags import keep\nlaw keep(x :: Int) -> Int do x end\n";
+        write(&root, "keep.law", mismatch);
+        let frozen = FrozenProject::capture(&root, &BTreeMap::new(), &work).unwrap();
+        let result = frontend::check(
+            frontend::Target::Project { root: &root },
+            &CheckOptions::cli(),
+        );
+        assert!(!result.has_errors(), "{:?}", result.diagnostics);
+        let analysis = result.analysis.unwrap();
+        let paths = laws::discover(&root, analysis.manifest.as_ref())
+            .unwrap()
+            .paths;
+        let parsed = parse_law_files(
+            &root,
+            &paths,
+            &mut Reporter::stderr(mesh_diagnostics::Format::Json),
+        )
+        .unwrap();
+        let Err(disk) = collect_law_sources(
+            "app_pkg",
+            &analysis.project,
+            &analysis.checked,
+            &analysis.files,
+            parsed,
+        ) else {
+            panic!("expected a signature mismatch")
+        };
+        let Err(FrozenLawCollectError::Diagnostic(actual)) =
+            collect_frozen_law_sources(&frozen, &original(&frozen), &work)
+        else {
+            panic!("expected a frozen signature mismatch")
+        };
+        assert_eq!(actual.code(), Code::LawSignatureMismatch);
+        assert_eq!(actual.code(), disk.code());
+        assert_eq!(actual.message(), disk.message());
+        assert_eq!(actual.span(), disk.span());
+        let file = actual.file().unwrap();
+        let saved = disk.file().unwrap();
+        assert_eq!(file.path(), root.join("keep.law"));
+        assert_eq!(file.path(), saved.path());
+        assert_eq!(file.text(), Some(mismatch));
+        assert_eq!(file.text(), saved.text());
+        assert_eq!(
+            file.utf16_position(actual.span().unwrap().start),
+            saved.utf16_position(disk.span().unwrap().start)
+        );
+    }
+
+    #[test]
+    fn frozen_law_sources_defer_under_editor_work_control_and_reject_test_or_mismatched_analysis() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().canonicalize().unwrap();
+        let root = workspace.join("app");
+        manifest(&root, "app_pkg", "");
+        write(&root, "flags.mpl", FLAGS);
+        write(&root, "keep.law", KEEP);
+        let test = Path::new("tests/flags.test.mpl");
+        write(
+            &root,
+            test.to_str().unwrap(),
+            "test(\"keep\") do\n  assert(true)\nend\n",
+        );
+        let cli = WorkControl::cli();
+        let frozen = FrozenProject::capture_test(&root, test, &BTreeMap::new(), &cli).unwrap();
+        let analysis = original(&frozen);
+        let cancelled = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let editor = WorkControl::editor(&cancelled, deadline, 100);
+        assert!(matches!(
+            collect_frozen_law_sources(&frozen, &analysis, &editor),
+            Err(FrozenLawCollectError::Deferred(
+                FrozenLawStage::ParseAndBind
+            ))
+        ));
+        let used = 100 - editor.remaining_allowance().unwrap();
+        let exact = WorkControl::editor(&cancelled, deadline, used);
+        assert!(matches!(
+            collect_frozen_law_sources(&frozen, &analysis, &exact),
+            Err(FrozenLawCollectError::Deferred(
+                FrozenLawStage::ParseAndBind
+            ))
+        ));
+        assert_eq!(exact.remaining_allowance(), Some(0));
+        let limited = WorkControl::editor(&cancelled, deadline, used - 1);
+        let expired = WorkControl::editor(&cancelled, Instant::now(), 100);
+        for (work, expected) in [
+            (limited, WorkStopped::Allowance),
+            (expired, WorkStopped::Deadline),
+        ] {
+            assert!(
+                matches!(collect_frozen_law_sources(&frozen, &analysis, &work), Err(FrozenLawCollectError::Stopped(reason)) if reason == expected)
+            );
+            assert_eq!(work.checkpoint(), Err(expected));
+        }
+        cancelled.store(true, Ordering::Release);
+        let work = WorkControl::editor(&cancelled, deadline, 100);
+        assert!(matches!(
+            collect_frozen_law_sources(&frozen, &analysis, &work),
+            Err(FrozenLawCollectError::Stopped(WorkStopped::Cancelled))
+        ));
+
+        let selected = frontend::check_frozen(&frozen, FrozenTarget::SelectedTest, &cli).unwrap();
+        assert!(!selected.has_errors(), "{:?}", selected.diagnostics);
+        assert!(matches!(
+            collect_frozen_law_sources(&frozen, &selected.analysis.unwrap(), &cli),
+            Err(FrozenLawCollectError::Deferred(
+                FrozenLawStage::TestAnalysisNotAllowed
+            ))
+        ));
+        for (dir, name, expected) in [
+            (
+                "other",
+                "other_pkg",
+                FrozenLawStage::PackageManifestMismatch,
+            ),
+            (
+                "same_name",
+                "app_pkg",
+                FrozenLawStage::AnalysisProjectMismatch,
+            ),
+        ] {
+            let other = workspace.join(dir);
+            manifest(&other, name, "");
+            write(&other, "flags.mpl", FLAGS);
+            let other = FrozenProject::capture(&other, &BTreeMap::new(), &cli).unwrap();
+            assert!(
+                matches!(collect_frozen_law_sources(&frozen, &original(&other), &cli), Err(FrozenLawCollectError::Deferred(stage)) if stage == expected)
+            );
+        }
     }
 }

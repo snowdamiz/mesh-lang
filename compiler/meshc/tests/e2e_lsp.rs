@@ -572,6 +572,15 @@ impl LspSession {
         diagnostics
     }
 
+    fn diagnostics_at(&mut self, uri: &str, version: Option<i32>, phase: &str) -> Vec<Value> {
+        let message = self.recv_matching(phase, |m| {
+            m["method"] == "textDocument/publishDiagnostics"
+                && m["params"]["uri"] == uri
+                && m["params"]["version"] == json!(version)
+        });
+        message["params"]["diagnostics"].as_array().unwrap().clone()
+    }
+
     fn stderr_output(&self) -> String {
         self.stderr.lock().unwrap().clone()
     }
@@ -1218,4 +1227,950 @@ fn a2_f10_lsp_test_support_and_stdio_usage_diagnostics() {
     assert_eq!(a2_codes(&diagnostics), ["E0004", "E0034"]);
     session.request_without_params("shutdown");
     assert!(session.exits_within(Duration::from_secs(5)));
+}
+
+#[test]
+fn lsp_build_declaration_diagnostics_follow_overlay() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let manifest = package_manifest("declaration-diagnostics", "main.mpl");
+    let main = "@export(\"editor_echo\")\npub fn first(request :: Bytes) -> Bytes ! String do\n  Ok(request)\nend\nfn main() do nil end\n";
+    let helper = "@export(\"editor_other\")\npub fn second(request :: Bytes) -> Bytes ! String do\n  Ok(request)\nend\n";
+    let duplicate = helper.replace("editor_other", "editor_echo");
+    write_file(&root.join("mesh.toml"), &manifest).unwrap();
+    write_file(&root.join("main.mpl"), main).unwrap();
+    write_file(&root.join("helper.mpl"), &duplicate).unwrap();
+    let build = Command::new(meshc_bin())
+        .args(["build", "--json"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(!build.status.success());
+    let cli: Value = serde_json::from_slice(&build.stderr).unwrap();
+    assert_eq!(cli["code"], "E0108");
+    write_file(&root.join("helper.mpl"), helper).unwrap();
+
+    let main_uri = file_uri(&root.join("main.mpl"));
+    let helper_uri = file_uri(&root.join("helper.mpl"));
+    let mut session = LspSession::new(
+        &root,
+        artifact_dir("build-declaration-overlay"),
+        "declarations",
+    );
+    session.request(
+        "initialize",
+        json!({"processId": null, "rootUri": file_uri(&root), "capabilities": {}}),
+    );
+    session.notify("initialized", json!({}));
+    session.notify("textDocument/didOpen", json!({"textDocument": {"uri": main_uri, "languageId": "mesh", "version": 1, "text": main}}));
+    assert!(session
+        .diagnostics_at(&main_uri, Some(1), "clean entry")
+        .is_empty());
+    session.notify("textDocument/didOpen", json!({"textDocument": {"uri": helper_uri, "languageId": "mesh", "version": 1, "text": helper}}));
+    assert!(session
+        .diagnostics_at(&helper_uri, Some(1), "clean helper")
+        .is_empty());
+    session.notify("textDocument/didChange", json!({"textDocument": {"uri": helper_uri, "version": 2}, "contentChanges": [{"text": duplicate}]}));
+    let diagnostics = session.diagnostics_at(&main_uri, Some(1), "unsaved duplicate");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    let editor = &diagnostics[0];
+    assert_eq!(editor["code"], cli["code"]);
+    assert!(editor["message"]
+        .as_str()
+        .unwrap()
+        .starts_with(cli["message"].as_str().unwrap()));
+    assert_eq!(editor["range"]["start"], json!({"line": 0, "character": 0}));
+    assert_eq!(
+        editor["relatedInformation"][0]["location"]["uri"],
+        helper_uri
+    );
+    session.notify("textDocument/didChange", json!({"textDocument": {"uri": helper_uri, "version": 3}, "contentChanges": [{"text": helper}]}));
+    assert!(session
+        .diagnostics_at(&main_uri, Some(1), "restored declaration")
+        .is_empty());
+    assert_eq!(fs::read_to_string(root.join("helper.mpl")).unwrap(), helper);
+    // Several ordinary typing updates may supersede a preparation scan. The
+    // final generation must publish the clean text, not a stale duplicate.
+    for version in 4..=9 {
+        let text = if version % 2 == 0 {
+            duplicate.as_str()
+        } else {
+            helper
+        };
+        session.notify("textDocument/didChange", json!({"textDocument": {"uri": helper_uri, "version": version}, "contentChanges": [{"text": text}]}));
+    }
+    let latest = session.recv_matching("latest overlay version", |m| {
+        m["method"] == "textDocument/publishDiagnostics"
+            && m["params"]["uri"] == helper_uri
+            && m["params"]["version"] == 9
+    });
+    assert_eq!(latest["params"]["diagnostics"], json!([]));
+    let messages_before_latest = session.pending.len();
+    // Verify the actual diagnostic URI with a distinct current editor
+    // version, not just the clean helper which never owned the collision.
+    session.notify("textDocument/didChange", json!({"textDocument": {"uri": main_uri, "version": 2}, "contentChanges": [{"text": main}]}));
+    assert!(session
+        .diagnostics_at(&main_uri, Some(2), "current entry after burst")
+        .is_empty());
+    assert!(
+        session
+            .pending
+            .iter()
+            .skip(messages_before_latest)
+            .all(|m| {
+                m["method"] != "textDocument/publishDiagnostics"
+                    || m["params"]["uri"] != main_uri
+                    || m["params"]["diagnostics"]
+                        .as_array()
+                        .is_some_and(|ds| ds.iter().all(|d| d["code"] != "E0108"))
+            }),
+        "stale collision arrived after the final helper generation"
+    );
+    let hover = session.request(
+        "textDocument/hover",
+        json!({"textDocument": {"uri": helper_uri}, "position": {"line": 2, "character": 5}}),
+    );
+    assert!(hover["result"].is_object(), "{hover:?}");
+    session.notify(
+        "textDocument/didClose",
+        json!({"textDocument": {"uri": helper_uri}}),
+    );
+    // Close the overlay and let a saved, closed module change. The current
+    // project owner must recheck from disk when the watcher reports it.
+    session.recv_matching("entry after helper close", |m| {
+        m["method"] == "textDocument/publishDiagnostics"
+            && m["params"]["uri"] == main_uri
+            && m["params"]["version"] == 2
+            && m["params"]["diagnostics"] == json!([])
+    });
+    write_file(&root.join("helper.mpl"), &duplicate).unwrap();
+    session.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes": [{"uri": helper_uri, "type": 2}]}),
+    );
+    let saved = session.recv_matching("saved closed module collision", |m| {
+        m["method"] == "textDocument/publishDiagnostics"
+            && m["params"]["uri"] == main_uri
+            && m["params"]["version"] == 2
+            && m["params"]["diagnostics"]
+                .as_array()
+                .is_some_and(|ds| ds.iter().any(|d| d["code"] == "E0108"))
+    });
+    assert_eq!(saved["params"]["diagnostics"][0]["code"], "E0108");
+    write_file(&root.join("helper.mpl"), helper).unwrap();
+    session.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes": [{"uri": helper_uri, "type": 2}]}),
+    );
+    assert!(session
+        .diagnostics_at(&main_uri, Some(2), "saved repair")
+        .is_empty());
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 3);
+}
+
+#[test]
+fn lsp_law_only_open_reports_incomplete_coverage_without_mesh_queries() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    write_file(
+        &root.join("mesh.toml"),
+        &package_manifest("editor-law-syntax", "main.mpl"),
+    )
+    .unwrap();
+    write_file(&root.join("main.mpl"), "fn main() do nil end\n").unwrap();
+    let path = root.join("identity.law");
+    let mut session = LspSession::new(&root, artifact_dir("law-only-syntax"), "law-only");
+    session.request(
+        "initialize",
+        json!({"processId": null, "rootUri": file_uri(&root), "capabilities": {}}),
+    );
+    session.notify("initialized", json!({}));
+    let logic = "logic\ntheorem reflexive(n :: Nat) do n == n end\nproof reflexive do refl end\n";
+    let result = "from Helper import identity\nlaw identity(n :: Int) -> Int do n end\n";
+    write_file(
+        &root.join("helper.mpl"),
+        "pub fn identity(n :: Int) -> Int do n end\n",
+    )
+    .unwrap();
+    for (uri, language, valid, broken, code) in [
+        (
+            file_uri(&path),
+            "mesh-law",
+            logic,
+            "logic\ntheorem reflexive(n :: Nat) do n == n\n",
+            "P0301",
+        ),
+        (
+            "untitled:Untitled-1".to_string(),
+            "mesh-law",
+            result,
+            "from Helper import identity\nlaw identity(n :: Int) -> Int do n\n",
+            "P0201",
+        ),
+        (
+            file_uri(&root.join("draft.txt")),
+            "mesh-law",
+            result,
+            "from Helper import identity\nlaw identity(n :: Int) -> Int do n\n",
+            "P0201",
+        ),
+    ] {
+        session.notify("textDocument/didOpen", json!({"textDocument": {"uri": uri, "languageId": language, "version": 1, "text": broken}}));
+        let diagnostics = session.diagnostics_at(&uri, Some(1), "written law syntax error");
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0]["code"], code);
+        let notice = session.recv_matching("law coverage notice", |m| {
+            m["method"] == "window/logMessage"
+                && m["params"]["message"].as_str().is_some_and(|text| {
+                    text.starts_with(&uri)
+                        && text.contains(
+                            "Standalone law discovery, binding and native verification not run",
+                        )
+                })
+        });
+        assert!(notice["params"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Written law syntax checked"));
+        session.notify("textDocument/didChange", json!({"textDocument": {"uri": uri, "version": 2}, "contentChanges": [{"text": valid}]}));
+        assert!(session
+            .diagnostics_at(&uri, Some(2), "written law syntax repaired")
+            .is_empty());
+        let hover = session.request(
+            "textDocument/hover",
+            json!({"textDocument": {"uri": uri}, "position": {"line": 1, "character": 8}}),
+        );
+        assert!(hover["result"].is_null());
+        let format = session.request(
+            "textDocument/formatting",
+            json!({"textDocument": {"uri": uri}, "options": {"tabSize": 2, "insertSpaces": true}}),
+        );
+        assert!(format["result"].is_null());
+        session.notify("textDocument/didChange", json!({"textDocument": {"uri": uri, "version": 3}, "contentChanges": [{"text": broken}]}));
+        let diagnostics = session.diagnostics_at(&uri, Some(3), "written law syntax error again");
+        assert_eq!(diagnostics[0]["code"], code);
+        session.notify(
+            "textDocument/didClose",
+            json!({"textDocument": {"uri": uri}}),
+        );
+        assert!(session
+            .diagnostics_at(&uri, None, "law close clear")
+            .is_empty());
+        assert!(!session
+            .pending
+            .iter()
+            .any(|m| m["method"] == "window/logMessage"
+                && m["params"]["message"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with(&uri))));
+    }
+    assert!(!path.exists());
+    assert!(!root.join("draft.txt").exists());
+}
+
+#[test]
+fn lsp_fileless_cluster_diagnostic_uses_manifest_and_clears() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let manifest = root.join("mesh.toml");
+    write_file(
+        &manifest,
+        &package_manifest("editor-route-counts", "main.mpl"),
+    )
+    .unwrap();
+    let handler =
+        "pub fn handle(_req :: Request) -> Response do\n  HTTP.response(200, \"ok\")\nend\n";
+    let main = "from Handler import handle\nfn main() do\n  let _ = HTTP.router() |> HTTP.on_get(\"/one\", HTTP.clustered(2, handle))\nend\n";
+    let router = "from Handler import handle\npub fn build() do\n  HTTP.router() |> HTTP.on_get(\"/two\", HTTP.clustered(3, handle))\nend\n";
+    let fixed = main.replace("HTTP.clustered(2, handle)", "HTTP.clustered(3, handle)");
+    let path = root.join("main.mpl");
+    write_file(&path, main).unwrap();
+    write_file(&root.join("handler.mpl"), handler).unwrap();
+    write_file(&root.join("router.mpl"), router).unwrap();
+    let cli = Command::new(meshc_bin())
+        .args(["build", "--json"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(!cli.status.success());
+    let stderr = String::from_utf8_lossy(&cli.stderr);
+    assert!(
+        stderr
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|d| d["code"] == "CFG0001"),
+        "{stderr}"
+    );
+    let uri = file_uri(&path);
+    let manifest_uri = file_uri(&manifest);
+    let mut session = LspSession::new(&root, artifact_dir("cluster-manifest-anchor"), "cluster");
+    session.request(
+        "initialize",
+        json!({"processId": null, "rootUri": file_uri(&root), "capabilities": {}}),
+    );
+    session.notify("initialized", json!({}));
+    session.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": uri, "languageId": "mesh", "version": 1, "text": main}}),
+    );
+    let diagnostics =
+        session.diagnostics_at(&manifest_uri, None, "fileless preparation diagnostic");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0]["code"], "CFG0001");
+    assert_eq!(
+        diagnostics[0]["range"],
+        json!({"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}})
+    );
+    session.notify(
+        "textDocument/didChange",
+        json!({"textDocument": {"uri": uri, "version": 2}, "contentChanges": [{"text": fixed}]}),
+    );
+    assert!(session
+        .diagnostics_at(&manifest_uri, None, "fileless preparation repair")
+        .is_empty());
+    session.diagnostics_at(&uri, Some(2), "current source version");
+    session.notify(
+        "textDocument/didChange",
+        json!({"textDocument": {"uri": uri, "version": 3}, "contentChanges": [{"text": main}]}),
+    );
+    assert_eq!(
+        session.diagnostics_at(&manifest_uri, None, "fileless preparation restored")[0]["code"],
+        "CFG0001"
+    );
+    session.notify(
+        "textDocument/didClose",
+        json!({"textDocument": {"uri": uri}}),
+    );
+    assert!(session
+        .diagnostics_at(&manifest_uri, None, "last owner close clear")
+        .is_empty());
+    assert_eq!(fs::read_to_string(&path).unwrap(), main);
+}
+
+#[test]
+fn lsp_test_declaration_diagnostics_use_written_source() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    write_file(
+        &root.join("mesh.toml"),
+        &package_manifest("editor-test-declarations", "main.mpl"),
+    )
+    .unwrap();
+    write_file(&root.join("main.mpl"), "fn main() do nil end\n").unwrap();
+    let helper = "@export(\"editor_echo\")\npub fn first(request :: Bytes) -> Bytes ! String do\n  Ok(request)\nend\n";
+    write_file(&root.join("helper.mpl"), helper).unwrap();
+    let test = "describe(\"math\") do\n  test(\"identity\") do\n    assert(true)\n  end\nend\n\n@export(\"editor_echo\")\npub fn second(request :: Bytes) -> Bytes ! String do\n  Ok(request)\nend\n";
+    let test_path = root.join("example.test.mpl");
+    write_file(&test_path, test).unwrap();
+    let uri = file_uri(&test_path);
+    let helper_uri = file_uri(&root.join("helper.mpl"));
+    let mut session = LspSession::new(
+        &root,
+        artifact_dir("test-declaration-map"),
+        "test-declarations",
+    );
+    session.request(
+        "initialize",
+        json!({"processId": null, "rootUri": file_uri(&root), "capabilities": {}}),
+    );
+    session.notify("initialized", json!({}));
+    session.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": uri, "languageId": "mesh", "version": 1, "text": test}}),
+    );
+    let message = session.recv_matching("test declaration collision", |m| {
+        m["method"] == "textDocument/publishDiagnostics"
+            && m["params"]["diagnostics"]
+                .as_array()
+                .is_some_and(|ds| ds.iter().any(|d| d["code"] == "E0108"))
+    });
+    let diagnostic = message["params"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "E0108")
+        .unwrap();
+    let expected = json!({"line": 6, "character": 0});
+    // The declaration order may place either copy first. Whichever label
+    // points to the generated entry must be relocated to the written test.
+    if message["params"]["uri"] == uri {
+        assert_eq!(diagnostic["range"]["start"], expected);
+        assert_eq!(
+            diagnostic["relatedInformation"][0]["location"]["uri"],
+            helper_uri
+        );
+    } else {
+        assert_eq!(message["params"]["uri"], helper_uri);
+        assert_eq!(diagnostic["relatedInformation"][0]["location"]["uri"], uri);
+        assert_eq!(
+            diagnostic["relatedInformation"][0]["location"]["range"]["start"],
+            expected
+        );
+    }
+    assert_eq!(fs::read_to_string(&test_path).unwrap(), test);
+}
+
+#[test]
+fn lsp_law_only_project_captures_frozen_inputs_and_reports_incomplete_coverage() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let manifest = package_manifest("editor-deep-overlay", "main.mpl");
+    let main = "fn main() do nil end\n";
+    let helper = "pub fn identity(n :: Int) -> Int do n end\n";
+    let law = "from Helper import identity\nlaw identity(n :: Int) -> Int do n end\n";
+    for (path, text) in [
+        ("mesh.toml", manifest.as_str()),
+        ("main.mpl", main),
+        ("helper.mpl", helper),
+        ("identity.law", law),
+    ] {
+        write_file(&root.join(path), text).unwrap();
+    }
+    let uri = file_uri(&root.join("identity.law"));
+    let mut session = LspSession::new(&root, artifact_dir("deep-overlay"), "deep-overlay");
+    session.request("initialize", json!({"capabilities": {}}));
+    session.notify("initialized", json!({}));
+    session.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": uri, "languageId": "mesh-law", "version": 1, "text": law}}),
+    );
+    assert!(session
+        .diagnostics_at(&uri, Some(1), "immediate law syntax")
+        .is_empty());
+    let deep_notice = |session: &mut LspSession| {
+        let notice = session.recv_matching("deep overlay coverage", |message| {
+            message["method"] == "window/logMessage"
+                && message["params"]["message"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("deep generation"))
+        });
+        let message = notice["params"]["message"].as_str().unwrap();
+        assert!(message.starts_with(root.to_str().unwrap()));
+        assert!(message.contains("Deep diagnostics incomplete: frozen original-entry frontend checked and source and law inputs revalidated; build/test preparation, MIR and native proof checks not run."));
+        message.to_string()
+    };
+    let first = deep_notice(&mut session);
+    let changed_helper = "pub fn identity(n :: Int) -> Int do n + 0 end\n";
+    write_file(&root.join("helper.mpl"), changed_helper).unwrap();
+    session.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes": [{"uri": file_uri(&root.join("helper.mpl")), "type": 2}]}),
+    );
+    let next = deep_notice(&mut session);
+    assert_ne!(
+        first, next,
+        "saved source change must start a new project generation"
+    );
+    // A named unsaved law in a real reached directory can join the
+    // snapshot without a project/source write.
+    let new_uri = file_uri(&root.join("preview.law"));
+    session.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": new_uri, "languageId": "mesh-law", "version": 1, "text": law}}),
+    );
+    assert!(session
+        .diagnostics_at(&new_uri, Some(1), "unsaved law syntax")
+        .is_empty());
+    assert_ne!(next, deep_notice(&mut session));
+    session.notify(
+        "textDocument/didClose",
+        json!({"textDocument": {"uri": new_uri}}),
+    );
+    assert!(session
+        .diagnostics_at(&new_uri, None, "unsaved law close clear")
+        .is_empty());
+    deep_notice(&mut session);
+    session.notify(
+        "textDocument/didClose",
+        json!({"textDocument": {"uri": uri}}),
+    );
+    assert!(session
+        .diagnostics_at(&uri, None, "last law close clear")
+        .is_empty());
+    assert!(session
+        .request_without_params("shutdown")
+        .get("result")
+        .is_some());
+    assert!(session.exits_within(Duration::from_secs(5)));
+    let expected = [
+        ("mesh.toml", manifest.as_str()),
+        ("main.mpl", main),
+        ("helper.mpl", changed_helper),
+        ("identity.law", law),
+    ];
+    assert_eq!(fs::read_dir(&root).unwrap().count(), expected.len());
+    for (path, text) in expected {
+        assert_eq!(fs::read_to_string(root.join(path)).unwrap(), text);
+    }
+}
+
+#[test]
+fn lsp_frontend_worker_completes_and_supersedes_ordinary_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let manifest = package_manifest("editor-worker-frontend", "main.mpl");
+    let main = "fn main() do nil end\n";
+    let helper = "pub fn identity(n :: Int) -> Int do n end\n";
+    let law = "from Helper import identity\nlaw identity(n :: Int) -> Int do n end\n";
+    let files = [
+        ("mesh.toml", manifest.as_str()),
+        ("main.mpl", main),
+        ("helper.mpl", helper),
+        ("identity.law", law),
+    ];
+    for (path, source) in files {
+        write_file(&root.join(path), source).unwrap();
+    }
+    let uri = file_uri(&root.join("identity.law"));
+    let mut session = LspSession::new(&root, artifact_dir("frontend-worker"), "frontend-worker");
+    session.request("initialize", json!({"capabilities": {}}));
+    session.notify("initialized", json!({}));
+    let is_deep = |message: &Value| {
+        message["method"] == "window/logMessage"
+            && message["params"]["message"]
+                .as_str()
+                .is_some_and(|text| text.contains(" (deep generation "))
+    };
+    let completed = |session: &mut LspSession| -> u64 {
+        let message = session.recv_matching("isolated frontend completed", is_deep);
+        let text = message["params"]["message"].as_str().unwrap();
+        let (reported_root, rest) = text.split_once(" (deep generation ").unwrap();
+        let (generation, coverage) = rest.split_once("): ").unwrap();
+        assert_eq!(Path::new(reported_root), root.as_path());
+        // This notice is emitted only after a correlated frontend-finished reply,
+        // clean child exit, joined pipes and parent revalidation.
+        assert_eq!(coverage, "Deep diagnostics incomplete: frozen original-entry frontend checked and source and law inputs revalidated; build/test preparation, MIR and native proof checks not run.");
+        generation.parse().unwrap()
+    };
+    session.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": uri, "languageId": "mesh-law", "version": 1, "text": law}}),
+    );
+    assert!(session
+        .diagnostics_at(&uri, Some(1), "initial law syntax")
+        .is_empty());
+    let first = completed(&mut session);
+
+    for (version, edit) in [
+        (2, format!("# ordinary edit\n{law}")),
+        (3, format!("# revised edit\n{law}")),
+    ] {
+        session.notify(
+            "textDocument/didChange",
+            json!({"textDocument": {"uri": uri, "version": version}, "contentChanges": [{"text": edit}]}),
+        );
+        assert!(session
+            .diagnostics_at(&uri, Some(version), "edited law syntax")
+            .is_empty());
+    }
+    // A generation already published before the last edit is legal; after
+    // observing that edit's frontend publication only its deep job may win.
+    session.pending.retain(|message| {
+        if !is_deep(message) {
+            return true;
+        }
+        let text = message["params"]["message"].as_str().unwrap();
+        let (_, rest) = text.split_once(" (deep generation ").unwrap();
+        let (generation, _) = rest.split_once("): ").unwrap();
+        generation.parse::<u64>().unwrap() >= first + 2
+    });
+    assert_eq!(completed(&mut session), first + 2);
+
+    session.notify(
+        "textDocument/didChange",
+        json!({"textDocument": {"uri": uri, "version": 4}, "contentChanges": [{"text": law}]}),
+    );
+    assert!(session
+        .diagnostics_at(&uri, Some(4), "last law syntax")
+        .is_empty());
+    // Exit without a shutdown request, with another intent just admitted.
+    assert!(session.exits_within(Duration::from_secs(5)));
+    assert!(session.child.try_wait().unwrap().unwrap().success());
+    assert!(session.stderr_output().is_empty());
+    assert_eq!(fs::read_dir(&root).unwrap().count(), files.len());
+    for (path, source) in files {
+        assert_eq!(fs::read_to_string(root.join(path)).unwrap(), source);
+    }
+}
+
+#[test]
+fn lsp_frontend_worker_publishes_original_type_diagnostic_and_restores_saved_source() {
+    use mesh_pkg::frontend::{check, CheckOptions, Target};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let manifest = package_manifest("editor-worker-parity", "main.mpl");
+    let saved = "pub fn answer() -> Int do\n  \"one\"\nend\nfn main() do nil end\n";
+    let valid = "pub fn answer() -> Int do\n  1\nend\nfn main() do nil end\n";
+    let helper = "pub fn identity(n :: Int) -> Int do n end\n";
+    let law = "from Helper import identity\nlaw identity(n :: Int) -> Int do n end\n";
+    let files = [
+        ("mesh.toml", manifest.as_str()),
+        ("main.mpl", saved),
+        ("helper.mpl", helper),
+        ("identity.law", law),
+    ];
+    for (path, source) in files {
+        write_file(&root.join(path), source).unwrap();
+    }
+    let main_path = root.join("main.mpl");
+    let main_uri = file_uri(&main_path);
+    let law_uri = file_uri(&root.join("identity.law"));
+    let expected = check(Target::Project { root: &root }, &CheckOptions::cli());
+    let [diagnostic] = expected.diagnostics.as_slice() else {
+        panic!(
+            "expected an ordinary frontend type diagnostic: {:?}",
+            expected.diagnostics
+        );
+    };
+    assert_eq!(diagnostic.code(), mesh_diagnostics::Code::TypeMismatch);
+    assert_eq!(diagnostic.file().unwrap().path(), main_path);
+    assert_eq!(diagnostic.file().unwrap().text(), Some(saved));
+    let span = diagnostic.span().unwrap();
+    assert!(diagnostic.edits().is_empty());
+    let range = json!({
+        "start": a2_utf16_position(saved, span.start as usize),
+        "end": a2_utf16_position(saved, span.end as usize),
+    });
+    let mut message = format!("{}\nhelp: {}", diagnostic.message(), diagnostic.repair());
+    for note in diagnostic.notes() {
+        message.push_str("\nnote: ");
+        message.push_str(note);
+    }
+    let related: Vec<_> = diagnostic
+        .labels()
+        .iter()
+        .map(|label| {
+            let file = label.file().or_else(|| diagnostic.file()).unwrap();
+            let span = label.span();
+            let text = file.text().unwrap();
+            json!({
+                "location": {
+                    "uri": file_uri(file.path()),
+                    "range": {
+                        "start": a2_utf16_position(text, span.start as usize),
+                        "end": a2_utf16_position(text, span.end as usize),
+                    },
+                },
+                "message": label.message(),
+            })
+        })
+        .collect();
+    let mut session = LspSession::new(
+        &root,
+        artifact_dir("frontend-worker-parity"),
+        "frontend-worker-parity",
+    );
+    session.request("initialize", json!({"capabilities": {}}));
+    session.notify("initialized", json!({}));
+    let mut last_generation = 0;
+    let mut completed = |session: &mut LspSession, blocked: bool| {
+        let notice = session.recv_matching("original frontend terminal coverage", |message| {
+            message["method"] == "window/logMessage"
+                && message["params"]["message"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(" (deep generation "))
+        });
+        let text = notice["params"]["message"].as_str().unwrap();
+        let (reported_root, rest) = text.split_once(" (deep generation ").unwrap();
+        let (generation, coverage) = rest.split_once("): ").unwrap();
+        let generation: u64 = generation.parse().unwrap();
+        assert_eq!(Path::new(reported_root), root);
+        assert!(generation > last_generation);
+        last_generation = generation;
+        assert_eq!(
+            coverage,
+            if blocked {
+                "Deep diagnostics incomplete: frozen original-entry frontend blocked by source diagnostics and inputs revalidated; build/test preparation, MIR and native proof checks not run."
+            } else {
+                "Deep diagnostics incomplete: frozen original-entry frontend checked and source and law inputs revalidated; build/test preparation, MIR and native proof checks not run."
+            }
+        );
+    };
+    // Only a law is open. Its foundation syntax lane cannot produce the
+    // closed original Mesh file's type diagnostic.
+    session.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": law_uri, "languageId": "mesh-law", "version": 1, "text": law}}),
+    );
+    assert!(session
+        .diagnostics_at(&law_uri, Some(1), "law foundation")
+        .is_empty());
+    // completed() has received the terminal notice after its publications.
+    // Check the last publication for this version, not an earlier foundation
+    // result that might have been superseded by the deep phase.
+    let last_main_diagnostics = |session: &mut LspSession, version: Option<i32>| {
+        let mut last = None;
+        session.pending.retain(|m| {
+            if m["method"] == "textDocument/publishDiagnostics"
+                && m["params"]["uri"] == main_uri
+                && m["params"]["version"] == json!(version)
+            {
+                last = Some(m["params"]["diagnostics"].as_array().unwrap().clone());
+                false
+            } else {
+                true
+            }
+        });
+        last.expect("main diagnostics before terminal frontend coverage")
+    };
+    let closed_diagnostic = |session: &mut LspSession| {
+        let diagnostics = last_main_diagnostics(session, None);
+        assert_eq!(a2_codes(&diagnostics), ["E0001"]);
+        assert_eq!(diagnostics[0]["range"], range);
+        assert_eq!(diagnostics[0]["severity"], 1);
+        assert_eq!(diagnostics[0]["message"], message);
+        assert_eq!(
+            diagnostics[0]["relatedInformation"],
+            if related.is_empty() {
+                Value::Null
+            } else {
+                json!(related)
+            }
+        );
+        diagnostics[0].clone()
+    };
+    completed(&mut session, true);
+    let first = closed_diagnostic(&mut session);
+
+    session.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": main_uri, "languageId": "mesh", "version": 1, "text": valid}}),
+    );
+    completed(&mut session, false);
+    assert!(last_main_diagnostics(&mut session, Some(1)).is_empty());
+
+    let edited = format!("# ordinary source edit\n{saved}");
+    session.notify(
+        "textDocument/didChange",
+        json!({"textDocument": {"uri": main_uri, "version": 2}, "contentChanges": [{"text": edited}]}),
+    );
+    completed(&mut session, true);
+    let diagnostics = last_main_diagnostics(&mut session, Some(2));
+    assert_eq!(a2_codes(&diagnostics), ["E0001"]);
+    assert_eq!(
+        diagnostics[0]["range"],
+        json!({
+            "start": a2_utf16_position(&edited, span.start as usize + "# ordinary source edit\n".len()),
+            "end": a2_utf16_position(&edited, span.end as usize + "# ordinary source edit\n".len()),
+        })
+    );
+    session.notify(
+        "textDocument/didChange",
+        json!({"textDocument": {"uri": main_uri, "version": 3}, "contentChanges": [{"text": valid}]}),
+    );
+    completed(&mut session, false);
+    assert!(last_main_diagnostics(&mut session, Some(3)).is_empty());
+
+    session.notify(
+        "textDocument/didClose",
+        json!({"textDocument": {"uri": main_uri}}),
+    );
+    completed(&mut session, true);
+    assert_eq!(closed_diagnostic(&mut session), first);
+    assert_eq!(
+        session.request_without_params("shutdown")["result"],
+        Value::Null
+    );
+    assert!(session.exits_within(Duration::from_secs(5)));
+    assert!(session.child.try_wait().unwrap().unwrap().success());
+    assert!(session.stderr_output().is_empty());
+    assert_eq!(fs::read_dir(&root).unwrap().count(), files.len());
+    for (path, source) in files {
+        assert_eq!(fs::read_to_string(root.join(path)).unwrap(), source);
+    }
+}
+
+#[test]
+fn lsp_path_dependency_overlay_lock_watch_and_did_save_preserve_truthful_partial_status() {
+    use mesh_pkg::lockfile::{LockedPackage, Lockfile};
+    use std::collections::BTreeMap;
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let app = base.join("app");
+    let reader = base.join("reader");
+    let dep = base.join("dep");
+    let main = "fn main() do nil end\n";
+    let law = "from Helper import identity\nlaw identity(n :: Int) -> Int do n end\n";
+    let helper = "pub fn identity(n :: Int) -> Int do n end\n";
+    let open_helper = "pub fn identity(n :: Int) -> Int do n + 0 end\n";
+    let edited_helper = "pub fn identity(n :: Int) -> Int do n + 0 + 0 end\n";
+    let mut expected = BTreeMap::new();
+    let lock = Lockfile::new(vec![LockedPackage {
+        name: "dep".into(),
+        version: String::new(),
+        source: "../dep".into(),
+        revision: "local".into(),
+        sha256: None,
+    }])
+    .to_string()
+    .unwrap();
+    for (root, name) in [(&app, "app"), (&reader, "reader"), (&dep, "dep")] {
+        let mut manifest = package_manifest(name, "main.mpl");
+        if root != &dep {
+            manifest.push_str("[dependencies]\ndep = { path = \"../dep\" }\n");
+            expected.insert(root.join("identity.law"), law.to_string());
+            expected.insert(root.join("mesh.lock"), lock.clone());
+        }
+        expected.insert(root.join("mesh.toml"), manifest);
+        expected.insert(root.join("main.mpl"), main.to_string());
+    }
+    let helper_path = dep.join("helper.mpl");
+    expected.insert(helper_path.clone(), helper.to_string());
+    for (path, text) in &expected {
+        write_file(path, text).unwrap();
+    }
+
+    let app_uri = file_uri(&app.join("identity.law"));
+    let reader_uri = file_uri(&reader.join("identity.law"));
+    let helper_uri = file_uri(&helper_path);
+    let preview_path = app.join("preview.law");
+    let preview_uri = file_uri(&preview_path);
+    let mut session = LspSession::new(
+        &app,
+        artifact_dir("dependency-routing"),
+        "dependency-routing",
+    );
+    let init = session.request("initialize", json!({"capabilities": {}}));
+    assert_eq!(
+        init["result"]["capabilities"]["textDocumentSync"],
+        json!({"openClose": true, "change": 1, "save": true})
+    );
+    session.notify("initialized", json!({}));
+
+    let routed = "Deep diagnostics incomplete: frozen original-entry and path dependency frontend checked and source, dependency and law inputs revalidated; build/test preparation, MIR and native proof checks not run.";
+    let local = "Deep diagnostics incomplete: frozen original-entry frontend checked and source and law inputs revalidated; build/test preparation, MIR and native proof checks not run.";
+    let mut generations = BTreeMap::new();
+    let mut wait = |session: &mut LspSession, roots: &[&Path]| {
+        let mut remaining: std::collections::BTreeSet<_> = roots.iter().copied().collect();
+        while !remaining.is_empty() {
+            let notice = session.recv_matching("next deep generation", |message| {
+                message["method"] == "window/logMessage"
+                    && message["params"]["message"]
+                        .as_str()
+                        .is_some_and(|text| text.contains(" (deep generation "))
+            });
+            let message = notice["params"]["message"].as_str().unwrap();
+            let (root, rest) = message.split_once(" (deep generation ").unwrap();
+            let (generation, coverage) = rest.split_once("): ").unwrap();
+            let root = Path::new(root);
+            assert!(
+                remaining.remove(root),
+                "unexpected deep generation: {message}"
+            );
+            let generation: u64 = generation.parse().unwrap();
+            if let Some(previous) = generations.insert(root.to_path_buf(), generation) {
+                assert!(generation > previous, "stale deep generation: {message}");
+            } else {
+                assert!(generation > 0);
+            }
+            assert_eq!(coverage, if root == dep { local } else { routed });
+        }
+    };
+    for (root, uri) in [(&app, &app_uri), (&reader, &reader_uri)] {
+        session.notify(
+            "textDocument/didOpen",
+            json!({"textDocument": {"uri": uri, "languageId": "mesh-law", "version": 1, "text": law}}),
+        );
+        assert!(session
+            .diagnostics_at(uri, Some(1), "immediate law syntax")
+            .is_empty());
+        wait(&mut session, &[root]);
+    }
+
+    session.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": helper_uri, "languageId": "mesh", "version": 1, "text": open_helper}}),
+    );
+    assert!(session
+        .diagnostics_at(&helper_uri, Some(1), "dependency overlay open")
+        .is_empty());
+    wait(&mut session, &[&app, &reader, &dep]);
+    session.notify(
+        "textDocument/didChange",
+        json!({"textDocument": {"uri": helper_uri, "version": 2}, "contentChanges": [{"text": edited_helper}]}),
+    );
+    assert!(session
+        .diagnostics_at(&helper_uri, Some(2), "dependency overlay edit")
+        .is_empty());
+    wait(&mut session, &[&app, &reader, &dep]);
+    assert_eq!(fs::read_to_string(&helper_path).unwrap(), helper);
+
+    // Change only saved lockfile bytes, preserving the same valid lock.
+    let lock_path = app.join("mesh.lock");
+    let changed_lock = format!("{lock}\n");
+    write_file(&lock_path, &changed_lock).unwrap();
+    expected.insert(lock_path.clone(), changed_lock);
+    session.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes": [{"uri": file_uri(&lock_path), "type": 2}]}),
+    );
+    wait(&mut session, &[&app]);
+
+    session.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": preview_uri, "languageId": "mesh-law", "version": 1, "text": law}}),
+    );
+    assert!(session
+        .diagnostics_at(&preview_uri, Some(1), "virtual law syntax")
+        .is_empty());
+    wait(&mut session, &[&app]);
+    assert!(!preview_path.exists());
+    write_file(&preview_path, law).unwrap();
+    expected.insert(preview_path, law.to_string());
+    session.notify(
+        "textDocument/didSave",
+        json!({"textDocument": {"uri": preview_uri}}),
+    );
+    wait(&mut session, &[&app]);
+
+    // Last dependency document closes; both law-only readers rebuild from
+    // the saved helper, with no new membership or diagnostic publication.
+    session.notify(
+        "textDocument/didClose",
+        json!({"textDocument": {"uri": helper_uri}}),
+    );
+    assert!(session
+        .diagnostics_at(&helper_uri, None, "dependency close clear")
+        .is_empty());
+    wait(&mut session, &[&app, &reader]);
+    assert_eq!(fs::read_to_string(&helper_path).unwrap(), helper);
+
+    for (uri, roots) in [
+        (&preview_uri, &[app.as_path()][..]),
+        (&app_uri, &[][..]),
+        (&reader_uri, &[][..]),
+    ] {
+        session.notify(
+            "textDocument/didClose",
+            json!({"textDocument": {"uri": uri}}),
+        );
+        assert!(session
+            .diagnostics_at(uri, None, "law close clear")
+            .is_empty());
+        wait(&mut session, roots);
+    }
+    assert_eq!(
+        session.request_without_params("shutdown")["result"],
+        Value::Null
+    );
+    assert!(session.exits_within(Duration::from_secs(5)));
+    assert!(session.child.try_wait().unwrap().unwrap().success());
+    assert!(session.stderr_output().is_empty());
+
+    // Only the explicit fixture writes above, not editor-generated artifacts.
+    assert_eq!(fs::read_dir(&base).unwrap().count(), 3);
+    for root in [&app, &reader, &dep] {
+        assert_eq!(
+            fs::read_dir(root).unwrap().count(),
+            expected
+                .keys()
+                .filter(|path| path.parent() == Some(root.as_path()))
+                .count()
+        );
+    }
+    for (path, text) in expected {
+        assert_eq!(fs::read_to_string(path).unwrap(), text);
+    }
 }

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use mesh_common::span::Span;
+use mesh_common::work_control::{WorkControl, WorkStopped};
 use mesh_diagnostics::{Applicability, Diagnostic, Severity, SourceFile};
 use serde_json::json;
 use tower_lsp::lsp_types::{
@@ -50,52 +51,64 @@ impl PublishedDiagnostic {
 /// - `data`: the edits that make the repair, for code actions.
 ///
 /// `uri_for` names a file's document; a file it cannot name is `document`'s.
-fn to_lsp(
+fn to_lsp_with_work(
     d: &Diagnostic,
     document: &SourceFile,
     uri_for: &dyn Fn(&Path) -> Option<Url>,
-) -> PublishedDiagnostic {
+    work: &WorkControl<'_>,
+) -> Result<PublishedDiagnostic, WorkStopped> {
     let file = d.file().unwrap_or(document);
     let uri = |file: &SourceFile| uri_for(file.path()).or_else(|| uri_for(document.path()));
-    let shown = |file: &SourceFile, span: Span| {
-        range(file, file.clamp(span)).unwrap_or_else(|| first_line(file, document))
+    let shown = |file: &SourceFile, span: Span| match range(file, file.clamp(span), work)? {
+        Some(range) => Ok(range),
+        None => first_line(file, document, work),
     };
 
     let mut message = format!("{}\nhelp: {}", d.message(), d.repair());
     for note in d.notes() {
+        work.charge(1)?;
         message.push_str("\nnote: ");
         message.push_str(note);
     }
-    let related: Vec<_> = d
-        .labels()
-        .iter()
-        .filter_map(|label| {
-            let file = label.file().unwrap_or(file);
-            Some(DiagnosticRelatedInformation {
-                location: Location {
-                    uri: uri(file)?,
-                    range: shown(file, label.span()),
-                },
-                message: label.message().to_string(),
-            })
-        })
-        .collect();
-    let edits: Vec<_> = d
-        .edits()
-        .iter()
-        .filter_map(|edit| {
-            let file = edit.file().unwrap_or(file);
-            let text = file.text()?;
-            let span = edit.span();
-            let _ = text.get(span.start as usize..span.end as usize)?;
-            Some((
-                uri_for(file.path())?,
-                TextEdit::new(range(file, span)?, edit.replacement().to_string()),
-                edit.applicability(),
-            ))
-        })
-        .collect();
+    let mut related = Vec::new();
+    for label in d.labels() {
+        work.charge(1)?;
+        let file = label.file().unwrap_or(file);
+        let Some(uri) = uri(file) else { continue };
+        related.push(DiagnosticRelatedInformation {
+            location: Location {
+                uri,
+                range: shown(file, label.span())?,
+            },
+            message: label.message().to_string(),
+        });
+    }
+    let mut edits = Vec::new();
+    for edit in d.edits() {
+        work.charge(1)?;
+        let file = edit.file().unwrap_or(file);
+        let span = edit.span();
+        if file
+            .text()
+            .and_then(|text| text.get(span.start as usize..span.end as usize))
+            .is_none()
+        {
+            continue;
+        }
+        let Some(uri) = uri_for(file.path()) else {
+            continue;
+        };
+        let Some(range) = range(file, span, work)? else {
+            continue;
+        };
+        edits.push((
+            uri,
+            TextEdit::new(range, edit.replacement().to_string()),
+            edit.applicability(),
+        ));
+    }
 
+    work.charge(edits.len())?;
     let data = (!edits.is_empty()).then(|| {
         let edits: Vec<_> = edits
             .iter()
@@ -111,25 +124,30 @@ fn to_lsp(
         json!({ "edits": edits })
     });
     // A fix must apply all its edits together, including edits in other files.
-    let repair = (!edits.is_empty() && edits.len() == d.edits().len()).then(|| {
+    let repair = if !edits.is_empty() && edits.len() == d.edits().len() {
+        work.charge(edits.len())?;
         let preferred = edits
             .iter()
             .all(|(_, _, applicability)| *applicability == Applicability::MachineApplicable);
         let mut changes: HashMap<Url, Vec<TextEdit>> = HashMap::new();
         for (uri, edit, _) in edits {
+            work.charge(1)?;
             changes.entry(uri).or_default().push(edit);
         }
-        Repair {
+        Some(Repair {
             title: d.repair().to_string(),
             changes,
             preferred,
-        }
-    });
+        })
+    } else {
+        None
+    };
 
     let lsp = lsp_types::Diagnostic {
-        range: d
-            .span()
-            .map_or_else(|| first_line(file, document), |span| shown(file, span)),
+        range: match d.span() {
+            Some(span) => shown(file, span)?,
+            None => first_line(file, document, work)?,
+        },
         severity: Some(match d.severity() {
             Severity::Error => DiagnosticSeverity::ERROR,
             Severity::Warning => DiagnosticSeverity::WARNING,
@@ -144,7 +162,8 @@ fn to_lsp(
         tags: None,
         data,
     };
-    PublishedDiagnostic { lsp, repair }
+    work.checkpoint()?;
+    Ok(PublishedDiagnostic { lsp, repair })
 }
 
 /// `ds` as LSP diagnostics, by the document each is about: one about
@@ -154,6 +173,16 @@ pub(crate) fn by_uri(
     document: &SourceFile,
     uri_for: &dyn Fn(&Path) -> Option<Url>,
 ) -> HashMap<Url, Vec<PublishedDiagnostic>> {
+    by_uri_with_work(ds, document, uri_for, &WorkControl::cli())
+        .expect("unlimited diagnostic mapping")
+}
+
+pub(crate) fn by_uri_with_work(
+    ds: &[Diagnostic],
+    document: &SourceFile,
+    uri_for: &dyn Fn(&Path) -> Option<Url>,
+    work: &WorkControl<'_>,
+) -> Result<HashMap<Url, Vec<PublishedDiagnostic>>, WorkStopped> {
     let mut grouped: HashMap<Url, Vec<PublishedDiagnostic>> = HashMap::new();
     for d in ds {
         let file = d.file().unwrap_or(document);
@@ -161,28 +190,52 @@ pub(crate) fn by_uri(
             grouped
                 .entry(uri)
                 .or_default()
-                .push(to_lsp(d, document, uri_for));
+                .push(to_lsp_with_work(d, document, uri_for, work)?);
         }
     }
-    grouped
+    Ok(grouped)
 }
 
 /// `span` of `file` in UTF-16 positions, when the file's text is at hand.
-fn range(file: &SourceFile, span: Span) -> Option<Range> {
-    let position = |offset| {
-        file.utf16_position(offset)
-            .map(|(line, character)| Position::new(line, character))
+fn range(
+    file: &SourceFile,
+    span: Span,
+    work: &WorkControl<'_>,
+) -> Result<Option<Range>, WorkStopped> {
+    work.charge(1)?;
+    let len = file.text().map_or(0, str::len);
+    // Bound the lazy line-index pass, even if already cached. Each endpoint
+    // then scans at most its source prefix; check between those finite passes.
+    work.charge(len)?;
+    let position = |offset: u32| {
+        work.charge((offset as usize).min(len))?;
+        let position = file
+            .utf16_position(offset)
+            .map(|(line, character)| Position::new(line, character));
+        work.checkpoint()?;
+        Ok::<_, WorkStopped>(position)
     };
-    Some(Range::new(position(span.start)?, position(span.end)?))
+    let Some(start) = position(span.start)? else {
+        return Ok(None);
+    };
+    Ok(position(span.end)?.map(|end| Range::new(start, end)))
 }
 
 /// The first line of `file`, or of `document` when the file's text is not
 /// at hand: where a diagnostic about a whole file is shown.
-fn first_line(file: &SourceFile, document: &SourceFile) -> Range {
+fn first_line(
+    file: &SourceFile,
+    document: &SourceFile,
+    work: &WorkControl<'_>,
+) -> Result<Range, WorkStopped> {
+    work.charge(1)?;
     let text = file.text().or(document.text()).unwrap_or_default();
+    work.charge(text.len())?;
     let line = text.lines().next().unwrap_or_default();
+    work.charge(line.len())?;
     let end = line.chars().map(|c| c.len_utf16() as u32).sum();
-    Range::new(Position::new(0, 0), Position::new(0, end))
+    work.checkpoint()?;
+    Ok(Range::new(Position::new(0, 0), Position::new(0, end)))
 }
 
 #[cfg(test)]
@@ -192,6 +245,14 @@ mod tests {
 
     const MAIN: &str = "fn main() do\n  println(cuont)\nend\n";
     const UTIL: &str = "pub fn área() = 1\n";
+
+    fn to_lsp(
+        d: &Diagnostic,
+        document: &SourceFile,
+        uri_for: &dyn Fn(&Path) -> Option<Url>,
+    ) -> PublishedDiagnostic {
+        to_lsp_with_work(d, document, uri_for, &WorkControl::cli()).unwrap()
+    }
 
     fn main_mpl() -> SourceFile {
         SourceFile::new("/p/main.mpl", MAIN)

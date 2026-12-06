@@ -162,6 +162,26 @@ pub(super) struct PackageTheorems<'a> {
 
 impl PackagePrograms {
     pub(super) fn inventory(&self, package: &str) -> Result<Vec<PackageTheorems<'_>>, String> {
+        self.inventory_with_manifest_source(package, OwnerManifestSource::Disk)
+    }
+
+    pub(super) fn inventory_with_manifest_source(
+        &self,
+        package: &str,
+        manifests: OwnerManifestSource<'_>,
+    ) -> Result<Vec<PackageTheorems<'_>>, String> {
+        self.inventory_with_package_names(package, |root| {
+            manifests
+                .package_name(root)
+                .map_err(|error| error.message().to_string())
+        })
+    }
+
+    pub(super) fn inventory_with_package_names(
+        &self,
+        package: &str,
+        mut dependency_package_name: impl FnMut(&Path) -> Result<String, String>,
+    ) -> Result<Vec<PackageTheorems<'_>>, String> {
         let mut groups = Vec::new();
         for (owner, program) in std::iter::once((None, &self.root)).chain(
             self.dependencies
@@ -171,9 +191,8 @@ impl PackagePrograms {
             let theorems = match owner {
                 None => program.inventory_for_package(package, None)?,
                 Some(root) => {
-                    let manifest = mesh_pkg::Manifest::from_file(&root.join("mesh.toml"))
-                        .map_err(|error| error.message().to_string())?;
-                    program.inventory_for_package(&manifest.package.name, Some(root))?
+                    let dependency_package = dependency_package_name(root)?;
+                    program.inventory_for_package(&dependency_package, Some(root))?
                 }
             };
             if !theorems.is_empty() {
