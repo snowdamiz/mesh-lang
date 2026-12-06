@@ -9011,7 +9011,14 @@ impl<'a> Lowerer<'a> {
             })
             // A method, unlike a bare call, is its receiver's even when a
             // function has its name.
-            .or_else(|| self.trait_callee(method_name, &first_arg_ty))
+            .or_else(|| {
+                Self::trait_callee(
+                    self.trait_registry,
+                    method_name,
+                    receiver_source.as_ref(),
+                    &first_arg_ty,
+                )
+            })
             .unwrap_or_else(|| self.resolve_trait_callee(method_name, &first_arg_ty));
 
         // Apply the same post-dispatch optimizations as bare-name calls: a
@@ -9091,12 +9098,34 @@ impl<'a> Lowerer<'a> {
         Some(builtin_trait_redirect(mangled))
     }
 
-    /// The trait method `name` of `receiver`'s type: of the traits defining
-    /// it that the type implements, the first by name.
-    fn trait_callee(&self, name: &str, receiver: &MirType) -> Option<String> {
-        let mut traits = self
-            .trait_registry
-            .find_method_traits(name, &mir_type_to_ty(receiver));
+    /// Select an ordinary nominal receiver's impl by its checked source
+    /// identity, even when its MIR representation (e.g. Range's Ptr) does
+    /// not carry that identity. Other dispatch routes retain their fallback.
+    fn trait_callee(
+        registry: &TraitRegistry,
+        name: &str,
+        receiver_source: Option<&Ty>,
+        receiver: &MirType,
+    ) -> Option<String> {
+        if let Some(source) =
+            receiver_source.filter(|ty| matches!(ty, Ty::Con(con) if con.indexed_origin.is_none()))
+        {
+            let candidates = registry.impls_providing(name, source);
+            if let [(imp, _)] = candidates.as_slice() {
+                if &imp.impl_type == source
+                    && imp.trait_type_args.is_empty()
+                    && imp.methods.get(name).is_some_and(|sig| sig.has_self)
+                {
+                    return Some(builtin_trait_redirect(mangle_trait_method(
+                        &imp.trait_name,
+                        &[],
+                        name,
+                        &imp.impl_type_name,
+                    )));
+                }
+            }
+        }
+        let mut traits = registry.find_method_traits(name, &mir_type_to_ty(receiver));
         traits.sort();
         let trait_name = traits.first()?;
         let type_name = mir_type_to_impl_name(receiver);
@@ -9110,7 +9139,8 @@ impl<'a> Lowerer<'a> {
     /// `name` itself.
     fn resolve_trait_callee(&mut self, name: &str, first_arg_ty: &MirType) -> String {
         if !self.known_functions.contains_key(name) && self.lookup_var(name).is_none() {
-            if let Some(callee) = self.trait_callee(name, first_arg_ty) {
+            if let Some(callee) = Self::trait_callee(self.trait_registry, name, None, first_arg_ty)
+            {
                 return callee;
             }
 
@@ -21241,6 +21271,78 @@ end
             "{:?}",
             main.body
         );
+    }
+
+    fn ordinary_receiver_registry() -> TraitRegistry {
+        use mesh_typeck::traits::{ImplDef, ImplMethodSig, TraitDef, TraitMethodSig};
+
+        let mut registry = TraitRegistry::new();
+        registry.register_trait(TraitDef {
+            name: "Measure".to_string(),
+            methods: vec![TraitMethodSig {
+                name: "measure".to_string(),
+                has_self: true,
+                param_count: 0,
+                return_type: Some(Ty::int()),
+                has_default_body: false,
+                param_types: Some(vec![]),
+            }],
+            associated_types: vec![],
+        });
+        for (ty, name) in [(Ty::range(), "Range"), (Ty::int(), "Int")] {
+            let problems = registry.register_impl(ImplDef {
+                trait_name: "Measure".to_string(),
+                trait_type_args: vec![],
+                impl_type: ty,
+                impl_type_name: name.to_string(),
+                methods: FxHashMap::from_iter([(
+                    "measure".to_string(),
+                    ImplMethodSig {
+                        has_self: true,
+                        param_count: 0,
+                        return_type: Some(Ty::int()),
+                        param_types: Some(vec![]),
+                    },
+                )]),
+                associated_types: FxHashMap::default(),
+            });
+            assert!(problems.is_empty(), "{problems:?}");
+        }
+        registry
+    }
+
+    #[test]
+    fn ordinary_range_receiver_uses_source_impl_identity() {
+        let registry = ordinary_receiver_registry();
+        let source = Ty::range();
+        let representation = MirType::Ptr;
+        assert_eq!(resolve_type(&source, &TypeRegistry::new()), representation);
+        assert_eq!(
+            Lowerer::trait_callee(&registry, "measure", Some(&source), &representation).as_deref(),
+            Some("Measure__measure__Range")
+        );
+        assert_eq!(
+            Lowerer::trait_callee(&registry, "measure", None, &representation),
+            None
+        );
+        let other_source = Ty::Con(TyCon::new("OtherCollection"));
+        assert_eq!(
+            Lowerer::trait_callee(&registry, "measure", Some(&other_source), &representation),
+            None
+        );
+    }
+
+    #[test]
+    fn ordinary_int_receiver_preserves_source_and_representation_dispatch() {
+        let registry = ordinary_receiver_registry();
+        let source = Ty::int();
+        for receiver_source in [Some(&source), None] {
+            assert_eq!(
+                Lowerer::trait_callee(&registry, "measure", receiver_source, &MirType::Int)
+                    .as_deref(),
+                Some("Measure__measure__Int")
+            );
+        }
     }
 
     /// Success Criterion 1: A Mesh program with interface, impl, struct, and trait
