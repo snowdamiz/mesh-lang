@@ -3191,6 +3191,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_timer_send_after_preserves_static_message_types() {
+        for (message_ty, store_ty, intrinsic) in [
+            (MirType::Int, "i64", "mesh_timer_send_after"),
+            (MirType::Float, "double", "mesh_timer_send_after"),
+            (MirType::Bool, "i1", "mesh_timer_send_after"),
+            (MirType::String, "ptr", "mesh_timer_send_after_shaped"),
+            (MirType::Pid(None), "i64", "mesh_timer_send_after_shaped"),
+        ] {
+            let pid_ty = MirType::Pid(None);
+            let body = MirExpr::Call {
+                source_span: None,
+                func: Box::new(MirExpr::Var(
+                    "mesh_timer_send_after".to_string(),
+                    MirType::FnPtr(
+                        vec![pid_ty.clone(), MirType::Int, message_ty.clone()],
+                        Box::new(MirType::Unit),
+                    ),
+                )),
+                args: vec![
+                    MirExpr::Var("pid".to_string(), pid_ty.clone()),
+                    MirExpr::IntLit(5, MirType::Int),
+                    MirExpr::Var("message".to_string(), message_ty.clone()),
+                ],
+                ty: MirType::Unit,
+            };
+            let ir = compile_fn_to_ir(
+                vec![
+                    ("pid".to_string(), pid_ty),
+                    ("message".to_string(), message_ty),
+                ],
+                body,
+                MirType::Unit,
+            );
+            assert!(ir.contains(&format!("call void @{intrinsic}(")));
+            assert!(ir.lines().any(|line| {
+                line.trim_start().starts_with(&format!("store {store_ty} "))
+                    && line.contains(", ptr %msg_buf")
+            }));
+        }
+    }
+
     /// A pid is plain bits to a copy on this node, but one for another node
     /// has to find it: a message holding one gets a table.
     #[test]
