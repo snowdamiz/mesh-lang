@@ -6121,6 +6121,40 @@ end
     assert_eq!(run(source), "1:one\n2:two\n3:three\n4:p4\n7:p7\n14:c\n");
 }
 
+#[test]
+fn list_map_preserves_tuple_callback_results() {
+    let source = r##"
+fn describe(s :: String) -> (Int, String) do
+  (String.length(s), s)
+end
+
+fn main() do
+  let direct = describe("ab")
+  println("direct #{Tuple.first(direct)}:#{Tuple.second(direct)}")
+  let scalars = List.map(["x", "abc"], fn s -> String.length(s) end)
+  println("scalar #{scalars}")
+  let words = List.map(["x", "abc"], describe)
+  println("length #{List.length(words)}")
+  for (n, s) in words do
+    println("#{n}:#{s}")
+  end
+  let pairs = List.map([2, 4], fn n -> (n, "n#{n}") end)
+  println("length #{List.length(pairs)}")
+  for (n, s) in pairs do
+    println("#{n}:#{s}")
+  end
+end
+"##;
+    for opt in ["0", "2"] {
+        let built = build_with_args(source, &["--opt-level", opt]);
+        assert_eq!(
+            run_built(&built),
+            "direct 2:ab\nscalar [1, 3]\nlength 2\n1:x\n3:abc\nlength 2\n2:n2\n4:n4\n",
+            "--opt-level {opt}"
+        );
+    }
+}
+
 /// A runtime function that takes a function, used as a value, is a Mesh
 /// function value: bound, passed and called like any other. Called through
 /// the value it took its function argument as two pointers, where the value
