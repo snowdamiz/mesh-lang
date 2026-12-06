@@ -536,7 +536,7 @@ Mesh provides these compiler-known traits:
 | `Add`, `Sub`, `Mul`, `Div`, `Mod` | Binary numeric operators with associated `Output` |
 | `Neg` | Unary `-` with associated `Output` |
 | `Eq` | `==` and `!=` |
-| `Ord` | `<`, `>`, `<=`, `>=`, plus `compare` returning `Ordering`; an impl defines `lt(self, other) -> Bool`, and `compare` follows from it |
+| `Ord` | `lt` returning `Bool` and `compare` returning `Ordering`; also `<`, `>`, `<=`, `>=` except for raw Float operators, which retain IEEE semantics. An impl defines `lt(self, other) -> Bool`, and `compare` follows from it |
 | `Not` | Boolean negation |
 | `Display` | `to_string()` and interpolation |
 | `Debug` | `inspect()` |
@@ -553,6 +553,15 @@ Mesh provides these compiler-known traits:
 - Tuples, lists, `Option`, `Result`, and `Ordering` also order element by element. `Bool` orders `false < true`. `compare(a, b)` works on any ordered value.
 - Tuples, lists, `Option`, `Result`, and `Ordering` support `to_string()`, `inspect()`, and interpolation. `(1, "a")` prints as `(1, a)`, and `Some(2.5)` as `Some(2.5)`. `inspect()` quotes and escapes strings at every level, so a list holding `a"b` inspects as `["a\"b"]`.
 - Floats print a decimal point (`42.0`, `1.0e20`, `1.5e-7`), except `inf`, `-inf`, and `NaN`.
+
+For `Float`, `Ord` uses [IEEE total ordering](/docs/language-basics/#integer-and-float-arithmetic),
+not the raw Float relational operators. Derived records and sum types,
+tuples, and lists compare Float fields or elements by this total order,
+including in their relational operators. Their structural equality
+still uses IEEE Float equality, so `compare(a, b) == Equal` need not
+agree with `a == b` for types containing Float. For generic `T` with an
+`Ord` bound, use `compare(a, b)` to request total ordering: `a < b`
+still has IEEE behavior when `T` is Float.
 
 Derived traits use each field's type, including generic instantiations. A `List<String>` field prints as a list of strings, compares by element, and hashes consistently with `==`. Each instantiation such as `Box<List<Int>>` gets its own impl.
 

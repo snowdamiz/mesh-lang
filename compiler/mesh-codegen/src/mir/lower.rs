@@ -6485,6 +6485,41 @@ impl<'a> Lowerer<'a> {
 
     // ── Compare generation ──────────────────────────────────────────
 
+    /// Primitive Float Ord uses total comparison, never the raw relational operators.
+    fn generate_ord_float(&mut self) {
+        let params = vec![
+            ("self".to_string(), MirType::Float),
+            ("other".to_string(), MirType::Float),
+        ];
+        let cmp = || {
+            Self::float_total_cmp_expr(
+                MirExpr::Var("self".to_string(), MirType::Float),
+                MirExpr::Var("other".to_string(), MirType::Float),
+            )
+        };
+        let lt = MirExpr::BinOp {
+            source_span: None,
+            op: BinOp::Lt,
+            lhs: Box::new(cmp()),
+            rhs: Box::new(MirExpr::IntLit(0, MirType::Int)),
+            ty: MirType::Bool,
+        };
+        for (name, ret, body) in [
+            ("Ord__lt__Float", MirType::Bool, lt),
+            (
+                "Ord__compare__Float",
+                MirType::SumType("Ordering".to_string()),
+                Self::ordering_from_cmp(cmp()),
+            ),
+        ] {
+            self.known_functions.insert(
+                name.to_string(),
+                MirType::FnPtr(vec![MirType::Float, MirType::Float], Box::new(ret.clone())),
+            );
+            self.push_helper_fn(name, params.clone(), ret, body);
+        }
+    }
+
     /// Generate a synthetic `Ord__compare__PrimitiveName` MIR function for primitives.
     /// Uses BinOp::Lt and BinOp::Eq directly instead of calling trait functions.
     fn generate_compare_primitive(&mut self, type_name: &str, mir_type: MirType) {
@@ -12577,9 +12612,8 @@ impl<'a> Lowerer<'a> {
                 by_lt(self, f, lhs, rhs)
             }
             Ty::Con(tc) => match tc.name.as_str() {
-                "Int" | "Float" => {
-                    three_way(binop(BinOp::Lt, &lhs, &rhs), binop(BinOp::Gt, &lhs, &rhs))
-                }
+                "Int" => three_way(binop(BinOp::Lt, &lhs, &rhs), binop(BinOp::Gt, &lhs, &rhs)),
+                "Float" => Self::float_total_cmp_expr(lhs, rhs),
                 wide @ ("U64" | "U128" | "I128") => Self::wide_compare(wide, lhs, rhs),
                 "String" => Self::call_named(
                     "mesh_string_compare",
@@ -12849,11 +12883,24 @@ impl<'a> Lowerer<'a> {
         );
     }
 
+    fn float_total_cmp_expr(lhs: MirExpr, rhs: MirExpr) -> MirExpr {
+        Self::call_named(
+            "__mesh_float_total_cmp",
+            vec![MirType::Float, MirType::Float],
+            vec![lhs, rhs],
+            MirType::Int,
+        )
+    }
+
     /// `compare(a, b)` on two values of type `ty`, as an `Ordering`.
     fn compare_call(&mut self, ty: &Ty, args: Vec<MirExpr>) -> MirExpr {
         let f = self.cmp_fn(ty);
         let operand = self.binding_type(ty);
         let cmp = Self::call_named(&f, vec![operand.clone(), operand], args, MirType::Int);
+        Self::ordering_from_cmp(cmp)
+    }
+
+    fn ordering_from_cmp(cmp: MirExpr) -> MirExpr {
         let ordering_ty = MirType::SumType("Ordering".to_string());
         let ordering = |variant: &str| MirExpr::ConstructVariant {
             source_span: None,
@@ -17550,11 +17597,10 @@ fn lower_module_with_layout_context<'a>(
         ],
     });
 
-    // Generate Ord__compare__ for built-in primitive types (Int, Float, String, Bool).
-    // These use BinOp::Lt and BinOp::Eq directly since primitives don't have
-    // generated Ord__lt__ / Eq__eq__ functions.
+    // Float Ord is a total order, distinct from raw Float relational operators.
+    lowerer.generate_ord_float();
+    // Other primitive compare helpers use the existing relational operators.
     lowerer.generate_compare_primitive("Int", MirType::Int);
-    lowerer.generate_compare_primitive("Float", MirType::Float);
     lowerer.generate_compare_primitive("String", MirType::String);
     lowerer.generate_compare_primitive("Bool", MirType::Bool);
 
