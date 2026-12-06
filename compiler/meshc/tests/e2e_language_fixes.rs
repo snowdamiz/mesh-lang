@@ -4129,6 +4129,71 @@ end
 }
 
 #[test]
+fn named_function_return_mismatches_locate_the_body_expression() {
+    let check = |source: &str| {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("main.mpl"), source).expect("main.mpl");
+        Command::new(find_meshc())
+            .arg("check")
+            .arg(dir.path())
+            .args(["--no-color", "--json"])
+            .output()
+            .expect("meshc")
+    };
+
+    let valid = "fn before() -> Int = 3\nfn café() -> Int = 5\ndef later() -> Int = 4\n";
+    let output = check(valid);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+
+    let cases = [
+        ("fn g() -> Int do\n  \"str\"\nend\n", 19, 24, 2, 3, 8),
+        ("fn g() -> Int = \"str\"\n", 16, 21, 1, 17, 22),
+        ("def g() -> Int = \"str\"\n", 17, 22, 1, 18, 23),
+        ("# é🎉\nfn g() -> Int = \"str\"\n", 25, 30, 2, 17, 22),
+        (
+            "fn before() -> Int = 3\nfn café() -> Int = \"str\"\ndef later() -> Int = 4\n",
+            43,
+            48,
+            2,
+            20,
+            25,
+        ),
+    ];
+    for (source, start, end, line, col, end_col) in cases {
+        assert_eq!(&source[start..end], "\"str\"");
+        let output = check(source);
+        assert_eq!(output.status.code(), Some(1), "{source}\n{output:?}");
+        let stderr = String::from_utf8(output.stderr).expect("UTF-8 diagnostics");
+        let diagnostics = parse_json_diagnostics(&stderr);
+        assert_eq!(diagnostics.len(), 1, "{source}\n{stderr}");
+        let diagnostic = &diagnostics[0];
+        assert_eq!(diagnostic["code"], "E0001");
+        assert_eq!(diagnostic["severity"], "error");
+        assert_eq!(
+            diagnostic["message"],
+            "type mismatch: expected `Int`, found `String`"
+        );
+        assert_eq!(
+            diagnostic["spans"],
+            serde_json::json!([{
+                "start": start,
+                "end": end,
+                "label": "expected Int, found String",
+                "file": diagnostic["file"],
+                "line": line,
+                "col": col,
+                "end_line": line,
+                "end_col": end_col
+            }]),
+            "{source}\n{stderr}"
+        );
+        assert_eq!(diagnostic["line"], line);
+        assert_eq!(diagnostic["col"], col);
+    }
+}
+
+#[test]
 fn a_failed_tail_expression_is_reported_once() {
     // The body's type is unknown after its tail fails; it used to become
     // `()` and add "expected Int, found ()" over the whole file.
