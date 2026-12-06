@@ -3220,6 +3220,16 @@ mod tests {
         assert!(!table.prepare_idle_shutdown());
         assert!(timer.lock().pending_apply_timer);
 
+        live.lock().set_waiting_for_work();
+        assert!(table.has_shutdown_work(None));
+        assert!(!table.has_shutdown_work(Some(live_pid)));
+        assert!(!table.prepare_idle_shutdown());
+        assert!(timer.lock().pending_apply_timer);
+
+        live.lock().set_live_state(ProcessState::Ready);
+        assert!(!table.prepare_idle_shutdown());
+        assert!(timer.lock().pending_apply_timer);
+
         live.lock().set_live_state(ProcessState::Waiting);
         assert!(!table.has_shutdown_work(None));
         assert!(timer.lock().pending_apply_timer);

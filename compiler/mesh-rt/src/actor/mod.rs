@@ -158,7 +158,7 @@ pub(crate) fn cooperative_recv<T>(
     }
     let (_, me) = running_process();
     loop {
-        me.lock().set_live_state(ProcessState::Waiting);
+        me.lock().set_waiting_for_work();
         let answer = match receiver.try_recv() {
             Ok(value) => Some(Ok(value)),
             Err(TryRecvError::Disconnected) => Some(Err(RecvError)),
@@ -193,7 +193,7 @@ pub(crate) fn cooperative_recv_timeout<T>(
     loop {
         // Waiting before looking: a reply, or the deadline, that comes from
         // here on finds the actor Waiting and wakes it.
-        me.lock().set_live_state(ProcessState::Waiting);
+        me.lock().set_waiting_for_work();
         let answer = match receiver.try_recv() {
             Ok(value) => Some(Ok(value)),
             Err(TryRecvError::Disconnected) => Some(Err(RecvTimeoutError::Disconnected)),
@@ -1196,7 +1196,7 @@ pub extern "C-unwind" fn mesh_timer_sleep(ms: i64) {
     let (pid, me) = running_process();
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms as u64);
     while std::time::Instant::now() < deadline {
-        me.lock().set_live_state(ProcessState::Waiting);
+        me.lock().set_waiting_for_work();
         wake_at(pid, deadline);
         stack::yield_current();
         // A mailbox send may wake a sleeping actor early. Re-arm for the

@@ -138,7 +138,7 @@ pub enum ProcessState {
     Ready,
     /// Currently executing on a worker thread.
     Running,
-    /// Blocked waiting for a message (selective receive).
+    /// Parked waiting for an event.
     Waiting,
     /// Terminated with the given reason.
     Exited(ExitReason),
@@ -289,6 +289,9 @@ pub struct Process {
     /// Pending apply-after wait, cleared by the deadline or an idle shutdown wake.
     pub(super) pending_apply_timer: bool,
 
+    /// A parked continuation that must finish even after main returns.
+    waiting_for_work: bool,
+
     /// Scheduling priority.
     pub priority: Priority,
 
@@ -432,6 +435,7 @@ impl Process {
             state: ProcessState::Ready,
             receive_deadline: None,
             pending_apply_timer: false,
+            waiting_for_work: false,
             priority,
             placement,
             reductions: DEFAULT_REDUCTIONS,
@@ -466,14 +470,23 @@ impl Process {
             return false;
         }
         self.state = state;
+        self.waiting_for_work = false;
         true
+    }
+
+    /// Park for a deadline or reply that can still enable work during shutdown.
+    /// A wake or a subsequent ordinary receive clears this wait classification.
+    pub(crate) fn set_waiting_for_work(&mut self) {
+        if self.set_live_state(ProcessState::Waiting) {
+            self.waiting_for_work = true;
+        }
     }
 
     /// A process can still send link or monitor messages after entering Exited.
     /// Finalization removes it from the process table after those sends.
     pub(super) fn has_shutdown_work(&self) -> bool {
         match self.state {
-            ProcessState::Waiting => false,
+            ProcessState::Waiting => self.waiting_for_work,
             ProcessState::Ready | ProcessState::Running => true,
             ProcessState::Exited(_) => !self.host_managed || self.exit_finalization_started,
         }
