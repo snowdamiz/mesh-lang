@@ -12618,9 +12618,6 @@ fn infer_for_in(
         Some(Expr::BinaryExpr(ref bin)) if bin.op().map(|t| t.kind()) == Some(SyntaxKind::DOT_DOT)
     );
 
-    // Push a new scope for the loop variable(s).
-    env.push_scope();
-
     // A pattern binding (`for (a, b) in pairs`) is checked like a `let`
     // pattern against the element type; a map yields `(key, value)`.
     let pattern = for_in.pattern();
@@ -12630,6 +12627,8 @@ fn infer_for_in(
             return Err(error);
         }
     }
+    // Push a new scope only after validating the loop binding.
+    env.push_scope();
     let mut bind = |ctx: &mut InferCtx, env: &mut TypeEnv, elem_ty: Ty| -> Result<(), TypeError> {
         match &pattern {
             Some(pat) => {

@@ -148,6 +148,41 @@ fn an_invalid_let_pattern_is_its_only_error() {
     );
 }
 
+#[test]
+fn invalid_top_level_let_and_for_patterns_are_rejected_at_the_pattern() {
+    for (pattern, value) in [
+        ("None", "Some(42)"),
+        ("Foo", "123"),
+        ("Some(x)", "Some(1)"),
+        ("Option.None", "Some(1)"),
+        ("x as y", "1"),
+        ("x | x", "1"),
+        ("1", "2"),
+        ("[x]", "[1]"),
+    ] {
+        for source in [
+            format!("let {pattern} = {value}"),
+            format!("for {pattern} in [{value}] do 0 end"),
+        ] {
+            let parse = mesh_parser::parse(&source);
+            assert!(parse.ok(), "{source}: {:?}", parse.errors());
+            let result = mesh_typeck::check(&parse);
+            assert_eq!(result.errors.len(), 1, "{source}: {:?}", result.errors);
+            let error = &result.errors[0];
+            assert!(
+                matches!(error, TypeError::InvalidLetPattern { .. }),
+                "{source}: {error:?}"
+            );
+            let span = error.span().unwrap();
+            assert_eq!(
+                &source[usize::from(span.start())..usize::from(span.end())].trim(),
+                &pattern,
+                "{source}"
+            );
+        }
+    }
+}
+
 // ── Function Inference ─────────────────────────────────────────────────
 
 #[test]

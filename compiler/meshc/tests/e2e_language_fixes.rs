@@ -1078,6 +1078,60 @@ end
 // ── Loops, calls and closures ──────────────────────────────────────────
 
 #[test]
+fn invalid_top_level_let_and_for_patterns_report_e0054() {
+    for (source, pattern) in [
+        ("fn main() do\n  let None = Some(42)\n  println(\"#{None}\")\nend", "None"),
+        ("fn main() do\n  let Foo = 123\n  println(\"#{Foo}\")\nend", "Foo"),
+        ("fn main() do\n  let xs = for None in [Some(1), Some(2)] do \"#{None}\" end\n  println(\"#{xs}\")\nend", "None"),
+        ("type Wrap do\n  W(Int)\nend\nfn main() do\n  let W(x) = W(1)\n  println(\"#{x}\")\nend", "W(x)"),
+        ("fn main() do\n  let xs = for Some(x) in [Some(1), None] do x end\n  println(\"#{xs}\")\nend", "Some(x)"),
+        ("fn main() do\n  let x as y = 1\n  println(\"#{x} #{y}\")\nend", "x as y"),
+        ("fn main() do\n  let xs = for x as y in [1, 2] do x + y end\n  println(\"#{xs}\")\nend", "x as y"),
+    ] {
+        for opt_level in ["0", "2"] {
+            let built = build_with_args(source, &["--json", "--opt-level", opt_level]);
+            assert!(!built.ok, "{source}: unexpectedly built at O{opt_level}");
+            let diagnostics = parse_json_diagnostics(&built.stderr);
+            let diagnostic = diagnostics.iter().find(|d| d["code"] == "E0054")
+                .unwrap_or_else(|| panic!("{source}: {diagnostics:?}"));
+            assert_eq!(diagnostic["severity"], "error");
+            let span = &diagnostic["spans"][0];
+            let start = span["start"].as_u64().unwrap() as usize;
+            let end = span["end"].as_u64().unwrap() as usize;
+            assert_eq!(&source[start..end], pattern, "{source}");
+        }
+    }
+}
+
+#[test]
+fn valid_top_level_let_and_for_patterns_still_bind_values() {
+    let source = r##"
+struct Point do
+  x :: Int
+end
+
+fn main() do
+  let value :: Int = 2
+  let _ = 99
+  let (a, _) = (3, 99)
+  let Point { x } = Point { x: 4 }
+  let doubled = for n in [value, a] do n * 2 end
+  let ignored = for _ in [1, 2] do 5 end
+  let sums = for (n, m) in [(1, 2)] do n + m end
+  let xs = for Point { x } in [Point { x: 6 }] do x end
+  let map_values = for {k, v} in %{1 => 7} do k + v end
+  println("#{value} #{a} #{x} #{doubled} #{ignored} #{sums} #{xs} #{map_values}")
+end
+"##;
+    for opt_level in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(source, &["--opt-level", opt_level])),
+            "2 3 4 [4, 6] [5, 5] [3] [6] [8]\n"
+        );
+    }
+}
+
+#[test]
 fn for_loops_destructure_tuple_patterns() {
     let source = r##"
 fn main() do
