@@ -1,0 +1,4 @@
+# Upstream material is byte-exact, including original trailing whitespace.
+llvm-project/** -text -whitespace
+rust-fuzz/** -text -whitespace
+provenance.json text eol=lf

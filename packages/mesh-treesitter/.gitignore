@@ -1,0 +1,9 @@
+/target/
+/archives/
+/mesh.toml
+/mesh.lock
+/tests/mesh.lock
+/smoke/mesh.lock
+/fuzz/target/
+/fuzz/artifacts/
+/fuzz/corpus/
