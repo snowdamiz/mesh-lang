@@ -7020,3 +7020,287 @@ end
 "
     );
 }
+
+#[test]
+fn local_callable_shadows_trait_methods_and_preserves_lexical_resolution() {
+    let run_opt = |source: &str, opt: &str| -> String {
+        run_built(&build_with_args(source, &["--opt-level", opt]))
+    };
+
+    let run_project_opt = |files: &[(&str, &str)], opt: &str| -> String {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).expect("project dir");
+        for (path, content) in files {
+            std::fs::write(project.join(path), content).expect("write project file");
+        }
+        let bin = dir.path().join(format!("project_o{opt}"));
+        let built = Command::new(find_meshc())
+            .args(["build"])
+            .arg(&project)
+            .args(["--opt-level", opt, "--no-color", "-o"])
+            .arg(&bin)
+            .output()
+            .expect("meshc build");
+        assert!(
+            built.status.success(),
+            "project build -O{opt} failed:\n{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let output = Command::new(&bin).output().expect("run project binary");
+        assert!(
+            output.status.success(),
+            "project binary -O{opt} failed ({:?}):\nstdout: {}\nstderr: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).to_string()
+    };
+
+    // Original and reduced Family 4 F-FUN-2 reproducers plus alpha-equivalent controls.
+    let positive_cases: &[(&str, &str, &str)] = &[
+        (
+            "r18k-min-method-name",
+            "fn main() do\n  let add = fn n -> n + 1 end\n  println(\"#{add(1)}\")\nend\n",
+            "2\n",
+        ),
+        (
+            "r18l-min-rename",
+            "fn main() do\n  let inc = fn n -> n + 1 end\n  println(\"#{inc(1)}\")\nend\n",
+            "2\n",
+        ),
+        (
+            "r18c-capture-name",
+            "fn main() do\n  let value = 10\n  let add = fn x -> x + value end\n  println(\"#{add(1)}\")\nend\n",
+            "11\n",
+        ),
+        (
+            "r18f-renamed-f",
+            "fn main() do\n  let k = 10\n  let f = fn x -> x + k end\n  println(\"#{f(1)}\")\nend\n",
+            "11\n",
+        ),
+        (
+            "r18-lexical",
+            "fn main() do\n  let value = 10\n  let add = fn x -> x + value end\n  let value = 20\n  let rename = fn arg -> arg + value end\n  let dispatch = fn 0 -> 12 | n -> n + 2 end\n  println(\"#{add(1)} #{rename(1)} #{dispatch(0)} #{dispatch(4)}\")\nend\n",
+            "11 21 12 6\n",
+        ),
+        (
+            "user-trait-method-collision",
+            r##"
+interface Double do
+  fn double(self) -> Int
+end
+
+impl Double for Int do
+  fn double(self) -> Int do
+    self * 2
+  end
+end
+
+fn main() do
+  let double = fn n -> n + 100 end
+  println("#{double(5)} #{5.double()} #{Double.double(5)}")
+end
+"##,
+            "105 10 10\n",
+        ),
+        (
+            "builtin-trait-name-collisions",
+            r##"
+fn main() do
+  let default = fn -> 42 end
+  let compare = fn (a :: Int, b :: Int) -> a + b end
+  let to_string = fn (s :: String) -> "local:" <> s end
+  let inspect = fn (xs :: List<Int>) -> "inspected=#{List.length(xs)}" end
+  println("#{default()} #{compare(10, 20)} #{to_string("hi")} #{inspect([1, 2])}")
+end
+"##,
+            "42 30 local:hi inspected=2\n",
+        ),
+        (
+            "to-string-local-on-list",
+            r##"
+fn main() do
+  let to_string = fn (xs :: List<Int>) -> "len=#{List.length(xs)}" end
+  println(to_string([10, 20, 30]))
+end
+"##,
+            "len=3\n",
+        ),
+        (
+            "param-capture-paren-pattern-poly",
+            r##"
+fn apply_param(add :: Fun(Int) -> Int, x :: Int) -> Int do
+  add(x)
+end
+
+fn main() do
+  let add = fn n -> n + 1 end
+  let wrap = fn x -> add(x) end
+  let r1 = apply_param(fn n -> n + 40 end, 2)
+  let r2 = wrap(41)
+  let r3 = (add)(1)
+  let (sub, _) = (fn n -> n + 10 end, 0)
+  let r4 = sub(1)
+  let suffix = "!"
+  let poly_add = fn x -> x end
+  let to_string = fn x -> "#{x}#{suffix}" end
+  println("#{r1} #{r2} #{r3} #{r4} #{poly_add(7)} #{poly_add("ok")} #{to_string(1)} #{to_string("s")}")
+end
+"##,
+            "42 42 2 11 7 ok 1! s!\n",
+        ),
+        (
+            "pub-fn-shadow-and-pipe",
+            r##"
+pub fn helper(x :: Int) -> Int = x + 1
+fn inc(n :: Int) -> Int = n + 10
+
+pub fn helper_tail(x :: Int) -> Int do
+  let helper_tail = fn (n :: Int) -> n + 50 end
+  helper_tail(x)
+end
+
+fn main() do
+  let first = helper(5)
+  let helper = fn (x :: Int) -> x + 100 end
+  let second = helper(5)
+  let piped = 5 |> helper
+  let tail = helper_tail(5)
+  let add = inc
+  let from_alias = add(1)
+  println("#{first} #{second} #{piped} #{tail} #{from_alias}")
+end
+"##,
+            "6 105 105 55 11\n",
+        ),
+        (
+            "ordinary-trait-and-free-controls",
+            r##"
+interface Double do
+  fn double(self) -> Int
+end
+
+impl Double for Int do
+  fn double(self) -> Int do
+    self * 2
+  end
+end
+
+interface Versioned do
+  fn version() -> Int
+end
+
+struct App do
+  id :: Int
+end
+
+impl Versioned for App do
+  fn version() -> Int do
+    7
+  end
+end
+
+fn greet(n :: Int) -> Int = n + 3
+
+fn main() do
+  let d :: Int = default()
+  let c = case compare(1, 2) do
+    Less -> "lt"
+    Equal -> "eq"
+    Greater -> "gt"
+  end
+  println("#{to_string(42)} #{inspect("a")} #{c} #{d} #{double(5)} #{5.double()} #{Double.double(5)} #{version()} #{greet(4)}")
+end
+"##,
+            "42 \"a\" lt 0 10 10 10 7 7\n",
+        ),
+    ];
+
+    for (label, source, expected) in positive_cases {
+        for opt in ["0", "2"] {
+            assert_eq!(
+                run_opt(source, opt),
+                *expected,
+                "case `{label}` disagreed at -O{opt}"
+            );
+        }
+    }
+
+    // Cross-module interaction: local `add` shadows imported `Ops.add` while
+    // `Ops.add` remains callable both before and after binding local `add`,
+    // and `Ops.apply_add` invokes its `add` parameter rather than `pub fn add`.
+    let module_files = [
+        (
+            "ops.mpl",
+            r##"
+pub fn add(a :: Int, b :: Int) -> Int do
+  a + b
+end
+
+pub fn apply_add(add :: Fun(Int) -> Int, x :: Int) -> Int do
+  add(x)
+end
+
+pub fn make_adder(k :: Int) -> Fun(Int) -> Int do
+  fn n -> n + k end
+end
+"##,
+        ),
+        (
+            "main.mpl",
+            r##"
+import Ops
+from Ops import add
+
+fn use_imported() -> Int do
+  add(1, 2)
+end
+
+fn use_local_add() -> Int do
+  let add = fn n -> n + 10 end
+  add(1)
+end
+
+fn main() do
+  let local_res = use_local_add()
+  let qual_before = Ops.add(1, 2)
+  let imp_res = use_imported()
+  let param_res = Ops.apply_add(fn n -> n * 3 end, 4)
+  let add = Ops.make_adder(20)
+  let closure_res = add(5)
+  let qual_after = Ops.add(3, 4)
+  println("#{local_res} #{qual_before} #{imp_res} #{param_res} #{closure_res} #{qual_after}")
+end
+"##,
+        ),
+    ];
+    for opt in ["0", "2"] {
+        assert_eq!(
+            run_project_opt(&module_files, opt),
+            "11 3 3 12 25 7\n",
+            "module interaction disagreed at -O{opt}"
+        );
+    }
+
+    // Nearest invalid controls stay rejected with exact diagnostic codes.
+    let err_non_callable =
+        build_error("fn main() do\n  let add = 123\n  println(\"#{add(1)}\")\nend\n");
+    assert!(err_non_callable.contains("[E0005]"), "{err_non_callable}");
+
+    let err_bad_arg = build_error(
+        "fn main() do\n  let add = fn n :: Int -> n + 1 end\n  println(\"#{add(\"bad\")}\")\nend\n",
+    );
+    assert!(err_bad_arg.contains("[E0001]"), "{err_bad_arg}");
+
+    let err_bad_arity = build_error(
+        "fn main() do\n  let add = fn n -> n + 1 end\n  println(\"#{add(1, 2)}\")\nend\n",
+    );
+    assert!(err_bad_arity.contains("[E0003]"), "{err_bad_arity}");
+
+    let err_missing_trait = build_error(
+        "struct Boxed do\n  x :: Int\nend deriving()\n\nfn main() do\n  println(to_string(Boxed { x: 1 }))\nend\n",
+    );
+    assert!(err_missing_trait.contains("[E0006]"), "{err_missing_trait}");
+}
