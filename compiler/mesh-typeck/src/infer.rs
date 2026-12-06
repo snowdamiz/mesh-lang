@@ -27,7 +27,7 @@ use mesh_parser::Parse;
 use rowan::TextRange;
 
 use crate::builtins;
-use crate::env::TypeEnv;
+use crate::env::{Binding, FunctionConstraintKey, TypeEnv};
 use crate::error::{ConstraintOrigin, TypeError};
 use crate::exhaustiveness::{
     self, ConstructorSig, LitKind as AbsLitKind, Pat as AbsPat, TypeInfo as AbsTypeInfo,
@@ -498,7 +498,7 @@ fn enter_fn_body(
 }
 
 /// Finishes the body of `def` (the first clause of a multi-clause
-/// function): checks what the body left to check, records under `env_key`
+/// function): checks what the body left to check, records under its declaration range
 /// what it requires of the arguments of parameters whose type is still open
 /// (an operator's trait, being joinable) for calls to check, and restores
 /// the enclosing function's. Returns the body's generic decodes, which need
@@ -511,11 +511,12 @@ fn finish_fn_body(
     where_constraints: &[(String, String)],
     type_params: &FxHashMap<String, Ty>,
     param_types: &[Ty],
-    env_key: &str,
-    fn_constraints: &mut FxHashMap<String, FnConstraints>,
+    signature: Option<&Ty>,
+    self_var: Ty,
+    fn_constraints: &mut FnConstraintMap,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-) -> Vec<(Ty, TextRange)> {
+) -> Result<Vec<(Ty, TextRange)>, TypeError> {
     ctx.where_bounds = enclosing.where_bounds;
     let open_decodes = std::mem::replace(&mut ctx.open_decodes, enclosing.open_decodes);
     let operand_traits = std::mem::replace(&mut ctx.operand_traits, enclosing.operand_traits);
@@ -524,6 +525,12 @@ fn finish_fn_body(
     let pending_fields = std::mem::replace(&mut ctx.pending_fields, enclosing.pending_fields);
     let unresolved = resolve_pending_fields(ctx, type_registry, pending_fields, false);
     ctx.pending_fields.extend(unresolved);
+    // Recursive calls and the completed return type must settle the signature
+    // before the remaining body requirements are classified.
+    let self_check = signature
+        .map(|signature| ctx.unify(self_var, signature.clone(), ConstraintOrigin::Builtin))
+        .transpose();
+    ctx.settle_nat_constraints_since(0);
     let concat = std::mem::replace(&mut ctx.concat_operands, enclosing.concat_operands);
     let unresolved_concat = check_concat_operands(ctx, concat, type_params);
     let inferred_bounds = check_type_param_bounds(
@@ -537,12 +544,6 @@ fn finish_fn_body(
         let ty = ctx.resolve(ty.clone());
         (0..param_types.len()).find(|&i| ctx.resolve(param_types[i].clone()) == ty)
     };
-    let mut inferred = Vec::new();
-    for (ty, trait_name) in inferred_bounds {
-        if let Some(index) = param_of(ctx, &ty) {
-            inferred.push((index, trait_name));
-        }
-    }
     let mut concat_params = Vec::new();
     for (ty, op, _) in &unresolved_concat {
         if let Some(index) = param_of(ctx, ty) {
@@ -550,23 +551,47 @@ fn finish_fn_body(
         }
     }
     ctx.concat_operands.extend(unresolved_concat);
-    if !inferred.is_empty() || !concat_params.is_empty() {
-        let entry = fn_constraints
-            .entry(env_key.to_string())
-            .or_insert_with(|| FnConstraints {
-                where_constraints: Vec::new(),
-                param_type_param_names: vec![None; param_types.len()],
-                inferred_bounds: Vec::new(),
-                concat_params: Vec::new(),
-            });
-        entry.inferred_bounds.extend(inferred);
-        entry.concat_params.extend(concat_params);
+    let constraint_key = FunctionConstraintKey::Definition(def.syntax().text_range());
+    // Replace the provisional declaration with requirements of the exact
+    // completed signature, including bounds introduced by later clauses.
+    if let Some(signature) = signature.filter(|_| self_check.is_ok()) {
+        let trait_bounds = if where_constraints.is_empty() && inferred_bounds.is_empty() {
+            Vec::new()
+        } else {
+            let signature = ctx.resolve(signature.clone());
+            let mut bounds =
+                FnConstraints::declared_bounds(ctx, where_constraints, type_params, &signature);
+            for (ty, trait_name) in inferred_bounds {
+                if let Some(path) = SignatureLocation::find(&signature, &ctx.resolve(ty)) {
+                    let bound = (path, trait_name);
+                    if !bounds.contains(&bound) {
+                        bounds.push(bound);
+                    }
+                }
+            }
+            bounds
+        };
+        if trait_bounds.is_empty() && concat_params.is_empty() {
+            fn_constraints.remove(&constraint_key);
+        } else {
+            fn_constraints.insert(
+                constraint_key,
+                FnConstraints {
+                    trait_bounds,
+                    concat_params,
+                    provisional: false,
+                },
+            );
+        }
+    } else {
+        fn_constraints.remove(&constraint_key);
     }
     check_rigid_type_params(ctx, def, type_params);
     check_default_calls(ctx, type_params, trait_registry, default_calls);
     check_impl_choices(ctx, impl_choices);
     ctx.rigid_params = enclosing.rigid_params;
-    open_decodes
+    self_check?;
+    Ok(open_decodes)
 }
 
 /// What the Eq, Ord, Display and Debug `type_name` derives need of its
@@ -679,30 +704,36 @@ fn check_open_decodes(ctx: &mut InferCtx, decodes: Vec<(Ty, TextRange)>, signatu
 /// What a function requires of its arguments beyond their types (its
 /// where-clause, the traits its body needs of parameters it leaves open,
 /// being joinable), required of `params`: a call's argument types, or the
-/// parameter types of the function used as a value. Checked once the
+/// parameter types of the function used as a value. Trait bounds use the
+/// instantiated `signature`, including its result. Checked once the
 /// enclosing function is done, or handed on to its own callers when a type
 /// is open there too. `span` is the call's, or the function value's.
 fn require_constraints(
     ctx: &mut InferCtx,
     constraints: &FnConstraints,
     params: &[Ty],
+    signature: &Ty,
     span: TextRange,
 ) {
     let origin = ConstraintOrigin::FnArg {
         call_site: span,
         param_idx: 0,
     };
-    for (index, trait_name) in &constraints.inferred_bounds {
-        if let Some(param) = params.get(*index) {
-            ctx.operand_traits
-                .push((param.clone(), trait_name.clone(), origin.clone()));
-        }
-    }
-    for (type_param, trait_name) in &constraints.where_constraints {
-        for (param, name) in params.iter().zip(&constraints.param_type_param_names) {
-            if name.as_ref() == Some(type_param) {
-                ctx.operand_traits
-                    .push((param.clone(), trait_name.clone(), origin.clone()));
+    if !constraints.trait_bounds.is_empty() {
+        // For published functions the caller supplies the instantiated
+        // signature before argument unification. Its projected variables
+        // still refer to that same instance in the unification table.
+        let provisional_signature = constraints
+            .provisional
+            .then(|| ctx.resolve(signature.clone()));
+        let signature = provisional_signature.as_ref().unwrap_or(signature);
+        for (path, trait_name) in &constraints.trait_bounds {
+            match path.project(signature) {
+                Some(ty) => ctx
+                    .operand_traits
+                    .push((ty, trait_name.clone(), origin.clone())),
+                None if constraints.provisional || !ctx.errors.is_empty() => {}
+                None => panic!("published trait bound has no subject in {signature:?}: {path:?}"),
             }
         }
     }
@@ -714,40 +745,7 @@ fn require_constraints(
     }
 }
 
-/// The name `fn_constraints` keeps a function's requirements under: its
-/// own, its arity's (`name__N`) for an overloaded one the call at
-/// `call_range` resolved, `Module.name` for an imported module's. `None`
-/// for a local variable, which is no such function.
-fn constraints_key(
-    ctx: &InferCtx,
-    env: &TypeEnv,
-    callee: &Expr,
-    call_range: TextRange,
-) -> Option<String> {
-    let resolved = |name: String| {
-        ctx.overloaded_call_targets
-            .get(&call_range)
-            .cloned()
-            .unwrap_or(name)
-    };
-    match callee {
-        Expr::NameRef(name_ref) => {
-            let name = name_ref.text()?;
-            (!env.is_local(&name)).then(|| resolved(name))
-        }
-        Expr::FieldAccess(fa) => {
-            let Some(Expr::NameRef(module)) = fa.base() else {
-                return None;
-            };
-            Some(format!(
-                "{}.{}",
-                module.text()?,
-                resolved(fa.field()?.text().to_string())
-            ))
-        }
-        _ => None,
-    }
-}
+type FnConstraintMap = FxHashMap<FunctionConstraintKey, FnConstraints>;
 
 /// Whether `expr` is what a call calls: `f` in `f(x)` and `x |> f`. A
 /// call checks its callee's requirements against its arguments
@@ -769,18 +767,184 @@ fn is_called(expr: &Expr) -> bool {
 /// `check_call`): exported with its scheme, for calls from other modules.
 #[derive(Clone, Debug)]
 pub struct FnConstraints {
-    /// Where-clause constraints: (type_param_name, trait_name).
-    where_constraints: Vec<(String, String)>,
-    /// For each function parameter (by index), the type parameter name it
-    /// was annotated with (if any). Used to resolve type params from call-site
-    /// argument types after instantiation + unification.
-    param_type_param_names: Vec<Option<String>>,
-    /// Traits the body needs of a parameter whose type is inferred, not
-    /// declared (`fn add(a, b) do a + b end` needs Add of both): by
-    /// parameter index. Each call hands them on to its arguments.
-    inferred_bounds: Vec<(usize, String)>,
+    trait_bounds: Vec<(SignatureLocation, String)>,
     /// Parameters, by index, that the body joins with `<>` or `++`.
     concat_params: Vec<(usize, &'static str)>,
+    /// During recursion the signature may not yet have its declared shape.
+    provisional: bool,
+}
+
+impl FnConstraints {
+    pub(crate) fn matches_exported_signature(&self, signature: &Ty) -> bool {
+        !self.provisional
+            && self
+                .trait_bounds
+                .iter()
+                .all(|(path, _)| path.project(signature).is_some())
+            && self
+                .concat_params
+                .iter()
+                .all(|(index, _)| matches!(signature, Ty::Fun(params, _) if *index < params.len()))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SignatureLocation(Vec<SignatureStep>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SignatureStep {
+    Parameter(usize),
+    Result,
+    ApplicationArgument(usize),
+    TupleElement(usize),
+    TupleRest(usize),
+}
+
+impl SignatureLocation {
+    fn find(signature: &Ty, variable: &Ty) -> Option<Self> {
+        fn visit(ty: &Ty, variable: &Ty, path: &mut Vec<SignatureStep>) -> bool {
+            if ty == variable {
+                return true;
+            }
+            let mut child = |step, part| {
+                path.push(step);
+                if visit(part, variable, path) {
+                    return true;
+                }
+                path.pop();
+                false
+            };
+            if let Some((elems, tail)) = ty.as_tuple_row() {
+                return elems
+                    .iter()
+                    .enumerate()
+                    .any(|(i, elem)| child(SignatureStep::TupleElement(i), elem))
+                    || child(SignatureStep::TupleRest(elems.len()), tail);
+            }
+            match ty {
+                Ty::Fun(params, result) => {
+                    params
+                        .iter()
+                        .enumerate()
+                        .any(|(i, param)| child(SignatureStep::Parameter(i), param))
+                        || child(SignatureStep::Result, result)
+                }
+                Ty::App(_, args) => args
+                    .iter()
+                    .enumerate()
+                    .any(|(i, arg)| child(SignatureStep::ApplicationArgument(i), arg)),
+                Ty::Tuple(elems) => elems
+                    .iter()
+                    .enumerate()
+                    .any(|(i, elem)| child(SignatureStep::TupleElement(i), elem)),
+                Ty::Var(_) | Ty::Con(_) | Ty::Nat(_) | Ty::Never => false,
+            }
+        }
+        if !matches!(variable, Ty::Var(_)) {
+            return None;
+        }
+        let mut path = Vec::new();
+        if !visit(signature, variable, &mut path) {
+            return None;
+        }
+        let location = Self(path);
+        assert_eq!(location.project(signature).as_ref(), Some(variable));
+        Some(location)
+    }
+
+    fn project(&self, signature: &Ty) -> Option<Ty> {
+        fn element(ty: &Ty, index: usize) -> Option<&Ty> {
+            if let Some((elems, tail)) = ty.as_tuple_row() {
+                return if index < elems.len() {
+                    elems.get(index)
+                } else {
+                    element(tail, index - elems.len())
+                };
+            }
+            match ty {
+                Ty::Tuple(elems) => elems.get(index),
+                _ => None,
+            }
+        }
+        fn rest(ty: &Ty, prefix: usize) -> Option<Ty> {
+            if let Some((elems, tail)) = ty.as_tuple_row() {
+                return match prefix.cmp(&elems.len()) {
+                    std::cmp::Ordering::Less => {
+                        Some(Ty::tuple_row(elems[prefix..].to_vec(), tail.clone()))
+                    }
+                    std::cmp::Ordering::Equal => Some(tail.clone()),
+                    std::cmp::Ordering::Greater => rest(tail, prefix - elems.len()),
+                };
+            }
+            match ty {
+                Ty::Tuple(elems) => Some(Ty::Tuple(elems.get(prefix..)?.to_vec())),
+                _ => None,
+            }
+        }
+        fn follow(ty: &Ty, path: &[SignatureStep]) -> Option<Ty> {
+            let Some((step, remaining)) = path.split_first() else {
+                return Some(ty.clone());
+            };
+            let part = match (step, ty) {
+                (SignatureStep::Parameter(i), Ty::Fun(params, _)) => params.get(*i)?,
+                (SignatureStep::Result, Ty::Fun(_, result)) => result,
+                (SignatureStep::ApplicationArgument(i), Ty::App(_, args))
+                    if ty.as_tuple_row().is_none() =>
+                {
+                    args.get(*i)?
+                }
+                (SignatureStep::TupleElement(i), _) => element(ty, *i)?,
+                (SignatureStep::TupleRest(prefix), _) => {
+                    return follow(&rest(ty, *prefix)?, remaining)
+                }
+                _ => return None,
+            };
+            follow(part, remaining)
+        }
+        follow(signature, &self.0)
+    }
+}
+
+impl FnConstraints {
+    fn declared_bounds(
+        ctx: &mut InferCtx,
+        where_constraints: &[(String, String)],
+        type_params: &FxHashMap<String, Ty>,
+        signature: &Ty,
+    ) -> Vec<(SignatureLocation, String)> {
+        let mut bounds = Vec::new();
+        for (name, trait_name) in where_constraints {
+            let Some(param) = type_params.get(name) else {
+                continue;
+            };
+            if let Some(location) = SignatureLocation::find(signature, &ctx.resolve(param.clone()))
+            {
+                let bound = (location, trait_name.clone());
+                if !bounds.contains(&bound) {
+                    bounds.push(bound);
+                }
+            }
+        }
+        bounds
+    }
+
+    fn provisional(
+        ctx: &mut InferCtx,
+        where_constraints: &[(String, String)],
+        type_params: &FxHashMap<String, Ty>,
+        params: &[Ty],
+        result: Option<&Ty>,
+    ) -> Self {
+        let signature = ctx.resolve(Ty::fun(
+            params.to_vec(),
+            result.cloned().unwrap_or(Ty::Never),
+        ));
+        Self {
+            trait_bounds: Self::declared_bounds(ctx, where_constraints, type_params, &signature),
+            concat_params: Vec::new(),
+            provisional: true,
+        }
+    }
 }
 
 // ── Standard Library Module Resolution (Phase 8) ──────────────────────
@@ -5243,7 +5407,7 @@ fn infer_with_imports_impl(
         );
     }
     let mut types = FxHashMap::default();
-    let mut fn_constraints: FxHashMap<String, FnConstraints> = FxHashMap::default();
+    let mut fn_constraints: FnConstraintMap = FxHashMap::default();
     let mut default_method_bodies: FxHashMap<(String, String), TextRange> = FxHashMap::default();
 
     // Collect all children and separate items from bare expressions.
@@ -5427,16 +5591,16 @@ fn infer_with_imports_impl(
     type_registry.propagate_resource_containment();
     trait_registry.set_plaintext_types(type_registry.plaintext_types.clone());
 
+    // Group consecutive same-name, same-arity FnDef items.
+    let grouped = group_multi_clause_fns(items_for_grouping);
     check_annotation_types(
         &mut ctx,
         tree.syntax(),
         &type_registry,
         &builtin_types,
         import_ctx,
+        &grouped,
     );
-
-    // Group consecutive same-name, same-arity FnDef items.
-    let grouped = group_multi_clause_fns(items_for_grouping);
 
     // Check for non-consecutive same-name function definitions.
     check_non_consecutive_clauses(&grouped, &mut ctx);
@@ -5497,9 +5661,15 @@ fn infer_with_imports_impl(
                 _ => None,
             };
             let pre_var = declared.unwrap_or_else(|| ctx.fresh_var());
+            let declaration = match gi {
+                GroupedItem::Single(Item::FnDef(fn_)) => fn_.syntax().text_range(),
+                GroupedItem::MultiClause { clauses } => clauses[0].syntax().text_range(),
+                _ => unreachable!("only functions are pre-registered"),
+            };
             env.insert_function_definition(
                 fn_env_key(&ctx, &env, &name, arity),
                 Scheme::mono(pre_var),
+                declaration,
             );
         }
     }
@@ -5843,7 +6013,13 @@ fn infer_with_imports_impl(
         discarded_callback_results: ctx.discarded_callback_results,
         json_text_arguments: ctx.json_text_arguments,
         function_ownership: ownership.function_ownership,
-        fn_constraints,
+        fn_constraints: fn_constraints
+            .into_iter()
+            .filter_map(|(key, constraints)| match key {
+                FunctionConstraintKey::Definition(declaration) => Some((declaration, constraints)),
+                FunctionConstraintKey::Import { .. } => None,
+            })
+            .collect(),
         assoc_projections,
         plaintext: plaintext.facts,
     })
@@ -6535,7 +6711,7 @@ fn infer_multi_clause_fn(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &mut FxHashMap<String, FnConstraints>,
+    fn_constraints: &mut FnConstraintMap,
     _import_ctx: &ImportContext,
 ) -> Result<Ty, TypeError> {
     assert!(!clauses.is_empty());
@@ -6621,7 +6797,8 @@ fn infer_multi_clause_fn(
 
     // Pre-register the function name with a fresh type variable for recursion.
     let self_var = ctx.fresh_var();
-    env.insert_function_definition(env_key.clone(), Scheme::mono(self_var.clone()));
+    let declaration = first.syntax().text_range();
+    env.insert_function_definition(env_key.clone(), Scheme::mono(self_var.clone()), declaration);
 
     // Extract generic type parameters from the FIRST clause only.
     if clauses.len() != 1
@@ -6662,29 +6839,6 @@ fn infer_multi_clause_fn(
             .map(|ty| with_declared_type_params(&ty, &type_params))
     });
 
-    // Store fn constraints if any.
-    if !where_constraints.is_empty() {
-        let param_type_param_names = first
-            .param_list()
-            .iter()
-            .flat_map(|list| list.params())
-            .map(|param| {
-                param
-                    .type_annotation()
-                    .and_then(|ann| annotation_type_param(&ann, &type_params))
-            })
-            .collect();
-        fn_constraints.insert(
-            env_key.clone(),
-            FnConstraints {
-                where_constraints: where_constraints.clone(),
-                param_type_param_names,
-                inferred_bounds: Vec::new(),
-                concat_params: Vec::new(),
-            },
-        );
-    }
-
     // ── Step 3: Infer each clause (like case arms) ─────────────────────
 
     let enclosing = enter_fn_body(ctx, &where_constraints, &type_params);
@@ -6715,6 +6869,19 @@ fn infer_multi_clause_fn(
             types,
             type_registry,
         )?);
+
+        if !where_constraints.is_empty() {
+            fn_constraints.insert(
+                FunctionConstraintKey::Definition(declaration),
+                FnConstraints::provisional(
+                    ctx,
+                    &where_constraints,
+                    &type_params,
+                    &param_types,
+                    return_type_annotation.as_ref(),
+                ),
+            );
+        }
 
         // Process guard expression if present.
         // A guard is any `Bool` expression; one the parser could not
@@ -6793,6 +6960,16 @@ fn infer_multi_clause_fn(
         env.pop_scope();
     }
 
+    // Each clause joined its body's type in. Finish joining early returns
+    // before publishing the function's requirements.
+    let returns = ctx.pop_fn_return_type();
+    let result_ty = join_returns(ctx, result_ty.expect("a function has a clause"), returns);
+    let fn_ty = result_ty.map(|result| {
+        Ty::fun(
+            param_types.clone(),
+            return_type_annotation.unwrap_or(result),
+        )
+    });
     let open_decodes = finish_fn_body(
         ctx,
         enclosing,
@@ -6800,19 +6977,14 @@ fn infer_multi_clause_fn(
         &where_constraints,
         &type_params,
         &param_types,
-        &env_key,
+        fn_ty.as_ref().ok(),
+        self_var,
         fn_constraints,
         type_registry,
         trait_registry,
-    );
-    // Each clause joined its body's type in.
-    let mut result_ty = result_ty.expect("a function has a clause");
-    for early in ctx.pop_fn_return_type() {
-        join_early_return(ctx, &mut result_ty, early)?;
-    }
-    let signature = Ty::Fun(param_types.clone(), Box::new(result_ty.clone()));
-    ctx.settle_nat_constraints_since(0);
-    check_open_decodes(ctx, open_decodes, &signature);
+    )?;
+    let fn_ty = fn_ty?;
+    check_open_decodes(ctx, open_decodes, &fn_ty);
 
     // ── Step 4: Exhaustiveness and redundancy checking ─────────────────
 
@@ -6839,19 +7011,13 @@ fn infer_multi_clause_fn(
 
     // ── Step 5: Build function type and register ───────────────────────
 
-    let ret_ty = return_type_annotation.unwrap_or(result_ty);
-    let fn_ty = Ty::Fun(param_types, Box::new(ret_ty));
-
-    ctx.unify(self_var, fn_ty.clone(), ConstraintOrigin::Builtin)?;
-
-    ctx.settle_nat_constraints_since(0);
     ctx.leave_level();
     let scheme = ctx.generalize(fn_ty.clone());
     if let Some(pre_var) = pre_registered {
         let instance = ctx.instantiate(&scheme);
         let _ = ctx.unify(pre_var, instance, ConstraintOrigin::Builtin);
     }
-    env.insert_function_definition(env_key, scheme);
+    env.insert_function_definition(env_key, scheme, declaration);
 
     let resolved = ctx.resolve(fn_ty);
     types.insert(first.syntax().text_range(), resolved.clone());
@@ -6871,7 +7037,7 @@ fn infer_item(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &mut TypeRegistry,
     trait_registry: &mut TraitRegistry,
-    fn_constraints: &mut FxHashMap<String, FnConstraints>,
+    fn_constraints: &mut FnConstraintMap,
     default_method_bodies: &mut FxHashMap<(String, String), TextRange>,
 ) -> Option<Ty> {
     match item {
@@ -6961,13 +7127,31 @@ fn infer_item(
     }
 }
 
+/// Import the scheme and constraint identity from the same export.
+fn imported_function_binding(
+    exports: &crate::ModuleExports,
+    module_path: &str,
+    name: &str,
+    fn_constraints: &mut FnConstraintMap,
+) -> Binding {
+    let key = exports.function_constraints.get(name).map(|constraints| {
+        let key = FunctionConstraintKey::Import {
+            module_path: module_path.to_string(),
+            export: name.to_string(),
+        };
+        fn_constraints.insert(key.clone(), constraints.clone());
+        key
+    });
+    Binding::imported(exports.functions[name].clone(), name, key)
+}
+
 /// Bring what an `import` or `from ... import` names into scope.
 fn register_import(
     ctx: &mut InferCtx,
     env: &mut TypeEnv,
     item: &Item,
     type_registry: &mut TypeRegistry,
-    fn_constraints: &mut FxHashMap<String, FnConstraints>,
+    fn_constraints: &mut FnConstraintMap,
     import_ctx: &ImportContext,
 ) {
     match item {
@@ -6993,20 +7177,31 @@ fn register_import(
                 return;
             };
             // The module's functions, structs and variants, for `Module.name`.
-            let mut functions = mod_exports.functions.clone();
-            functions.extend(mod_exports.supervisor_defs.clone());
+            let mut functions: FxHashMap<_, _> = mod_exports
+                .functions
+                .keys()
+                .map(|name| {
+                    (
+                        name.clone(),
+                        imported_function_binding(mod_exports, &path, name, fn_constraints),
+                    )
+                })
+                .collect();
+            functions.extend(
+                mod_exports
+                    .supervisor_defs
+                    .iter()
+                    .map(|(name, scheme)| (name.clone(), Binding::plain(scheme.clone()))),
+            );
             ctx.qualified_supervisors.insert(
                 module.clone(),
                 mod_exports.supervisor_defs.keys().cloned().collect(),
             );
             for (name, def) in &mod_exports.struct_defs {
                 let struct_ty = imported_struct_ty(ctx, name, &module, def);
-                functions.insert(name.clone(), Scheme::mono(struct_ty));
+                functions.insert(name.clone(), Binding::plain(Scheme::mono(struct_ty)));
             }
             ctx.qualified_modules.insert(module.clone(), functions);
-            for (name, constraints) in &mod_exports.function_constraints {
-                fn_constraints.insert(format!("{module}.{name}"), constraints.clone());
-            }
             ctx.qualified_module_origins
                 .insert(module.clone(), mod_exports.module_name.clone());
             ctx.qualified_module_private_names
@@ -7093,7 +7288,7 @@ fn import_name(
     ctx: &mut InferCtx,
     env: &mut TypeEnv,
     type_registry: &mut TypeRegistry,
-    fn_constraints: &mut FxHashMap<String, FnConstraints>,
+    fn_constraints: &mut FnConstraintMap,
     import_ctx: &ImportContext,
     mod_exports: &crate::ModuleExports,
     module_path: &str,
@@ -7111,15 +7306,10 @@ fn import_name(
     };
     if !functions.is_empty() {
         for key in functions {
-            env.insert_binding(
+            env.insert_entry(
                 key.clone(),
-                mod_exports.functions[key].clone(),
-                Some(crate::FunctionReference::Imported(key.clone())),
-                None,
+                imported_function_binding(mod_exports, module_path, key, fn_constraints),
             );
-            if let Some(constraints) = mod_exports.function_constraints.get(key) {
-                fn_constraints.insert(key.clone(), constraints.clone());
-            }
             ctx.imported_functions.push(key.clone());
             ctx.imported_function_origins
                 .insert(key.clone(), mod_exports.module_name.clone());
@@ -7212,7 +7402,7 @@ fn register_imported_service(
         ctx.qualified_modules
             .entry(name.to_string())
             .or_default()
-            .insert(helper.clone(), scheme.clone());
+            .insert(helper.clone(), Binding::plain(scheme.clone()));
     }
     env.insert(name.to_string(), Scheme::mono(Ty::Con(TyCon::new(name))));
     ctx.imported_service_methods
@@ -7901,8 +8091,35 @@ fn check_annotation_types(
     type_registry: &TypeRegistry,
     builtin_types: &FxHashSet<String>,
     import_ctx: &ImportContext,
+    grouped: &[GroupedItem],
 ) {
-    let annotations = root.descendants().filter(|n| {
+    // A later clause shares the first clause's generic scope. Use the same
+    // grouping as inference, including its name and arity boundaries.
+    let mut clause_generics = FxHashMap::default();
+    let mut collect_generics = |items: &[GroupedItem]| {
+        for item in items {
+            if let GroupedItem::MultiClause { clauses } = item {
+                let params = generic_param_names(clauses[0].syntax());
+                if !params.is_empty() {
+                    for clause in &clauses[1..] {
+                        clause_generics.insert(clause.syntax().text_range(), params.clone());
+                    }
+                }
+            }
+        }
+    };
+    collect_generics(grouped);
+    // Standalone checks retain inline-module annotations. Group each module
+    // separately, never letting a declaration lend its generics to a sibling.
+    if import_ctx.current_module.is_none() {
+        for node in root.descendants() {
+            if let Some(Item::ModuleDef(module)) = Item::cast(node) {
+                collect_generics(&group_multi_clause_fns(module.items().collect()));
+            }
+        }
+    }
+    // Project modules have their own independently checked, masked source.
+    let annotations = file_items(root.clone(), import_ctx).filter(|n| {
         n.kind() == SyntaxKind::TYPE_ANNOTATION
             && !n
                 .parent()
@@ -7937,8 +8154,14 @@ fn check_annotation_types(
                 _ => after_dot = false,
             }
         }
+        let inherited = ann
+            .ancestors()
+            .find(|node| node.kind() == SyntaxKind::FN_DEF)
+            .and_then(|clause| clause_generics.get(&clause.text_range()));
         for (name, span) in names {
-            if !names_a_type(&name, &ann, type_registry, builtin_types, import_ctx) {
+            if !inherited.is_some_and(|params| params.contains(&name))
+                && !names_a_type(&name, &ann, type_registry, builtin_types, import_ctx)
+            {
                 ctx.unknown_types.insert(name.clone());
                 let suggestion = if let Some((module, short)) = name.rsplit_once('.') {
                     import_ctx
@@ -7960,6 +8183,7 @@ fn check_annotation_types(
                     let params: Vec<_> = ann
                         .ancestors()
                         .flat_map(|item| generic_param_names(&item))
+                        .chain(inherited.into_iter().flatten().cloned())
                         .collect();
                     closest_name(
                         &name,
@@ -8598,7 +8822,7 @@ fn infer_interface_def(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &mut TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
     default_method_bodies: &mut FxHashMap<(String, String), TextRange>,
 ) {
     let trait_def = interface_trait_def(ctx, iface, type_registry, default_method_bodies);
@@ -8991,7 +9215,7 @@ fn infer_impl_def(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &mut TraitRegistry,
-    fn_constraints: &mut FxHashMap<String, FnConstraints>,
+    fn_constraints: &mut FnConstraintMap,
 ) {
     let TraitImplDef {
         trait_name,
@@ -9175,7 +9399,7 @@ fn infer_let_binding(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
 ) -> Result<Ty, TypeError> {
     if let Some(pattern) = let_.pattern() {
         if let Err(error) = validate_let_destructuring_pattern(&pattern) {
@@ -9394,7 +9618,7 @@ fn infer_fn_def(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &mut FxHashMap<String, FnConstraints>,
+    fn_constraints: &mut FnConstraintMap,
 ) -> Result<Ty, TypeError> {
     let fn_name = fn_
         .name()
@@ -9424,7 +9648,8 @@ fn infer_fn_def(
     ctx.enter_level();
 
     let self_var = ctx.fresh_var();
-    env.insert_function_definition(env_key.clone(), Scheme::mono(self_var.clone()));
+    let declaration = fn_.syntax().text_range();
+    env.insert_function_definition(env_key.clone(), Scheme::mono(self_var.clone()), declaration);
 
     // Extract generic type parameters if present.
     let type_params = function_type_params(ctx, fn_.syntax());
@@ -9450,21 +9675,20 @@ fn infer_fn_def(
     insert_function_type_params(env, &type_params);
 
     let mut param_types = Vec::new();
-    let mut param_type_param_names: Vec<Option<String>> = Vec::new();
 
     if let Some(param_list) = fn_.param_list() {
         check_unique_param_binders(ctx, Some(&param_list));
         for param in param_list.params() {
-            let (param_ty, tp_name) = if let Some(ann) = param.type_annotation() {
+            let param_ty = if let Some(ann) = param.type_annotation() {
                 if let Some(name) = annotation_type_param(&ann, &type_params) {
-                    (type_params[&name].clone(), Some(name))
+                    type_params[&name].clone()
                 } else if let Some(full_ty) = resolve_type_annotation(ctx, &ann, type_registry) {
-                    (with_declared_type_params(&full_ty, &type_params), None)
+                    with_declared_type_params(&full_ty, &type_params)
                 } else {
-                    (ctx.fresh_var(), None)
+                    ctx.fresh_var()
                 }
             } else {
-                (ctx.fresh_var(), None)
+                ctx.fresh_var()
             };
 
             if let Some(name_tok) = param.name() {
@@ -9472,20 +9696,7 @@ fn infer_fn_def(
                 env.insert(name_text, Scheme::mono(param_ty.clone()));
             }
             param_types.push(param_ty);
-            param_type_param_names.push(tp_name);
         }
-    }
-
-    if !where_constraints.is_empty() {
-        fn_constraints.insert(
-            env_key.clone(),
-            FnConstraints {
-                where_constraints: where_constraints.clone(),
-                param_type_param_names,
-                inferred_bounds: Vec::new(),
-                concat_params: Vec::new(),
-            },
-        );
     }
 
     // Parse return type annotation.
@@ -9500,6 +9711,18 @@ fn infer_fn_def(
         resolve_type_annotation(ctx, &ann, type_registry)
             .map(|ty| with_declared_type_params(&ty, &type_params))
     });
+    if !where_constraints.is_empty() {
+        fn_constraints.insert(
+            FunctionConstraintKey::Definition(declaration),
+            FnConstraints::provisional(
+                ctx,
+                &where_constraints,
+                &type_params,
+                &param_types,
+                return_type_annotation.as_ref(),
+            ),
+        );
+    }
     // A generic declaration is rejected already: its parameters have no
     // ABI type, and were shown as `?12`.
     if is_native && type_params.is_empty() {
@@ -9526,15 +9749,15 @@ fn infer_fn_def(
                     .all(|param| param.type_annotation().is_some())
             })
     }) {
-        if let Some(binding) = env
-            .lookup_mut(&env_key)
-            .filter(|scheme| scheme.ty == self_var)
-        {
-            *binding = Scheme {
+        env.update_function_definition_scheme(
+            &env_key,
+            declaration,
+            &self_var,
+            Scheme {
                 vars: index_vars,
                 ty: Ty::fun(param_types.clone(), ret.clone()),
-            };
-        }
+            },
+        );
     }
 
     let enclosing = enter_fn_body(ctx, &where_constraints, &type_params);
@@ -9570,6 +9793,11 @@ fn infer_fn_def(
     if let Some(ref ret_ann) = return_type_annotation {
         let _ = ctx.unify(ret_ann.clone(), body_ty.clone(), origin);
     }
+    let ret_ty = match return_type_annotation {
+        Some(ret_ann) => Ok(ret_ann),
+        None => join_returns(ctx, body_ty, returns),
+    };
+    let fn_ty = ret_ty.map(|ret_ty| Ty::fun(param_types.clone(), ret_ty));
     let open_decodes = finish_fn_body(
         ctx,
         enclosing,
@@ -9577,25 +9805,17 @@ fn infer_fn_def(
         &where_constraints,
         &type_params,
         &param_types,
-        &env_key,
+        fn_ty.as_ref().ok(),
+        self_var,
         fn_constraints,
         type_registry,
         trait_registry,
     );
 
     env.pop_scope();
+    let fn_ty = fn_ty?;
+    check_open_decodes(ctx, open_decodes?, &fn_ty);
 
-    let ret_ty = match return_type_annotation {
-        Some(ret_ann) => ret_ann,
-        None => join_returns(ctx, body_ty, returns)?,
-    };
-    let fn_ty = Ty::Fun(param_types, Box::new(ret_ty));
-    ctx.settle_nat_constraints_since(0);
-    check_open_decodes(ctx, open_decodes, &fn_ty);
-
-    ctx.unify(self_var, fn_ty.clone(), ConstraintOrigin::Builtin)?;
-
-    ctx.settle_nat_constraints_since(0);
     ctx.leave_level();
     let scheme = ctx.generalize(fn_ty.clone());
 
@@ -9608,7 +9828,7 @@ fn infer_fn_def(
         let _ = ctx.unify(pre_var, instance, ConstraintOrigin::Builtin);
     }
 
-    env.insert_function_definition(env_key, scheme);
+    env.insert_function_definition(env_key, scheme, declaration);
 
     let resolved = ctx.resolve(fn_ty);
     types.insert(fn_.syntax().text_range(), resolved.clone());
@@ -9863,7 +10083,7 @@ fn infer_expr(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
 ) -> Result<Ty, TypeError> {
     infer_expr_with_case_result(
         ctx,
@@ -9884,7 +10104,7 @@ fn infer_expr_with_case_result(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
     case_result: Option<&Ty>,
 ) -> Result<Ty, TypeError> {
     // Constraints without a more specific origin are reported at the
@@ -9921,9 +10141,13 @@ fn infer_expr_here(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
     case_result: Option<&Ty>,
 ) -> Result<Ty, TypeError> {
+    if matches!(expr, Expr::NameRef(_) | Expr::FieldAccess(_)) {
+        ctx.function_constraint_keys
+            .remove(&expr.syntax().text_range());
+    }
     let ty = match expr {
         Expr::Literal(lit) => {
             // The parser makes a literal node of the one token it is.
@@ -10236,10 +10460,12 @@ fn infer_expr_here(
     if matches!(expr, Expr::NameRef(_) | Expr::FieldAccess(_)) && !is_called(expr) {
         let span = expr.syntax().text_range();
         if let (Some(constraints), Ty::Fun(params, _)) = (
-            constraints_key(ctx, env, expr, span).and_then(|key| fn_constraints.get(&key)),
+            ctx.function_constraint_keys
+                .get(&span)
+                .and_then(|key| fn_constraints.get(key)),
             &resolved,
         ) {
-            require_constraints(ctx, constraints, params, span);
+            require_constraints(ctx, constraints, params, &resolved, span);
         }
     }
 
@@ -10499,6 +10725,10 @@ fn infer_name_ref(ctx: &mut InferCtx, env: &TypeEnv, name_ref: &NameRef) -> Resu
 
     match env.binding(&name) {
         Some(binding) => {
+            if let Some(key) = &binding.constraint_key {
+                ctx.function_constraint_keys
+                    .insert(name_ref.syntax().text_range(), key.clone());
+            }
             let scheme = &binding.scheme;
             if scheme.ty.is_callable_theorem() {
                 return Err(theorem_requires_application(
@@ -10603,7 +10833,7 @@ fn infer_binary(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
 ) -> Result<Ty, TypeError> {
     let lhs_expr = bin.lhs().ok_or_else(incomplete)?;
     let rhs_expr = bin.rhs().ok_or_else(incomplete)?;
@@ -10762,7 +10992,7 @@ fn infer_unary(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
 ) -> Result<Ty, TypeError> {
     let operand = un.operand().ok_or_else(incomplete)?;
 
@@ -10922,7 +11152,7 @@ fn resolve_clustered_route_handler_ref(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
 ) -> Result<(Ty, ClusteredRouteHandlerRef), TypeError> {
     let invalid = |ctx: &mut InferCtx, reason: String| {
         Err(push_http_clustered_error(
@@ -11096,7 +11326,7 @@ fn infer_http_clustered_wrapper_call(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
 ) -> Result<Ty, TypeError> {
     let wrapper_span = call.syntax().text_range();
     let args: Vec<Expr> = call
@@ -11196,7 +11426,7 @@ fn infer_call_argument(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
 ) -> Result<Ty, TypeError> {
     // A callback declared to return `()` is only run for its effects, so it
     // accepts a function returning anything and the result is discarded:
@@ -11375,7 +11605,7 @@ fn infer_call(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
 ) -> Result<Ty, TypeError> {
     let from = ctx.projection_requirements.len();
     let ty = infer_call_unsettled(
@@ -11419,7 +11649,7 @@ fn infer_call_unsettled(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
 ) -> Result<Ty, TypeError> {
     // The builtin `default()` builds a value of whatever type its context
     // gives it; which type, and that it has a Default, is checked once the
@@ -11496,7 +11726,8 @@ fn theorem_callee_type(ctx: &InferCtx, env: &TypeEnv, callee: &Expr) -> Option<T
             };
             ctx.qualified_modules
                 .get(&base.text()?)?
-                .get(access.field()?.text())?
+                .get(access.field()?.text())
+                .map(|binding| &binding.scheme)?
         }
         _ => return None,
     };
@@ -11579,7 +11810,7 @@ fn infer_theorem_application(
     types: &mut FxHashMap<TextRange, Ty>,
     registry: &TypeRegistry,
     traits: &TraitRegistry,
-    constraints: &FxHashMap<String, FnConstraints>,
+    constraints: &FnConstraintMap,
 ) -> Result<Ty, TypeError> {
     use crate::proof_values::{instantiate_theorem_proof, CallableTheoremParam};
 
@@ -11685,7 +11916,7 @@ fn infer_node_spawn(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
 ) -> Result<Option<Ty>, TypeError> {
     let Expr::FieldAccess(access) = callee else {
         return Ok(None);
@@ -11759,7 +11990,7 @@ fn infer_call_inner(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
 ) -> Result<Ty, TypeError> {
     if let Some(ty) = infer_bare_method_call(
         ctx,
@@ -11922,7 +12153,7 @@ fn check_call(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
 ) -> Result<Ty, TypeError> {
     // Every argument in order; the piped one's type is known already.
     let mut args: Vec<(&Expr, Option<Ty>)> = written.iter().map(|arg| (arg, None)).collect();
@@ -12119,10 +12350,12 @@ fn check_call(
         }
     }
 
-    if let Some(constraints) =
-        constraints_key(ctx, env, callee_expr, call_range).and_then(|key| fn_constraints.get(&key))
+    if let Some(constraints) = ctx
+        .function_constraint_keys
+        .get(&callee_expr.syntax().text_range())
+        .and_then(|key| fn_constraints.get(key))
     {
-        require_constraints(ctx, constraints, &arg_types, call_range);
+        require_constraints(ctx, constraints, &arg_types, &resolved_callee, call_range);
     }
 
     Ok(ret_var)
@@ -12169,6 +12402,7 @@ fn check_jobs_handler(ctx: &mut InferCtx, env: &TypeEnv, handler: &Expr) -> Resu
                 ctx.qualified_modules
                     .get(&module)?
                     .get(access.field()?.text())
+                    .map(|binding| &binding.scheme)
             }),
             _ => None,
         },
@@ -12209,7 +12443,7 @@ fn infer_overloaded_callee(
     call_range: TextRange,
     types: &mut FxHashMap<TextRange, Ty>,
 ) -> Option<Ty> {
-    let (scheme, mangled, reference) = match callee_expr {
+    let (binding, mangled, reference) = match callee_expr {
         Expr::NameRef(name_ref) => {
             let name = name_ref.text()?;
             if env.is_local(&name) {
@@ -12217,7 +12451,7 @@ fn infer_overloaded_callee(
             }
             let mangled = format!("{name}__{arg_count}");
             let binding = env.binding(&mangled)?;
-            (binding.scheme.clone(), mangled, binding.function.clone())
+            (binding, mangled, binding.function.clone())
         }
         Expr::FieldAccess(fa) => {
             let Some(Expr::NameRef(module)) = fa.base() else {
@@ -12226,10 +12460,18 @@ fn infer_overloaded_callee(
             let mangled = format!("{}__{arg_count}", fa.field()?.text());
             let module = ctx.qualified_modules.get(&module.text()?)?;
             let reference = crate::FunctionReference::Imported(mangled.clone());
-            (module.get(&mangled)?.clone(), mangled, Some(reference))
+            (module.get(&mangled)?, mangled, Some(reference))
         }
         _ => return None,
     };
+    let key = binding.constraint_key.clone();
+    let scheme = binding.scheme.clone();
+    let range = callee_expr.syntax().text_range();
+    if let Some(key) = key {
+        ctx.function_constraint_keys.insert(range, key);
+    } else {
+        ctx.function_constraint_keys.remove(&range);
+    }
     let ty = ctx.instantiate(&scheme);
     types.insert(callee_expr.syntax().text_range(), ty.clone());
     ctx.overloaded_call_targets.insert(call_range, mangled);
@@ -12266,7 +12508,7 @@ fn infer_piped(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
 ) -> Result<Ty, TypeError> {
     let lhs = lhs.ok_or_else(incomplete)?;
     let rhs = rhs.ok_or_else(incomplete)?;
@@ -12444,7 +12686,7 @@ fn infer_if(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
 ) -> Result<Ty, TypeError> {
     if let Some(cond) = if_.condition() {
         let cond_ty = infer_expr(
@@ -12550,7 +12792,7 @@ fn infer_while(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
 ) -> Result<Ty, TypeError> {
     // Infer and unify condition with Bool.
     if let Some(cond) = w.condition() {
@@ -12628,7 +12870,7 @@ fn infer_for_in(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
 ) -> Result<Ty, TypeError> {
     // Infer the iterable expression.
     let iter_ty = if let Some(iterable) = for_in.iterable() {
@@ -12874,7 +13116,7 @@ fn infer_closure(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
     expected_ty: Option<Ty>,
 ) -> Result<Ty, TypeError> {
     // Several clauses, a guard, or a parameter written as a pattern: the
@@ -13038,7 +13280,7 @@ fn infer_multi_clause_closure(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
     expected_ty: Option<Ty>,
 ) -> Result<Ty, TypeError> {
     // Get arity from the first clause's param list.
@@ -13190,7 +13432,7 @@ fn infer_fn_body(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
     tail_case_result: Option<&Ty>,
 ) -> Option<(Ty, ConstraintOrigin)> {
     if let Some(body) = fn_def.body() {
@@ -13238,7 +13480,7 @@ fn infer_body(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
 ) -> Ty {
     match body {
         Some(body) => infer_block(
@@ -13263,7 +13505,7 @@ fn infer_block(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
     tail_case_result: Option<&Ty>,
 ) -> Ty {
     // The block's value is its last expression's; a `let` last gives unit.
@@ -13357,7 +13599,7 @@ fn infer_tuple(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
 ) -> Result<Ty, TypeError> {
     let mut elem_types = Vec::new();
     for elem in tuple.elements() {
@@ -13712,7 +13954,7 @@ fn infer_case(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
     expected: Option<&Ty>,
 ) -> Result<Ty, TypeError> {
     let scrutinee_ty = if let Some(scrutinee) = case.scrutinee() {
@@ -13993,7 +14235,7 @@ fn infer_return(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
 ) -> Result<Ty, TypeError> {
     let value_ty = match ret.value() {
         Some(value) => infer_expr(
@@ -14142,7 +14384,7 @@ fn infer_field_access(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
     is_method_call: bool,
     base_ty: Option<Ty>,
 ) -> Result<Ty, TypeError> {
@@ -14169,12 +14411,16 @@ fn infer_field_access(
 
         // An imported module's function or struct (or a service's
         // helper), then one of the module's variants.
-        if let Some(scheme) = ctx
+        if let Some(binding) = ctx
             .qualified_modules
             .get(&base_name)
             .and_then(|functions| functions.get(&field_name))
-            .cloned()
         {
+            if let Some(key) = &binding.constraint_key {
+                ctx.function_constraint_keys
+                    .insert(fa.syntax().text_range(), key.clone());
+            }
+            let scheme = binding.scheme.clone();
             if scheme.ty.is_callable_theorem() {
                 return Err(theorem_requires_application(ctx, fa.syntax().text_range()));
             }
@@ -14723,7 +14969,7 @@ fn infer_struct_literal(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
 ) -> Result<Ty, TypeError> {
     let struct_name = sl.type_name().unwrap_or_else(|| "<unknown>".to_string());
     let span = sl
@@ -14918,7 +15164,7 @@ fn infer_struct_update(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
 ) -> Result<Ty, TypeError> {
     // Infer the type of the base expression.
     let base_expr = update.base_expr().ok_or_else(incomplete)?;
@@ -15043,7 +15289,7 @@ fn infer_map_literal(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
 ) -> Result<Ty, TypeError> {
     let k_ty = ctx.fresh_var();
     let v_ty = ctx.fresh_var();
@@ -15102,7 +15348,7 @@ fn infer_list_literal(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
 ) -> Result<Ty, TypeError> {
     let elem_ty = ctx.fresh_var();
     for elem in lit.elements() {
@@ -15780,7 +16026,7 @@ fn infer_actor_def(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &mut FxHashMap<String, FnConstraints>,
+    fn_constraints: &mut FnConstraintMap,
 ) -> Result<Ty, TypeError> {
     let actor_name = actor_def
         .name()
@@ -15899,7 +16145,7 @@ fn infer_supervisor_def(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &mut FxHashMap<String, FnConstraints>,
+    fn_constraints: &mut FnConstraintMap,
 ) -> Result<Ty, TypeError> {
     let sup_name = sup_def
         .name()
@@ -16092,7 +16338,7 @@ fn infer_service_def(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &mut FxHashMap<String, FnConstraints>,
+    fn_constraints: &mut FnConstraintMap,
 ) -> Result<Ty, TypeError> {
     let service_name = service_def
         .name()
@@ -16356,7 +16602,7 @@ fn infer_spawn(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
 ) -> Result<Ty, TypeError> {
     let args: Vec<Expr> = spawn.arg_list().ok_or_else(incomplete)?.args().collect();
     // The first argument is the actor, the others its arguments.
@@ -16462,7 +16708,7 @@ fn infer_send(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
 ) -> Result<Ty, TypeError> {
     infer_send_with(
         ctx,
@@ -16490,7 +16736,7 @@ fn infer_piped_send(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
 ) -> Result<Ty, TypeError> {
     let ty = infer_send_with(
         ctx,
@@ -16519,7 +16765,7 @@ fn infer_send_with(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
 ) -> Result<Ty, TypeError> {
     let explicit: Vec<Expr> = send.arg_list().ok_or_else(incomplete)?.args().collect();
     let mut arg_tys = Vec::new();
@@ -16607,7 +16853,7 @@ fn infer_receive(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
 ) -> Result<Ty, TypeError> {
     // Only an actor receives, messages of its message type.
     let Some(msg_scheme) = env.lookup(ACTOR_MSG_TYPE_KEY) else {
@@ -16794,7 +17040,7 @@ fn infer_link(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
 ) -> Result<Ty, TypeError> {
     let args: Vec<Expr> = link.arg_list().ok_or_else(incomplete)?.args().collect();
     let span = link.syntax().text_range();
@@ -16840,7 +17086,7 @@ fn infer_try_expr(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
 ) -> Result<Ty, TypeError> {
     let span = try_expr.syntax().text_range();
     let operand = try_expr.operand().ok_or_else(incomplete)?;
@@ -16939,7 +17185,7 @@ fn infer_bare_method_call(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
 ) -> Result<Option<Ty>, TypeError> {
     let Some(Expr::NameRef(name_ref)) = call.callee() else {
         return Ok(None);
@@ -17843,7 +18089,7 @@ fn infer_json_expr(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-    fn_constraints: &FxHashMap<String, FnConstraints>,
+    fn_constraints: &FnConstraintMap,
 ) -> Result<Ty, TypeError> {
     // Each value must be one JSON holds, as `Json.encode`'s argument must
     // (checked once its type is known): a struct deriving nothing was
@@ -17873,6 +18119,109 @@ fn infer_json_expr(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signature_locations_survive_tuple_row_specialization_and_export() {
+        let mut ctx = InferCtx::new();
+        ctx.enter_level();
+        let first = ctx.fresh_var();
+        let second = ctx.fresh_var();
+        let tail = ctx.fresh_var();
+        let result = ctx.fresh_var();
+        let signature = Ty::fun(
+            vec![Ty::tuple_row(
+                vec![first.clone(), second.clone()],
+                tail.clone(),
+            )],
+            Ty::fun(vec![Ty::list(first.clone())], result.clone()),
+        );
+        let first_path = SignatureLocation::find(&signature, &first).unwrap();
+        let second_path = SignatureLocation::find(&signature, &second).unwrap();
+        let tail_path = SignatureLocation::find(&signature, &tail).unwrap();
+        let result_path = SignatureLocation::find(&signature, &result).unwrap();
+        let callback_arg = SignatureLocation(vec![
+            SignatureStep::Result,
+            SignatureStep::Parameter(0),
+            SignatureStep::ApplicationArgument(0),
+        ]);
+
+        ctx.leave_level();
+        let scheme = ctx.generalize(signature.clone());
+        let instance = ctx.instantiate(&scheme);
+        let first_handle = first_path.project(&instance).unwrap();
+        let second_handle = second_path.project(&instance).unwrap();
+        let tail_handle = tail_path.project(&instance).unwrap();
+        assert_ne!(first_handle, second_handle);
+        assert_eq!(callback_arg.project(&instance), Some(first_handle.clone()));
+
+        let concrete = Ty::fun(
+            vec![Ty::Tuple(vec![Ty::int(), Ty::string(), Ty::bool()])],
+            Ty::fun(vec![Ty::list(Ty::int())], Ty::bool()),
+        );
+        ctx.unify(
+            instance.clone(),
+            concrete.clone(),
+            ConstraintOrigin::Builtin,
+        )
+        .unwrap();
+        let normalized = ctx.resolve(instance);
+        for (path, handle, expected) in [
+            (&first_path, first_handle, Ty::int()),
+            (&second_path, second_handle, Ty::string()),
+            (&tail_path, tail_handle, Ty::Tuple(vec![Ty::bool()])),
+        ] {
+            assert_eq!(ctx.resolve(handle), expected);
+            assert_eq!(path.project(&normalized), Some(expected));
+        }
+        assert_eq!(callback_arg.project(&normalized), Some(Ty::int()));
+        assert_eq!(result_path.project(&normalized), Some(Ty::bool()));
+
+        let exported = Scheme::normalize_from_ty(signature);
+        let mut importer = InferCtx::new();
+        let _ = importer.fresh_var(); // The exporting context's variable IDs are not shared.
+        let instance = importer.instantiate(&exported);
+        let closed = Ty::fun(
+            vec![Ty::Tuple(vec![Ty::bool(), Ty::string()])],
+            Ty::fun(vec![Ty::list(Ty::bool())], Ty::int()),
+        );
+        importer
+            .unify(instance.clone(), closed, ConstraintOrigin::Builtin)
+            .unwrap();
+        let normalized = importer.resolve(instance);
+        assert_eq!(first_path.project(&normalized), Some(Ty::bool()));
+        assert_eq!(second_path.project(&normalized), Some(Ty::string()));
+        assert_eq!(tail_path.project(&normalized), Some(Ty::Tuple(vec![])));
+        assert_eq!(result_path.project(&normalized), Some(Ty::int()));
+    }
+
+    #[test]
+    fn signature_locations_distinguish_tuple_suffixes_and_application_arguments() {
+        let a = Ty::Var(TyVar(0));
+        let b = Ty::Var(TyVar(1));
+        let tail = Ty::Var(TyVar(2));
+        let nested = Ty::tuple_row(
+            vec![a.clone()],
+            Ty::tuple_row(vec![b.clone()], tail.clone()),
+        );
+        let flat = nested.clone().normalize_tuple_row();
+        let element = SignatureLocation::find(&nested, &b).unwrap();
+        let rest = SignatureLocation::find(&nested, &tail).unwrap();
+        assert_eq!(element.project(&flat), Some(b.clone()));
+        assert_eq!(rest.project(&flat), Some(tail.clone()));
+        let longer = Ty::tuple_row(vec![a, b, Ty::bool()], tail.clone());
+        assert_eq!(
+            rest.project(&longer),
+            Some(Ty::tuple_row(vec![Ty::bool()], tail))
+        );
+        let first_arg = SignatureLocation(vec![SignatureStep::ApplicationArgument(0)]);
+        let first_element = SignatureLocation(vec![SignatureStep::TupleElement(0)]);
+        let first_rest = SignatureLocation(vec![SignatureStep::TupleRest(0)]);
+        assert_eq!(first_arg.project(&flat), None);
+        assert_eq!(first_element.project(&Ty::list(Ty::int())), None);
+        assert_eq!(first_rest.project(&Ty::list(Ty::int())), None);
+        assert_eq!(SignatureLocation::find(&flat, &Ty::Var(TyVar(99))), None);
+        assert_eq!(SignatureLocation::find(&flat, &Ty::int()), None);
+    }
 
     #[test]
     fn ordinary_if_branches_restore_local_frame() {
