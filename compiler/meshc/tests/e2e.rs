@@ -1903,6 +1903,10 @@ fn e2e_multi_file_nested_modules() {
 /// Helper: compile a multi-file Mesh project (Vec of (relative_path, source)) and run
 /// the resulting binary, returning stdout.
 fn compile_multifile_and_run(files: &[(&str, &str)]) -> String {
+    compile_multifile_and_run_with_args(files, &[])
+}
+
+fn compile_multifile_and_run_with_args(files: &[(&str, &str)], args: &[&str]) -> String {
     let temp_dir = tempfile::tempdir().expect("failed to create temp dir");
     let project_dir = temp_dir.path().join("project");
 
@@ -1917,6 +1921,7 @@ fn compile_multifile_and_run(files: &[(&str, &str)]) -> String {
     let meshc = find_meshc();
     let output = Command::new(&meshc)
         .args(["build", project_dir.to_str().unwrap()])
+        .args(args)
         .output()
         .expect("failed to invoke meshc");
 
@@ -1941,6 +1946,75 @@ fn compile_multifile_and_run(files: &[(&str, &str)]) -> String {
     );
 
     String::from_utf8_lossy(&run_output.stdout).to_string()
+}
+
+fn assert_root_main_import_error(main: &str, util: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("main.mpl"), main).unwrap();
+    let importer = dir.path().join("util.mpl");
+    std::fs::write(&importer, util).unwrap();
+    let result = Command::new(find_meshc())
+        .args(["check", "--json"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(1), "{stderr}");
+    let diagnostics: Vec<serde_json::Value> = stderr
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let diagnostic = &diagnostics[0];
+    assert_eq!(diagnostic["code"], "E0031", "{stderr}");
+    assert!(
+        diagnostic["message"].as_str().unwrap().contains("Main"),
+        "{stderr}"
+    );
+    assert_eq!(diagnostic["file"], importer.to_str().unwrap(), "{stderr}");
+    assert_eq!(diagnostic["line"], 1, "{stderr}");
+    assert_eq!(
+        diagnostic["fix"],
+        "Move shared definitions into a named module and import that module instead.",
+        "{stderr}"
+    );
+}
+
+#[test]
+fn e2e_root_main_selective_import_rejected() {
+    assert_root_main_import_error(
+        "pub fn entry_value() -> Int = 5\nfn main() do nil end\n",
+        "from Main import entry_value\npub fn one() -> Int = entry_value()\n",
+    );
+}
+
+#[test]
+fn e2e_root_main_whole_import_rejected() {
+    assert_root_main_import_error(
+        "fn main() do nil end\n",
+        "import Main\npub fn answer() -> Int = 1\n",
+    );
+}
+
+#[test]
+fn e2e_root_main_back_import_rejected() {
+    assert_root_main_import_error(
+        "import Util\nfn main() do println(\"#{Util.answer()}\") end\n",
+        "import Main\npub fn answer() -> Int = 1\n",
+    );
+}
+
+#[test]
+fn e2e_root_main_path_segments_are_importable() {
+    let output = compile_multifile_and_run(&[
+        (
+            "main.mpl",
+            "import Lib.Main\nfrom Main.Format import formatted\nfrom Helpers import helper\nfn main() do println(\"#{Main.value() + formatted() + helper()}\") end\n",
+        ),
+        ("lib/main.mpl", "pub fn value() -> Int = 1\n"),
+        ("main/format.mpl", "pub fn formatted() -> Int = 2\n"),
+        ("helpers.mpl", "pub fn helper() -> Int = 4\n"),
+    ]);
+    assert_eq!(output, "7\n");
 }
 
 /// Only an actor is spawned, and a module's function is none (a module's
@@ -2046,6 +2120,39 @@ fn compile_multifile_expect_error(files: &[(&str, &str)]) -> String {
     );
 
     String::from_utf8_lossy(&output.stderr).to_string()
+}
+
+/// Check an ordinary two-module project that must report one error in main.
+fn check_multifile_error(alpha: &str, main: &str) -> serde_json::Value {
+    let temp_dir = tempfile::tempdir().expect("failed to create temp dir");
+    let project = temp_dir.path().join("project");
+    std::fs::create_dir(&project).expect("failed to create project dir");
+    std::fs::write(project.join("alpha.mpl"), alpha).expect("failed to write alpha.mpl");
+    let main_path = project.join("main.mpl");
+    std::fs::write(&main_path, main).expect("failed to write main.mpl");
+
+    let output = Command::new(find_meshc())
+        .args(["check", "--json"])
+        .arg(&project)
+        .output()
+        .expect("failed to invoke meshc check");
+    let stderr = String::from_utf8(output.stderr).expect("diagnostics must be UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(output.stdout.is_empty());
+    let diagnostics: Vec<serde_json::Value> = stderr
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("expected a JSON diagnostic"))
+        .collect();
+    assert_eq!(diagnostics.len(), 1, "{stderr}");
+    let diagnostic = diagnostics.into_iter().next().unwrap();
+    assert_eq!(diagnostic["severity"], "error");
+    assert_eq!(
+        Path::new(diagnostic["spans"][0]["file"].as_str().unwrap())
+            .file_name()
+            .unwrap(),
+        "main.mpl"
+    );
+    diagnostic
 }
 
 /// Phase 39 XMOD-01, IMPORT-01: Qualified function call across modules.
@@ -2257,6 +2364,34 @@ end
         ),
     ]);
     assert_eq!(output, "12\n");
+}
+
+#[test]
+fn selective_imports_disambiguate_equal_module_path_suffixes() {
+    let output = compile_multifile_and_run(&[
+        (
+            "billing/policy.mpl",
+            "fn helper() -> Int = 10\npub fn invoice() -> Int = helper() + 1\npub fn rebate() -> Int = 2\n",
+        ),
+        (
+            "support/policy.mpl",
+            "fn helper() -> Int = 20\npub fn escalate() -> Int = helper() + 3\n",
+        ),
+        (
+            "main.mpl",
+            r##"from Billing.Policy import (
+  invoice,
+  rebate,
+)
+from Support.Policy import escalate
+
+fn main() do
+  println("#{invoice()} #{rebate()} #{escalate()}")
+end
+"##,
+        ),
+    ]);
+    assert_eq!(output, "11 2 23\n");
 }
 
 /// Phase 39 XMOD-05: Cross-module function that returns a struct, accessed via qualified call.
@@ -3572,6 +3707,16 @@ fn e2e_iter_terminals() {
     assert_eq!(output, "5\n15\ntrue\nfalse\ntrue\nfalse\n120\n15\n");
 }
 
+#[test]
+fn e2e_iter_sum_wrap() {
+    let source = read_fixture("iter_sum_wrap.mpl");
+    let output = compile_and_run(&source);
+    assert_eq!(
+        output,
+        "-9223372036854775808\n-9223372036854775808\n0\n-5\n-9223372036854775808\n9223372036854775807\n9223372036854775807\n"
+    );
+}
+
 /// Phase 78 COMB-06 + SC4: Multi-combinator pipeline with short-circuit.
 /// map->filter->take->count, filter->map->sum, skip->take->count (windowing),
 /// closure capturing local variable in pipeline.
@@ -3632,6 +3777,55 @@ fn e2e_collect_map_string_keys_zip() {
     let source = read_fixture("collect_map_string_keys_zip.mpl");
     let output = compile_and_run(&source);
     assert_eq!(output, "1\n2\n3\n");
+}
+
+/// Float keys use numeric equality, including signed zero and NaN, for
+/// lookup, updates, collection equality, conversions, and set algebra.
+#[test]
+fn e2e_float_collection_keys() {
+    let output = compile_and_run(&read_fixture("float_collection_keys.mpl"));
+    assert_eq!(
+        output,
+        "scalar: true true false\n\
+         map lookup: true 2 1\n\
+         map literal: 1 true\n\
+         map value: 20 10\n\
+         map nan: false false 2\n\
+         set lookup: true 1 0\n\
+         set nan: false false 2\n\
+         set equality: true true\n\
+         map build: 1 1 2\n\
+         map build values: 20 20 20\n\
+         set build: 1 1\n\
+         set algebra: 2 1 0\n\
+         iteration: true true\n"
+    );
+}
+
+#[test]
+fn e2e_float_map_fetch_signed_zero() {
+    assert_eq!(
+        compile_and_run(
+            r##"fn main() do
+  let m = Map.put(Map.new(), 0.0, 10)
+  println("#{Map.get(m, -0.0)}")
+end
+"##
+        ),
+        "10\n"
+    );
+}
+
+#[test]
+fn e2e_collection_key_neighbors() {
+    let output = compile_and_run(&read_fixture("collection_key_neighbors.mpl"));
+    assert_eq!(
+        output,
+        "map neighbors: 20 20 20 1\n\
+         set neighbors: 2 2 1 true\n\
+         tuple: 1 20 1\n\
+         record: 1 20 1 false false\n"
+    );
 }
 
 // ── Phase 87.1: Codegen Bug Fixes ──────────────────────────────────────
@@ -8585,11 +8779,104 @@ fn main() do
   println("#{total(Sq { s: 3 })}")
 end
 "##;
-    let output = compile_multifile_and_run(&[("shapes.mpl", shapes), ("main.mpl", main)]);
-    assert_eq!(output, "9\n");
-    let main = format!("from Shapes import Shape\n\n{main}");
-    let output = compile_multifile_and_run(&[("shapes.mpl", shapes), ("main.mpl", &main)]);
-    assert_eq!(output, "9\n");
+    let explicit = format!("from Shapes import Shape\n\n{main}");
+    for level in ["0", "2"] {
+        for source in [main, explicit.as_str()] {
+            let output = compile_multifile_and_run_with_args(
+                &[("shapes.mpl", shapes), ("main.mpl", source)],
+                &["--opt-level", level],
+            );
+            assert_eq!(output, "9\n", "opt level {level}: {source}");
+        }
+    }
+}
+
+#[test]
+fn e2e_implicit_interface_dependency_cycle_diagnostic() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path();
+    let numbers = "impl Greet for Int do\n  fn greet(self) -> String = \"number\"\nend\n";
+    std::fs::write(project.join("main.mpl"), "fn main() do nil end\n").unwrap();
+    std::fs::write(
+        project.join("greeting.mpl"),
+        "import Numbers\npub interface Greet do\n  fn greet(self) -> String\nend\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("numbers.mpl"), numbers).unwrap();
+
+    let check = |project: &Path| {
+        let output = Command::new(find_meshc())
+            .args(["check", "--json"])
+            .arg(project)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let diagnostics = check(project);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    let diagnostic = &diagnostics[0];
+    assert_eq!(diagnostic["code"], "E0071");
+    assert!(diagnostic["file"]
+        .as_str()
+        .unwrap()
+        .ends_with("numbers.mpl"));
+    assert_eq!(diagnostic["line"], 1);
+    assert_eq!(diagnostic["col"], 6);
+    assert_eq!(diagnostic["spans"][0]["start"], 5);
+    assert_eq!(diagnostic["spans"][0]["end"], 10);
+    let message = diagnostic["message"].as_str().unwrap();
+    for part in [
+        "Greet",
+        "Greeting",
+        "Numbers",
+        "implicit interface dependency",
+        "cycle",
+    ] {
+        assert!(message.contains(part), "{diagnostic}");
+    }
+    assert!(
+        diagnostic["fix"]
+            .as_str()
+            .unwrap()
+            .contains("move the interface"),
+        "{diagnostic}"
+    );
+
+    let build = Command::new(find_meshc())
+        .arg("build")
+        .arg(project)
+        .output()
+        .unwrap();
+    assert_eq!(build.status.code(), Some(1), "{build:?}");
+    let stderr = String::from_utf8(build.stderr).unwrap();
+    assert!(stderr.contains("[E0071] Error: interface `Greet` in module `Greeting` is unavailable to `Numbers`: the implicit interface dependency would create a cycle"), "{stderr}");
+
+    // A misspelling is still an ordinary unknown-interface error.
+    std::fs::write(
+        project.join("numbers.mpl"),
+        numbers.replace("Greet", "Gret"),
+    )
+    .unwrap();
+    let diagnostics = check(project);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0]["code"], "E0071");
+    assert_eq!(diagnostics[0]["message"], "unknown interface `Gret`");
+
+    // An explicit reverse import creates an actual import cycle, not E0071.
+    std::fs::write(
+        project.join("numbers.mpl"),
+        format!("import Greeting\n{numbers}"),
+    )
+    .unwrap();
+    let diagnostics = check(project);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0]["code"], "M0201");
 }
 
 #[test]
@@ -8644,21 +8931,23 @@ pub fn use_helpers() -> Int = helper(1) + helper(2, 3)
 fn helper(x :: Int, y :: Int) -> Int = x * y
 
 pub fn other_helpers() -> Int = helper(1) + helper(2, 3)
+pub fn area__7(n :: Int) -> Int = n + 7
 "##;
     let main = r##"import Geo
 from Geo import area, wrap, pair, use_helpers
-from Other import other_helpers
+from Other import other_helpers, area__7
 
 fn main() do
   println("#{area(2)} #{area(3, 4)} #{Geo.area(1)} #{Geo.area(2, 5)}")
   println("#{List.length(wrap(1))} #{List.length(wrap("s"))} #{List.length(pair(1, 2))}")
   println("#{use_helpers()} #{other_helpers()}")
   println("#{2 |> area} #{2 |> area(3)} #{2 |> Geo.area(3)}")
+  println("#{area__7(3)}")
 end
 "##;
     let output =
         compile_multifile_and_run(&[("geo.mpl", geo), ("other.mpl", other), ("main.mpl", main)]);
-    assert_eq!(output, "12 12 3 10\n1 1 2\n7 106\n12 6 6\n");
+    assert_eq!(output, "12 12 3 10\n1 1 2\n7 106\n12 6 6\n10\n");
 }
 
 #[test]
@@ -8758,14 +9047,17 @@ end
 
 #[test]
 fn e2e_a_generic_closure_captures_types_of_later_modules() {
-    // A generic function's closure captures a value of a type from a module
-    // lowered after it: nothing in the function's module describes the type,
-    // so the capture is shared, and the closure still reads it back.
+    // The imported function captures a type from a later module as well as
+    // scalar values. Each returned closure retains its own capture. The
+    // returned callable can also instantiate an imported generic function.
     let alpha = r##"pub fn later<T>(x :: T) -> Fun() -> T do
   fn () -> x end
 end
+
+pub fn id<T>(x :: T) -> T = x
+pub fn twice_apply(f, x) = f(f(x))
 "##;
-    let main = r##"from Alpha import later
+    let main = r##"from Alpha import later, id, twice_apply
 
 struct Crate do
   n :: Int
@@ -8774,12 +9066,64 @@ end
 
 fn main() do
   let f = later(Crate { n: 4, label: "four" })
+  let g = later("later")
+  let h = later(7)
   let c = f()
-  println("#{c.n} #{c.label}")
+  println("#{c.n} #{c.label} #{g()} #{h()} #{f().n}")
+  let f2 = id(f)
+  println("#{f2().label}")
+  println("#{twice_apply(fn i -> i + 1 end, 40)} #{twice_apply(fn s -> s <> "!" end, "a")}")
 end
 "##;
     let output = compile_multifile_and_run(&[("alpha.mpl", alpha), ("main.mpl", main)]);
-    assert_eq!(output, "4 four\n");
+    assert_eq!(output, "4 four later 7 4\nfour\n42 a!!\n");
+}
+
+#[test]
+fn imported_generic_closure_rejects_a_mismatched_capture_type() {
+    let alpha = "pub fn later<T>(x :: T) -> Fun() -> T do fn () -> x end end\n";
+    let main = r#"from Alpha import later
+fn main() do
+ let f = later("s")
+ let n :: Int = f()
+end
+"#;
+    let diagnostic = check_multifile_error(alpha, main);
+    assert_eq!(diagnostic["code"], "E0001");
+    assert_eq!(
+        diagnostic["message"],
+        "type mismatch: expected `Int`, found `String`"
+    );
+    let span = &diagnostic["spans"][0];
+    assert_eq!(
+        (span["line"].as_u64(), span["col"].as_u64()),
+        (Some(4), Some(8))
+    );
+    assert_eq!(&main[64..70], ":: Int");
+    assert_eq!(span["start"], 64);
+    assert_eq!(span["end"], 70);
+}
+
+#[test]
+fn imported_generic_function_rejects_a_missing_direct_trait_bound() {
+    let alpha = "pub interface Area do\n fn area(self) -> Int\nend\npub fn twice<T>(x :: T) -> Int where T: Area = x.area()*2\n";
+    let main = r##"from Alpha import twice
+struct Unimpl do
+ s :: Int
+end
+fn main() do println("#{twice(Unimpl { s:3 })}") end
+"##;
+    let diagnostic = check_multifile_error(alpha, main);
+    assert_eq!(diagnostic["code"], "E0006");
+    assert_eq!(diagnostic["message"], "`Unimpl` does not implement `Area`");
+    let span = &diagnostic["spans"][0];
+    assert_eq!(
+        (span["line"].as_u64(), span["col"].as_u64()),
+        (Some(5), Some(25))
+    );
+    assert_eq!(&main[79..100], "twice(Unimpl { s:3 })");
+    assert_eq!(span["start"], 79);
+    assert_eq!(span["end"], 100);
 }
 
 #[test]

@@ -2123,9 +2123,9 @@ end
 
 **unknown-interface** · error · semantic · guide: `meshc guide traits`
 
-An `impl` names an interface that is not defined, imported, or built in.
+An `impl` names an interface that is unavailable. Public interfaces in other project modules need no import, but the compiler skips an implicit dependency on an interface's module if that edge would create a cycle.
 
-**Repair:** Correct the spelling, declare the interface, or import the module that defines it.
+**Repair:** Correct the spelling or declare the interface. If its module cannot be checked before the impl because of a cycle, move the interface to a separate module or remove the reverse dependency.
 
 **Example**
 ```mesh
@@ -2191,7 +2191,7 @@ end
 
 **invalid-concat** · error · semantic · guide: `meshc guide syntax`
 
-`<>` joins strings and `++` joins lists, and these operands are neither.
+Both `<>` and `++` join two strings or two lists of the same type; the reported operand type does not support concatenation.
 
 **Repair:** Convert the operands to strings first, as `"#{a}#{b}"`, or use the operator their type has, such as `+` for numbers.
 
@@ -2536,9 +2536,9 @@ end
 
 **type-argument-count** · error · semantic · guide: `meshc guide types`
 
-A generic type is named with another number of type arguments than it declares.
+A type has an explicit type argument list with a different number of arguments than it declares.
 
-**Repair:** Pass exactly as many type arguments as the type declares, as `Option<Int>`.
+**Repair:** If you supply type arguments, give exactly as many as the type declares, as in `Option<Int>`. For non-indexed generic types and aliases such as `List` and `Pair`, you can omit all type arguments in an annotation and leave them to inference.
 
 **Example**
 ```mesh
@@ -3050,7 +3050,7 @@ end
 
 **duplicate-pub-fn-across-modules** · error · semantic · guide: `meshc guide projects`
 
-Two modules export a public function with the same compiler symbol. Calls could run only one of the definitions even when the import names the other module.
+Two modules export public functions with the same base name, even at different arities, or with the same compiler symbol. Overloads within one module are allowed.
 
 **Repair:** Rename all but one public function and update its callers, or make the other functions private if their callers are in the same module.
 

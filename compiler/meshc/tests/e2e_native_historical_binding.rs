@@ -585,8 +585,10 @@ fn private_entries(custom: bool) {
 
     // The private annotation is restricted to law files. Ordinary imports
     // remain rejected; check exercises the same frontend without linking.
+    write(root, "lib/helper.mpl", "fn retry() -> Bool do true end\n");
     for (import, code) in [
-        ("from Main import retry", "E0035"),
+        ("from Main import retry", "E0031"),
+        ("from Lib.Helper import retry", "E0035"),
         ("from Main import private retry", "P0001"),
     ] {
         write(
@@ -604,6 +606,7 @@ fn private_entries(custom: bool) {
             code,
         );
     }
+    fs::remove_file(root.join("lib/helper.mpl")).unwrap();
     write(root, "lib/start.mpl", "fn main() do nil end\n");
     let entry = if custom {
         "entrypoint = \"lib/start.mpl\"\n"
