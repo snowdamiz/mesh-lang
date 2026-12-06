@@ -739,6 +739,64 @@ fn empty_match_arm_body_is_rejected() {
 }
 
 #[test]
+fn separatorless_case_arms_are_rejected_at_the_next_arm() {
+    let source = "fn main() do\n  let n = case true do true -> 1 false -> 0 end\nend\n";
+    let built = build(source, true);
+    assert!(!built.ok, "separatorless case unexpectedly built");
+    assert!(built.stdout.is_empty(), "{}", built.stdout);
+    let diagnostics = parse_json_diagnostics(&built.stderr);
+    let [diagnostic] = diagnostics.as_slice() else {
+        panic!("{diagnostics:?}");
+    };
+    assert_eq!(diagnostic["code"], "P0001");
+    assert_eq!(diagnostic["severity"], "error");
+    assert_eq!(
+        diagnostic["message"],
+        "expected a newline or `;` between case arms"
+    );
+    let start = source.find("false").unwrap();
+    assert_eq!(diagnostic["spans"][0]["start"], start);
+    assert_eq!(diagnostic["spans"][0]["end"], start + "false".len());
+}
+
+#[test]
+fn separated_case_arms_preserve_values_at_both_optimization_levels() {
+    let source = r##"
+fn classify(flag :: Bool) -> Int do
+  case flag do true -> 1; false -> 0 end
+end
+
+fn mixed(x :: Option<Int>) -> Int do
+  10 + (match x do
+    Some(n) when n > 2 -> do
+      n * 2
+    end
+    Some(n) ->
+      let next = n + 1
+      next
+    None -> 0
+  end)
+end
+
+fn keep(flag :: Bool) -> Bool do
+  case flag do true; false -> false end
+end
+
+fn main() do
+  println("#{classify(true)} #{classify(false)}")
+  println("#{mixed(Some(3))} #{mixed(Some(1))} #{mixed(None)}")
+  println("#{keep(true)} #{keep(false)}")
+end
+"##;
+    for level in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(source, &["--opt-level", level])),
+            "1 0\n16 12 10\ntrue false\n"
+        );
+    }
+}
+
+#[test]
 fn return_is_an_expression() {
     let source = r##"
 fn f(o :: Option<Int>) -> Int do
@@ -777,7 +835,7 @@ fn closure_parameter_annotations_keep_generic_arguments() {
     let source = r##"
 fn main() do
   let len = fn(xs :: List<Int>) -> List.length(xs) end
-  let show = fn(o :: Option<Int>) -> case o do Some(n) -> "S#{n}" None -> "N" end end
+  let show = fn(o :: Option<Int>) -> case o do Some(n) -> "S#{n}"; None -> "N" end end
   println("#{len([1, 2])} #{show(Some(1))}")
 end
 "##;
@@ -872,7 +930,7 @@ end
 
 #[test]
 fn pattern_bound_names_interpolate_inside_closures() {
-    let source = "fn main() do\n  let r = List.map([Some(1), None], fn o -> case o do Some(n) -> \"#{n}\" None -> \"-\" end end)\n  println(\"#{r}\")\nend\n";
+    let source = "fn main() do\n  let r = List.map([Some(1), None], fn o -> case o do Some(n) -> \"#{n}\"; None -> \"-\" end end)\n  println(\"#{r}\")\nend\n";
     assert_eq!(run(source), "[1, -]\n");
 }
 
@@ -1028,7 +1086,7 @@ fn show(o :: Option<Int>) -> String do
   end
 end
 fn main() do
-  let pick = fn o -> case o do Some(n) -> "s#{n}" None -> "n" end end
+  let pick = fn o -> case o do Some(n) -> "s#{n}"; None -> "n" end end
   println(show(String.to_int("42")) <> show(String.to_int("x")) <> pick(String.to_int("7")))
 end
 "##;

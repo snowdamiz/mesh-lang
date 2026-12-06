@@ -4169,6 +4169,64 @@ end"
 }
 
 #[test]
+fn adjacent_case_arms_require_a_newline_or_semicolon() {
+    for (source, next_arm) in [
+        ("case true do true -> 1 false -> 0 end", "false"),
+        ("match true do true -> (1) false -> 0 end", "false"),
+        ("f(case true do true -> 1 false -> 0 end)", "false"),
+        ("case true do true when true -> 1 false -> 0 end", "false"),
+        ("case true do true -> do 1 end false -> 0 end", "false"),
+        (
+            "case true do true -> case 1 do 1 -> 1 end false -> 0 end",
+            "false",
+        ),
+        ("case true do true -> do\n  1\nend false -> 0 end", "false"),
+        ("case 0 do 0 -> 0; 1 -> 1 _ -> 2 end", "_"),
+    ] {
+        let parsed = parse_expr(source);
+        let [error] = parsed.errors() else {
+            panic!("{source}: {:?}", parsed.errors());
+        };
+        assert_eq!(error.code.id(), "P0001", "{source}");
+        assert_eq!(error.message, "expected a newline or `;` between case arms");
+        let start = source.rfind(next_arm).unwrap();
+        assert_eq!(error.span.start as usize, start, "{source}");
+        assert_eq!(error.span.end as usize, start + next_arm.len(), "{source}");
+    }
+}
+
+#[test]
+fn case_arm_separators_preserve_documented_body_forms() {
+    for source in [
+        "case true do true -> 1\nfalse -> 0 end",
+        "match true do true -> 1; false -> 0 end",
+        "case true do true -> 1 # comment\nfalse -> 0 end",
+        "f(case true do true -> (1)\nfalse -> 0 end)",
+        "case true do true when true -> 1; false -> 0 end",
+        "case true do true -> do 1 end; false -> 0 end",
+        "case true do true -> do\n  1\nend\nfalse -> 0 end",
+        "case true do true ->\n  let n = 1\n  n\nfalse -> 0 end",
+        "f(match true do true ->\n  let n = 1\n  n; false -> 0 end)",
+        "case true do true\nfalse -> false end",
+        "case true do true; false -> false end",
+        "case true do true when true; false -> false end",
+        "case true do true -> 1;\n\nfalse -> 0; end",
+    ] {
+        let parsed = parse_expr(source);
+        assert!(parsed.ok(), "{source}: {:?}", parsed.errors());
+        assert_eq!(
+            parsed
+                .syntax()
+                .descendants()
+                .filter_map(MatchArm::cast)
+                .count(),
+            2,
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn a_pattern_alone_is_a_pass_through_arm() {
     for (source, expected) in [
         (

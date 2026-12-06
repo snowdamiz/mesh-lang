@@ -2337,6 +2337,10 @@ mod tests {
             fmt("fn f(x) do\ncase x do 1 -> 2; _ -> 4 end\nend"),
             "fn f(x) do\n  case x do\n    1 -> 2\n    _ -> 4\n  end\nend\n"
         );
+        assert_eq!(
+            fmt("fn f(x) do\nmatch x do Some(n); None -> None end\nend"),
+            "fn f(x) do\n  match x do\n    Some(n)\n    None -> None\n  end\nend\n"
+        );
     }
 
     #[test]

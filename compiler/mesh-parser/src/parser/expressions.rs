@@ -1028,6 +1028,12 @@ fn parse_case_expr(p: &mut Parser) -> MarkClosed {
         if p.has_error() {
             break;
         }
+
+        // Indented arm bodies may already have consumed their separator.
+        if !p.at_line_end() && !p.at(SyntaxKind::SEMICOLON) && !p.just_consumed_separator() {
+            p.error("expected a newline or `;` between case arms");
+            break;
+        }
     }
 
     p.expect_end("`case` block", do_span);
@@ -1049,7 +1055,7 @@ fn parse_match_arm(p: &mut Parser) {
         expr(p);
     }
 
-    if !p.has_error() && p.at_line_end() {
+    if !p.has_error() && (p.at_line_end() || p.at(SyntaxKind::SEMICOLON)) {
         p.close(m, SyntaxKind::MATCH_ARM);
         return;
     }
