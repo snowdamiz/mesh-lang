@@ -908,9 +908,9 @@ mesh> double(21)
 ```
 
 The REPL parses, type-checks, lowers to MIR, and JIT-compiles each expression
-with LLVM. It prints `Int`, `Bool`, `Float`, `String` (quoted, as in
-`"ab" :: String`), and
-`Unit` values directly. `Bytes`, collections, and structs are shown using
+with LLVM. It prints `Int`, `Bool`, `Float`, and `String` (quoted, as in
+`"ab" :: String`) values directly. It omits the result line for `Unit` values.
+`Bytes`, collections, and structs are shown using
 readable `inspect` formatting (for example, `Bytes(6869) :: Bytes`).
 Values that do not support inspection, such as functions, use a type and
 address placeholder. Use `println`, `inspect`,

@@ -98,6 +98,33 @@ fn a_piped_session_evaluates_defines_and_answers_commands() {
 }
 
 #[test]
+fn unit_results_do_not_print_an_extra_line() {
+    let home = tempfile::tempdir().unwrap();
+    let (stdout, stderr) = repl(
+        "println(\"hello\")\n1 + 2\ntrue\n1.5\n\"()\"\n(1, \"x\")\n:quit\n",
+        home.path(),
+    );
+    let (_, transcript) = stdout.split_once('\n').expect("REPL banner");
+    let lines: Vec<_> = transcript
+        .lines()
+        .map(|line| line.strip_prefix("mesh> ").unwrap_or(line))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "hello",
+            "3 :: Int",
+            "true :: Bool",
+            "1.5 :: Float",
+            "\"()\" :: String",
+            "(1, \"x\") :: (Int, String)",
+            "Goodbye!",
+        ]
+    );
+    assert!(stderr.is_empty(), "{stderr}");
+}
+
+#[test]
 fn end_of_input_ends_the_session() {
     let home = tempfile::tempdir().unwrap();
     let (stdout, _) = repl("fn unfinished() do\n  1\n", home.path());
