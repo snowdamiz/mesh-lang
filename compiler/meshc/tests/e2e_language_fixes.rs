@@ -2000,6 +2000,15 @@ end
 // ── Function clauses ───────────────────────────────────────────────────
 
 #[test]
+fn atom_literal_parameter_patterns_execute() {
+    let source = include_str!("../../../tests/e2e/atom_parameter_patterns.mpl");
+    for opt_level in ["0", "2"] {
+        let built = build_with_args(source, &["--opt-level", opt_level]);
+        assert_eq!(run_built(&built), "1 0 2\n1 0 2\n1 0 2\n");
+    }
+}
+
+#[test]
 fn identifier_headed_parameter_patterns_execute() {
     let source = include_str!("../../../tests/e2e/identifier_pattern_parameters.mpl");
     assert_eq!(run(source), "6 5 6 100 8\n6 8 5 7\n0 8 -8 3 5\n");

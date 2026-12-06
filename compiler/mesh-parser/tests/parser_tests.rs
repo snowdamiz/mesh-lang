@@ -3436,6 +3436,36 @@ fn fn_pattern_params_take_a_type_annotation() {
 }
 
 #[test]
+fn atom_literal_parameter_patterns() {
+    for source in [
+        "fn f(:other) = 2\nfn f(:ready :: Atom) = 1\nfn f(_) = 0",
+        "fn f() do fn :other -> 2 | :ready :: Atom -> 1 | _ -> 0 end end",
+        "fn f() do fn (:other) -> 2 | (:ready :: Atom) -> 1 | (_) -> 0 end end",
+    ] {
+        let parsed = parse(source);
+        assert!(parsed.ok(), "{source}: {:?}", parsed.errors());
+        let params: Vec<_> = parsed
+            .syntax()
+            .descendants()
+            .filter_map(Param::cast)
+            .collect();
+        assert_eq!(params.len(), 3, "{source}");
+        for (param, atom, annotated) in
+            [(&params[0], ":other", false), (&params[1], ":ready", true)]
+        {
+            let Some(Pattern::Literal(literal)) = param.pattern() else {
+                panic!("expected atom literal pattern: {source}");
+            };
+            let token = literal.token().unwrap();
+            assert_eq!(token.kind(), SyntaxKind::ATOM_LITERAL);
+            assert_eq!(token.text(), atom);
+            assert_eq!(param.type_annotation().is_some(), annotated);
+        }
+        assert!(matches!(params[2].pattern(), Some(Pattern::Wildcard(_))));
+    }
+}
+
+#[test]
 fn identifier_headed_parameter_patterns() {
     for (parameter, expected_pattern, annotated) in [
         ("x as y", Some(SyntaxKind::AS_PAT), false),
