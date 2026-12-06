@@ -59,7 +59,7 @@ mod verify_process;
 mod verify_proof;
 mod verify_solver;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process;
 
@@ -73,7 +73,7 @@ use mesh_parser::ast::AstNode;
 use mesh_pkg::frontend::{self, Analysis, CheckOptions, Target};
 use mesh_pkg::manifest::ClusteredExecutionMetadata;
 
-use mesh_diagnostics::{Code, Diagnostic, Failed, Format, Reporter, Severity, SourceFile};
+use mesh_diagnostics::{Code, Diagnostic, Failed, Format, Reporter, SourceFile};
 use mesh_typeck::ty::Ty;
 
 #[derive(Parser)]
@@ -1130,125 +1130,24 @@ pub(crate) fn prepare_project_build(
     })
 }
 
-/// Lower checked modules in compilation order, before the native build prunes
-/// unreachable functions. Verification also needs unused function bodies.
-/// `files` holds each module's file by the `MirSourceId` that `source_id`
-/// assigns. Every diagnostic lowering reports is emitted, except the last
-/// error of a module, which is returned.
+/// Render the shared source-lowering diagnostics in their existing CLI order.
+/// The terminal error is returned for the caller to report.
 fn lower_checked_modules(
     project: &mesh_pkg::project::ProjectData,
     checked: &mut mesh_pkg::project::CheckedProject,
     source_id: impl Fn(&mesh_parser::Parse) -> Option<mesh_codegen::mir::MirSourceId>,
     files: &[SourceFile],
-    mut verification: Option<&mut VerificationLowering>,
+    verification: Option<&mut VerificationLowering>,
     reporter: &mut Reporter,
 ) -> Result<Vec<mesh_codegen::mir::MirModule>, Diagnostic> {
-    let mesh_pkg::project::CheckedProject {
-        typeck: all_typeck,
-        exports: all_exports,
-    } = checked;
-    let work = WorkControl::cli();
-    let mut inferred_fn_usage_types = source_lowering::collect_initial_usage_types(
-        &project.module_parses,
-        all_typeck,
-        all_exports,
-        verification
-            .as_ref()
-            .map(|verification| &verification.requested),
-        &work,
+    source_lowering::lower_checked_modules(
+        project,
+        checked,
+        source_id,
+        files,
+        verification,
+        |diagnostic| reporter.emit(diagnostic),
     )
-    .expect("CLI work cannot stop");
-
-    // A module is checked before the modules that come later, so its trait
-    // registry lacks their impls (it has its own and the earlier modules').
-    // Lowering specializes its generic functions for the types those modules
-    // use them at (`show_it(Rect)`, `where T: Display`, with `Rect` declared
-    // later), so the later modules' impls are added for it. (Adding an impl
-    // twice would make a lookup see two.)
-    let order = &project.compilation_order;
-    for (position, &id) in order.iter().enumerate() {
-        let later_impls: Vec<_> = order[position + 1..]
-            .iter()
-            .filter_map(|later| all_exports[later.0 as usize].as_ref())
-            .flat_map(|exports| exports.trait_impls.iter().cloned())
-            .collect();
-        for impl_def in later_impls {
-            let _ = all_typeck[id.0 as usize]
-                .trait_registry
-                .register_impl(impl_def);
-        }
-    }
-
-    // Pub function names, for module-qualified naming (Phase 41).
-    let pub_fns_of = |idx: usize| -> HashSet<String> {
-        all_exports[idx]
-            .as_ref()
-            .map(|e| e.functions.keys().cloned().collect())
-            .unwrap_or_default()
-    };
-
-    // A generic function called from another module's generic function
-    // needs a specialization for each type that one is specialized at.
-    for &id in project.compilation_order.iter().rev() {
-        let idx = id.0 as usize;
-        let requests = mesh_codegen::imported_specializations(
-            &project.module_parses[idx],
-            &all_typeck[idx],
-            &project.graph.get(id).name,
-            &pub_fns_of(idx),
-            &inferred_fn_usage_types,
-        );
-        for (name, tys) in requests {
-            for ty in &tys {
-                push_usage_type(&mut inferred_fn_usage_types, &name, ty);
-            }
-        }
-    }
-
-    let mut mir_modules = Vec::new();
-    for &id in &project.compilation_order {
-        let idx = id.0 as usize;
-        let parse = &project.module_parses[idx];
-        let typeck = &all_typeck[idx];
-        let module_name = &project.graph.get(id).name;
-        let pub_fns = pub_fns_of(idx);
-
-        let other_modules: Vec<_> = project
-            .module_parses
-            .iter()
-            .zip(all_typeck.iter())
-            .enumerate()
-            .filter(|(other, _)| *other != idx)
-            .map(|(_, modules)| modules)
-            .collect();
-        let lowered = mesh_codegen::mir::lower::lower_module_with_diagnostics(
-            parse,
-            typeck,
-            module_name,
-            &pub_fns,
-            &inferred_fn_usage_types,
-            &other_modules,
-            &source_id,
-            files,
-            verification.is_some(),
-        )?;
-        let (mut errors, others): (Vec<_>, Vec<_>) = lowered
-            .diagnostics
-            .into_iter()
-            .partition(|diagnostic| diagnostic.severity() == Severity::Error);
-        let last_error = errors.pop();
-        for diagnostic in others.into_iter().chain(errors) {
-            reporter.emit(diagnostic);
-        }
-        if let Some(error) = last_error {
-            return Err(error);
-        }
-        if let Some(verification) = verification.as_deref_mut() {
-            verification.signatures.push(lowered.signatures);
-        }
-        mir_modules.push(lowered.module);
-    }
-    Ok(mir_modules)
 }
 
 fn default_cluster_replicas(manifest: Option<&mesh_pkg::Manifest>) -> u32 {
