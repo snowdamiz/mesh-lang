@@ -431,7 +431,7 @@ fn main() do
 end
 ```
 
-The first matching clause runs. Clauses for the same name and arity must be consecutive, with a catch-all last.
+The first matching clause runs. Clauses for the same name and arity must be consecutive. An unguarded catch-all before later clauses of a named function is an error (E0022). Other shadowed clauses, such as duplicate specific clauses, warn (W0001).
 
 Parameters accept any [pattern](#pattern-forms). Clauses also support `do...end` bodies:
 
@@ -530,7 +530,7 @@ Closures capture surrounding variables. A closure bound with `let` is polymorphi
 - Arrow: `fn x -> x * 2 end`
 - Block: `fn x do ... end`
 - No arguments: `fn -> 42 end` or `fn do ... end`
-- Multiple clauses: `fn 0 -> "zero" | n -> "non-zero" end`
+- Multiple clauses: `fn 0 -> "zero" | n -> "non-zero" end`. Unlike a named function, a multi-clause closure with an unguarded catch-all before later clauses reports W0001 for the unreachable clauses.
 - Tuple destructuring: `fn ((key, value)) -> "#{key}=#{value}" end`, for pairs from `Map.to_list`. By contrast, `fn (key, value) -> ... end` takes two parameters.
 
 ```mesh
@@ -614,7 +614,7 @@ end
 
 `_` matches anything. Use one arm per line or separate arms with `;`: `case x do 0 -> "zero"; _ -> "other" end`.
 
-The compiler rejects non-exhaustive matches and warns about redundant arms. Guarded arms do not count toward exhaustiveness. For sum types, E0012 names missing variants. Match each variant explicitly to catch future additions, or use `_` to cover them too.
+The compiler rejects non-exhaustive matches and warns about redundant arms. Guarded arms do not count toward exhaustiveness. E0012 reports representative missing patterns and may use `_` to summarize uncovered subfields. W0001 reports unreachable whole arms, not duplicate alternatives inside a single or-pattern. Match each variant explicitly to catch future additions, or use `_` to cover them too.
 
 ### Arm Bodies
 
@@ -647,7 +647,7 @@ Supported patterns:
 | `42`, `-1`, `"ok"`, `:ok`, `true`, `nil` | Literal pattern |
 | `(left, right)` | Tuple pattern |
 | `Point { x: 0, y }`, `Geo.Point { x }` | Struct pattern: `field: pattern` matches a field, a field alone binds it, and fields left out match anything |
-| `Some(value)`, `Result.Ok(value)`, `None` | Constructor pattern; an uppercase name is always a constructor, and an unknown one is an error |
+| `Some(value)`, `Result.Ok(value)`, `None` | Constructor pattern; an uppercase name is always a constructor, and an unknown one is an error. In a case or match arm with `->`, a bare payload-bearing constructor such as `Some` ignores all payload fields. |
 | `head :: tail` | Match a non-empty list as its head and tail |
 | `[]`, `[first, second]` | Match a list of exactly that length, element by element |
 | `left \| right` | Or-pattern; both sides must bind the same names |
@@ -734,7 +734,7 @@ end
 
 ### Guards
 
-In `case`, `match`, `receive`, function clauses, and multi-clause closures, `when` adds any `Bool` expression. It may use names bound by the pattern, such as `n when n * 2 > limit` or `s when String.length(s) > 3`.
+In `case`, `match`, `receive`, function clauses, and multi-clause closures, `when` adds any `Bool` expression. It may use names bound by the pattern, such as `n when n * 2 > limit` or `s when String.length(s) > 3`. In a `case` or `match` arm with an or-pattern, alternatives are tried left to right. The guard runs for each matching alternative; if it is false, later alternatives are tried before the next arm.
 
 ```mesh
 case score do
@@ -1119,7 +1119,7 @@ fn error_length(r :: Int!String) -> Int!Int do
 end
 ```
 
-Pattern-only arms support bindings, nested constructors (`Some(Ok(value))`), literals (`Ok(true)`), nullary constructors (`None`), and guards. Patterns such as `_` or bare `Ok` do not identify a whole value and require `->`.
+Pattern-only arms support bindings, nested constructors (`Some(Ok(value))`), literals (`Ok(true)`), nullary constructors (`None`), and guards. Patterns such as `_` or a bare payload-bearing constructor (such as `Ok`) do not identify a whole value and require `->` (E0056).
 
 ### Panics
 

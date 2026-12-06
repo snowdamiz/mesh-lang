@@ -283,7 +283,7 @@ fn is_complete<T>(outcome :: Outcome<T>) -> Bool do
 end
 ```
 
-Use qualified or unqualified constructors (`Outcome.Complete(value)` or `Complete(value)`). Patterns destructure named and unnamed fields by position. A variant name belongs to one sum type per module. Local variants shadow imported ones, which remain reachable by qualification (`GroupTreeError.InvalidMember`).
+Use qualified or unqualified constructors (`Outcome.Complete(value)` or `Complete(value)`). Patterns destructure named and unnamed fields by position. In a `case` or `match` arm with `->`, a bare payload-bearing constructor matches the variant and ignores all its payload fields. A variant name belongs to one sum type per module. Local variants shadow imported ones, which remain reachable by qualification (`GroupTreeError.InvalidMember`).
 
 Match variants by name with `case`:
 
