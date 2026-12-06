@@ -79,6 +79,106 @@ impl FrozenSource {
     }
 }
 
+/// Provenance of a captured standalone `.law` source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrozenLawOrigin {
+    SavedDisk,
+    OpenOverlay,
+    VirtualOverlay,
+}
+
+/// Source identity and shared captured text of one standalone law.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrozenLawFile {
+    relative_path: PathBuf,
+    portable_path: String,
+    canonical_path: PathBuf,
+    text: Arc<str>,
+    origin: FrozenLawOrigin,
+}
+
+impl FrozenLawFile {
+    pub fn relative_path(&self) -> &Path {
+        &self.relative_path
+    }
+    pub fn portable_path(&self) -> &str {
+        &self.portable_path
+    }
+    pub fn canonical_path(&self) -> &Path {
+        &self.canonical_path
+    }
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+    pub fn origin(&self) -> FrozenLawOrigin {
+        self.origin
+    }
+    pub fn is_overlay(&self) -> bool {
+        self.origin != FrozenLawOrigin::SavedDisk
+    }
+    pub fn is_virtual(&self) -> bool {
+        self.origin == FrozenLawOrigin::VirtualOverlay
+    }
+    pub fn source_file(&self) -> SourceFile {
+        SourceFile::new(&self.canonical_path, Arc::clone(&self.text))
+    }
+}
+
+/// Standalone law inventory and saved package names from a frozen project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrozenLawInputs {
+    project_root: PathBuf,
+    root_package_name: String,
+    dependency_package_names: BTreeMap<PathBuf, String>,
+    law_roots: Vec<PathBuf>,
+    portable_law_roots: Vec<String>,
+    files: Vec<FrozenLawFile>,
+}
+
+impl FrozenLawInputs {
+    pub fn project_root(&self) -> &Path {
+        &self.project_root
+    }
+    pub fn root_package_name(&self) -> &str {
+        &self.root_package_name
+    }
+    pub fn dependency_package_names(&self) -> &BTreeMap<PathBuf, String> {
+        &self.dependency_package_names
+    }
+    pub fn dependency_package_name(&self, dependency_root: &Path) -> Option<&str> {
+        self.dependency_package_names
+            .get(dependency_root)
+            .map(String::as_str)
+    }
+    pub fn law_roots(&self) -> &[PathBuf] {
+        &self.law_roots
+    }
+    pub fn portable_law_roots(&self) -> &[String] {
+        &self.portable_law_roots
+    }
+    pub fn files(&self) -> &[FrozenLawFile] {
+        &self.files
+    }
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+    pub fn has_virtual_laws(&self) -> bool {
+        self.files.iter().any(FrozenLawFile::is_virtual)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FrozenLawInputError {
+    Stopped(WorkStopped),
+    InvalidPath(String),
+}
+
+impl From<WorkStopped> for FrozenLawInputError {
+    fn from(reason: WorkStopped) -> Self {
+        Self::Stopped(reason)
+    }
+}
+
 /// Root plus ordinary declared path dependencies, with saved manifests.
 /// Module membership is package-relative; the text table is absolute.
 pub struct FrozenProject {
@@ -298,6 +398,70 @@ impl FrozenProject {
         } else {
             Err(CaptureError::Changed)
         }
+    }
+
+    /// Project the already captured law membership, text and package names.
+    /// No discovery, filesystem reads or parsing take place here.
+    pub fn law_inputs(
+        &self,
+        work: &WorkControl<'_>,
+    ) -> Result<FrozenLawInputs, FrozenLawInputError> {
+        work.checkpoint()?;
+        let root_package_name = self
+            .manifests
+            .get(&self.root)
+            .expect("captured root manifest")
+            .package
+            .name
+            .clone();
+        let mut portable_law_roots = Vec::new();
+        for root in &self.laws.roots {
+            work.charge(1)?;
+            portable_law_roots
+                .push(laws::portable_path(root).map_err(FrozenLawInputError::InvalidPath)?);
+        }
+        let mut dependency_package_names = BTreeMap::new();
+        for root in self.dependency_roots() {
+            work.charge(1)?;
+            let manifest = self
+                .manifests
+                .get(root)
+                .expect("captured dependency manifest");
+            dependency_package_names.insert(root.to_path_buf(), manifest.package.name.clone());
+        }
+        let mut files = Vec::new();
+        for relative in &self.laws.paths {
+            work.charge(1)?;
+            let portable_path =
+                laws::portable_path(relative).map_err(FrozenLawInputError::InvalidPath)?;
+            let source = self
+                .inputs
+                .get(&self.root.join(relative))
+                .expect("captured law input");
+            let origin = if self.laws.virtual_paths.binary_search(relative).is_ok() {
+                FrozenLawOrigin::VirtualOverlay
+            } else if source.is_overlay() {
+                FrozenLawOrigin::OpenOverlay
+            } else {
+                FrozenLawOrigin::SavedDisk
+            };
+            files.push(FrozenLawFile {
+                relative_path: relative.clone(),
+                portable_path,
+                canonical_path: source.canonical_path.clone(),
+                text: Arc::clone(&source.text),
+                origin,
+            });
+        }
+        work.checkpoint()?;
+        Ok(FrozenLawInputs {
+            project_root: self.root.clone(),
+            root_package_name,
+            dependency_package_names,
+            law_roots: self.laws.roots.clone(),
+            portable_law_roots,
+            files,
+        })
     }
 
     pub fn root(&self) -> &Path {
@@ -760,6 +924,138 @@ mod tests {
         assert_eq!(
             discover_saved_path_dependencies(&root, &work),
             Err(WorkStopped::Cancelled)
+        );
+    }
+
+    #[test]
+    fn frozen_law_inputs_match_cli_membership_origins_and_captured_package_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().canonicalize().unwrap();
+        let root = workspace.join("app");
+        let dep = workspace.join("dep");
+        let manifest = "[package]\nname = \"app_pkg\"\nversion = \"0.1.0\"\n[dependencies]\ndep = { path = \"../dep\" }\n[verify]\nlaw_roots = [\"laws\", \"laws/nested\"]\n";
+        write(&root, "mesh.toml", manifest);
+        write(
+            &dep,
+            "mesh.toml",
+            "[package]\nname = \"dep_pkg\"\nversion = \"0.1.0\"\n",
+        );
+        write(&dep, "helper.mpl", MODULE);
+        write(&root, "flags.mpl", MODULE);
+        for path in [
+            "laws/keep.law",
+            "laws/a/same.law",
+            "laws/b/same.law",
+            "other/ignored.law",
+            "laws/subpkg/child.law",
+        ] {
+            write(&root, path, LAW);
+        }
+        write(&root, "laws/subpkg/mesh.toml", MANIFEST);
+        let props = "logic\n# note 😃\ntheorem identity(n :: Nat) do n == n end\nproof identity do refl end\n";
+        write(&root, "laws/nested/props.law", props);
+        let edited = format!("# edited\n{LAW}");
+        let overlays = BTreeMap::from([
+            (root.join("laws/keep.law"), Arc::from(edited.as_str())),
+            (root.join("laws/nested/virtual.law"), Arc::from(LAW)),
+        ]);
+        let cli = WorkControl::cli();
+        let frozen = FrozenProject::capture(&root, &overlays, &cli).unwrap();
+        let disk = laws::discover(&root, frozen.manifest(&root)).unwrap();
+        let inputs = frozen.law_inputs(&cli).unwrap();
+        assert_eq!(inputs.project_root(), frozen.root());
+        assert_eq!(inputs.root_package_name(), "app_pkg");
+        assert_eq!(
+            inputs.dependency_package_names(),
+            &BTreeMap::from([(dep.clone(), "dep_pkg".into())])
+        );
+        assert_eq!(inputs.dependency_package_name(&dep), Some("dep_pkg"));
+        assert_eq!(inputs.law_roots(), disk.roots);
+        assert_eq!(inputs.portable_law_roots(), ["laws", "laws/nested"]);
+        assert!(!inputs.is_empty());
+        assert!(inputs.has_virtual_laws());
+        let mut paths = disk.paths;
+        paths.push("laws/nested/virtual.law".into());
+        paths.sort();
+        assert_eq!(
+            paths,
+            [
+                "laws/a/same.law",
+                "laws/b/same.law",
+                "laws/keep.law",
+                "laws/nested/props.law",
+                "laws/nested/virtual.law"
+            ]
+            .map(PathBuf::from)
+        );
+        assert_eq!(
+            inputs
+                .files()
+                .iter()
+                .map(|file| file.relative_path())
+                .collect::<Vec<_>>(),
+            paths.iter().map(PathBuf::as_path).collect::<Vec<_>>()
+        );
+        for (file, (origin, expected)) in inputs.files().iter().zip([
+            (FrozenLawOrigin::SavedDisk, LAW),
+            (FrozenLawOrigin::SavedDisk, LAW),
+            (FrozenLawOrigin::OpenOverlay, edited.as_str()),
+            (FrozenLawOrigin::SavedDisk, props),
+            (FrozenLawOrigin::VirtualOverlay, LAW),
+        ]) {
+            assert_eq!(file.origin(), origin);
+            assert_eq!(file.is_overlay(), origin != FrozenLawOrigin::SavedDisk);
+            assert_eq!(file.is_virtual(), origin == FrozenLawOrigin::VirtualOverlay);
+            assert_eq!(
+                file.portable_path(),
+                laws::portable_path(file.relative_path()).unwrap()
+            );
+            assert_eq!(file.canonical_path(), root.join(file.relative_path()));
+            assert_eq!(file.text(), expected);
+            let source = file.source_file();
+            assert_eq!(source.path(), file.canonical_path());
+            assert_eq!(source.text(), Some(expected));
+            assert!(Arc::ptr_eq(
+                &file.text,
+                &frozen.input(file.canonical_path()).unwrap().text
+            ));
+        }
+        assert_ne!(
+            inputs.files()[0].canonical_path(),
+            inputs.files()[1].canonical_path()
+        );
+        fs::remove_file(dep.join("mesh.toml")).unwrap();
+        write(&root, "laws/a/same.law", &edited);
+        assert_eq!(frozen.law_inputs(&cli), Ok(inputs.clone()));
+        assert!(matches!(
+            frozen.revalidate(&overlays, &cli),
+            Err(CaptureError::Changed | CaptureError::Unavailable(_))
+        ));
+
+        let cancelled = AtomicBool::new(false);
+        let measured = editor_work(&cancelled, 100);
+        assert_eq!(frozen.law_inputs(&measured), Ok(inputs.clone()));
+        let units = 100 - measured.remaining_allowance().unwrap();
+        assert_eq!(units, 2 + 1 + 5);
+        let exact = editor_work(&cancelled, units);
+        assert_eq!(frozen.law_inputs(&exact), Ok(inputs));
+        assert_eq!(exact.remaining_allowance(), Some(0));
+        let short = editor_work(&cancelled, units - 1);
+        assert_eq!(
+            frozen.law_inputs(&short),
+            Err(FrozenLawInputError::Stopped(WorkStopped::Allowance))
+        );
+        assert_eq!(short.checkpoint(), Err(WorkStopped::Allowance));
+        let expired = WorkControl::editor(&cancelled, Instant::now(), units);
+        assert_eq!(
+            frozen.law_inputs(&expired),
+            Err(FrozenLawInputError::Stopped(WorkStopped::Deadline))
+        );
+        cancelled.store(true, Ordering::Release);
+        let work = editor_work(&cancelled, units);
+        assert_eq!(
+            frozen.law_inputs(&work),
+            Err(FrozenLawInputError::Stopped(WorkStopped::Cancelled))
         );
     }
 

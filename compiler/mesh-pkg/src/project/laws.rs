@@ -22,6 +22,14 @@ pub struct LawFiles {
     pub virtual_paths: Vec<PathBuf>,
 }
 
+/// Normalize a path to portable `/` separators for law inventory keys and diagnostic locations.
+pub fn portable_path(path: &Path) -> Result<String, String> {
+    let path = path
+        .to_str()
+        .ok_or_else(|| format!("Law path '{}' is not UTF-8", path.display()))?;
+    Ok(path.replace(std::path::MAIN_SEPARATOR, "/"))
+}
+
 pub fn discover(package: &Path, manifest: Option<&Manifest>) -> Result<LawFiles, String> {
     discover_with_work(package, manifest, &[], &WorkControl::cli()).map_err(DiscoveryError::cli)
 }
