@@ -5,7 +5,7 @@ use mesh_common::{
 };
 use mesh_diagnostics::{Code, Diagnostic, SourceFile};
 use mesh_parser::ast::item::Item;
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
@@ -452,7 +452,7 @@ fn normalize_native_path(path: &Path, extension: &str, label: &str) -> Result<Pa
 }
 
 /// Loaded identity from the manifest used to discover a source package.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SourcePackageIdentity {
     pub name: String,
     pub version: String,
@@ -469,11 +469,34 @@ impl From<&Manifest> for SourcePackageIdentity {
 
 /// An exact direct manifest edge; only relative path edges are eligible for
 /// contextual nominal binding. Ordinary dependency discovery is unchanged.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DirectPathEdge {
     pub key: String,
     pub path: String,
     pub parent: SourcePackageIdentity,
+}
+
+impl DirectPathEdge {
+    pub(crate) fn from_dependency(
+        manifest: &Manifest,
+        name: &str,
+        dependency: &Dependency,
+    ) -> Option<Self> {
+        match dependency {
+            Dependency::Path { path }
+                if !Path::new(path).components().any(|component| {
+                    matches!(component, Component::RootDir | Component::Prefix(_))
+                }) =>
+            {
+                Some(Self {
+                    key: name.to_owned(),
+                    path: path.clone(),
+                    parent: manifest.into(),
+                })
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -584,20 +607,7 @@ where
             Dependency::RegistryShorthand(_) | Dependency::Registry { .. } => continue,
         };
         if direct {
-            let edge = match dependency {
-                Dependency::Path { path }
-                    if !Path::new(path).components().any(|component| {
-                        matches!(component, Component::RootDir | Component::Prefix(_))
-                    }) =>
-                {
-                    Some(DirectPathEdge {
-                        key: name.clone(),
-                        path: path.clone(),
-                        parent: manifest.into(),
-                    })
-                }
-                _ => None,
-            };
+            let edge = DirectPathEdge::from_dependency(manifest, name, dependency);
             discovered
                 .direct_edges
                 .entry(root.clone())
