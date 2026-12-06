@@ -43,10 +43,12 @@ mod explain;
 mod guide;
 mod library_bindings;
 mod migrate;
+mod mir_preparation;
 mod plaintext_report;
 mod proof;
 mod proof_gates;
 mod skills;
+mod source_lowering;
 mod test_runner;
 mod verify;
 mod verify_native;
@@ -64,6 +66,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 // Test programs link the archive; the compiler calls none of its entry points.
 use mesh_test_rt as _;
 
+use mesh_common::work_control::WorkControl;
 use mesh_parser::ast::AstNode;
 use mesh_pkg::frontend::{self, Analysis, CheckOptions, Target};
 use mesh_pkg::manifest::ClusteredExecutionMetadata;
@@ -889,24 +892,18 @@ pub(crate) fn build_with_report(
     announce: bool,
 ) -> Result<(), Failed> {
     let mut prepared = prepare_project_build(dir, test_entries, reporter)?;
-    // Without an entry function codegen emits no C `main`, and the linker's
-    // "_main not found" is all the user would see.
-    if artifact == BuildArtifact::Executable && prepared.merged_mir.entry_function.is_none() {
-        let message = format!(
-            "{} has no `fn main()`: an executable starts there",
-            prepared.entry_relative_path.display()
-        );
-        let entry = prepared
-            .files
-            .iter()
-            .find(|file| file.path().ends_with(&prepared.entry_relative_path));
-        let error = match entry {
-            Some(file) => Diagnostic::in_file(Code::ArtifactEntryMissing, file, message),
-            None => Diagnostic::new(Code::ArtifactEntryMissing, message),
-        };
-        return Err(reporter.fail(error.with_repair(
-            "Define `fn main()` in the entrypoint, or build a library with `--artifact staticlib` or `--artifact cdylib` from `@export` functions.",
-        )));
+    // Preserve the native build's diagnostic ordering. Library export
+    // requirements are checked at the existing library codegen entry.
+    if artifact == BuildArtifact::Executable {
+        mir_preparation::check_artifact_entry(
+            artifact,
+            &prepared.merged_mir,
+            &prepared.entry_relative_path,
+            &prepared.library_exports,
+            &prepared.files,
+            &WorkControl::cli(),
+        )
+        .map_err(|error| reporter.fail(error.into_cli_diagnostic()))?;
     }
     let declared_handler_plan = prepare_declared_handler_plan(
         &prepared.clustered_execution_plan,
@@ -1103,18 +1100,15 @@ pub(crate) fn prepare_project_build(
         .iter()
         .position(|id| project.graph.get(*id).is_entry)
         .expect("checked project has an entry module");
-    let declared_executable_symbols = clustered_execution_plan
-        .iter()
-        .map(|entry| entry.executable_symbol.clone())
-        .chain(
-            clustered_route_handler_plan
-                .iter()
-                .map(|entry| entry.executable_symbol.clone()),
-        )
-        .chain(library_exports.iter().map(|export| export.function.clone()))
-        .collect::<Vec<_>>();
-    let merged_mir =
-        mesh_codegen::merge_mir_modules(mir_modules, entry_mir_idx, &declared_executable_symbols);
+    let merged_mir = mir_preparation::merge(
+        mir_modules,
+        entry_mir_idx,
+        &clustered_execution_plan,
+        &clustered_route_handler_plan,
+        &library_exports,
+        &WorkControl::cli(),
+    )
+    .expect("CLI work cannot stop");
 
     Ok(PreparedBuild {
         merged_mir,
@@ -1151,32 +1145,17 @@ fn lower_checked_modules(
         typeck: all_typeck,
         exports: all_exports,
     } = checked;
-    let inferred_export_names: HashSet<String> = all_exports
-        .iter()
-        .filter_map(|exports_opt| exports_opt.as_ref())
-        .flat_map(|exports| {
-            exports.functions.iter().filter_map(|(name, scheme)| {
-                if has_runtime_type_variables(&scheme.ty) {
-                    Some(name.clone())
-                } else {
-                    None
-                }
-            })
-        })
-        .collect();
-    let mut inferred_fn_usage_types = collect_inferred_fn_usage_types(
+    let work = WorkControl::cli();
+    let mut inferred_fn_usage_types = source_lowering::collect_initial_usage_types(
         &project.module_parses,
         all_typeck,
         all_exports,
-        &inferred_export_names,
-    );
-    if let Some(verification) = &verification {
-        for (name, types) in &verification.requested {
-            for ty in types {
-                push_usage_type(&mut inferred_fn_usage_types, name, ty);
-            }
-        }
-    }
+        verification
+            .as_ref()
+            .map(|verification| &verification.requested),
+        &work,
+    )
+    .expect("CLI work cannot stop");
 
     // A module is checked before the modules that come later, so its trait
     // registry lacks their impls (it has its own and the earlier modules').
@@ -1394,61 +1373,13 @@ fn runtime_lib_override_from_env(
 }
 
 fn has_runtime_type_variables(ty: &Ty) -> bool {
-    matches!(ty, Ty::Var(_)) || ty.parts().any(has_runtime_type_variables)
-}
-
-fn is_concrete_fn_ty(ty: &Ty) -> bool {
-    matches!(ty, Ty::Fun(..)) && !has_runtime_type_variables(ty)
+    source_lowering::has_runtime_type_variables(ty, &WorkControl::cli())
+        .expect("CLI work cannot stop")
 }
 
 fn push_usage_type(map: &mut HashMap<String, Vec<Ty>>, name: &str, ty: &Ty) {
-    if !is_concrete_fn_ty(ty) {
-        return;
-    }
-    let entry = map.entry(name.to_string()).or_default();
-    if !entry.contains(ty) {
-        entry.push(ty.clone());
-    }
-}
-
-fn collect_inferred_fn_usage_types(
-    parses: &[mesh_parser::Parse],
-    typecks: &[mesh_typeck::TypeckResult],
-    exports: &[Option<mesh_typeck::ExportedSymbols>],
-    candidate_names: &HashSet<String>,
-) -> HashMap<String, Vec<Ty>> {
-    let mut usage = HashMap::new();
-    if candidate_names.is_empty() {
-        return usage;
-    }
-
-    for ((parse, typeck), module_exports) in parses.iter().zip(typecks).zip(exports) {
-        for node in parse.syntax().descendants() {
-            let range = node.text_range();
-            let Some(reference) = typeck.function_references.get(&range) else {
-                continue;
-            };
-            if matches!(reference, mesh_typeck::FunctionReference::TestAssertion(_)) {
-                continue;
-            }
-            let name = reference.name();
-            if !candidate_names.contains(name) {
-                continue;
-            }
-            if matches!(reference, mesh_typeck::FunctionReference::Defined(_))
-                && !module_exports
-                    .as_ref()
-                    .is_some_and(|exports| exports.functions.contains_key(name))
-            {
-                continue;
-            }
-            if let Some(ty) = typeck.types.get(&range) {
-                push_usage_type(&mut usage, name, ty);
-            }
-        }
-    }
-
-    usage
+    source_lowering::push_usage_type(map, name, ty, &WorkControl::cli())
+        .expect("CLI work cannot stop");
 }
 
 // ── Deps subcommand ──────────────────────────────────────────────────
