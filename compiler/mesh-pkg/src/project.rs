@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 
 use mesh_common::module_graph::{self, CycleError, ModuleGraph, ModuleId};
 use mesh_common::span::Span;
+use mesh_common::work_control::{WorkControl, WorkStopped};
 use mesh_diagnostics::{Code, Diagnostic, SourceFile};
 use mesh_parser::ast::item::{Item, SourceFile as SyntaxFile};
 use mesh_parser::ast::AstNode;
@@ -18,6 +19,35 @@ use crate::manifest::DEFAULT_ENTRYPOINT;
 use crate::native::ResolvedNativeBinding;
 
 pub mod laws;
+pub mod snapshot;
+
+/// A discovery rule failure is distinct from interruption by editor policy.
+#[derive(Debug)]
+pub(crate) enum DiscoveryError<E> {
+    Rule(E),
+    Stopped(WorkStopped),
+}
+
+impl From<Diagnostic> for DiscoveryError<Diagnostic> {
+    fn from(error: Diagnostic) -> Self {
+        Self::Rule(error)
+    }
+}
+
+impl<E> From<WorkStopped> for DiscoveryError<E> {
+    fn from(stopped: WorkStopped) -> Self {
+        Self::Stopped(stopped)
+    }
+}
+
+impl<E> DiscoveryError<E> {
+    pub(crate) fn cli(self) -> E {
+        match self {
+            Self::Rule(error) => error,
+            Self::Stopped(_) => unreachable!("CLI discovery has no editor limit"),
+        }
+    }
+}
 
 pub(crate) fn module_unreadable(path: &Path, message: impl Into<String>) -> Diagnostic {
     Diagnostic::in_file(Code::ModuleUnreadable, &SourceFile::unread(path), message)
@@ -109,9 +139,26 @@ fn discover_mesh_files_with_test_helpers(
     project_root: &Path,
     include_test_helpers: bool,
 ) -> Result<Vec<PathBuf>, Diagnostic> {
+    discover_mesh_files_with_work(project_root, include_test_helpers, &WorkControl::cli())
+        .map_err(DiscoveryError::cli)
+}
+
+pub(crate) fn discover_mesh_files_with_work(
+    project_root: &Path,
+    include_test_helpers: bool,
+    work: &WorkControl<'_>,
+) -> Result<Vec<PathBuf>, DiscoveryError<Diagnostic>> {
     let mut files = Vec::new();
-    discover_recursive(project_root, project_root, &mut files, include_test_helpers)?;
+    discover_recursive(
+        project_root,
+        project_root,
+        &mut files,
+        include_test_helpers,
+        work,
+    )?;
+    work.charge(files.len())?;
     files.sort();
+    work.checkpoint()?;
     Ok(files)
 }
 
@@ -121,14 +168,19 @@ fn discover_recursive(
     dir: &Path,
     files: &mut Vec<PathBuf>,
     include_test_helpers: bool,
-) -> Result<(), Diagnostic> {
+    work: &WorkControl<'_>,
+) -> Result<(), DiscoveryError<Diagnostic>> {
+    work.charge(1)?;
     let walk_error = |error| {
-        module_unreadable(
+        DiscoveryError::Rule(module_unreadable(
             dir,
             format!("Failed to walk directory '{}': {error}", dir.display()),
-        )
+        ))
     };
-    for entry in std::fs::read_dir(dir).map_err(walk_error)? {
+    let mut entries = std::fs::read_dir(dir).map_err(walk_error)?;
+    loop {
+        work.charge(64)?;
+        let Some(entry) = entries.next() else { break };
         let entry = entry.map_err(walk_error)?;
         let entry_path = entry.path();
         let file_name = entry.file_name();
@@ -141,7 +193,7 @@ fn discover_recursive(
 
         let file_type = entry.file_type().map_err(walk_error)?;
         if file_type.is_symlink() {
-            return Err(module_unreadable(
+            return Err(DiscoveryError::Rule(module_unreadable(
                 &entry_path,
                 format!(
                     "Mesh project path '{}' must not be a symbolic link",
@@ -150,7 +202,7 @@ fn discover_recursive(
             )
             .with_repair(
                 "Replace the symbolic link with the actual file or directory inside the project.",
-            ));
+            )));
         }
 
         if file_type.is_dir() {
@@ -160,7 +212,7 @@ fn discover_recursive(
             if is_package_boundary(&entry_path).map_err(walk_error)? {
                 continue;
             }
-            discover_recursive(root, &entry_path, files, include_test_helpers)?;
+            discover_recursive(root, &entry_path, files, include_test_helpers, work)?;
         } else if file_type.is_file()
             && entry_path.extension().and_then(|e| e.to_str()) == Some("mpl")
         {

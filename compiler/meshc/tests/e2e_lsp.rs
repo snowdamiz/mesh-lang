@@ -1245,7 +1245,7 @@ fn lsp_test_declaration_diagnostics_use_written_source() {
 }
 
 #[test]
-fn lsp_law_only_project_admits_frozen_overlay_job_and_reports_incomplete_coverage() {
+fn lsp_law_only_project_captures_frozen_inputs_and_reports_incomplete_coverage() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let manifest = package_manifest("editor-deep-overlay", "main.mpl");
@@ -1280,7 +1280,7 @@ fn lsp_law_only_project_admits_frozen_overlay_job_and_reports_incomplete_coverag
         });
         let message = notice["params"]["message"].as_str().unwrap();
         assert!(message.starts_with(root.to_str().unwrap()));
-        assert!(message.contains("Deep diagnostics incomplete: open overlays captured; frozen saved inputs, MIR and native proof checks not run."));
+        assert!(message.contains("Deep diagnostics incomplete: ordinary source and law inputs captured and revalidated; frontend, MIR and native proof checks not run."));
         message.to_string()
     };
     let first = deep_notice(&mut session);
@@ -1295,6 +1295,25 @@ fn lsp_law_only_project_admits_frozen_overlay_job_and_reports_incomplete_coverag
         first, next,
         "saved source change must start a new project generation"
     );
+    // A named unsaved law in a real reached directory can join the
+    // snapshot without a project/source write.
+    let new_uri = file_uri(&root.join("preview.law"));
+    session.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": new_uri, "languageId": "mesh-law", "version": 1, "text": law}}),
+    );
+    assert!(session
+        .diagnostics_at(&new_uri, Some(1), "unsaved law syntax")
+        .is_empty());
+    assert_ne!(next, deep_notice(&mut session));
+    session.notify(
+        "textDocument/didClose",
+        json!({"textDocument": {"uri": new_uri}}),
+    );
+    assert!(session
+        .diagnostics_at(&new_uri, None, "unsaved law close clear")
+        .is_empty());
+    deep_notice(&mut session);
     session.notify(
         "textDocument/didClose",
         json!({"textDocument": {"uri": uri}}),

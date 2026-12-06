@@ -20,8 +20,8 @@ use crate::{SourceCoverage, ValidationOutcome};
 const DEBOUNCE: Duration = Duration::from_millis(300);
 const DEADLINE: Duration = Duration::from_millis(750);
 const READY_CAPACITY: usize = 8;
-// Initial overlay capture allowance, charged per visited document and byte.
-// This is not a mathematical checker limit; no such checker is admitted yet.
+// One allowance for overlay capture, ordinary saved inputs and read-set
+// revalidation. This is not a mathematical checker limit; none is admitted.
 const CAPTURE_ALLOWANCE: usize = 512 * 1024;
 
 /// Immutable editor inputs captured at admission, not at enqueue time.

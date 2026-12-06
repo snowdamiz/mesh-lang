@@ -11,6 +11,7 @@ use mesh_lsp::{
     ValidationOutcome,
 };
 use mesh_pkg::frontend::Analysis;
+use mesh_pkg::project::snapshot::{CaptureError, FrozenProject};
 
 pub(crate) struct Validator;
 
@@ -88,14 +89,48 @@ impl SourceValidator for Validator {
 impl DeepValidator for Validator {
     fn validate(
         &self,
-        _: &DeepSnapshot,
+        snapshot: &DeepSnapshot,
         work: &WorkControl<'_>,
     ) -> Result<ValidationOutcome, WorkStopped> {
-        work.checkpoint()?;
-        Ok(ValidationOutcome {
-            diagnostics: vec![],
-            coverage: SourceCoverage::Partial("Deep diagnostics incomplete: open overlays captured; frozen saved inputs, MIR and native proof checks not run."),
-        })
+        let mut overlays = std::collections::BTreeMap::new();
+        for source in &snapshot.overlays {
+            work.charge(1)?;
+            if overlays
+                .insert(source.path.clone(), source.text.clone())
+                .is_some()
+            {
+                return Ok(incomplete_capture(
+                    "Deep diagnostics incomplete: conflicting open source aliases.",
+                ));
+            }
+        }
+        let captured = (|| {
+            let frozen = FrozenProject::capture(&snapshot.root, &overlays, work)?;
+            frozen.revalidate(&overlays, work)?;
+            Ok(frozen)
+        })();
+        let frozen = match captured {
+            Ok(frozen) => frozen,
+            Err(CaptureError::Stopped(reason)) => return Err(reason),
+            Err(CaptureError::Changed) => return Ok(incomplete_capture("Deep diagnostics incomplete: saved project inputs changed during capture.")),
+            Err(CaptureError::Unavailable(_)) => return Ok(incomplete_capture("Deep diagnostics incomplete: saved project inputs unavailable.")),
+            Err(CaptureError::Deferred(_)) => return Ok(incomplete_capture("Deep diagnostics incomplete: this project's input mode is not admitted for frozen capture.")),
+        };
+        let coverage = if !frozen.pending().is_empty() {
+            "Deep diagnostics incomplete: some open documents are outside the captured original-entry source and law membership; frontend, MIR and native proof checks not run."
+        } else if frozen.modules().len() > 1 {
+            "Deep diagnostics incomplete: saved path dependency inputs captured and revalidated; dependency overlay routing, frontend, MIR and native proof checks not run."
+        } else {
+            "Deep diagnostics incomplete: ordinary source and law inputs captured and revalidated; frontend, MIR and native proof checks not run."
+        };
+        Ok(incomplete_capture(coverage))
+    }
+}
+
+fn incomplete_capture(message: &'static str) -> ValidationOutcome {
+    ValidationOutcome {
+        diagnostics: vec![],
+        coverage: SourceCoverage::Partial(message),
     }
 }
 

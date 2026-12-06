@@ -1,0 +1,611 @@
+//! Immutable ordinary source/law inputs. Capture and revalidation use the
+//! package owner's discovery rules; consumers of a snapshot need no disk read.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::{ErrorKind, Read};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use mesh_common::work_control::{WorkControl, WorkStopped};
+use mesh_diagnostics::{Code, Diagnostic, SourceFile};
+
+use crate::manifest::{self, Dependency, Manifest, DEFAULT_ENTRYPOINT};
+
+use super::{laws, DiscoveryError};
+
+/// Cancellation/limits are not source errors. Unsupported input modes must
+/// not be treated as a successfully frozen project.
+#[derive(Debug)]
+pub enum CaptureError {
+    Stopped(WorkStopped),
+    Unavailable(String),
+    Changed,
+    Deferred(&'static str),
+}
+
+impl From<WorkStopped> for CaptureError {
+    fn from(reason: WorkStopped) -> Self {
+        Self::Stopped(reason)
+    }
+}
+
+impl From<Diagnostic> for CaptureError {
+    fn from(diagnostic: Diagnostic) -> Self {
+        Self::Unavailable(diagnostic.message().to_string())
+    }
+}
+
+impl From<DiscoveryError<Diagnostic>> for CaptureError {
+    fn from(error: DiscoveryError<Diagnostic>) -> Self {
+        match error {
+            DiscoveryError::Rule(diagnostic) => diagnostic.into(),
+            DiscoveryError::Stopped(reason) => reason.into(),
+        }
+    }
+}
+
+impl From<DiscoveryError<String>> for CaptureError {
+    fn from(error: DiscoveryError<String>) -> Self {
+        match error {
+            DiscoveryError::Rule(message) => Self::Unavailable(message),
+            DiscoveryError::Stopped(reason) => reason.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrozenSource {
+    canonical_path: PathBuf,
+    text: Arc<str>,
+    open: bool,
+}
+
+impl FrozenSource {
+    pub fn canonical_path(&self) -> &Path {
+        &self.canonical_path
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn is_overlay(&self) -> bool {
+        self.open
+    }
+
+    pub fn source_file(&self) -> SourceFile {
+        SourceFile::new(&self.canonical_path, self.text.clone())
+    }
+}
+
+/// Root plus ordinary declared path dependencies, with saved manifests.
+/// Module membership is package-relative; the text table is absolute.
+pub struct FrozenProject {
+    root: PathBuf,
+    manifests: BTreeMap<PathBuf, Arc<Manifest>>,
+    inputs: BTreeMap<PathBuf, FrozenSource>,
+    modules: BTreeMap<PathBuf, Vec<PathBuf>>,
+    laws: laws::LawFiles,
+    entry: Option<PathBuf>,
+    pending: BTreeSet<PathBuf>,
+    dependencies: manifest::SourceDependencyDiscovery,
+}
+
+impl FrozenProject {
+    /// Capture only ordinary original-entry inputs. Installed/native binding
+    /// resolution and test-entry generation need their own controlled seams;
+    /// do not infer their absence or use this as an analyzed project.
+    pub fn capture(
+        root: &Path,
+        overlays: &BTreeMap<PathBuf, Arc<str>>,
+        work: &WorkControl<'_>,
+    ) -> Result<Self, CaptureError> {
+        work.charge(1)?;
+        let root = root
+            .canonicalize()
+            .map_err(|error| unavailable(root, error))?;
+        let mut inputs = BTreeMap::new();
+        let mut manifests = BTreeMap::new();
+
+        let mut load_manifest = |path: &Path| -> Result<Arc<Manifest>, CaptureError> {
+            work.charge(1)?;
+            let package = path.parent().expect("package manifest has a parent");
+            if let Some(manifest) = manifests.get(package) {
+                return Ok(Arc::clone(manifest));
+            }
+            let source = read_disk(path, work)?;
+            let manifest = Arc::new(Manifest::from_source(
+                path,
+                source.text(),
+                Code::ManifestInvalid,
+            )?);
+            work.checkpoint()?;
+            if manifest.native.is_some() {
+                return Err(CaptureError::Deferred("native binding input capture"));
+            }
+            if manifest
+                .dependencies
+                .values()
+                .any(|dep| !matches!(dep, Dependency::Path { .. }))
+            {
+                return Err(CaptureError::Deferred("installed dependency input capture"));
+            }
+            inputs.insert(path.to_path_buf(), source);
+            manifests.insert(package.to_path_buf(), manifest.clone());
+            Ok(manifest)
+        };
+
+        let manifest = load_manifest(&root.join("mesh.toml"))?;
+        let dependencies = manifest::discover_source_dependencies_from_manifest(
+            &root,
+            &manifest,
+            work,
+            &mut load_manifest,
+        )?;
+
+        if dependencies.packages.contains_key(&root) {
+            return Err(CaptureError::Deferred(
+                "project also discovered as its own dependency",
+            ));
+        }
+        work.charge(1)?;
+        if root
+            .join(".mesh/packages")
+            .try_exists()
+            .map_err(|error| unavailable(&root, error))?
+        {
+            return Err(CaptureError::Deferred(
+                "installed package membership capture",
+            ));
+        }
+        let lock = root.join("mesh.lock");
+        work.charge(1)?;
+        if lock
+            .try_exists()
+            .map_err(|error| unavailable(&lock, error))?
+        {
+            inputs.insert(lock.clone(), read_disk(&lock, work)?);
+        }
+
+        work.charge(1)?;
+        let entry = if manifest.package.entrypoint.is_some()
+            || root
+                .join(DEFAULT_ENTRYPOINT)
+                .try_exists()
+                .map_err(|error| unavailable(&root, error))?
+        {
+            Some(manifest::resolve_entrypoint(&root, Some(&manifest))?)
+        } else {
+            None
+        };
+
+        let mut modules = BTreeMap::new();
+        for package in manifests.keys() {
+            work.charge(1)?;
+            let mut paths = super::discover_mesh_files_with_work(package, false, work)?;
+            if package != &root {
+                paths.retain(|path| path != Path::new(DEFAULT_ENTRYPOINT));
+            }
+            for path in &paths {
+                let absolute = package.join(path);
+                inputs.insert(absolute.clone(), read_source(&absolute, overlays, work)?);
+            }
+            modules.insert(package.clone(), paths);
+        }
+        if let Some(entry) = &entry {
+            if !modules[&root].contains(entry) {
+                return Err(CaptureError::Unavailable(format!(
+                    "Resolved entrypoint '{}' was not discovered",
+                    entry.display()
+                )));
+            }
+        }
+
+        let mut open_laws = Vec::new();
+        for path in overlays.keys() {
+            work.charge(64)?;
+            if let Ok(relative) = path.strip_prefix(&root) {
+                if relative.extension().is_some_and(|ext| ext == "law") {
+                    open_laws.push(relative.to_path_buf());
+                }
+            }
+        }
+        let laws = laws::discover_with_work(&root, Some(&manifest), &open_laws, work)?;
+        for path in &laws.paths {
+            let absolute = root.join(path);
+            let input = if laws.virtual_paths.binary_search(path).is_ok() {
+                read_overlay(&absolute, &overlays[&absolute], work)?
+            } else {
+                read_source(&absolute, overlays, work)?
+            };
+            inputs.insert(absolute, input);
+        }
+
+        let mut pending = BTreeSet::new();
+        let captured_overlays: BTreeSet<_> = inputs
+            .values()
+            .filter(|input| input.open)
+            .map(|input| input.canonical_path.as_path())
+            .collect();
+        for path in overlays.keys() {
+            work.charge(64)?;
+            if captured_overlays.contains(path.as_path()) {
+                continue;
+            }
+            for ancestor in path.ancestors() {
+                work.charge(1)?;
+                if manifests.contains_key(ancestor) {
+                    pending.insert(path.clone());
+                    break;
+                }
+            }
+        }
+        work.checkpoint()?;
+        Ok(Self {
+            root,
+            manifests,
+            inputs,
+            modules,
+            laws,
+            entry,
+            pending,
+            dependencies,
+        })
+    }
+
+    /// Re-enumerate and compare captured membership, canonical paths and exact
+    /// bytes, not timestamps. Use the same job control as capture/computation.
+    /// This is an observation of the read set, not a filesystem transaction.
+    pub fn revalidate(
+        &self,
+        overlays: &BTreeMap<PathBuf, Arc<str>>,
+        work: &WorkControl<'_>,
+    ) -> Result<(), CaptureError> {
+        let current = Self::capture(&self.root, overlays, work)?;
+        work.charge(self.inputs.len())?;
+        // Bytes are charged by recapture; comparison is over the same bounded
+        // input set, and revalidation does not replace the original inputs.
+        let same = self.root == current.root
+            && self.modules == current.modules
+            && self.laws == current.laws
+            && self.entry == current.entry
+            && self.pending == current.pending
+            && self.dependencies.packages == current.dependencies.packages
+            && self.dependencies.direct_edges == current.dependencies.direct_edges
+            && self.inputs == current.inputs;
+        work.checkpoint()?;
+        if same {
+            Ok(())
+        } else {
+            Err(CaptureError::Changed)
+        }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+    pub fn manifest(&self, package: &Path) -> Option<&Manifest> {
+        self.manifests.get(package).map(Arc::as_ref)
+    }
+    pub fn modules(&self) -> &BTreeMap<PathBuf, Vec<PathBuf>> {
+        &self.modules
+    }
+    pub fn laws(&self) -> &laws::LawFiles {
+        &self.laws
+    }
+    pub fn entry(&self) -> Option<&Path> {
+        self.entry.as_deref()
+    }
+    pub fn input(&self, absolute: &Path) -> Option<&FrozenSource> {
+        self.inputs.get(absolute)
+    }
+    /// Open inputs not admitted by the original-entry source/law view.
+    pub fn pending(&self) -> &BTreeSet<PathBuf> {
+        &self.pending
+    }
+}
+
+fn unavailable(path: &Path, error: impl std::fmt::Display) -> CaptureError {
+    CaptureError::Unavailable(format!("Could not capture '{}': {error}", path.display()))
+}
+
+fn read_source(
+    path: &Path,
+    overlays: &BTreeMap<PathBuf, Arc<str>>,
+    work: &WorkControl<'_>,
+) -> Result<FrozenSource, CaptureError> {
+    work.charge(1)?;
+    let canonical = path
+        .canonicalize()
+        .map_err(|error| unavailable(path, error))?;
+    if let Some(text) = overlays.get(&canonical) {
+        return read_overlay(&canonical, text, work);
+    }
+    read_disk(path, work)
+}
+
+fn read_overlay(
+    path: &Path,
+    text: &Arc<str>,
+    work: &WorkControl<'_>,
+) -> Result<FrozenSource, CaptureError> {
+    work.charge(text.len().saturating_add(1))?;
+    Ok(FrozenSource {
+        canonical_path: path.to_path_buf(),
+        text: text.clone(),
+        open: true,
+    })
+}
+
+/// Reserve the observed byte count BEFORE allocation/read. A change in
+/// length while the file is being read is incomplete, not truncated input.
+fn read_disk(path: &Path, work: &WorkControl<'_>) -> Result<FrozenSource, CaptureError> {
+    work.charge(1)?;
+    let canonical_path = path
+        .canonicalize()
+        .map_err(|error| unavailable(path, error))?;
+    let mut file = File::open(&canonical_path).map_err(|error| unavailable(path, error))?;
+    let metadata = file.metadata().map_err(|error| unavailable(path, error))?;
+    if !metadata.is_file() {
+        return Err(unavailable(path, "expected a regular file"));
+    }
+    let len =
+        usize::try_from(metadata.len()).map_err(|_| CaptureError::Deferred("source length"))?;
+    work.charge(len.saturating_add(1))?;
+    let mut bytes = vec![0; len];
+    for chunk in bytes.chunks_mut(8192) {
+        work.checkpoint()?;
+        if let Err(error) = file.read_exact(chunk) {
+            return Err(if error.kind() == ErrorKind::UnexpectedEof {
+                CaptureError::Changed
+            } else {
+                unavailable(path, error)
+            });
+        }
+    }
+    let mut extra = [0];
+    if file
+        .read(&mut extra)
+        .map_err(|error| unavailable(path, error))?
+        != 0
+    {
+        return Err(CaptureError::Changed);
+    }
+    let text = String::from_utf8(bytes).map_err(|error| unavailable(path, error))?;
+    work.checkpoint()?;
+    Ok(FrozenSource {
+        canonical_path,
+        text: text.into(),
+        open: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    const MANIFEST: &str = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n";
+    const LAW: &str = "from Flags import keep\nlaw keep(x :: Bool) -> Bool do x end\n";
+    const MODULE: &str = "pub fn keep(x :: Bool) -> Bool do x end\n";
+
+    fn write(root: &Path, path: &str, text: &str) {
+        let file = root.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    }
+
+    fn editor_work(cancelled: &AtomicBool, allowance: usize) -> WorkControl<'_> {
+        WorkControl::editor(
+            cancelled,
+            Instant::now() + Duration::from_secs(30),
+            allowance,
+        )
+    }
+
+    #[test]
+    fn captures_cli_membership_and_eligible_law_overlays() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let manifest =
+            format!("{MANIFEST}\n[verify]\nlaw_roots = [\"policy\", \"policy/nested\"]\n");
+        write(&root, "mesh.toml", &manifest);
+        write(&root, "flags.mpl", MODULE);
+        write(&root, "policy/keep.law", LAW);
+        write(&root, "policy/nested/keep.law", LAW);
+        write(&root, "other/ignored.law", LAW);
+        write(&root, "policy/child/mesh.toml", MANIFEST);
+        write(&root, "policy/child/child.law", LAW);
+        let edited_module = "pub fn keep(x :: Bool) -> Bool do true end\n";
+        let edited_law = "from Flags import keep\nlaw keep(x :: Bool) -> Bool do true end\n";
+        let overlays = BTreeMap::from([
+            (root.join("flags.mpl"), Arc::from(edited_module)),
+            (root.join("policy/keep.law"), Arc::from(edited_law)),
+            (root.join("policy/nested/new.law"), Arc::from(LAW)),
+            (root.join("other/new.law"), Arc::from(LAW)),
+            (root.join("policy/child/new.law"), Arc::from(LAW)),
+            (root.join("policy/new-parent/new.law"), Arc::from(LAW)),
+            (root.join("unsaved.mpl"), Arc::from(MODULE)),
+            (root.join("mesh.toml"), Arc::from(MANIFEST)),
+        ]);
+        let cancelled = AtomicBool::new(false);
+        let work = editor_work(&cancelled, 512 * 1024);
+        let snapshot = FrozenProject::capture(&root, &overlays, &work).unwrap();
+        let disk_manifest = Manifest::from_file(&root.join("mesh.toml")).unwrap();
+        let disk = laws::discover(&root, Some(&disk_manifest)).unwrap();
+        assert_eq!(
+            disk.paths,
+            [
+                PathBuf::from("policy/keep.law"),
+                PathBuf::from("policy/nested/keep.law")
+            ]
+        );
+        assert_eq!(snapshot.laws().roots, disk.roots);
+        assert_eq!(
+            snapshot.laws().paths,
+            [
+                PathBuf::from("policy/keep.law"),
+                PathBuf::from("policy/nested/keep.law"),
+                PathBuf::from("policy/nested/new.law"),
+            ]
+        );
+        assert_eq!(
+            snapshot.laws().virtual_paths,
+            [PathBuf::from("policy/nested/new.law")]
+        );
+        assert_eq!(
+            snapshot.modules()[&root],
+            super::super::discover_mesh_files(&root).unwrap()
+        );
+        assert_eq!(
+            snapshot.input(&root.join("flags.mpl")).unwrap().text(),
+            edited_module
+        );
+        assert_eq!(
+            snapshot
+                .input(&root.join("policy/keep.law"))
+                .unwrap()
+                .text(),
+            edited_law
+        );
+        let virtual_file = snapshot.input(&root.join("policy/nested/new.law")).unwrap();
+        assert_eq!(virtual_file.source_file().text(), Some(LAW));
+        assert!(virtual_file.is_overlay());
+        assert_eq!(
+            snapshot.input(&root.join("mesh.toml")).unwrap().text(),
+            manifest
+        );
+        assert_eq!(
+            snapshot.pending(),
+            &BTreeSet::from([
+                root.join("mesh.toml"),
+                root.join("other/new.law"),
+                root.join("policy/child/new.law"),
+                root.join("policy/new-parent/new.law"),
+                root.join("unsaved.mpl"),
+            ])
+        );
+        assert_eq!(snapshot.entry(), None);
+        snapshot.revalidate(&overlays, &work).unwrap();
+
+        // The same text becoming a saved file changes the inventory's origin.
+        write(&root, "policy/nested/new.law", LAW);
+        assert!(matches!(
+            snapshot.revalidate(&overlays, &work),
+            Err(CaptureError::Changed)
+        ));
+        assert_eq!(
+            snapshot.laws().virtual_paths,
+            [PathBuf::from("policy/nested/new.law")]
+        );
+        fs::remove_file(root.join("policy/nested/new.law")).unwrap();
+        let mut closed = overlays;
+        closed.remove(&root.join("policy/nested/new.law"));
+        let closed = FrozenProject::capture(&root, &closed, &work).unwrap();
+        assert_eq!(closed.laws().paths, disk.paths);
+        assert!(closed.laws().virtual_paths.is_empty());
+    }
+
+    #[test]
+    fn frozen_dependency_owner_and_closed_inputs_are_revalidated() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().canonicalize().unwrap();
+        let root = workspace.join("app");
+        let dep = workspace.join("dep");
+        write(
+            &root,
+            "mesh.toml",
+            &format!("{MANIFEST}\n[dependencies]\ndep = {{ path = \"../dep\" }}\n"),
+        );
+        write(&root, "main.mpl", "fn main() do nil end\n");
+        write(&root, "flags.mpl", MODULE);
+        write(
+            &dep,
+            "mesh.toml",
+            "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+        );
+        write(&dep, "main.mpl", "fn main() do nil end\n");
+        write(&dep, "support.mpl", "pub fn answer() -> Int do 42 end\n");
+        let overlays = BTreeMap::new();
+        let cancelled = AtomicBool::new(false);
+        let work = editor_work(&cancelled, 512 * 1024);
+        let frozen = FrozenProject::capture(&root, &overlays, &work).unwrap();
+        assert_eq!(frozen.root(), root);
+        assert_eq!(frozen.entry(), Some(Path::new("main.mpl")));
+        assert_eq!(frozen.manifest(&dep).unwrap().package.name, "dep");
+        assert_eq!(frozen.modules()[&dep], [PathBuf::from("support.mpl")]);
+        assert_eq!(
+            frozen.input(&dep.join("support.mpl")).unwrap().text(),
+            "pub fn answer() -> Int do 42 end\n"
+        );
+        assert!(frozen.input(&dep.join("main.mpl")).is_none());
+        frozen.revalidate(&overlays, &work).unwrap();
+
+        let open_dependency = BTreeMap::from([(
+            dep.join("support.mpl"),
+            Arc::from("pub fn answer() -> Int do 44 end\n"),
+        )]);
+        let with_overlay = FrozenProject::capture(&root, &open_dependency, &work).unwrap();
+        let support = with_overlay.input(&dep.join("support.mpl")).unwrap();
+        assert!(support.is_overlay());
+        assert_eq!(support.text(), "pub fn answer() -> Int do 44 end\n");
+        with_overlay.revalidate(&open_dependency, &work).unwrap();
+
+        write(&dep, "support.mpl", "pub fn answer() -> Int do 43 end\n");
+        // The open text wins; closed-input revalidation detects the same edit.
+        with_overlay.revalidate(&open_dependency, &work).unwrap();
+        assert!(matches!(
+            frozen.revalidate(&overlays, &work),
+            Err(CaptureError::Changed)
+        ));
+        assert_eq!(
+            frozen.input(&dep.join("support.mpl")).unwrap().text(),
+            "pub fn answer() -> Int do 42 end\n"
+        );
+        write(&dep, "support.mpl", "pub fn answer() -> Int do 42 end\n");
+        write(
+            &dep,
+            "mesh.toml",
+            "[package]\nname = \"dep\"\nversion = \"0.2.0\"\n",
+        );
+        assert!(matches!(
+            frozen.revalidate(&overlays, &work),
+            Err(CaptureError::Changed)
+        ));
+        assert_eq!(frozen.manifest(&dep).unwrap().package.version, "0.1.0");
+        fs::remove_file(dep.join("mesh.toml")).unwrap();
+        assert!(matches!(
+            frozen.revalidate(&overlays, &work),
+            Err(CaptureError::Unavailable(_))
+        ));
+    }
+
+    #[test]
+    fn capture_and_revalidation_share_allowance_and_cancellation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        write(&root, "mesh.toml", MANIFEST);
+        write(&root, "flags.mpl", MODULE);
+        write(&root, "keep.law", LAW);
+        let overlays = BTreeMap::new();
+        let cancelled = AtomicBool::new(false);
+        let measured = editor_work(&cancelled, 512 * 1024);
+        FrozenProject::capture(&root, &overlays, &measured).unwrap();
+        let units = 512 * 1024 - measured.remaining_allowance().unwrap();
+        let work = editor_work(&cancelled, units);
+        let captured = FrozenProject::capture(&root, &overlays, &work).unwrap();
+        assert!(matches!(
+            captured.revalidate(&overlays, &work),
+            Err(CaptureError::Stopped(WorkStopped::Allowance))
+        ));
+        cancelled.store(true, Ordering::Release);
+        let work = editor_work(&cancelled, 512 * 1024);
+        assert!(matches!(
+            FrozenProject::capture(&root, &overlays, &work),
+            Err(CaptureError::Stopped(WorkStopped::Cancelled))
+        ));
+    }
+}
