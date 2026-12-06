@@ -273,13 +273,50 @@ pub enum WorkerOriginalFrontend {
 /// parsing, graph linking and semantic analysis are not cooperative. The
 /// controlled ledger accounts for the saved lock and original module inputs,
 /// not compiler internals.
-/// This entry never stages tests, discovers project files or returns analysis.
+/// This diagnostic projection never stages tests or discovers project files.
 pub fn check_frozen_worker_original(
     frozen: &FrozenProject,
     work: &WorkControl<'_>,
 ) -> WorkerOriginalFrontend {
+    let outcome = match analyze_frozen_worker_original(frozen, work) {
+        Ok(frontend) if frontend.has_errors() => {
+            WorkerOriginalFrontend::BlockedBySource(frontend.diagnostics)
+        }
+        Ok(frontend) => WorkerOriginalFrontend::Finished(frontend.diagnostics),
+        Err(WorkerOriginalAnalysisError::DeferredUncontrolledWork) => {
+            WorkerOriginalFrontend::DeferredUncontrolledWork
+        }
+        Err(WorkerOriginalAnalysisError::BlockedBySource(diagnostic)) => {
+            WorkerOriginalFrontend::BlockedBySource(vec![diagnostic])
+        }
+        Err(WorkerOriginalAnalysisError::Stopped(reason)) => {
+            WorkerOriginalFrontend::Stopped(reason)
+        }
+    };
+    // A stop wins even over source diagnostics or an empty successful result.
+    match work.checkpoint() {
+        Ok(()) => outcome,
+        Err(reason) => WorkerOriginalFrontend::Stopped(reason),
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum WorkerOriginalAnalysisError {
+    DeferredUncontrolledWork,
+    BlockedBySource(Diagnostic),
+    Stopped(WorkStopped),
+}
+
+/// Retain the same original frontend analysis for private child-side source
+/// preparation. Like the diagnostic projection, this needs an owned isolated
+/// process lifetime; the controlled input ledger does not meter parser,
+/// linker or type checker internals. No deeper editor phase is admitted here.
+pub fn analyze_frozen_worker_original(
+    frozen: &FrozenProject,
+    work: &WorkControl<'_>,
+) -> Result<Frontend, WorkerOriginalAnalysisError> {
     if work.remaining_allowance().is_none() {
-        return WorkerOriginalFrontend::DeferredUncontrolledWork;
+        return Err(WorkerOriginalAnalysisError::DeferredUncontrolledWork);
     }
     let result = match register_frozen_modules_with_lock(
         frozen,
@@ -292,20 +329,14 @@ pub fn check_frozen_worker_original(
         }
         Err(error) => Err(error),
     };
-    let outcome = match result {
-        Ok(frontend) if frontend.has_errors() => {
-            WorkerOriginalFrontend::BlockedBySource(frontend.diagnostics)
-        }
-        Ok(frontend) => WorkerOriginalFrontend::Finished(frontend.diagnostics),
+    work.checkpoint()
+        .map_err(WorkerOriginalAnalysisError::Stopped)?;
+    match result {
+        Ok(frontend) => Ok(frontend),
         Err(DiscoveryError::Rule(diagnostic)) => {
-            WorkerOriginalFrontend::BlockedBySource(vec![diagnostic])
+            Err(WorkerOriginalAnalysisError::BlockedBySource(diagnostic))
         }
-        Err(DiscoveryError::Stopped(reason)) => WorkerOriginalFrontend::Stopped(reason),
-    };
-    // A stop wins even over source diagnostics or an empty successful result.
-    match work.checkpoint() {
-        Ok(()) => outcome,
-        Err(reason) => WorkerOriginalFrontend::Stopped(reason),
+        Err(DiscoveryError::Stopped(reason)) => Err(WorkerOriginalAnalysisError::Stopped(reason)),
     }
 }
 
