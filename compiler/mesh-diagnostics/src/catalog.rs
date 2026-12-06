@@ -845,8 +845,8 @@ catalog! {
     },
     TypeArgumentCount = E0085 "type-argument-count" Error {
         title: "wrong number of type arguments",
-        summary: "A generic type is named with another number of type arguments than it declares.",
-        repair: "Pass exactly as many type arguments as the type declares, as `Option<Int>`.",
+        summary: "A type has an explicit type argument list with a different number of arguments than it declares.",
+        repair: "If you supply type arguments, give exactly as many as the type declares, as in `Option<Int>`. For non-indexed generic types and aliases such as `List` and `Pair`, you can omit all type arguments in an annotation and leave them to inference.",
         topic: "types",
         example: (
             "fn main() do\n  let _x :: Option<Int, String> = None\nend\n",

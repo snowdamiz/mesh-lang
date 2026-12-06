@@ -16,7 +16,7 @@ Mesh uses Hindley-Milner-style static typing, with inference, unification, let p
 | `U64`, `U128`, `I128` | Checked wide protocol integers |
 | `Json` | Typed JSON value, implicitly compatible with `String` at call sites |
 | `Atom`, `Regex` | Symbol and compiled-regex values |
-| `()` | Unit; `nil` is the equivalent value spelling |
+| `()` / `Unit` | Unit. Both `()` and `nil` denote the unit value. |
 | `(A, B)` | Tuple |
 | `Fun(A, B) -> R` | Function |
 | `List<T>`, `Map<K, V>` | Parametric collections |
@@ -30,6 +30,8 @@ Mesh uses Hindley-Milner-style static typing, with inference, unification, let p
 `U64`, `U128`, and `I128` are opaque checked values. Construct them through their modules, not literals. Their arithmetic returns `Result` on overflow or underflow.
 
 The `?` and `!` suffixes also work on tuples. `(Int, String)?` is `Option<(Int, String)>`, and `(Int, Int)!String` is `Result<(Int, Int), String>`.
+
+In an annotation for non-indexed generic types and aliases such as `List` and `Pair`, you can omit all type arguments and leave them to inference. For example, `xs :: List` infers the element type. For `type Pair<A, B> = (A, B)`, `p :: Pair` infers both arguments, but `p :: Pair<Int>` is an error (E0085).
 
 ## Type Inference
 
@@ -379,7 +381,7 @@ fn main() do
 end
 ```
 
-An `impl` requires a non-generic type. Mesh rejects headers such as `impl Greeter for Box` (for `Box<T>`) and `impl Greeter for List<Int>`. Generic types can use `deriving(...)`.
+An `impl` requires a non-generic type. Mesh rejects `impl Greeter for Box` for a generic `Box<T>` with E0076. A header such as `impl Greeter for List<Int>` is a parse error (P0001). Generic types can use `deriving(...)`.
 
 Interfaces can be generic and require associated types. An `impl` may omit methods that have a default body:
 
@@ -878,7 +880,9 @@ end
 
 ### Automatic TryInto
 
-`TryFrom<F>` provides `TryInto` on the source type automatically. Annotate the result of `.try_into()` to select the target:
+`TryFrom<F>` provides `TryInto` on the source type automatically. When only one implementation matches the source type, the compiler can infer the result of `.try_into()`. If multiple targets match, the expected result type selects the target. Without that context, the call is ambiguous (E0065).
+
+For example, annotate the result to select the target:
 
 ```mesh
 # No TryInto impl needed -- derived automatically from TryFrom<Int> for PositiveInt
