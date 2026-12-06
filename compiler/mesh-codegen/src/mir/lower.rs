@@ -14297,14 +14297,14 @@ impl<'a> Lowerer<'a> {
             .map(|list| list.args().collect::<Vec<_>>())
             .unwrap_or_default()
             .into_iter();
-        // The type checker spawns an actor by its name (E0089), and no
-        // module exports one to name it through.
         let actor = args
             .next()
-            .and_then(|actor| NameRef::cast(actor.syntax().clone()))
-            .expect("the type checker spawns an actor by its name");
+            .expect("the type checker gives spawn its function");
         let range = actor.syntax().text_range();
-        let actor = actor.text().expect("a name has its text");
+        let func = self.lower_callee(&actor);
+        let actor = func
+            .var_name()
+            .expect("the type checker spawns an actor by its name (E0089)");
         let (params, _) = fun_parts(
             self.get_ty(range)
                 .expect("the type checker types the spawned actor"),
@@ -14315,7 +14315,7 @@ impl<'a> Lowerer<'a> {
             .collect();
         // An actor with parameters runs as its body function.
         let callee = if params.is_empty() {
-            actor
+            actor.to_owned()
         } else {
             format!("__actor_{actor}_body")
         };
