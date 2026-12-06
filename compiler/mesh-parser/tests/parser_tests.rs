@@ -799,6 +799,82 @@ fn let_tuple_destructure() {
 }
 
 #[test]
+fn let_and_for_pattern_binders_reach_semantic_validation() {
+    for (pattern, kind) in [
+        ("None", SyntaxKind::IDENT_PAT),
+        ("Foo", SyntaxKind::IDENT_PAT),
+        ("Some(x)", SyntaxKind::CONSTRUCTOR_PAT),
+        ("Option.None", SyntaxKind::CONSTRUCTOR_PAT),
+        ("x as y", SyntaxKind::AS_PAT),
+        ("x | x", SyntaxKind::OR_PAT),
+        ("1", SyntaxKind::LITERAL_PAT),
+        ("[x]", SyntaxKind::LIST_PAT),
+    ] {
+        for source in [
+            format!("let {pattern} = value"),
+            format!("for {pattern} in values do 0 end"),
+        ] {
+            let parsed = parse(&source);
+            assert!(parsed.ok(), "{source}: {:?}", parsed.errors());
+            let binder = parsed
+                .syntax()
+                .descendants()
+                .find(|node| node.kind() == kind)
+                .expect(&source);
+            assert_eq!(binder.text().to_string().trim(), pattern, "{source}");
+        }
+    }
+    let parsed = parse("for h :: t in values do h end");
+    assert!(parsed.ok(), "{:?}", parsed.errors());
+    assert!(parsed
+        .syntax()
+        .descendants()
+        .any(|n| n.kind() == SyntaxKind::CONS_PAT));
+
+    let parsed = parse("let value :: Int = 1");
+    assert!(parsed.ok(), "{:?}", parsed.errors());
+    let binding = parsed
+        .syntax()
+        .descendants()
+        .find_map(LetBinding::cast)
+        .unwrap();
+    assert_eq!(binding.name().unwrap().text().as_deref(), Some("value"));
+    assert!(binding.type_annotation().is_some());
+}
+
+#[test]
+fn binding_patterns_require_uppercase_qualifiers() {
+    for source in [
+        "let foo.Point { x } = point",
+        "let foo.Point { x } :: Point = point",
+        "let foo.Point { x } :: Int = point",
+        "for foo.Point { x } in points do x end",
+    ] {
+        let parsed = parse(source);
+        assert!(!parsed.ok(), "{source}: unexpectedly parsed");
+    }
+
+    for (source, kind) in [
+        ("let Geo.Point { x } = point", SyntaxKind::STRUCT_PAT),
+        (
+            "for Geo.Point { x } in points do x end",
+            SyntaxKind::STRUCT_PAT,
+        ),
+        ("let Geo.Point { x } :: Point = point", SyntaxKind::CONS_PAT),
+    ] {
+        let parsed = parse(source);
+        assert!(parsed.ok(), "{source}: {:?}", parsed.errors());
+        assert!(
+            parsed
+                .syntax()
+                .descendants()
+                .any(|node| node.kind() == kind),
+            "{source}: missing {kind:?}"
+        );
+    }
+}
+
+#[test]
 fn case_with_tuple_patterns() {
     assert_snapshot!(parse_and_debug(
         "case point do\n  (0, 0) -> \"origin\"\n  (x, y) -> \"other\"\nend"
@@ -4387,7 +4463,7 @@ fn malformed_constructs_report_what_was_expected() {
             "expected identifier key in json literal",
         ),
         (
-            "fn f() do\n  let 1 = 2\nend",
+            "fn f() do\n  let + = 2\nend",
             "expected identifier or pattern after `let`",
         ),
         ("from Foo import", "expected import name"),
@@ -4401,7 +4477,7 @@ fn malformed_constructs_report_what_was_expected() {
         ),
         ("interface do\nend", "expected interface name"),
         (
-            "fn f() do\n  for 1 in xs do\n    1\n  end\nend",
+            "fn f() do\n  for + in xs do\n    1\n  end\nend",
             "expected loop variable name, pattern, or {key, value} destructuring after `for`",
         ),
         (
