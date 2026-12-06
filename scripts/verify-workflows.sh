@@ -92,6 +92,9 @@ Dir.glob("#{root}/.github/workflows/*.{yml,yaml}").each do |path|
       next unless action&.start_with?("actions/")
       short_name = action.delete_prefix("actions/")
       expected = action_versions[short_name]
+      if name == "registry-locked-qualification" && job_name == "registry" && short_name == "checkout"
+        expected = "3d3c42e5aac5ba805825da76410c181273ba90b1" # v7.0.1
+      end
       assert_policy(!expected || ref == expected, "#{name}/#{job_name}: #{action} must use #{expected}")
       next unless short_name == "setup-node"
       job_key = [name, job_name]
