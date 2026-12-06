@@ -449,3 +449,74 @@ end
         "shutdown returned from receive: {stdout}"
     );
 }
+
+#[test]
+fn imported_public_supervisor_starts_its_child_and_returns_supervisor_pid() {
+    let supervisor = read_fixture("supervisor_import/sup.mpl");
+    let selective = read_fixture("supervisor_import/main.mpl");
+    let qualified = selective
+        .replace("from Sup import AppSup", "import Sup")
+        .replace("spawn(AppSup)", "spawn(Sup.AppSup)");
+
+    for source in [&selective, &qualified] {
+        for level in ["0", "2"] {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let project = temp_dir.path().join("project");
+            std::fs::create_dir(&project).unwrap();
+            std::fs::write(project.join("main.mpl"), source).unwrap();
+            std::fs::write(project.join("sup.mpl"), &supervisor).unwrap();
+            let output = Command::new(find_meshc())
+                .args(["check", "--json"])
+                .arg(&project)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "meshc check failed: {output:?}");
+            let output = Command::new(find_meshc())
+                .args(["build", "--opt-level", level])
+                .arg(&project)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "meshc build failed at O{level}: {output:?}"
+            );
+            assert_eq!(
+                run_with_timeout(&project.join("project"), 10).trim(),
+                "child ready; supervisor running",
+            );
+        }
+    }
+}
+
+#[test]
+fn private_supervisor_import_is_rejected_by_checker() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let project = temp_dir.path();
+    std::fs::write(
+        project.join("sup.mpl"),
+        "supervisor PrivateSup do\n  strategy: one_for_one\nend",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("main.mpl"),
+        "from Sup import PrivateSup\nfn main() do nil end",
+    )
+    .unwrap();
+    let output = Command::new(find_meshc())
+        .args(["check", "--json"])
+        .arg(project)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).lines().any(|line| {
+            serde_json::from_str::<serde_json::Value>(line).is_ok_and(|report| {
+                report["code"] == "E0035"
+                    && report["message"].as_str().is_some_and(|message| {
+                        message.contains("PrivateSup") && message.contains("Sup")
+                    })
+            })
+        }),
+        "{output:?}"
+    );
+}
