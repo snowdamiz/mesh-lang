@@ -120,7 +120,7 @@ Core types and their values:
 | `Json` | A typed JSON value | `json { status: "ok" }` |
 | `Atom` | A symbolic value | `:ok`, `:not_found` |
 | `Regex` | A compiled regular expression | `~r/[a-z]+/i` |
-| `()` | Unit, the absence of a useful value | `()`, `nil` |
+| `()` / `Unit` | Unit, the absence of a useful value | `()`, `nil` |
 | `(A, B)` | Tuple | `(1, "one")` |
 | `List<T>` | Immutable sequence | `[1, 2, 3]` |
 | `Map<K, V>` | Immutable key-value collection | `%{"a" => 1}` |
@@ -1316,7 +1316,7 @@ end
 
 ### Method-Call Syntax
 
-Call `String`, `List`, `Map`, `Set`, and `Range` functions as methods. `value.fn(args)` means `Module.fn(value, args)`:
+Call `String`, `Int`, `Float`, `Bytes`, `List`, `Map`, `Set`, and `Range` functions as methods. `value.fn(args)` means `Module.fn(value, args)`:
 
 ```mesh
 fn main() do

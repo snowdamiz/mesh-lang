@@ -2117,6 +2117,39 @@ fn compile_multifile_expect_error(files: &[(&str, &str)]) -> String {
     String::from_utf8_lossy(&output.stderr).to_string()
 }
 
+/// Check an ordinary two-module project that must report one error in main.
+fn check_multifile_error(alpha: &str, main: &str) -> serde_json::Value {
+    let temp_dir = tempfile::tempdir().expect("failed to create temp dir");
+    let project = temp_dir.path().join("project");
+    std::fs::create_dir(&project).expect("failed to create project dir");
+    std::fs::write(project.join("alpha.mpl"), alpha).expect("failed to write alpha.mpl");
+    let main_path = project.join("main.mpl");
+    std::fs::write(&main_path, main).expect("failed to write main.mpl");
+
+    let output = Command::new(find_meshc())
+        .args(["check", "--json"])
+        .arg(&project)
+        .output()
+        .expect("failed to invoke meshc check");
+    let stderr = String::from_utf8(output.stderr).expect("diagnostics must be UTF-8");
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(output.stdout.is_empty());
+    let diagnostics: Vec<serde_json::Value> = stderr
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("expected a JSON diagnostic"))
+        .collect();
+    assert_eq!(diagnostics.len(), 1, "{stderr}");
+    let diagnostic = diagnostics.into_iter().next().unwrap();
+    assert_eq!(diagnostic["severity"], "error");
+    assert_eq!(
+        Path::new(diagnostic["spans"][0]["file"].as_str().unwrap())
+            .file_name()
+            .unwrap(),
+        "main.mpl"
+    );
+    diagnostic
+}
+
 /// Phase 39 XMOD-01, IMPORT-01: Qualified function call across modules.
 /// import Math brings Math into scope; Math.add(2, 3) calls the function.
 #[test]
@@ -8888,14 +8921,17 @@ end
 
 #[test]
 fn e2e_a_generic_closure_captures_types_of_later_modules() {
-    // A generic function's closure captures a value of a type from a module
-    // lowered after it: nothing in the function's module describes the type,
-    // so the capture is shared, and the closure still reads it back.
+    // The imported function captures a type from a later module as well as
+    // scalar values. Each returned closure retains its own capture. The
+    // returned callable can also instantiate an imported generic function.
     let alpha = r##"pub fn later<T>(x :: T) -> Fun() -> T do
   fn () -> x end
 end
+
+pub fn id<T>(x :: T) -> T = x
+pub fn twice_apply(f, x) = f(f(x))
 "##;
-    let main = r##"from Alpha import later
+    let main = r##"from Alpha import later, id, twice_apply
 
 struct Crate do
   n :: Int
@@ -8904,12 +8940,64 @@ end
 
 fn main() do
   let f = later(Crate { n: 4, label: "four" })
+  let g = later("later")
+  let h = later(7)
   let c = f()
-  println("#{c.n} #{c.label}")
+  println("#{c.n} #{c.label} #{g()} #{h()} #{f().n}")
+  let f2 = id(f)
+  println("#{f2().label}")
+  println("#{twice_apply(fn i -> i + 1 end, 40)} #{twice_apply(fn s -> s <> "!" end, "a")}")
 end
 "##;
     let output = compile_multifile_and_run(&[("alpha.mpl", alpha), ("main.mpl", main)]);
-    assert_eq!(output, "4 four\n");
+    assert_eq!(output, "4 four later 7 4\nfour\n42 a!!\n");
+}
+
+#[test]
+fn imported_generic_closure_rejects_a_mismatched_capture_type() {
+    let alpha = "pub fn later<T>(x :: T) -> Fun() -> T do fn () -> x end end\n";
+    let main = r#"from Alpha import later
+fn main() do
+ let f = later("s")
+ let n :: Int = f()
+end
+"#;
+    let diagnostic = check_multifile_error(alpha, main);
+    assert_eq!(diagnostic["code"], "E0001");
+    assert_eq!(
+        diagnostic["message"],
+        "type mismatch: expected `Int`, found `String`"
+    );
+    let span = &diagnostic["spans"][0];
+    assert_eq!(
+        (span["line"].as_u64(), span["col"].as_u64()),
+        (Some(4), Some(8))
+    );
+    assert_eq!(&main[64..70], ":: Int");
+    assert_eq!(span["start"], 64);
+    assert_eq!(span["end"], 70);
+}
+
+#[test]
+fn imported_generic_function_rejects_a_missing_direct_trait_bound() {
+    let alpha = "pub interface Area do\n fn area(self) -> Int\nend\npub fn twice<T>(x :: T) -> Int where T: Area = x.area()*2\n";
+    let main = r##"from Alpha import twice
+struct Unimpl do
+ s :: Int
+end
+fn main() do println("#{twice(Unimpl { s:3 })}") end
+"##;
+    let diagnostic = check_multifile_error(alpha, main);
+    assert_eq!(diagnostic["code"], "E0006");
+    assert_eq!(diagnostic["message"], "`Unimpl` does not implement `Area`");
+    let span = &diagnostic["spans"][0];
+    assert_eq!(
+        (span["line"].as_u64(), span["col"].as_u64()),
+        (Some(5), Some(25))
+    );
+    assert_eq!(&main[79..100], "twice(Unimpl { s:3 })");
+    assert_eq!(span["start"], 79);
+    assert_eq!(span["end"], 100);
 }
 
 #[test]

@@ -2704,9 +2704,9 @@ Docs: https://meshlang.dev/docs/errors/#e0084
 
 **type-argument-count** · error · semantic · guide: `meshc guide types`
 
-A generic type is named with another number of type arguments than it declares.
+A type has an explicit type argument list with a different number of arguments than it declares.
 
-**Repair:** Pass exactly as many type arguments as the type declares, as `Option<Int>`.
+**Repair:** If you supply type arguments, give exactly as many as the type declares, as in `Option<Int>`. For non-indexed generic types and aliases such as `List` and `Pair`, you can omit all type arguments in an annotation and leave them to inference.
 
 **Example**
 ```mesh

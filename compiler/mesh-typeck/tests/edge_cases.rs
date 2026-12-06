@@ -146,6 +146,25 @@ end
     );
 }
 
+#[test]
+fn a_computed_closure_call_result_keeps_one_type() {
+    let source = r##"fn make_id<B>() -> Fun(B) -> B do fn b -> b end end
+fn main() do
+  let f = make_id()
+  println(f("s"))
+  println("#{f(3)}")
+end
+"##;
+    assert!(mesh_parser::parse(source).errors().is_empty());
+    assert_eq!(
+        located_errors(source),
+        [(
+            "type mismatch: expected `String`, found `Int`".to_string(),
+            "3".to_string(),
+        )]
+    );
+}
+
 /// What a method returns of an associated type is the receiver's, and so,
 /// at each call, is what a generic function returns of one: a call taken
 /// for another type, directly (`Container.first(box)`) or through the

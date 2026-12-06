@@ -100,7 +100,7 @@ that consume encoded JSON. See [JSON](/docs/web/#json) for `Json.parse`,
 | `Json` | Structured JSON value with implicit String compatibility |
 | `Atom` | Named atom such as `:ok`; has `Eq`, `Display`, `Debug`, and `Hash`, and matches as a literal pattern |
 | `Regex` | Compiled regular expression |
-| `()` | Unit |
+| `()` / `Unit` | Unit |
 | `Option<T>` / `T?` | `Some(T)` or `None`; a tuple takes the shorthand too: `(Int, String)?` |
 | `Result<T, E>` / `T!E` | `Ok(T)` or `Err(E)`; for example `(Int, Int)!String` |
 | `List<T>` | Immutable list |
@@ -116,6 +116,10 @@ that consume encoded JSON. See [JSON](/docs/web/#json) for `Json.parse`,
 Modules define other opaque types, including database connections, pools, HTTP
 values, WebSocket messages, dates, jobs, iterators, and cluster bootstrap records.
 `Ordering` has constructors `Less`, `Equal`, and `Greater`.
+
+In an annotation for a non-indexed generic type or alias such as `List` or
+`Pair`, omitting all type arguments leaves them to inference. An explicit
+argument list must have the declared number of arguments (E0085).
 
 ## Bindings and functions
 
@@ -193,9 +197,9 @@ A trailing `do |x| ... end` closure becomes the
 last argument of a call, method call, or pipe step. In the heads of `if`,
 `while`, `case`, and `for`, `do` always opens the body.
 
-Methods on `String`, `List`, `Map`, `Set`, or `Range` fall back to the matching
-module function: `xs.contains(x)` is `List.contains(xs, x)`. Interface methods
-take precedence. See [Method-Call Syntax](/docs/language-basics/#method-call-syntax).
+Methods on `String`, `Int`, `Float`, `Bytes`, `List`, `Map`, `Set`, or `Range`
+fall back to the matching module function: `xs.contains(x)` is
+`List.contains(xs, x)`. Interface methods take precedence. See [Method-Call Syntax](/docs/language-basics/#method-call-syntax).
 
 ## Built-in functions
 
