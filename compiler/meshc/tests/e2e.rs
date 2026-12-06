@@ -8867,3 +8867,46 @@ end
         "{err}"
     );
 }
+
+#[test]
+fn e2e_family6_cross_module_generic_tuple_and_computed_index() {
+    let output = compile_multifile_and_run(&[
+        (
+            "helpers.mpl",
+            r##"pub fn pair(s :: String, n :: Int) -> (String,Int) do
+  (s,n)
+end
+pub fn label(p :: (String,Int)) -> String do
+  "#{Tuple.first(p)}:#{Tuple.second(p)}"
+end
+pub fn head(p) do
+  Tuple.first(p)
+end
+"##,
+        ),
+        (
+            "main.mpl",
+            r##"from Helpers import label, pair, head
+fn main() do
+  let v = pair("é", 7)
+  println("VR-TUPLE-POSITION|#{Tuple.nth(v,0)}|#{Tuple.second(v)}")
+  println("VR-TUPLE-GENERIC|#{head(v)}|#{head((8,false))}")
+  println("VR-STR-DISPLAY|#{label(v)}")
+  let i = 1 + 0
+  let t = ("a","b")
+  let got :: String = Tuple.nth(t,i)
+  println("VR-TUPLE-COMPUTED|#{got}")
+end
+"##,
+        ),
+    ]);
+    assert_eq!(
+        output,
+        concat!(
+            "VR-TUPLE-POSITION|é|7\n",
+            "VR-TUPLE-GENERIC|é|8\n",
+            "VR-STR-DISPLAY|é:7\n",
+            "VR-TUPLE-COMPUTED|b\n",
+        )
+    );
+}

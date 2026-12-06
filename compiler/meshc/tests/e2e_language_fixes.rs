@@ -7026,3 +7026,768 @@ end
 "
     );
 }
+
+// Ordinary values, collections, numerics, and errors.
+
+fn assert_family6_rejection(source: &str, code: &str) {
+    let built = build(source, true);
+    assert!(!built.ok, "unexpected success: {source}");
+    let diagnostics = parse_json_diagnostics(&built.stderr);
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d["code"] == code && d["severity"] == "error"),
+        "{source}: {diagnostics:?}"
+    );
+}
+
+#[test]
+fn family6_option_result_combinators_try_early_return_and_json_panic() {
+    assert_eq!(
+        run(r##"fn opt(o :: Int?) -> String do
+  case o do
+    Some(x) -> "Some(#{x})"
+    None -> "None"
+  end
+end
+
+fn res(r :: Int!String) -> String do
+  case r do
+    Ok(x) -> "Ok(#{x})"
+    Err(e) -> "Err(#{e})"
+  end
+end
+
+fn resi(r :: Int!Int) -> String do
+  case r do
+    Ok(x) -> "Ok(#{x})"
+    Err(e) -> "Err(#{e})"
+  end
+end
+
+fn inactive_int(x :: Int) -> Int do
+  println("unexpected int callback")
+  0
+end
+
+fn inactive_string(s :: String) -> Int do
+  println("unexpected string callback")
+  0
+end
+
+fn inactive_opt(n :: Int) -> Int? do
+  println("unexpected option callback")
+  None
+end
+
+fn inactive_res(n :: Int) -> Int!String do
+  println("unexpected result callback")
+  Err("unexpected")
+end
+
+fn no_option(n :: Int) -> Int? do
+  None
+end
+
+fn res_fail(n :: Int) -> Int!String do
+  Err("callback-fail")
+end
+
+fn default_opt() -> Int do
+  println("opt-default")
+  9
+end
+
+fn default_res() -> Int do
+  println("res-default")
+  8
+end
+
+fn main() do
+  let s :: Int? = Some(2)
+  let n :: Int? = None
+  let ok :: Int!String = Ok(2)
+  let err :: Int!String = Err("bad")
+  let ok1 :: Int!String = Ok(1)
+  println("OPT-MAP:#{opt(Option.map(s, fn x -> x*3 end))}")
+  println("OPT-MAP:#{opt(Option.map(n, inactive_int))}")
+  println("OPT-AND:#{opt(Option.and_then(s, fn x -> Some(x+1) end))}")
+  println("OPT-AND:#{opt(Option.and_then(s, no_option))}")
+  println("OPT-AND:#{opt(Option.and_then(n, inactive_opt))}")
+  let nested :: Option<Option<Int>> = Some(Some(3))
+  let nested_none :: Option<Option<Int>> = Some(None)
+  println("OPT-AND-NESTED:#{opt(nested |> Option.and_then(fn inner -> inner end))}")
+  println("OPT-AND-NESTED:#{opt(nested_none.and_then(fn inner -> inner end))}")
+  println("OPT-OR:#{Option.unwrap_or(Some(3), 0)}")
+  println("OPT-OR:#{Option.unwrap_or(n, 0)}")
+  println("OPT-TEST:#{Option.is_some(s)},#{Option.is_none(s)}")
+  println("OPT-TEST:#{Option.is_some(n)},#{Option.is_none(n)}")
+  println("OPT-OK-OR:#{res(Option.ok_or(Some(1), "bad"))}")
+  println("OPT-OK-OR:#{res(Option.ok_or(n, "bad"))}")
+  println("RESULT-MAP:#{res(Result.map(ok, fn x -> x+1 end))}")
+  println("RESULT-MAP:#{res(Result.map(err, inactive_int))}")
+  println("RESULT-MAP-ERR:#{resi(Result.map_err(err, fn e -> String.length(e) end))}")
+  println("RESULT-MAP-ERR:#{resi(Result.map_err(ok1, inactive_string))}")
+  println("RESULT-AND:#{res(Result.and_then(ok1, fn n -> Ok(n+1) end))}")
+  println("RESULT-AND:#{res(Result.and_then(ok1, res_fail))}")
+  println("RESULT-AND:#{res(Result.and_then(err, inactive_res))}")
+  let nok :: Result<Option<Int>, String> = Ok(Some(4))
+  let nnone :: Result<Option<Int>, String> = Ok(None)
+  let nested_err :: Result<Option<Int>, String> = Err("")
+  let flat = fn (o :: Int?) do
+    Option.ok_or(o, "none")
+  end
+  println("RESULT-AND-NESTED:#{res(nok.and_then(flat))}")
+  println("RESULT-AND-NESTED:#{res(nnone.and_then(flat))}")
+  println("RESULT-AND-NESTED:#{res(nested_err.and_then(flat))}")
+  let ok3 :: Int!String = Ok(3)
+  println("RESULT-OR:#{Result.unwrap_or(ok3, 0)}")
+  println("RESULT-OR:#{Result.unwrap_or(err, 0)}")
+  println("RESULT-TEST:#{Result.is_ok(ok1)},#{Result.is_err(ok1)}")
+  println("RESULT-TEST:#{Result.is_ok(err)},#{Result.is_err(err)}")
+  println("RESULT-OK:#{opt(Result.ok(ok1))}")
+  println("RESULT-OK:#{opt(Result.ok(err))}")
+  println("EAGER-OPT:#{Option.unwrap_or(s, default_opt())}")
+  println("EAGER-OPT:#{Option.unwrap_or(n, default_opt())}")
+  println("EAGER-RESULT:#{Result.unwrap_or(ok, default_res())}")
+  println("EAGER-RESULT:#{Result.unwrap_or(err, default_res())}")
+end
+"##),
+        concat!(
+            "OPT-MAP:Some(6)\n",
+            "OPT-MAP:None\n",
+            "OPT-AND:Some(3)\n",
+            "OPT-AND:None\n",
+            "OPT-AND:None\n",
+            "OPT-AND-NESTED:Some(3)\n",
+            "OPT-AND-NESTED:None\n",
+            "OPT-OR:3\n",
+            "OPT-OR:0\n",
+            "OPT-TEST:true,false\n",
+            "OPT-TEST:false,true\n",
+            "OPT-OK-OR:Ok(1)\n",
+            "OPT-OK-OR:Err(bad)\n",
+            "RESULT-MAP:Ok(3)\n",
+            "RESULT-MAP:Err(bad)\n",
+            "RESULT-MAP-ERR:Err(3)\n",
+            "RESULT-MAP-ERR:Ok(1)\n",
+            "RESULT-AND:Ok(2)\n",
+            "RESULT-AND:Err(callback-fail)\n",
+            "RESULT-AND:Err(bad)\n",
+            "RESULT-AND-NESTED:Ok(4)\n",
+            "RESULT-AND-NESTED:Err(none)\n",
+            "RESULT-AND-NESTED:Err()\n",
+            "RESULT-OR:3\n",
+            "RESULT-OR:0\n",
+            "RESULT-TEST:true,false\n",
+            "RESULT-TEST:false,true\n",
+            "RESULT-OK:Some(1)\n",
+            "RESULT-OK:None\n",
+            "opt-default\n",
+            "EAGER-OPT:2\n",
+            "opt-default\n",
+            "EAGER-OPT:9\n",
+            "res-default\n",
+            "EAGER-RESULT:2\n",
+            "res-default\n",
+            "EAGER-RESULT:8\n",
+        )
+    );
+    assert_eq!(
+        run(r##"struct AppError do
+  message :: String
+end
+
+impl From<String> for AppError do
+  fn from(msg :: String) -> AppError do
+    println("convert")
+    AppError { message: msg }
+  end
+end
+
+fn opt(o :: Int?) -> String do
+  case o do
+    Some(x) -> "Some(#{x})"
+    None -> "None"
+  end
+end
+
+fn res(r :: Int!String) -> String do
+  case r do
+    Ok(x) -> "Ok(#{x})"
+    Err(e) -> "Err(#{e})"
+  end
+end
+
+fn app(r :: Int!AppError) -> String do
+  case r do
+    Ok(x) -> "Ok(#{x})"
+    Err(e) -> "Err(#{e.message})"
+  end
+end
+
+fn try_result(r :: Int!String) -> Int!String do
+  let n = r?
+  println("result-after")
+  Ok(n+1)
+end
+
+fn try_option(o :: Int?) -> Int? do
+  let n = o?
+  println("option-after")
+  Some(n+1)
+end
+
+fn try_nested(o :: Option<Option<Int>>) -> Int? do
+  let inner = o?
+  println("outer-present")
+  let value = inner?
+  println("inner-present")
+  Some(value+1)
+end
+
+fn try_infer(r :: Int!String) do
+  let n = r?
+  println("infer-after")
+  Ok(n+1)
+end
+
+fn convert(r :: Int!String) -> Int!AppError do
+  let n = r?
+  println("convert-after")
+  Ok(n)
+end
+
+fn pipe_try(s :: String) -> Int? do
+  let x = s |> String.to_int()?
+  println("pipe-after")
+  Some(x)
+end
+
+fn pipe_equiv(s :: String) -> Int? do
+  let x = (s |> String.to_int())?
+  println("equiv-after")
+  Some(x)
+end
+
+fn ret(c :: Bool) -> Int do
+  if c do
+    return 7
+  end
+  println("return-after")
+  8
+end
+
+fn ret_case(o :: Int?) -> Int do
+  let v = case o do
+    Some(n) -> n
+    None -> return -1
+  end
+  println("case-after")
+  v*2
+end
+
+fn ret_unit(c :: Bool) -> Unit do
+  if c do
+    return
+  end
+  println("unit-after")
+end
+
+fn panic_branch(o :: Int?) -> Int do
+  case o do
+    Some(n) -> n
+    None -> panic("missing")
+  end
+end
+
+fn main() do
+  let ok :: Int!String = Ok(1)
+  let err :: Int!String = Err("bad")
+  let s :: Int? = Some(1)
+  let n :: Int? = None
+  println("TRY-RESULT:#{res(try_result(ok))}")
+  println("TRY-RESULT:#{res(try_result(err))}")
+  println("TRY-OPTION:#{opt(try_option(s))}")
+  println("TRY-OPTION:#{opt(try_option(n))}")
+  println("TRY-NESTED:#{opt(try_nested(Some(Some(4))))}")
+  println("TRY-NESTED:#{opt(try_nested(Some(None)))}")
+  println("TRY-NESTED:#{opt(try_nested(None))}")
+  println("TRY-INFER:#{res(try_infer(ok))}")
+  println("TRY-INFER:#{res(try_infer(err))}")
+  let clos = fn (r :: Int!String) do
+    let n = r?
+    println("closure-after")
+    Ok(n*3)
+  end
+  println("TRY-CLOSURE:#{res(clos(ok))}")
+  println("TRY-CLOSURE:#{res(clos(err))}")
+  println("TRY-FROM:#{app(convert(ok))}")
+  println("TRY-FROM:#{app(convert(err))}")
+  println("TRY-PIPE:#{opt(pipe_try("2"))}")
+  println("TRY-PIPE:#{opt(pipe_try("bad"))}")
+  println("TRY-EQUIV:#{opt(pipe_equiv("2"))}")
+  println("TRY-EQUIV:#{opt(pipe_equiv("bad"))}")
+  println("RETURN:#{ret(false)}")
+  println("RETURN:#{ret(true)}")
+  println("RETURN-CASE:#{ret_case(Some(3))}")
+  println("RETURN-CASE:#{ret_case(None)}")
+  ret_unit(false)
+  println("UNIT-RETURNED:false")
+  ret_unit(true)
+  println("UNIT-RETURNED:true")
+  println("PANIC-TYPE:#{panic_branch(s)}")
+  println("DONE")
+end
+"##),
+        concat!(
+            "result-after\n",
+            "TRY-RESULT:Ok(2)\n",
+            "TRY-RESULT:Err(bad)\n",
+            "option-after\n",
+            "TRY-OPTION:Some(2)\n",
+            "TRY-OPTION:None\n",
+            "outer-present\n",
+            "inner-present\n",
+            "TRY-NESTED:Some(5)\n",
+            "outer-present\n",
+            "TRY-NESTED:None\n",
+            "TRY-NESTED:None\n",
+            "infer-after\n",
+            "TRY-INFER:Ok(2)\n",
+            "TRY-INFER:Err(bad)\n",
+            "closure-after\n",
+            "TRY-CLOSURE:Ok(3)\n",
+            "TRY-CLOSURE:Err(bad)\n",
+            "convert-after\n",
+            "TRY-FROM:Ok(1)\n",
+            "convert\n",
+            "TRY-FROM:Err(bad)\n",
+            "pipe-after\n",
+            "TRY-PIPE:Some(2)\n",
+            "TRY-PIPE:None\n",
+            "equiv-after\n",
+            "TRY-EQUIV:Some(2)\n",
+            "TRY-EQUIV:None\n",
+            "return-after\n",
+            "RETURN:8\n",
+            "RETURN:7\n",
+            "case-after\n",
+            "RETURN-CASE:6\n",
+            "RETURN-CASE:-1\n",
+            "unit-after\n",
+            "UNIT-RETURNED:false\n",
+            "UNIT-RETURNED:true\n",
+            "PANIC-TYPE:1\n",
+            "DONE\n",
+        )
+    );
+
+    let source = r##"fn main() do
+  println("before")
+  panic("stop")
+  println("after")
+end
+"##;
+    for level in ["0", "2"] {
+        let built = build_with_args(source, &["--opt-level", level]);
+        assert!(built.ok, "{}", built.stderr);
+        let binary = built.dir.path().join("project/project");
+        let plain = Command::new(&binary)
+            .env_remove("MESH_DIAGNOSTICS")
+            .output()
+            .expect("run panic control");
+        assert_eq!(plain.status.code(), Some(101));
+        assert_eq!(plain.stdout, b"before\n");
+        assert!(String::from_utf8_lossy(&plain.stderr).contains("R0001"));
+        let json = Command::new(binary)
+            .env("MESH_DIAGNOSTICS", "json")
+            .output()
+            .expect("run JSON panic control");
+        assert_eq!(json.status.code(), Some(101));
+        assert_eq!(json.stdout, b"before\n");
+        let diagnostics = parse_json_diagnostics(&String::from_utf8_lossy(&json.stderr));
+        assert_eq!(diagnostics.len(), 1);
+        let diagnostic = &diagnostics[0];
+        assert_eq!(diagnostic["code"], "R0001");
+        assert_eq!(diagnostic["message"], "stop");
+        assert_eq!(diagnostic["line"], 3);
+        assert_eq!(diagnostic["col"], 3);
+    }
+}
+
+#[test]
+fn family6_try_and_return_type_rejections() {
+    for (source, code) in [
+        (
+            r##"fn f(o :: Int?) -> Int!String do
+  let n = o?
+  Ok(n)
+end
+
+fn main() do
+  println("unreachable")
+end
+"##,
+            "E0036",
+        ),
+        (
+            r##"fn f(r :: Int!String) -> Int? do
+  let n = r?
+  Some(n)
+end
+
+fn main() do
+  println("unreachable")
+end
+"##,
+            "E0036",
+        ),
+        (
+            r##"fn f() -> Int!String do
+  Ok(1)
+end
+
+fn main() do
+  let n = f()?
+  println("#{n}")
+end
+"##,
+            "E0036",
+        ),
+        (
+            r##"struct AppError do
+  message :: String
+end
+
+fn convert(r :: Int!String) -> Int!AppError do
+  let n = r?
+  Ok(n)
+end
+
+fn main() do
+  println("unreachable")
+end
+"##,
+            "E0036",
+        ),
+        (
+            r##"fn f() -> Int do
+  return
+end
+
+fn main() do
+  println("unreachable")
+end
+"##,
+            "E0001",
+        ),
+    ] {
+        assert_family6_rejection(source, code);
+    }
+}
+
+#[test]
+fn family6_list_access_flatten_and_iterator_demand() {
+    assert_eq!(
+        run(r##"fn main() do
+  let xs = [10, 20, 30]
+  let view = List.tail(xs)
+  println("last:#{List.last(xs)},#{List.last([7])},#{List.last(view)}")
+  println("nth:#{List.nth(xs, 0)},#{List.nth([7], 0)},#{List.nth(view, 1)}")
+  let empty :: List<Int> = []
+  println("flatten:#{List.flatten([[1, 2], [], [3]])}|#{List.flatten([empty, empty])}|#{List.flatten([["a"], ["é"]])}|#{List.flatten([[[1]], [[2], [3]]])}")
+
+  let zero = Iter.from([1, 2]) |> Iter.map(fn n do
+    println("unexpected:#{n}")
+    n
+  end) |> Iter.take(0) |> List.collect()
+  println("zero:#{zero}")
+  let two = Iter.from([1, 2, 3, 4, 5]) |> Iter.map(fn n do
+    println("take:#{n}")
+    n
+  end) |> Iter.take(2) |> List.collect()
+  println("two:#{two}")
+  let window = Iter.from(1..11) |> Iter.skip(2) |> Iter.take(5) |> List.collect()
+  println("window:#{window}")
+
+  let any = Iter.from([1, 2, 3])
+  let got_any = Iter.any(any, fn x do
+    println("any:#{x}")
+    x == 1
+  end)
+  println("any:#{got_any}|#{Iter.count(any)}|#{Iter.any(Iter.from(empty), fn x -> true end)}")
+  let all = Iter.from([0, 2, 3])
+  let got_all = Iter.all(all, fn x do
+    println("all:#{x}")
+    x > 0
+  end)
+  println("all:#{got_all}|#{Iter.count(all)}|#{Iter.all(Iter.from(empty), fn x -> false end)}")
+  let find = Iter.from([1, 2, 3])
+  let got_find = Iter.find(find, fn x do
+    println("find:#{x}")
+    x > 1
+  end)
+  println("find:#{got_find}|#{Iter.count(find)}")
+
+  println("negative:#{List.take(xs, -1)}|#{List.drop(xs, -1)}|#{List.collect(Iter.take(Iter.from(xs), -1))}|#{List.collect(Iter.skip(Iter.from(xs), -1))}")
+
+  let lit_dup = %{"a" => 1, "a" => 2}
+  let from_dup = Map.from_list([("a", 1), ("a", 2)])
+  let collect_dup = Map.collect(Iter.from([("a", 1), ("a", 2)]))
+  println("duplicates:#{Map.size(lit_dup)},#{Map.get(lit_dup, "a")}|#{Map.size(from_dup)},#{Map.get(from_dup, "a")}|#{Map.size(collect_dup)},#{Map.get(collect_dup, "a")}")
+  let entries = %{"b" => 2, "a" => 1, "c" => 3}
+  let updated = Map.put(Map.delete(entries, "a"), "d", 4)
+  println("order:#{Map.keys(entries)}|#{Map.to_list(entries)}|#{Set.to_list(Set.from_list([3, 1, 2]))}|#{Map.keys(updated)}")
+end
+"##),
+        concat!(
+            "last:30,7,30\n",
+            "nth:10,7,30\n",
+            "flatten:[1, 2, 3]|[]|[a, é]|[[1], [2], [3]]\n",
+            "zero:[]\n",
+            "take:1\n",
+            "take:2\n",
+            "two:[1, 2]\n",
+            "window:[3, 4, 5, 6, 7]\n",
+            "any:1\n",
+            "any:true|2|false\n",
+            "all:0\n",
+            "all:false|2|true\n",
+            "find:1\n",
+            "find:2\n",
+            "find:Some(2)|1\n",
+            "negative:[]|[10, 20, 30]|[]|[10, 20, 30]\n",
+            "duplicates:1,2|1,2|1,2\n",
+            "order:[b, a, c]|[(b, 2), (a, 1), (c, 3)]|[3, 1, 2]|[b, c, d]\n",
+        )
+    );
+    for (source, stdout, message) in [
+        (
+            r##"fn main() do
+  let e :: List<Int> = []
+  println("#{List.last(e)}")
+end
+"##,
+            "",
+            "List.last",
+        ),
+        (
+            r##"fn main() do
+  println("#{List.nth([1, 2], 2)}")
+end
+"##,
+            "",
+            "out of bounds",
+        ),
+    ] {
+        let (status, out, err) = run_status(source, &[]);
+        assert_eq!(status, Some(101), "{err}");
+        assert_eq!(out, stdout);
+        assert!(err.contains("R0001") && err.contains(message), "{err}");
+    }
+    for (source, code) in [(
+        r##"fn main() do
+  let x = List.flatten([1, 2])
+  println("#{x}")
+end
+"##,
+        "E0001",
+    )] {
+        assert_family6_rejection(source, code);
+    }
+}
+
+#[test]
+fn family6_float_thresholds_and_checked_arithmetic_boundaries() {
+    assert_eq!(run(r##"fn show_r(r :: Result<Int, String>) -> String do
+  case r do
+    Ok(v) -> "Ok(#{v})"
+    Err(_) -> "Err"
+  end
+end
+
+fn show_exact(r :: Result<Int, String>) -> String do
+  case r do
+    Ok(v) -> "Ok(#{v})"
+    Err(e) -> "Err(#{e})"
+  end
+end
+
+fn main() do
+  let max_i = 9223372036854775807
+  let min_i = -9223372036854775808
+  let inf = 1.0 / 0.0
+  let ninf = -1.0 / 0.0
+  let nan = 0.0 / 0.0
+  println("special:#{inf}|#{ninf}|#{nan}|#{0.0 == -0.0}|#{inf != 1.0 / -0.0}")
+  println("edge:#{Float.to_int(9223372036854774784.0)}|#{Float.to_int(9223372036854775808.0)}|#{Float.to_int(-9223372036854775808.0)}|#{Float.to_int(-9223372036854777856.0)}")
+  println("format:#{1.5}|#{2.0}|#{1.0e15}|#{1.0e16}|#{1.0e-4}|#{9.9e-5}|#{1.5e-7}|#{Float.to_string(0.0)}|#{Float.to_string(-0.0)}")
+  println("ties:#{Int.to_float(9007199254740992) == 9007199254740992.0}|#{Int.to_float(9007199254740993) == 9007199254740992.0}|#{Float.from(9007199254740995) == 9007199254740996.0}")
+  println("remainder:#{7.0 % 4.0}|#{-7.0 % 4.0}|#{7.0 % -4.0}|#{1.0 % 0.0}")
+  println("round:#{Math.round(2.5)}|#{Math.round(-2.5)}|#{Math.abs(min_i)}")
+  println("minmax:#{Math.min(nan, 2.0)}|#{Math.min(2.0, nan)}|#{Math.max(nan, 2.0)}|#{Math.max(2.0, nan)}|#{Math.min(nan, nan)}|#{Math.max(nan, nan)}")
+  println("zero ties:#{Math.min(-0.0, 0.0) == 0.0}|#{Math.max(0.0, -0.0) == 0.0}")
+  println("ADD:#{show_r(Checked.add(1, 2))}|#{show_r(Checked.add(max_i, 0))}|#{show_r(Checked.add(max_i, -1))}|#{show_r(Checked.add(min_i, 1))}|#{show_r(Checked.add(max_i, 1))}|#{show_r(Checked.add(min_i, -1))}")
+  println("SUB:#{show_r(Checked.sub(2, 1))}|#{show_r(Checked.sub(min_i, 0))}|#{show_r(Checked.sub(max_i, max_i))}|#{show_r(Checked.sub(min_i, 1))}|#{show_r(Checked.sub(max_i, -1))}|#{show_r(Checked.sub(0, min_i))}")
+  println("MUL:#{show_r(Checked.mul(2, 3))}|#{show_r(Checked.mul(max_i, 0))}|#{show_r(Checked.mul(max_i, 1))}|#{show_r(Checked.mul(min_i, 1))}|#{show_r(Checked.mul(max_i, 2))}|#{show_r(Checked.mul(min_i, -1))}|#{show_r(Checked.mul(min_i, 2))}")
+  println("DIV:#{show_r(Checked.div(-7, 2))}|#{show_r(Checked.div(7, -2))}|#{show_r(Checked.div(-7, -2))}|#{show_r(Checked.div(min_i, 1))}|#{show_r(Checked.div(min_i, 2))}|#{show_r(Checked.div(1, 0))}|#{show_r(Checked.div(0, 0))}|#{show_r(Checked.div(min_i, -1))}")
+  println("ABS:#{show_r(Checked.abs(-5))}|#{show_r(Checked.abs(5))}|#{show_r(Checked.abs(0))}|#{show_r(Checked.abs(-9223372036854775807))}|#{show_r(Checked.abs(min_i))}")
+  println("MULDIV:#{show_r(Checked.mul_div(max_i, 2, 2, :toward_zero))}|#{show_r(Checked.mul_div(min_i, -1, 2, :toward_zero))}|#{show_r(Checked.mul_div(max_i, max_i, max_i, :toward_zero))}|#{show_r(Checked.mul_div(1, 1, 0, :floor))}|#{show_r(Checked.mul_div(max_i, 2, 1, :toward_zero))}|#{show_r(Checked.mul_div(min_i, -1, 1, :toward_zero))}")
+  println("RND_P25:#{show_r(Checked.mul_div(5, 1, 2, :toward_zero))}|#{show_r(Checked.mul_div(5, 1, 2, :floor))}|#{show_r(Checked.mul_div(5, 1, 2, :ceil))}|#{show_r(Checked.mul_div(5, 1, 2, :half_away_from_zero))}|#{show_r(Checked.mul_div(5, 1, 2, :half_even))}")
+  println("RND_N25:#{show_r(Checked.mul_div(-5, 1, 2, :toward_zero))}|#{show_r(Checked.mul_div(-5, 1, 2, :floor))}|#{show_r(Checked.mul_div(-5, 1, 2, :ceil))}|#{show_r(Checked.mul_div(-5, 1, 2, :half_away_from_zero))}|#{show_r(Checked.mul_div(-5, 1, 2, :half_even))}")
+  println("BAD_MODE:#{show_exact(Checked.mul_div(4, 1, 2, :half_even))}|#{show_exact(Checked.mul_div(4, 1, 2, :bogus))}|#{show_exact(Checked.rescale(10, 1, 1, :half_even))}|#{show_exact(Checked.rescale(10, 1, 1, :bogus))}")
+  println("RESCALE_A:#{show_r(Checked.rescale(123, 2, 3, :toward_zero))}|#{show_r(Checked.rescale(123, 2, 2, :toward_zero))}|#{show_r(Checked.rescale(125, 2, 1, :half_even))}|#{show_r(Checked.rescale(135, 2, 1, :half_even))}|#{show_r(Checked.rescale(125, 2, 1, :half_away_from_zero))}")
+  println("RESCALE_ERR:#{show_r(Checked.rescale(max_i, 0, 1, :toward_zero))}|#{show_r(Checked.rescale(123, -1, 2, :toward_zero))}|#{show_r(Checked.rescale(123, 2, -1, :toward_zero))}")
+  let a = 4294967295
+  let b = 4294967297
+  println("MAX_HALF:#{show_r(Checked.mul_div(a, b, 2, :toward_zero))}|#{show_r(Checked.mul_div(a, b, 2, :floor))}|#{show_r(Checked.mul_div(a, b, 2, :ceil))}|#{show_r(Checked.mul_div(a, b, 2, :half_away_from_zero))}|#{show_r(Checked.mul_div(a, b, 2, :half_even))}")
+  let c = -274177
+  let d = 67280421310721
+  println("MIN_HALF:#{show_r(Checked.mul_div(c, d, 2, :toward_zero))}|#{show_r(Checked.mul_div(c, d, 2, :ceil))}|#{show_r(Checked.mul_div(c, d, 2, :half_even))}|#{show_r(Checked.mul_div(c, d, 2, :floor))}|#{show_r(Checked.mul_div(c, d, 2, :half_away_from_zero))}")
+
+  println("json:#{Json.encode(json { v: nan })}|#{Json.encode(inf)}|#{Json.encode(ninf)}")
+end
+"##), concat!(
+            "special:inf|-inf|NaN|true|true\n",
+            "edge:9223372036854774784|9223372036854775807|-9223372036854775808|-9223372036854775808\n",
+            "format:1.5|2.0|1000000000000000.0|1.0e16|0.0001|9.9e-5|1.5e-7|0.0|-0.0\n",
+            "ties:true|true|true\n",
+            "remainder:3.0|-3.0|3.0|NaN\n",
+            "round:3|-3|-9223372036854775808\n",
+            "minmax:2.0|2.0|2.0|2.0|NaN|NaN\n",
+            "zero ties:true|true\n",
+            "ADD:Ok(3)|Ok(9223372036854775807)|Ok(9223372036854775806)|Ok(-9223372036854775807)|Err|Err\n",
+            "SUB:Ok(1)|Ok(-9223372036854775808)|Ok(0)|Err|Err|Err\n",
+            "MUL:Ok(6)|Ok(0)|Ok(9223372036854775807)|Ok(-9223372036854775808)|Err|Err|Err\n",
+            "DIV:Ok(-3)|Ok(-3)|Ok(3)|Ok(-9223372036854775808)|Ok(-4611686018427387904)|Err|Err|Err\n",
+            "ABS:Ok(5)|Ok(5)|Ok(0)|Ok(9223372036854775807)|Err\n",
+            "MULDIV:Ok(9223372036854775807)|Ok(4611686018427387904)|Ok(9223372036854775807)|Err|Err|Err\n",
+            "RND_P25:Ok(2)|Ok(2)|Ok(3)|Ok(3)|Ok(2)\n",
+            "RND_N25:Ok(-2)|Ok(-3)|Ok(-2)|Ok(-3)|Ok(-2)\n",
+            "BAD_MODE:Ok(2)|Err(invalid rounding mode)|Ok(10)|Err(invalid rounding mode)\n",
+            "RESCALE_A:Ok(1230)|Ok(123)|Ok(12)|Ok(14)|Ok(13)\n",
+            "RESCALE_ERR:Err|Err|Err\n",
+            "MAX_HALF:Ok(9223372036854775807)|Ok(9223372036854775807)|Err|Err|Err\n",
+            "MIN_HALF:Ok(-9223372036854775808)|Ok(-9223372036854775808)|Ok(-9223372036854775808)|Err|Err\n",
+            "json:{\"v\":null}|null|null\n",
+        ));
+    for (source, code) in [
+        (
+            r##"fn main() do
+  println("#{2 + 0.5}")
+end
+"##,
+            "E0001",
+        ),
+        (
+            r##"fn main() do
+  println("#{1 == 1.0}")
+end
+"##,
+            "E0001",
+        ),
+    ] {
+        assert_family6_rejection(source, code);
+    }
+}
+
+#[test]
+fn family6_unicode_strings_atom_inspection_and_tuple_bounds() {
+    assert_eq!(
+        run(r##"fn main() do
+  println("VR-STR-LENGTH|#{String.length("é🎉")}|#{String.length("e\u{301}")}|#{String.length("")}|#{String.length("é")}")
+  println("VR-STR-SLICE|#{String.slice("aé🎉z",1,3)}|#{String.slice("aé🎉z",2,2)}|#{String.slice("é",0,1)}")
+  println("VR-STR-CLAMP|#{String.slice("abc",0,99)}|#{String.slice("abc",-4,2)}|#{String.slice("",0,5)}")
+  println("VR-STR-TRIM|#{String.trim("  a b\t")}|#{String.trim(" \n\t")}|#{String.trim("é")}")
+  println("VR-STR-TRIM-START|#{String.trim_start(" a ")}|#{String.trim_start("a ")}")
+  println("VR-STR-TRIM-END|#{String.trim_end(" a ")}|#{String.trim_end(" a")}")
+  println("VR-STR-REPEAT|#{String.repeat("é",3)}|#{String.repeat("é",-1)}|#{String.repeat("é",0)}|#{String.repeat("é",1)}")
+  println("VR-STR-UPPER|#{String.to_upper("é")}|#{String.to_upper("ß")}")
+  println("VR-STR-LOWER|#{String.to_lower("É")}|#{String.to_lower("")}")
+  println("VR-STR-REPLACE|#{String.replace("a a a","a","é")}|#{String.replace("abc","z","!")}")
+  println("VR-STR-SPLIT|#{inspect(String.split("a.b.c","."))}|#{inspect(String.split("abc","."))}|#{inspect(String.split("a..b","."))}")
+  println("VR-STR-JOIN|#{String.join(["a","é"],"/")}|#{String.join([],"/")}|#{String.join(["é"],"/")}")
+  println("VR-STR-INT|#{String.to_int(" -42 ")}|#{String.to_int("9223372036854775808")}|#{String.to_int("abc")}|#{String.to_int("")}|#{String.to_int("-9223372036854775808")}")
+  println("VR-STR-FLOAT|#{String.to_float(" 1.25 ")}|#{String.to_float("abc")}|#{String.to_float("")}")
+  println("reversed:#{String.slice("abc", 2, 1)}")
+  println("empty delimiter:#{inspect(String.split("ab", ""))}")
+  println("nonfinite:#{String.to_float("inf")}|#{String.to_float("NaN")}|#{String.to_float("1e999")}")
+
+  let ok :: Int!String = Ok(1)
+  println("tag order:#{None < Some(1)}|#{ok < Err("x")}")
+end
+"##),
+        concat!(
+            "VR-STR-LENGTH|2|2|0|1\n",
+            "VR-STR-SLICE|é🎉||é\n",
+            "VR-STR-CLAMP|abc|ab|\n",
+            "VR-STR-TRIM|a b||é\n",
+            "VR-STR-TRIM-START|a |a \n",
+            "VR-STR-TRIM-END| a| a\n",
+            "VR-STR-REPEAT|ééé|||é\n",
+            "VR-STR-UPPER|É|SS\n",
+            "VR-STR-LOWER|é|\n",
+            "VR-STR-REPLACE|é é é|abc\n",
+            "VR-STR-SPLIT|[\"a\", \"b\", \"c\"]|[\"abc\"]|[\"a\", \"\", \"b\"]\n",
+            "VR-STR-JOIN|a/é||é\n",
+            "VR-STR-INT|Some(-42)|None|None|None|Some(-9223372036854775808)\n",
+            "VR-STR-FLOAT|Some(1.25)|None|None\n",
+            "reversed:\n",
+            "empty delimiter:[\"\", \"a\", \"b\", \"\"]\n",
+            "nonfinite:Some(inf)|Some(NaN)|Some(inf)\n",
+            "tag order:false|true\n",
+        )
+    );
+    assert_eq!(
+        run(r##"fn main() do
+  println(inspect(:ready))
+  println(:ready.inspect())
+  println(inspect([:ready]))
+  println(inspect(Some(:ready)))
+end
+"##),
+        concat!("\"ready\"\n", "\"ready\"\n", "[ready]\n", "Some(ready)\n",)
+    );
+    for (source, stdout, message) in [(
+        r##"fn pick(i :: Int) do
+  Tuple.nth((1,2),i)
+end
+fn main() do
+  println("before")
+  println("#{pick(2)}")
+  println("after")
+end
+"##,
+        "before\n",
+        "Tuple.nth",
+    )] {
+        let (status, out, err) = run_status(source, &[]);
+        assert_eq!(status, Some(101), "{err}");
+        assert_eq!(out, stdout);
+        assert!(err.contains("R0001") && err.contains(message), "{err}");
+    }
+    for (source, code) in [
+        (
+            r##"fn pick(t,i) do
+  Tuple.nth(t,i)
+end
+fn main() do
+  let text :: String = pick(("a","b"),1)
+  println(text)
+end
+"##,
+            "E0001",
+        ),
+        (
+            r##"fn main() do
+  let f = fn x -> x+1 end
+  println("#{Some(f)==Some(f)}")
+end
+"##,
+            "E0006",
+        ),
+    ] {
+        assert_family6_rejection(source, code);
+    }
+}

@@ -551,8 +551,9 @@ Mesh provides these compiler-known traits:
 
 - Tuples, unit, `Option`, `Result`, `Ordering`, lists, maps, and sets compare by contents with `==`, including nested values. Values holding a function or iterator cannot compare.
 - Tuples, lists, `Option`, `Result`, and `Ordering` also order element by element. `Bool` orders `false < true`. `compare(a, b)` works on any ordered value.
+- Different constructors order as `Some(...) < None` for `Option`, and `Ok(...) < Err(...)` for `Result`.
 - Tuples, lists, `Option`, `Result`, and `Ordering` support `to_string()`, `inspect()`, and interpolation. `(1, "a")` prints as `(1, a)`, and `Some(2.5)` as `Some(2.5)`. `inspect()` quotes and escapes strings at every level, so a list holding `a"b` inspects as `["a\"b"]`.
-- Floats print a decimal point (`42.0`, `1.0e20`, `1.5e-7`), except `inf`, `-inf`, and `NaN`.
+- Floats print a decimal point (`0.0`, `-0.0`, `42.0`, `1.0e20`, `1.5e-7`), except `inf`, `-inf`, and `NaN`.
 
 Derived traits use each field's type, including generic instantiations. A `List<String>` field prints as a list of strings, compares by element, and hashes consistently with `==`. Each instantiation such as `Box<List<Int>>` gets its own impl.
 
