@@ -163,7 +163,7 @@ pub fn format_result(result: &EvalResult) -> String {
     if result.ty == "Definition" {
         // Definition results are already formatted
         result.value.clone()
-    } else if result.ty == "Unit" || result.value.is_empty() {
+    } else if matches!(result.ty.as_str(), "Unit" | "()") || result.value.is_empty() {
         // Unit type doesn't need display
         String::new()
     } else {
@@ -722,6 +722,15 @@ mod tests {
         let result = EvalResult {
             value: "()".to_string(),
             ty: "Unit".to_string(),
+        };
+        assert_eq!(format_result(&result), "");
+    }
+
+    #[test]
+    fn test_format_result_empty_tuple_type_is_unit() {
+        let result = EvalResult {
+            value: "()".to_string(),
+            ty: "()".to_string(),
         };
         assert_eq!(format_result(&result), "");
     }

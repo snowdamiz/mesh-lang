@@ -904,9 +904,9 @@ mesh> double(21)
 ```
 
 The REPL parses, type-checks, lowers to MIR, and JIT-compiles each expression
-with LLVM. It prints `Int`, `Bool`, `Float`, `String` (quoted, as in
-`"ab" :: String`), and
-`Unit` values directly. Pointer-backed values such as `Bytes`, collections,
+with LLVM. It prints `Int`, `Bool`, `Float`, and `String` (quoted, as in
+`"ab" :: String`) values directly. It omits the result line for `Unit` values.
+Pointer-backed values such as `Bytes`, collections,
 and structs display as `<Type at 0x...>`. Use `println`, `inspect`,
 `Bytes.to_hex`, or a package-specific renderer for those values.
 
