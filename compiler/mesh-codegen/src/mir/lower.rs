@@ -7989,6 +7989,7 @@ impl<'a> Lowerer<'a> {
             .function_parts()
             .map(|(params, ret)| (params.to_vec(), ret.clone()))
             .expect("the type checker gives a runtime function its callback");
+        let return_type = runtime_value_type(return_type);
         let is_closure = matches!(callback_ty, MirType::Closure(..));
 
         let adapter_name = self.generated_fn_name("uniform_callback");
