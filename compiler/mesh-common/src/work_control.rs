@@ -57,6 +57,11 @@ impl<'a> WorkControl<'a> {
         }
     }
 
+    /// Unspent editor allowance; CLI has no additional allowance.
+    pub fn remaining_allowance(&self) -> Option<usize> {
+        self.editor.as_ref().map(|editor| editor.remaining.get())
+    }
+
     /// Check without spending allowance. A stop, once observed, is sticky.
     #[inline]
     pub fn checkpoint(&self) -> Result<(), WorkStopped> {

@@ -11,6 +11,7 @@ use crate::scalar_certificate::{
     self, BddNode, Certificate, CertificateError, FALSE, MAX_BDD_NODES, TRUE,
 };
 use crate::scalar_circuit::{Circuit, CircuitError, Gate};
+use mesh_common::work_control::{WorkControl, WorkStopped};
 use std::collections::HashMap;
 use std::fmt;
 
@@ -31,6 +32,7 @@ pub enum Decision {
 
 #[derive(Debug)]
 pub enum DecisionError {
+    Stopped(WorkStopped),
     Circuit(CircuitError),
     Certificate(CertificateError),
     Evaluation(ModelError),
@@ -42,9 +44,16 @@ pub enum DecisionError {
     InvalidCandidate,
 }
 
+impl From<WorkStopped> for DecisionError {
+    fn from(stop: WorkStopped) -> Self {
+        Self::Stopped(stop)
+    }
+}
+
 impl fmt::Display for DecisionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Stopped(stop) => stop.fmt(f),
             Self::Circuit(e) => write!(f, "scalar circuit: {e}"),
             Self::Certificate(e) => write!(f, "scalar certificate: {e}"),
             Self::Evaluation(e) => write!(f, "scalar counterexample evaluation: {e}"),
@@ -112,7 +121,8 @@ enum Frame {
 
 type Result<T> = std::result::Result<T, DecisionError>;
 
-struct Search {
+struct Search<'a> {
+    work: &'a WorkControl<'a>,
     nodes: Vec<BddNode>,
     unique: HashMap<(u32, u32, u32), u32>,
     memo: HashMap<Apply, u32>,
@@ -123,9 +133,10 @@ struct Search {
     results: Vec<u32>,
 }
 
-impl Search {
-    fn new(step_limit: usize, node_limit: usize) -> Self {
+impl<'a> Search<'a> {
+    fn new(step_limit: usize, node_limit: usize, work: &'a WorkControl<'a>) -> Self {
         Self {
+            work,
             nodes: Vec::new(),
             unique: HashMap::new(),
             memo: HashMap::new(),
@@ -138,6 +149,7 @@ impl Search {
     }
 
     fn tick(&mut self) -> Result<()> {
+        self.work.charge(1)?;
         if self.steps >= self.step_limit {
             return Err(DecisionError::LimitExceeded {
                 resource: "search steps",
@@ -271,10 +283,13 @@ impl Search {
         inputs
             .try_reserve_exact(model.inputs.len())
             .map_err(|_| DecisionError::Allocation)?;
-        inputs.extend(model.inputs.iter().map(|sort| match sort {
-            Sort::Bool => Value::Bool(false),
-            Sort::Int => Value::Int(0),
-        }));
+        for sort in &model.inputs {
+            self.work.charge(1)?;
+            inputs.push(match sort {
+                Sort::Bool => Value::Bool(false),
+                Sort::Int => Value::Int(0),
+            });
+        }
         // For a reduced ordered BDD, every non-false node has some satisfying
         // completion. Prefer the low edge when it is non-false; all unassigned
         // bits remain zero. This fixes a deterministic witness, not a claim
@@ -303,7 +318,12 @@ impl Search {
         if root != TRUE {
             return Err(DecisionError::InvalidCandidate);
         }
-        let (actual, expected) = model.evaluate(&inputs).map_err(DecisionError::Evaluation)?;
+        let (actual, expected) = model
+            .evaluate_with_work(&inputs, self.work)
+            .map_err(|error| match error {
+                ModelError::Stopped(stop) => DecisionError::Stopped(stop),
+                other => DecisionError::Evaluation(other),
+            })?;
         if actual == expected {
             return Err(DecisionError::InvalidCandidate);
         }
@@ -319,8 +339,20 @@ impl Search {
 /// construction, evidence and checker limits. A successful equivalence is
 /// returned only after checking the complete certificate against the model.
 pub fn decide(model: &Model) -> std::result::Result<Decision, DecisionError> {
-    let circuit = Circuit::build(model).map_err(DecisionError::Circuit)?;
-    let mut search = Search::new(MAX_SEARCH_STEPS, MAX_BDD_NODES);
+    decide_with_work(model, &WorkControl::cli())
+}
+
+/// Run the same scalar decision with additional cooperative caller limits.
+/// A stopped decision establishes neither equivalence nor a counterexample.
+pub fn decide_with_work(
+    model: &Model,
+    work: &WorkControl<'_>,
+) -> std::result::Result<Decision, DecisionError> {
+    let circuit = Circuit::build_with_work(model, work).map_err(|error| match error {
+        CircuitError::Stopped(stop) => DecisionError::Stopped(stop),
+        other => DecisionError::Circuit(other),
+    })?;
+    let mut search = Search::new(MAX_SEARCH_STEPS, MAX_BDD_NODES, work);
     let mut gate_roots = Vec::new();
     gate_roots
         .try_reserve_exact(circuit.gates.len())
@@ -357,7 +389,10 @@ pub fn decide(model: &Model) -> std::result::Result<Decision, DecisionError> {
         .get(circuit.disagreement as usize)
         .ok_or(DecisionError::InvalidCandidate)?;
     if disagreement != FALSE {
-        return search.witness(model, &circuit, disagreement);
+        let decision = search.witness(model, &circuit, disagreement)?;
+        drop(search);
+        work.checkpoint()?;
+        return Ok(decision);
     }
     let cert = Certificate {
         nodes: search.nodes,
@@ -369,7 +404,11 @@ pub fn decide(model: &Model) -> std::result::Result<Decision, DecisionError> {
     drop(search.memo);
     drop(search.frames);
     drop(search.results);
-    scalar_certificate::check(model, &cert).map_err(DecisionError::Certificate)?;
+    scalar_certificate::check_with_work(model, &cert, work).map_err(|error| match error {
+        CertificateError::Stopped(stop) => DecisionError::Stopped(stop),
+        other => DecisionError::Certificate(other),
+    })?;
+    work.checkpoint()?;
     Ok(Decision::Equivalent(cert))
 }
 
@@ -446,6 +485,140 @@ mod tests {
             }
             _ => panic!("expected a counterexample"),
         }
+    }
+
+    fn boolean_law(equivalent: bool) -> Model {
+        let mut b = Builder::new(&[Sort::Bool]);
+        let yes = b.add(Node::Bool(true));
+        let actual = b.binary(B::And, 0, yes);
+        let expected = if equivalent { 0 } else { b.unary(U::Not, 0) };
+        b.model(actual, expected)
+    }
+
+    #[test]
+    fn cooperative_scalar_decision_preserves_ordinary_outcomes() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let cancelled = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        // Each tiny law takes the ordinary circuit, search and checking path.
+        // A completed run also gives the actual cumulative editor charge.
+        for equivalent in [true, false] {
+            let model = boolean_law(equivalent);
+            let allowance = 4096;
+            let work = WorkControl::editor(&cancelled, deadline, allowance);
+            let decision = decide_with_work(&model, &work).unwrap();
+            assert_eq!(decision, decide(&model).unwrap());
+            match decision {
+                Decision::Equivalent(_) => assert!(equivalent),
+                Decision::Different {
+                    inputs,
+                    actual,
+                    expected,
+                } => {
+                    assert!(!equivalent);
+                    assert_eq!((actual, expected), model.evaluate(&inputs).unwrap());
+                    assert_ne!(actual, expected);
+                }
+            }
+
+            let charged = allowance - work.remaining_allowance().unwrap();
+            assert!(charged > 1);
+            let limited = WorkControl::editor(&cancelled, deadline, charged - 1);
+            assert!(matches!(
+                decide_with_work(&model, &limited),
+                Err(DecisionError::Stopped(WorkStopped::Allowance))
+            ));
+            assert!(matches!(limited.checkpoint(), Err(WorkStopped::Allowance)));
+
+            let expired = WorkControl::editor(&cancelled, Instant::now(), allowance);
+            assert!(matches!(
+                decide_with_work(&model, &expired),
+                Err(DecisionError::Stopped(WorkStopped::Deadline))
+            ));
+        }
+    }
+
+    #[test]
+    fn cooperative_integer_law_uses_the_same_normalization_and_checking() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let mut b = Builder::new(&[Sort::Int]);
+        let zero = b.add(Node::Int(0));
+        let actual = b.binary(B::Add, 0, zero);
+        let model = b.model(actual, 0);
+        let cancelled = AtomicBool::new(false);
+        let work = WorkControl::editor(&cancelled, Instant::now() + Duration::from_secs(60), 4096);
+        let decision = decide_with_work(&model, &work).unwrap();
+        assert!(matches!(decision, Decision::Equivalent(_)));
+        assert_eq!(decision, decide(&model).unwrap());
+    }
+
+    #[test]
+    fn cooperative_scalar_stops_inside_search_and_certificate() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let model = boolean_law(true);
+        let cancelled = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let allowance = 4096;
+        let measured = WorkControl::editor(&cancelled, deadline, allowance);
+        let circuit = Circuit::build_with_work(&model, &measured).unwrap();
+        assert!(!circuit.gates.is_empty());
+        let circuit_work = allowance - measured.remaining_allowance().unwrap();
+
+        // Exactly enough for construction, not for the first search tick.
+        let limited = WorkControl::editor(&cancelled, deadline, circuit_work);
+        assert!(matches!(
+            decide_with_work(&model, &limited),
+            Err(DecisionError::Stopped(WorkStopped::Allowance))
+        ));
+        assert_eq!(limited.remaining_allowance(), Some(0));
+
+        // Use only an ordinary certificate generated by the real decision.
+        // Exactly enough for reconstruction, not for checking its gate root.
+        let Decision::Equivalent(cert) = decide(&model).unwrap() else {
+            panic!("ordinary law should be equivalent");
+        };
+        let limited = WorkControl::editor(&cancelled, deadline, circuit_work);
+        assert!(matches!(
+            scalar_certificate::check_with_work(&model, &cert, &limited),
+            Err(CertificateError::Stopped(WorkStopped::Allowance))
+        ));
+        assert_eq!(limited.remaining_allowance(), Some(0));
+    }
+
+    #[test]
+    fn cooperative_cancellation_between_real_scalar_stages() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Barrier;
+        use std::time::{Duration, Instant};
+
+        let model = boolean_law(false);
+        let cancelled = AtomicBool::new(false);
+        let entered = Barrier::new(2);
+        let resume = Barrier::new(2);
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let work =
+                    WorkControl::editor(&cancelled, Instant::now() + Duration::from_secs(60), 4096);
+                Circuit::build_with_work(&model, &work).unwrap();
+                let mut search = Search::new(MAX_SEARCH_STEPS, MAX_BDD_NODES, &work);
+                entered.wait();
+                resume.wait();
+                search.apply(Apply::new(Op::And, TRUE, TRUE))
+            });
+            entered.wait();
+            cancelled.store(true, Ordering::Release);
+            resume.wait();
+            assert!(matches!(
+                worker.join().unwrap(),
+                Err(DecisionError::Stopped(WorkStopped::Cancelled))
+            ));
+        });
     }
 
     #[test]
@@ -657,7 +830,8 @@ mod tests {
     #[test]
     fn apply_uses_an_explicit_stack_at_max_input_depth() {
         let depth = crate::scalar_circuit::MAX_INPUT_BITS as u32;
-        let mut search = Search::new(MAX_SEARCH_STEPS, MAX_BDD_NODES);
+        let work = WorkControl::cli();
+        let mut search = Search::new(MAX_SEARCH_STEPS, MAX_BDD_NODES, &work);
         let mut chain = TRUE;
         for var in (0..depth).rev() {
             chain = search.intern(var, FALSE, chain).unwrap();
@@ -684,7 +858,8 @@ mod tests {
             expected: 0,
         };
         assert!(decide(&malformed).is_err());
-        let mut search = Search::new(0, 1);
+        let work = WorkControl::cli();
+        let mut search = Search::new(0, 1, &work);
         assert!(matches!(
             search.apply(Apply::new(Op::And, TRUE, FALSE)),
             Err(DecisionError::LimitExceeded {
@@ -692,7 +867,7 @@ mod tests {
                 ..
             })
         ));
-        let mut search = Search::new(100, 1);
+        let mut search = Search::new(100, 1, &work);
         assert_eq!(search.intern(0, FALSE, TRUE).unwrap(), 2);
         assert_eq!(search.intern(0, FALSE, TRUE).unwrap(), 2);
         assert!(matches!(

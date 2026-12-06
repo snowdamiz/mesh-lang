@@ -5,6 +5,7 @@
 
 use super::{reserved, CircuitError};
 use crate::scalar::{BinaryOp, Node, NodeId, Sort, UnaryOp};
+use mesh_common::work_control::{WorkControl, WorkStopped};
 use std::collections::HashMap;
 
 const MAX_TERMS: usize = 64;
@@ -58,27 +59,34 @@ struct Polynomial(Vec<(Monomial, u64)>);
 
 #[derive(Debug)]
 enum Stop {
+    Editor(WorkStopped),
     Limit,
     Allocation,
 }
 
 type Normalized<T> = Result<T, Stop>;
 
-fn charge(work: &mut usize, cost: usize) -> Normalized<()> {
-    match work.checked_sub(cost) {
+struct Budget<'a> {
+    remaining: usize,
+    control: &'a WorkControl<'a>,
+}
+
+fn charge(work: &mut Budget<'_>, cost: usize) -> Normalized<()> {
+    work.control.charge(cost).map_err(Stop::Editor)?;
+    match work.remaining.checked_sub(cost) {
         Some(left) => {
-            *work = left;
+            work.remaining = left;
             Ok(())
         }
         None => {
-            *work = 0;
+            work.remaining = 0;
             Err(Stop::Limit)
         }
     }
 }
 
 impl Polynomial {
-    fn term(monomial: Monomial, coefficient: u64, work: &mut usize) -> Normalized<Self> {
+    fn term(monomial: Monomial, coefficient: u64, work: &mut Budget<'_>) -> Normalized<Self> {
         let mut result = Self::default();
         result.accumulate(monomial, coefficient, work)?;
         Ok(result)
@@ -88,7 +96,7 @@ impl Polynomial {
         &mut self,
         monomial: Monomial,
         coefficient: u64,
-        work: &mut usize,
+        work: &mut Budget<'_>,
     ) -> Normalized<()> {
         // Charge each contribution even when it vanishes, including a bound
         // on comparisons and shifts for the sorted vector insertion/removal.
@@ -116,14 +124,14 @@ impl Polynomial {
         Ok(())
     }
 
-    fn sum(&mut self, other: &Self, negate: bool, work: &mut usize) -> Normalized<()> {
+    fn sum(&mut self, other: &Self, negate: bool, work: &mut Budget<'_>) -> Normalized<()> {
         for &(m, c) in &other.0 {
             self.accumulate(m, if negate { c.wrapping_neg() } else { c }, work)?;
         }
         Ok(())
     }
 
-    fn multiply(lhs: &Self, rhs: &Self, work: &mut usize) -> Normalized<Self> {
+    fn multiply(lhs: &Self, rhs: &Self, work: &mut Budget<'_>) -> Normalized<Self> {
         let mut result = Self::default();
         for &(a, c) in &lhs.0 {
             for &(b, d) in &rhs.0 {
@@ -147,21 +155,24 @@ impl Polynomial {
     }
 }
 
-pub(super) struct Normalizer {
+pub(super) struct Normalizer<'a> {
     // A missing key means no normalization claim for that node. Do not
     // confuse a missing key with the empty (zero) polynomial.
     by_node: Vec<Option<Polynomial>>,
     // Full keys, not hash digests; hash-table iteration order is irrelevant.
     first: HashMap<Polynomial, usize>,
-    work: usize,
+    work: Budget<'a>,
 }
 
-impl Normalizer {
-    pub(super) fn new(nodes: usize) -> Result<Self, CircuitError> {
+impl<'a> Normalizer<'a> {
+    pub(super) fn new(nodes: usize, control: &'a WorkControl<'a>) -> Result<Self, CircuitError> {
         Ok(Self {
             by_node: reserved(nodes)?,
             first: HashMap::new(),
-            work: MAX_WORK,
+            work: Budget {
+                remaining: MAX_WORK,
+                control,
+            },
         })
     }
 
@@ -250,6 +261,7 @@ impl Normalizer {
                 Ok(None)
             }
             Err(Stop::Allocation) => Err(CircuitError::Allocation),
+            Err(Stop::Editor(stop)) => Err(CircuitError::Stopped(stop)),
         }
     }
 }
@@ -259,8 +271,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cooperative_editor_stop_does_not_fall_back_to_plain_translation() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+        let cancelled = AtomicBool::new(false);
+        let control = WorkControl::editor(&cancelled, Instant::now() + Duration::from_secs(60), 1);
+        let mut normalizer = Normalizer::new(1, &control).unwrap();
+        // The literal's polynomial observation spends one unit entering
+        // the normalizer and stops before accumulating the first term.
+        assert!(matches!(
+            normalizer.observe(&Node::Int(1), Sort::Int),
+            Err(CircuitError::Stopped(WorkStopped::Allowance))
+        ));
+    }
+
+    #[test]
     fn term_degree_and_work_limits_are_conservative() {
-        let mut work = MAX_WORK;
+        let control = WorkControl::cli();
+        let mut work = Budget {
+            remaining: MAX_WORK,
+            control: &control,
+        };
         let mut poly = Polynomial::default();
         for i in 0..MAX_TERMS {
             poly.accumulate(Monomial::atom(Atom::Input(i as u32)), 1, &mut work)
@@ -277,16 +308,23 @@ mod tests {
         }
         assert!(matches!(power.product(atom), Err(Stop::Limit)));
         assert!(matches!(
-            Polynomial::multiply(&poly, &poly, &mut 1),
+            Polynomial::multiply(
+                &poly,
+                &poly,
+                &mut Budget {
+                    remaining: 1,
+                    control: &control
+                }
+            ),
             Err(Stop::Limit)
         ));
 
         // A spent work budget must not accidentally return an equality key,
         // even for a repeat input. Nor may a failed node become a zero key.
-        let mut normalizer = Normalizer::new(4).unwrap();
+        let mut normalizer = Normalizer::new(4, &control).unwrap();
         let input = Node::Input { index: 0 };
         assert_eq!(normalizer.observe(&input, Sort::Int).unwrap(), None);
-        normalizer.work = 0;
+        normalizer.work.remaining = 0;
         assert_eq!(normalizer.observe(&input, Sort::Int).unwrap(), None);
         assert!(normalizer.by_node[1].is_none());
         assert_eq!(normalizer.first.len(), 1);
