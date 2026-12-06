@@ -7361,3 +7361,86 @@ end
 "
     );
 }
+
+#[test]
+fn overwritten_function_exports_check_with_the_replacement_signature() {
+    let prelude = r#"
+pub interface Label do
+  fn label(self) -> String
+end
+impl Label for String do
+  fn label(self) -> String = self
+end
+"#;
+    let overloads = "pub fn foo<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)\npub fn foo(a :: Int, b :: Int) -> Int = a + b\n";
+    let dir = tempfile::tempdir().expect("temp dir");
+    let project = dir.path();
+    let bounds = project.join("bounds.mpl");
+    let main = project.join("main.mpl");
+    let check = |module: &str, source: &str| {
+        std::fs::write(&bounds, module).unwrap();
+        std::fs::write(&main, source).unwrap();
+        let output = Command::new(find_meshc())
+            .args(["check", "--json"])
+            .arg(project)
+            .output()
+            .expect("meshc check");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            matches!(output.status.code(), Some(0 | 1)),
+            "{module}\n{source}: {stderr}"
+        );
+        (output.status.code(), parse_json_diagnostics(&stderr))
+    };
+    for (replacement, arg) in [
+        (
+            "pub fn foo__1(xs :: List<Int>) -> Int = List.length(xs)",
+            "[1]",
+        ),
+        ("pub fn foo__1(x :: Int) -> Int = x", "1"),
+    ] {
+        let module = format!("{prelude}{overloads}{replacement}");
+        for (import, name) in [
+            ("from Bounds import foo__1", "foo__1"),
+            ("from Bounds import foo", "foo"),
+            ("import Bounds", "Bounds.foo"),
+        ] {
+            let source = format!("{import}\nfn main() do {name}({arg}) end");
+            assert_eq!(check(&module, &source), (Some(0), vec![]), "{source}");
+        }
+    }
+    let module =
+        format!("{prelude}pub fn foo__1(xs :: List<Int>) -> Int = List.length(xs)\n{overloads}");
+    let source = "import Bounds\nfn main() do Bounds.foo([\"ok\"]) end";
+    assert_eq!(check(&module, source), (Some(0), vec![]));
+    let invalid = source.replace("[\"ok\"]", "[1]");
+    let (status, diagnostics) = check(&module, &invalid);
+    assert_eq!(status, Some(1));
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0]["code"], "E0006");
+    assert_eq!(
+        diagnostics[0]["message"],
+        "`Int` does not implement `Label`"
+    );
+    let span = &diagnostics[0]["spans"][0];
+    let call = "Bounds.foo([1])";
+    assert_eq!(span["file"], main.to_str().unwrap());
+    assert_eq!(span["start"], invalid.find(call).unwrap());
+    assert_eq!(span["end"], invalid.find(call).unwrap() + call.len());
+
+    for (replacement, arg) in [
+        (
+            "pub fn count(xs :: List<Int>) -> Int = List.length(xs)",
+            "[1]",
+        ),
+        ("pub fn count(x :: Int) -> Int = x", "1"),
+    ] {
+        let module = format!("{prelude}pub fn count<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)\nfn sep() = 0\n{replacement}");
+        let source = format!("from Bounds import count\nfn main() do count({arg}) end");
+        let (status, diagnostics) = check(&module, &source);
+        assert_eq!(status, Some(1));
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0]["code"], "E0023");
+        assert_eq!(diagnostics[0]["spans"][0]["file"], bounds.to_str().unwrap());
+    }
+}

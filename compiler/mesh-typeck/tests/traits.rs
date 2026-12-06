@@ -1129,3 +1129,206 @@ fn a_default_method_without_a_name_is_checked() {
         result.errors
     );
 }
+
+const EXPORT_LABEL: &str = r#"
+interface Label do
+  fn label(self) -> String
+end
+impl Label for String do
+  fn label(self) -> String = self
+end
+"#;
+
+#[test]
+fn exported_overload_metadata_follows_the_current_declaration() {
+    let overloads = "pub fn foo<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)\npub fn foo(a :: Int, b :: Int) -> Int = a + b\n";
+    for (replacement, arg, expected) in [
+        (
+            "pub fn foo__1(xs :: List<Int>) -> Int = List.length(xs)",
+            "[1]",
+            Ty::list(Ty::int()),
+        ),
+        ("pub fn foo__1(x :: Int) -> Int = x", "1", Ty::int()),
+    ] {
+        let source = format!("{EXPORT_LABEL}{overloads}{replacement}\n");
+        let parse = mesh_parser::parse(&source);
+        assert!(parse.errors().is_empty(), "{:?}", parse.errors());
+        let result = mesh_typeck::check(&parse);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        let exports = mesh_typeck::collect_exports(&parse, &result);
+        assert_eq!(
+            exports.functions["foo__1"].ty,
+            Ty::fun(vec![expected], Ty::int())
+        );
+        assert!(!exports.function_constraints.contains_key("foo__1"));
+        assert_eq!(
+            exports.function_ownership["foo__1"],
+            [mesh_parser::ast::item::ParamOwnership::Move]
+        );
+        let local = format!("{source}fn main() do foo__1({arg})\n foo({arg}) end");
+        let result = check_source(&local);
+        assert!(result.errors.is_empty(), "{local}: {:?}", result.errors);
+
+        let mut imports = ImportContext::empty();
+        imports.module_exports.insert(
+            "Bounds".into(),
+            ModuleExports::new("Bounds".into(), &exports),
+        );
+        for (import, name) in [
+            ("from Bounds import foo__1", "foo__1"),
+            ("from Bounds import foo", "foo"),
+            ("import Bounds", "Bounds.foo"),
+        ] {
+            let source = format!("{EXPORT_LABEL}{import}\nfn main() do {name}({arg}) end");
+            let result = mesh_typeck::check_with_imports(&mesh_parser::parse(&source), &imports);
+            assert!(result.errors.is_empty(), "{source}: {:?}", result.errors);
+        }
+    }
+
+    // Reversing the declarations must replace the export with the bounded
+    // scheme, not drop the bound for all colliding names.
+    let source = format!(
+        "{EXPORT_LABEL}pub fn foo__1(xs :: List<Int>) -> Int = List.length(xs)\n{overloads}"
+    );
+    let parse = mesh_parser::parse(&source);
+    let result = mesh_typeck::check(&parse);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let exports = mesh_typeck::collect_exports(&parse, &result);
+    assert!(exports.function_constraints.contains_key("foo__1"));
+    let mut imports = ImportContext::empty();
+    imports.module_exports.insert(
+        "Bounds".into(),
+        ModuleExports::new("Bounds".into(), &exports),
+    );
+    for (import, name) in [
+        ("from Bounds import foo__1", "foo__1"),
+        ("from Bounds import foo", "foo"),
+        ("import Bounds", "Bounds.foo"),
+    ] {
+        let source = format!("{EXPORT_LABEL}{import}\nfn main() do {name}([\"ok\"]) end");
+        let result = mesh_typeck::check_with_imports(&mesh_parser::parse(&source), &imports);
+        assert!(result.errors.is_empty(), "{source}: {:?}", result.errors);
+        let source = source.replace("[\"ok\"]", "[1]");
+        let result = mesh_typeck::check_with_imports(&mesh_parser::parse(&source), &imports);
+        let [error] = &result.errors[..] else {
+            panic!("{source}: {:?}", result.errors)
+        };
+        assert!(
+            matches!(error, TypeError::TraitNotSatisfied { ty, trait_name, .. }
+            if *ty == Ty::int() && trait_name == "Label"),
+            "{error:?}"
+        );
+        let span = error.span().unwrap();
+        assert_eq!(
+            &source[u32::from(span.start()) as usize..u32::from(span.end()) as usize],
+            format!("{name}([1])")
+        );
+    }
+}
+
+#[test]
+fn exported_metadata_replacement_preserves_duplicate_diagnostics_and_current_bounds() {
+    let concat = mesh_parser::parse("pub fn count(x, y) = x <> y");
+    let original = mesh_typeck::check(&concat);
+    assert!(original.errors.is_empty(), "{:?}", original.errors);
+    let original = mesh_typeck::collect_exports(&concat, &original);
+    assert!(original.function_constraints.contains_key("count"));
+
+    for (defs, call, rejected) in [
+        (
+            "pub fn count<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)\nfn sep() = 0\npub fn count(xs :: List<Int>) -> Int = List.length(xs)",
+            "count([1])",
+            None,
+        ),
+        (
+            "pub fn count<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)\nfn sep() = 0\npub fn count(x :: Int) -> Int = x",
+            "count(1)",
+            None,
+        ),
+        (
+            "pub fn count<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)\nfn sep() = 0\npub fn count<T>(x :: T) -> Int where T: Display = 1",
+            "count(1)",
+            Some(("count(Box { n: 1 })", "Display")),
+        ),
+        (
+            "pub fn count<T>(x :: T) -> Bytes!String where T: Label = Ok(Bytes.empty())\n@export(\"c_count\")\npub fn count(request :: Bytes) -> Bytes!String do Ok(request) end",
+            "count(Bytes.empty())",
+            None,
+        ),
+        (
+            "pub fn count(x, y) = x <> y\nfn sep() = 0\npub fn count(x :: Int, y :: Int) -> Int = x + y",
+            "count(1, 2)",
+            None,
+        ),
+    ] {
+        let parse = mesh_parser::parse(&format!("{EXPORT_LABEL}{defs}"));
+        assert!(parse.errors().is_empty(), "{:?}", parse.errors());
+        let result = mesh_typeck::check(&parse);
+        assert!(matches!(&result.errors[..], [TypeError::NonConsecutiveClauses { .. }]), "{defs}: {:?}", result.errors);
+        let exports = mesh_typeck::collect_exports(&parse, &result);
+        assert_eq!(exports.function_constraints.contains_key("count"), rejected.is_some(), "{defs}");
+        let mut imports = ImportContext::empty();
+        imports.module_exports.insert("Bounds".into(), ModuleExports::new("Bounds".into(), &exports));
+        let check = |call| {
+            mesh_typeck::check_with_imports(&mesh_parser::parse(&format!("{EXPORT_LABEL}from Bounds import count\nstruct Box do n :: Int end\nfn main() do {call} end")), &imports)
+        };
+        let result = check(call);
+        assert!(result.errors.is_empty(), "{defs}: {:?}", result.errors);
+        if let Some((call, trait_name)) = rejected {
+            let result = check(call);
+            assert!(matches!(&result.errors[..], [TypeError::TraitNotSatisfied { ty, trait_name: actual, .. }]
+                if ty.to_string() == "Box" && actual == trait_name), "{:?}", result.errors);
+        }
+    }
+}
+
+#[test]
+fn proof_value_exports_have_only_their_own_metadata() {
+    let proof = r#"
+logic do
+  pub theorem two() do Nat.succ(1) == 2 end
+  proof two do refl end
+  pub theorem add_zero(n :: Nat) do n + 0 == n end
+  proof add_zero do refl end
+  theorem private_two() do 2 == 2 end
+  proof private_two do refl end
+end
+"#;
+    let source = format!("{EXPORT_LABEL}{proof}pub fn bounded<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)");
+    let parse = mesh_parser::parse(&source);
+    let result = mesh_typeck::check(&parse);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let exports = mesh_typeck::collect_exports(&parse, &result);
+    assert!(exports.function_constraints.contains_key("bounded"));
+    assert!(!exports.functions.contains_key("private_two"));
+    for name in ["two", "add_zero"] {
+        assert_eq!(exports.functions[name].ty, result.proof_values[name]);
+        assert!(!exports.function_constraints.contains_key(name));
+        assert!(!exports.function_ownership.contains_key(name));
+    }
+    let mut imports = ImportContext::empty();
+    imports.module_exports.insert(
+        "Equalities".into(),
+        ModuleExports::new("Equalities".into(), &exports),
+    );
+    let source = "from Equalities import two\nimport Equalities\nfn use_two() -> Proof<NatEq<2, 2>> = two\nfn use_add() -> Proof<NatEq<4, 4>> = Equalities.add_zero(4)\nfn shadow(two :: Int) -> Int = two";
+    let result = mesh_typeck::check_with_imports(&mesh_parser::parse(source), &imports);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+
+    // The existing duplicate-value rule prevents a theorem from taking the
+    // place of an ordinary function in the module's scope.
+    let source = format!(
+        "{EXPORT_LABEL}{proof}pub fn two<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)"
+    );
+    let parse = mesh_parser::parse(&source);
+    let result = mesh_typeck::check(&parse);
+    assert!(
+        matches!(&result.errors[..], [TypeError::DuplicateDefinition { name, .. }] if name == "two"),
+        "{:?}",
+        result.errors
+    );
+    let exports = mesh_typeck::collect_exports(&parse, &result);
+    assert!(exports.function_constraints.contains_key("two"));
+    assert!(exports.function_ownership.contains_key("two"));
+    assert!(!result.proof_values.contains_key("two"));
+}

@@ -498,7 +498,7 @@ fn enter_fn_body(
 }
 
 /// Finishes the body of `def` (the first clause of a multi-clause
-/// function): checks what the body left to check, records under `env_key`
+/// function): checks what the body left to check, records under its declaration range
 /// what it requires of the arguments of parameters whose type is still open
 /// (an operator's trait, being joinable) for calls to check, and restores
 /// the enclosing function's. Returns the body's generic decodes, which need
@@ -772,6 +772,20 @@ pub struct FnConstraints {
     concat_params: Vec<(usize, &'static str)>,
     /// During recursion the signature may not yet have its declared shape.
     provisional: bool,
+}
+
+impl FnConstraints {
+    pub(crate) fn matches_exported_signature(&self, signature: &Ty) -> bool {
+        !self.provisional
+            && self
+                .trait_bounds
+                .iter()
+                .all(|(path, _)| path.project(signature).is_some())
+            && self
+                .concat_params
+                .iter()
+                .all(|(index, _)| matches!(signature, Ty::Fun(params, _) if *index < params.len()))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -9695,15 +9709,15 @@ fn infer_fn_def(
                     .all(|param| param.type_annotation().is_some())
             })
     }) {
-        if let Some(binding) = env
-            .lookup_mut(&env_key)
-            .filter(|scheme| scheme.ty == self_var)
-        {
-            *binding = Scheme {
+        env.update_function_definition_scheme(
+            &env_key,
+            declaration,
+            &self_var,
+            Scheme {
                 vars: index_vars,
                 ty: Ty::fun(param_types.clone(), ret.clone()),
-            };
-        }
+            },
+        );
     }
 
     let enclosing = enter_fn_body(ctx, &where_constraints, &type_params);
