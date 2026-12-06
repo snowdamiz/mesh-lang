@@ -806,6 +806,145 @@ end
 }
 
 #[test]
+fn final_signature_bounds_cross_module_instantiation() {
+    let module = r#"
+pub interface Label do
+  fn label(self) -> String
+end
+impl Label for String do
+  fn label(self) -> String = self
+end
+impl Label for Bool do
+  fn label(self) -> String = "bool"
+end
+pub fn count<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)
+fn label_check<T>(x :: T) -> Int where T: Label = 1
+pub fn second_label(p) = label_check(Tuple.second(p))
+fn empty<T>() -> List<T> where T: Label = []
+pub fn relay() = empty()
+pub fn make_counter() = fn xs -> count(xs) end
+pub fn count_nonempty<T>([]) -> Int where T: Label = 0
+fn count_nonempty(xs :: List<T>) = List.length(xs)
+pub fn neighbor(xs) = List.length(xs)
+pub fn count_nonempty(a, b) = a + b
+"#;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("bounds.mpl"), module).unwrap();
+    let main = project.join("main.mpl");
+    let source = |body: &str| {
+        format!(
+        "import Bounds\nfrom Bounds import count, second_label, relay, make_counter, count_nonempty, neighbor\nfn main() do\n  {body}\nend\n"
+    )
+    };
+    let check = |body| {
+        let source = source(body);
+        std::fs::write(&main, &source).unwrap();
+        let output = Command::new(find_meshc())
+            .args(["check", "--json"])
+            .arg(&project)
+            .output()
+            .expect("meshc check");
+        (source, output)
+    };
+    for (body, call) in [
+        ("Bounds.count([1])", "Bounds.count([1])"),
+        ("count([1])", "count([1])"),
+        (
+            "Bounds.second_label((\"ok\", 1))",
+            "Bounds.second_label((\"ok\", 1))",
+        ),
+        (
+            "second_label((1, 1, \"ok\"))",
+            "second_label((1, 1, \"ok\"))",
+        ),
+        ("let xs :: List<Int> = Bounds.relay()", "Bounds.relay()"),
+        ("let xs :: List<Int> = relay()", "relay()"),
+        (
+            "let f = Bounds.make_counter()\n f([1])",
+            "Bounds.make_counter()",
+        ),
+        ("let f = make_counter()\n f([1])", "make_counter()"),
+        ("Bounds.count_nonempty([1])", "Bounds.count_nonempty([1])"),
+        ("count_nonempty([1])", "count_nonempty([1])"),
+        ("let f = count\n f([true])\n f([1])", "count"),
+    ] {
+        let (source, output) = check(body);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{body}: {stderr}");
+        let diagnostics = parse_json_diagnostics(&stderr);
+        assert_eq!(diagnostics.len(), 1, "{body}: {stderr}");
+        let error = &diagnostics[0];
+        assert_eq!(error["code"], "E0006", "{body}: {stderr}");
+        assert_eq!(
+            error["message"], "`Int` does not implement `Label`",
+            "{body}: {stderr}"
+        );
+        let span = &error["spans"][0];
+        assert_eq!(span["file"], main.to_str().unwrap(), "{body}: {stderr}");
+        let start = span["start"].as_u64().unwrap() as usize;
+        let end = span["end"].as_u64().unwrap() as usize;
+        assert!(start >= source.find("fn main()").unwrap());
+        assert_eq!(&source[start..end], call, "{body}: {stderr}");
+    }
+
+    let (_, output) = check(
+        r#"
+  Bounds.count(["a"])
+  count([true])
+  Bounds.second_label((1, "a"))
+  second_label((1, true, 2))
+  let strings :: List<String> = Bounds.relay()
+  let bools :: List<Bool> = relay()
+  let f = Bounds.make_counter()
+  f(["ok"])
+  let g = make_counter()
+  g([true])
+  Bounds.count_nonempty(["a"])
+  count_nonempty([true])
+  neighbor([1])
+  Bounds.count_nonempty(2, 3)
+  let count = fn xs -> List.length(xs) end
+  count([1])
+"#,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let valid = source(
+        r##"
+  println("#{Bounds.count(["a", "b"])}")
+  println("#{second_label((1, "ok", 2))}")
+  println("#{count_nonempty([true])}")
+  println("#{neighbor([1, 2, 3])}")
+  println("#{Bounds.count_nonempty(2, 3)}")
+"##,
+    );
+    std::fs::write(&main, valid).unwrap();
+    for opt in ["0", "2"] {
+        let executable = dir.path().join(format!("out-O{opt}"));
+        let output = Command::new(find_meshc())
+            .args(["build", "--opt-level", opt, "-o"])
+            .arg(&executable)
+            .arg(&project)
+            .output()
+            .expect("meshc build");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let output = Command::new(executable).output().expect("run");
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "2\n1\n1\n3\n5\n");
+    }
+}
+
+#[test]
 fn generic_function_specializes_per_source_type() {
     let source = r##"
 fn each<T>(xs :: List<T>) -> List<String> where T: Display do

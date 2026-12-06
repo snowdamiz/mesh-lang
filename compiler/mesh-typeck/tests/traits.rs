@@ -233,6 +233,253 @@ fn relay(xs) = count(xs)
     assert!(result.errors.is_empty(), "{:?}", result.errors);
 }
 
+const SIGNATURE_LABEL: &str = r#"
+interface Label do
+  fn label(self) -> String
+end
+impl Label for String do
+  fn label(self) -> String = self
+end
+impl Label for Bool do
+  fn label(self) -> String = "bool"
+end
+fn label_check<T>(x :: T) -> Int where T: Label = 1
+fn count<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)
+fn empty<T>() -> List<T> where T: Label = []
+"#;
+
+fn assert_signature_bound_case(
+    defs: &str,
+    good: &str,
+    bad: &str,
+    call: &str,
+    ty: Ty,
+    trait_name: &str,
+) {
+    let prelude = format!("{SIGNATURE_LABEL}{defs}\n");
+    let source = |body| format!("{prelude}fn main() do\n  {body}\nend\n");
+    let valid = check_source(&source(good));
+    assert!(valid.errors.is_empty(), "{good}: {:?}", valid.errors);
+    let invalid = source(bad);
+    let result = check_source(&invalid);
+    assert_eq!(result.errors.len(), 1, "{bad}: {:?}", result.errors);
+    let error = &result.errors[0];
+    assert!(
+        matches!(error, TypeError::TraitNotSatisfied { ty: actual, trait_name: actual_trait, .. }
+            if *actual == ty && actual_trait == trait_name),
+        "{bad}: {error:?}"
+    );
+    let span = error.span().expect("call span");
+    let start = u32::from(span.start()) as usize;
+    let end = u32::from(span.end()) as usize;
+    assert!(start >= prelude.len(), "{bad}: {error:?}");
+    assert_eq!(&invalid[start..end], call, "{bad}");
+}
+
+#[test]
+fn inferred_tuple_bounds_follow_element_roles() {
+    assert_signature_bound_case(
+        "fn double_first(p) do let a = Tuple.first(p)\n a + a end",
+        "double_first((1, \"hello\"))",
+        "double_first((\"hello\", 1))",
+        "double_first((\"hello\", 1))",
+        Ty::string(),
+        "Add",
+    );
+    let defs = r#"
+fn first_label(p) = label_check(Tuple.first(p))
+fn second_label(p) = label_check(Tuple.second(p))
+fn nth_label(p) = label_check(Tuple.nth(p, 1))
+fn nested(p) = first_label(Tuple.second(p))
+fn extend_row(p) do
+  let third = Tuple.nth(p, 2)
+  second_label(p)
+end
+"#;
+    for (good, bad) in [
+        ("first_label((\"ok\", 1))", "first_label((1, \"ok\"))"),
+        ("second_label((1, \"ok\"))", "second_label((\"ok\", 1))"),
+        (
+            "second_label((1, \"ok\", 1))",
+            "second_label((1, 1, \"ok\"))",
+        ),
+        ("nth_label((1, \"ok\", 1))", "nth_label((1, 1, \"ok\"))"),
+        ("nested((1, (\"ok\", 1)))", "nested((1, (1, \"ok\")))"),
+        ("extend_row((1, \"ok\", 1))", "extend_row((1, 1, \"ok\"))"),
+    ] {
+        assert_signature_bound_case(defs, good, bad, bad, Ty::int(), "Label");
+    }
+}
+
+#[test]
+fn inferred_result_and_returned_callable_bounds_survive() {
+    let defs = r#"
+fn relay() = empty()
+fn relay2() = relay()
+fn declared_result<T>() -> List<T> where T: Label = relay2()
+fn early(flag) do
+  if flag do
+    return relay()
+  end
+  []
+end
+fn make_counter() = fn xs -> count(xs) end
+fn make_named() = count
+"#;
+    for (good, bad, call) in [
+        (
+            "let xs :: List<String> = relay()",
+            "let xs :: List<Int> = relay()",
+            "relay()",
+        ),
+        (
+            "let xs :: List<Bool> = relay2()",
+            "let xs :: List<Int> = relay2()",
+            "relay2()",
+        ),
+        (
+            "let xs :: List<String> = declared_result()",
+            "let xs :: List<Int> = declared_result()",
+            "declared_result()",
+        ),
+        (
+            "let xs :: List<String> = early(true)",
+            "let xs :: List<Int> = early(true)",
+            "early(true)",
+        ),
+        (
+            "let f = make_counter()\n f([\"ok\"])",
+            "let f = make_counter()\n f([1])",
+            "make_counter()",
+        ),
+        (
+            "make_counter()([true])",
+            "make_counter()([1])",
+            "make_counter()",
+        ),
+        (
+            "let f = make_named()\n f([true])",
+            "let f = make_named()\n f([1])",
+            "make_named()",
+        ),
+    ] {
+        assert_signature_bound_case(defs, good, bad, call, Ty::int(), "Label");
+    }
+    let good = format!("{SIGNATURE_LABEL}{defs}fn main() do\n let a :: List<String> = relay2()\n let b :: List<Bool> = relay2()\n let f = count\n f([\"ok\"])\n f([true])\nend");
+    let result = check_source(&good);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let wrong = format!(
+        "{SIGNATURE_LABEL}{defs}fn main() do\n let x :: String = make_counter()([\"ok\"])\nend"
+    );
+    let result = check_source(&wrong);
+    assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+    assert!(matches!(result.errors[0], TypeError::Mismatch { .. }));
+}
+
+#[test]
+fn later_clause_annotations_publish_declared_bounds() {
+    let defs = r#"
+fn count_nonempty<T>([]) -> Int where T: Label = 0
+fn count_nonempty(xs :: List<T>) = List.length(xs)
+fn relay_clause(xs) = count_nonempty(xs)
+"#;
+    for (good, bad, call) in [
+        (
+            "count_nonempty([\"a\"])\n count_nonempty([true])",
+            "count_nonempty([1])",
+            "count_nonempty([1])",
+        ),
+        (
+            "let xs :: List<String> = []\n count_nonempty(xs)",
+            "let xs :: List<Int> = []\n count_nonempty(xs)",
+            "count_nonempty(xs)",
+        ),
+        (
+            "relay_clause([true])",
+            "relay_clause([1])",
+            "relay_clause([1])",
+        ),
+    ] {
+        assert_signature_bound_case(defs, good, bad, call, Ty::int(), "Label");
+    }
+    let repeated = defs.replace("fn count_nonempty(xs", "fn count_nonempty<T>(xs");
+    assert_signature_bound_case(
+        &repeated,
+        "count_nonempty([true])",
+        "count_nonempty([1])",
+        "count_nonempty([1])",
+        Ty::int(),
+        "Label",
+    );
+    let warning = check_source(&format!(
+        "{SIGNATURE_LABEL}{repeated}fn main() do count_nonempty([true]) end"
+    ));
+    assert!(warning.warnings.iter().any(|w| matches!(w, TypeError::NonFirstClauseAnnotation { what, .. } if what == "generic parameters")));
+    let bad = format!(
+        "{SIGNATURE_LABEL}{defs}fn unbounded<T>(xs :: List<T>) -> Int = count_nonempty(xs)"
+    );
+    let result = check_source(&bad);
+    assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+    assert!(
+        matches!(&result.errors[0], TypeError::UnboundedTypeParam { param, trait_name, .. } if param == "T" && trait_name == "Label")
+    );
+}
+
+#[test]
+fn final_signature_bounds_preserve_polymorphic_function_values_and_other_roles() {
+    let defs = r#"
+fn repeated<T, U>(x :: List<T>, y :: T, z :: U) -> T where T: Label = y
+fn second<A, B>(x :: (A, B)) -> Int where B: Label = 1
+fn empty_relay() = empty()
+fn via<T>(xs :: List<T>) -> Int where T: Label = count(xs)
+"#;
+    for (good, bad, call) in [
+        (
+            "repeated([\"ok\"], \"yes\", 1)",
+            "repeated([1], 1, \"yes\")",
+            "repeated([1], 1, \"yes\")",
+        ),
+        (
+            "second((1, \"ok\"))",
+            "second((\"ok\", 1))",
+            "second((\"ok\", 1))",
+        ),
+        (
+            "let f = count\n f([\"ok\"])\n f([true])",
+            "let f = count\n f([\"ok\"])\n f([1])",
+            "count",
+        ),
+        ("[\"ok\"] |> via", "[1] |> via", "via"),
+        (
+            "let xs :: List<Bool> = empty_relay()",
+            "let xs :: List<Int> = empty_relay()",
+            "empty_relay()",
+        ),
+    ] {
+        assert_signature_bound_case(defs, good, bad, call, Ty::int(), "Label");
+    }
+    let source = format!("{SIGNATURE_LABEL}{defs}fn unbounded<T>() -> List<T> = empty_relay()");
+    let result = check_source(&source);
+    assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+    assert!(
+        matches!(&result.errors[0], TypeError::UnboundedTypeParam { param, trait_name, .. } if param == "T" && trait_name == "Label")
+    );
+
+    let source = format!(
+        "{SIGNATURE_LABEL}fn early_concrete(flag) do\n  if flag do return empty() end\n  [1]\nend"
+    );
+    let result = check_source(&source);
+    assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+    assert!(
+        matches!(&result.errors[0], TypeError::TraitNotSatisfied { ty, trait_name, .. } if *ty == Ty::int() && trait_name == "Label")
+    );
+    let span = result.errors[0].span().unwrap();
+    assert_eq!(
+        &source[u32::from(span.start()) as usize..u32::from(span.end()) as usize],
+        "empty()"
+    );
+}
+
 /// 7. Multiple constraints on same type param.
 #[test]
 fn test_multiple_where_constraints() {

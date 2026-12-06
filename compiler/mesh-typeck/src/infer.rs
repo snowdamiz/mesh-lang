@@ -511,11 +511,13 @@ fn finish_fn_body(
     where_constraints: &[(String, String)],
     type_params: &FxHashMap<String, Ty>,
     param_types: &[Ty],
+    signature: Option<&Ty>,
+    self_var: Ty,
     env_key: &str,
     fn_constraints: &mut FxHashMap<String, FnConstraints>,
     type_registry: &TypeRegistry,
     trait_registry: &TraitRegistry,
-) -> Vec<(Ty, TextRange)> {
+) -> Result<Vec<(Ty, TextRange)>, TypeError> {
     ctx.where_bounds = enclosing.where_bounds;
     let open_decodes = std::mem::replace(&mut ctx.open_decodes, enclosing.open_decodes);
     let operand_traits = std::mem::replace(&mut ctx.operand_traits, enclosing.operand_traits);
@@ -524,6 +526,12 @@ fn finish_fn_body(
     let pending_fields = std::mem::replace(&mut ctx.pending_fields, enclosing.pending_fields);
     let unresolved = resolve_pending_fields(ctx, type_registry, pending_fields, false);
     ctx.pending_fields.extend(unresolved);
+    // Recursive calls and the completed return type must settle the signature
+    // before the remaining body requirements are classified.
+    let self_check = signature
+        .map(|signature| ctx.unify(self_var, signature.clone(), ConstraintOrigin::Builtin))
+        .transpose();
+    ctx.settle_nat_constraints_since(0);
     let concat = std::mem::replace(&mut ctx.concat_operands, enclosing.concat_operands);
     let unresolved_concat = check_concat_operands(ctx, concat, type_params);
     let inferred_bounds = check_type_param_bounds(
@@ -537,15 +545,6 @@ fn finish_fn_body(
         let ty = ctx.resolve(ty.clone());
         (0..param_types.len()).find(|&i| ctx.resolve(param_types[i].clone()) == ty)
     };
-    let mut inferred = Vec::new();
-    if !inferred_bounds.is_empty() {
-        let signature = ctx.resolve(Ty::fun(param_types.to_vec(), Ty::Never));
-        for (ty, trait_name) in inferred_bounds {
-            if let Some(path) = signature_type_path(&signature, &ctx.resolve(ty)) {
-                inferred.push((path, trait_name));
-            }
-        }
-    }
     let mut concat_params = Vec::new();
     for (ty, op, _) in &unresolved_concat {
         if let Some(index) = param_of(ctx, ty) {
@@ -553,21 +552,46 @@ fn finish_fn_body(
         }
     }
     ctx.concat_operands.extend(unresolved_concat);
-    if !inferred.is_empty() || !concat_params.is_empty() {
-        let entry = fn_constraints
-            .entry(env_key.to_string())
-            .or_insert_with(|| FnConstraints {
-                trait_bounds: Vec::new(),
-                concat_params: Vec::new(),
-            });
-        entry.trait_bounds.extend(inferred);
-        entry.concat_params.extend(concat_params);
+    // Replace the provisional declaration with requirements of the exact
+    // completed signature, including bounds introduced by later clauses.
+    if let Some(signature) = signature.filter(|_| self_check.is_ok()) {
+        let trait_bounds = if where_constraints.is_empty() && inferred_bounds.is_empty() {
+            Vec::new()
+        } else {
+            let signature = ctx.resolve(signature.clone());
+            let mut bounds =
+                FnConstraints::declared_bounds(ctx, where_constraints, type_params, &signature);
+            for (ty, trait_name) in inferred_bounds {
+                if let Some(path) = SignatureLocation::find(&signature, &ctx.resolve(ty)) {
+                    let bound = (path, trait_name);
+                    if !bounds.contains(&bound) {
+                        bounds.push(bound);
+                    }
+                }
+            }
+            bounds
+        };
+        if trait_bounds.is_empty() && concat_params.is_empty() {
+            fn_constraints.remove(env_key);
+        } else {
+            fn_constraints.insert(
+                env_key.to_string(),
+                FnConstraints {
+                    trait_bounds,
+                    concat_params,
+                    provisional: false,
+                },
+            );
+        }
+    } else {
+        fn_constraints.remove(env_key);
     }
     check_rigid_type_params(ctx, def, type_params);
     check_default_calls(ctx, type_params, trait_registry, default_calls);
     check_impl_choices(ctx, impl_choices);
     ctx.rigid_params = enclosing.rigid_params;
-    open_decodes
+    self_check?;
+    Ok(open_decodes)
 }
 
 /// What the Eq, Ord, Display and Debug `type_name` derives need of its
@@ -681,7 +705,7 @@ fn check_open_decodes(ctx: &mut InferCtx, decodes: Vec<(Ty, TextRange)>, signatu
 /// where-clause, the traits its body needs of parameters it leaves open,
 /// being joinable), required of `params`: a call's argument types, or the
 /// parameter types of the function used as a value. Trait bounds use the
-/// instantiated `signature`, including its result for declared bounds. Checked once the
+/// instantiated `signature`, including its result. Checked once the
 /// enclosing function is done, or handed on to its own callers when a type
 /// is open there too. `span` is the call's, or the function value's.
 fn require_constraints(
@@ -696,14 +720,20 @@ fn require_constraints(
         param_idx: 0,
     };
     if !constraints.trait_bounds.is_empty() {
-        let signature = ctx.resolve(signature.clone());
+        // For published functions the caller supplies the instantiated
+        // signature before argument unification. Its projected variables
+        // still refer to that same instance in the unification table.
+        let provisional_signature = constraints
+            .provisional
+            .then(|| ctx.resolve(signature.clone()));
+        let signature = provisional_signature.as_ref().unwrap_or(signature);
         for (path, trait_name) in &constraints.trait_bounds {
-            if let Some(ty) = path
-                .iter()
-                .try_fold(&signature, |ty, &index| ty.parts().nth(index))
-            {
-                ctx.operand_traits
-                    .push((ty.clone(), trait_name.clone(), origin.clone()));
+            match path.project(signature) {
+                Some(ty) => ctx
+                    .operand_traits
+                    .push((ty, trait_name.clone(), origin.clone())),
+                None if constraints.provisional || !ctx.errors.is_empty() => {}
+                None => panic!("published trait bound has no subject in {signature:?}: {path:?}"),
             }
         }
     }
@@ -770,36 +800,154 @@ fn is_called(expr: &Expr) -> bool {
 /// `check_call`): exported with its scheme, for calls from other modules.
 #[derive(Clone, Debug)]
 pub struct FnConstraints {
-    /// Each declared or inferred bound's path through the function
-    /// signature's `Ty::parts` to an occurrence of the bounded type
-    /// variable, and its trait. The same path identifies the specialized
-    /// type at every use.
-    trait_bounds: Vec<(Vec<usize>, String)>,
+    trait_bounds: Vec<(SignatureLocation, String)>,
     /// Parameters, by index, that the body joins with `<>` or `++`.
     concat_params: Vec<(usize, &'static str)>,
+    /// During recursion the signature may not yet have its declared shape.
+    provisional: bool,
 }
 
-fn signature_type_path(ty: &Ty, param: &Ty) -> Option<Vec<usize>> {
-    fn find_path(ty: &Ty, param: &Ty, path: &mut Vec<usize>) -> bool {
-        if ty == param {
-            return true;
-        }
-        for (index, part) in ty.parts().enumerate() {
-            path.push(index);
-            if find_path(part, param, path) {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SignatureLocation(Vec<SignatureStep>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SignatureStep {
+    Parameter(usize),
+    Result,
+    ApplicationArgument(usize),
+    TupleElement(usize),
+    TupleRest(usize),
+}
+
+impl SignatureLocation {
+    fn find(signature: &Ty, variable: &Ty) -> Option<Self> {
+        fn visit(ty: &Ty, variable: &Ty, path: &mut Vec<SignatureStep>) -> bool {
+            if ty == variable {
                 return true;
             }
-            path.pop();
+            let mut child = |step, part| {
+                path.push(step);
+                if visit(part, variable, path) {
+                    return true;
+                }
+                path.pop();
+                false
+            };
+            if let Some((elems, tail)) = ty.as_tuple_row() {
+                return elems
+                    .iter()
+                    .enumerate()
+                    .any(|(i, elem)| child(SignatureStep::TupleElement(i), elem))
+                    || child(SignatureStep::TupleRest(elems.len()), tail);
+            }
+            match ty {
+                Ty::Fun(params, result) => {
+                    params
+                        .iter()
+                        .enumerate()
+                        .any(|(i, param)| child(SignatureStep::Parameter(i), param))
+                        || child(SignatureStep::Result, result)
+                }
+                Ty::App(_, args) => args
+                    .iter()
+                    .enumerate()
+                    .any(|(i, arg)| child(SignatureStep::ApplicationArgument(i), arg)),
+                Ty::Tuple(elems) => elems
+                    .iter()
+                    .enumerate()
+                    .any(|(i, elem)| child(SignatureStep::TupleElement(i), elem)),
+                Ty::Var(_) | Ty::Con(_) | Ty::Nat(_) | Ty::Never => false,
+            }
         }
-        false
+        if !matches!(variable, Ty::Var(_)) {
+            return None;
+        }
+        let mut path = Vec::new();
+        if !visit(signature, variable, &mut path) {
+            return None;
+        }
+        let location = Self(path);
+        assert_eq!(location.project(signature).as_ref(), Some(variable));
+        Some(location)
     }
 
-    let mut path = Vec::new();
-    find_path(ty, param, &mut path).then_some(path)
+    fn project(&self, signature: &Ty) -> Option<Ty> {
+        fn element(ty: &Ty, index: usize) -> Option<&Ty> {
+            if let Some((elems, tail)) = ty.as_tuple_row() {
+                return if index < elems.len() {
+                    elems.get(index)
+                } else {
+                    element(tail, index - elems.len())
+                };
+            }
+            match ty {
+                Ty::Tuple(elems) => elems.get(index),
+                _ => None,
+            }
+        }
+        fn rest(ty: &Ty, prefix: usize) -> Option<Ty> {
+            if let Some((elems, tail)) = ty.as_tuple_row() {
+                return match prefix.cmp(&elems.len()) {
+                    std::cmp::Ordering::Less => {
+                        Some(Ty::tuple_row(elems[prefix..].to_vec(), tail.clone()))
+                    }
+                    std::cmp::Ordering::Equal => Some(tail.clone()),
+                    std::cmp::Ordering::Greater => rest(tail, prefix - elems.len()),
+                };
+            }
+            match ty {
+                Ty::Tuple(elems) => Some(Ty::Tuple(elems.get(prefix..)?.to_vec())),
+                _ => None,
+            }
+        }
+        fn follow(ty: &Ty, path: &[SignatureStep]) -> Option<Ty> {
+            let Some((step, remaining)) = path.split_first() else {
+                return Some(ty.clone());
+            };
+            let part = match (step, ty) {
+                (SignatureStep::Parameter(i), Ty::Fun(params, _)) => params.get(*i)?,
+                (SignatureStep::Result, Ty::Fun(_, result)) => result,
+                (SignatureStep::ApplicationArgument(i), Ty::App(_, args))
+                    if ty.as_tuple_row().is_none() =>
+                {
+                    args.get(*i)?
+                }
+                (SignatureStep::TupleElement(i), _) => element(ty, *i)?,
+                (SignatureStep::TupleRest(prefix), _) => {
+                    return follow(&rest(ty, *prefix)?, remaining)
+                }
+                _ => return None,
+            };
+            follow(part, remaining)
+        }
+        follow(signature, &self.0)
+    }
 }
 
 impl FnConstraints {
-    fn declared(
+    fn declared_bounds(
+        ctx: &mut InferCtx,
+        where_constraints: &[(String, String)],
+        type_params: &FxHashMap<String, Ty>,
+        signature: &Ty,
+    ) -> Vec<(SignatureLocation, String)> {
+        let mut bounds = Vec::new();
+        for (name, trait_name) in where_constraints {
+            let Some(param) = type_params.get(name) else {
+                continue;
+            };
+            if let Some(location) = SignatureLocation::find(signature, &ctx.resolve(param.clone()))
+            {
+                let bound = (location, trait_name.clone());
+                if !bounds.contains(&bound) {
+                    bounds.push(bound);
+                }
+            }
+        }
+        bounds
+    }
+
+    fn provisional(
         ctx: &mut InferCtx,
         where_constraints: &[(String, String)],
         type_params: &FxHashMap<String, Ty>,
@@ -810,19 +958,10 @@ impl FnConstraints {
             params.to_vec(),
             result.cloned().unwrap_or(Ty::Never),
         ));
-        let trait_bounds = where_constraints
-            .iter()
-            .filter_map(|(name, trait_name)| {
-                let param = ctx.resolve(type_params.get(name)?.clone());
-                if !matches!(param, Ty::Var(_)) {
-                    return None;
-                }
-                signature_type_path(&signature, &param).map(|path| (path, trait_name.clone()))
-            })
-            .collect();
         Self {
-            trait_bounds,
+            trait_bounds: Self::declared_bounds(ctx, where_constraints, type_params, &signature),
             concat_params: Vec::new(),
+            provisional: true,
         }
     }
 }
@@ -5471,16 +5610,16 @@ fn infer_with_imports_impl(
     type_registry.propagate_resource_containment();
     trait_registry.set_plaintext_types(type_registry.plaintext_types.clone());
 
+    // Group consecutive same-name, same-arity FnDef items.
+    let grouped = group_multi_clause_fns(items_for_grouping);
     check_annotation_types(
         &mut ctx,
         tree.syntax(),
         &type_registry,
         &builtin_types,
         import_ctx,
+        &grouped,
     );
-
-    // Group consecutive same-name, same-arity FnDef items.
-    let grouped = group_multi_clause_fns(items_for_grouping);
 
     // Check for non-consecutive same-name function definitions.
     check_non_consecutive_clauses(&grouped, &mut ctx);
@@ -6721,7 +6860,7 @@ fn infer_multi_clause_fn(
     let mut arm_has_guard: Vec<bool> = Vec::new();
     let mut arm_spans: Vec<TextRange> = Vec::new();
 
-    for (clause_idx, clause) in clauses.iter().enumerate() {
+    for clause in clauses {
         env.push_scope();
 
         // Insert type params into scope.
@@ -6737,10 +6876,10 @@ fn infer_multi_clause_fn(
             type_registry,
         )?);
 
-        if clause_idx == 0 && !where_constraints.is_empty() {
+        if !where_constraints.is_empty() {
             fn_constraints.insert(
                 env_key.clone(),
-                FnConstraints::declared(
+                FnConstraints::provisional(
                     ctx,
                     &where_constraints,
                     &type_params,
@@ -6823,6 +6962,16 @@ fn infer_multi_clause_fn(
         env.pop_scope();
     }
 
+    // Each clause joined its body's type in. Finish joining early returns
+    // before publishing the function's requirements.
+    let returns = ctx.pop_fn_return_type();
+    let result_ty = join_returns(ctx, result_ty.expect("a function has a clause"), returns);
+    let fn_ty = result_ty.map(|result| {
+        Ty::fun(
+            param_types.clone(),
+            return_type_annotation.unwrap_or(result),
+        )
+    });
     let open_decodes = finish_fn_body(
         ctx,
         enclosing,
@@ -6830,19 +6979,15 @@ fn infer_multi_clause_fn(
         &where_constraints,
         &type_params,
         &param_types,
+        fn_ty.as_ref().ok(),
+        self_var,
         &env_key,
         fn_constraints,
         type_registry,
         trait_registry,
-    );
-    // Each clause joined its body's type in.
-    let mut result_ty = result_ty.expect("a function has a clause");
-    for early in ctx.pop_fn_return_type() {
-        join_early_return(ctx, &mut result_ty, early)?;
-    }
-    let signature = Ty::Fun(param_types.clone(), Box::new(result_ty.clone()));
-    ctx.settle_nat_constraints_since(0);
-    check_open_decodes(ctx, open_decodes, &signature);
+    )?;
+    let fn_ty = fn_ty?;
+    check_open_decodes(ctx, open_decodes, &fn_ty);
 
     // ── Step 4: Exhaustiveness and redundancy checking ─────────────────
 
@@ -6869,12 +7014,6 @@ fn infer_multi_clause_fn(
 
     // ── Step 5: Build function type and register ───────────────────────
 
-    let ret_ty = return_type_annotation.unwrap_or(result_ty);
-    let fn_ty = Ty::Fun(param_types, Box::new(ret_ty));
-
-    ctx.unify(self_var, fn_ty.clone(), ConstraintOrigin::Builtin)?;
-
-    ctx.settle_nat_constraints_since(0);
     ctx.leave_level();
     let scheme = ctx.generalize(fn_ty.clone());
     if let Some(pre_var) = pre_registered {
@@ -7914,7 +8053,21 @@ fn check_annotation_types(
     type_registry: &TypeRegistry,
     builtin_types: &FxHashSet<String>,
     import_ctx: &ImportContext,
+    grouped: &[GroupedItem],
 ) {
+    // A later clause shares the first clause's generic scope. Use the same
+    // grouping as inference, including its name and arity boundaries.
+    let mut clause_generics = FxHashMap::default();
+    for item in grouped {
+        if let GroupedItem::MultiClause { clauses } = item {
+            let params = generic_param_names(clauses[0].syntax());
+            if !params.is_empty() {
+                for clause in &clauses[1..] {
+                    clause_generics.insert(clause.syntax().text_range(), params.clone());
+                }
+            }
+        }
+    }
     let annotations = root.descendants().filter(|n| {
         n.kind() == SyntaxKind::TYPE_ANNOTATION
             && !n
@@ -7950,8 +8103,14 @@ fn check_annotation_types(
                 _ => after_dot = false,
             }
         }
+        let inherited = ann
+            .ancestors()
+            .find(|node| node.kind() == SyntaxKind::FN_DEF)
+            .and_then(|clause| clause_generics.get(&clause.text_range()));
         for (name, span) in names {
-            if !names_a_type(&name, &ann, type_registry, builtin_types, import_ctx) {
+            if !inherited.is_some_and(|params| params.contains(&name))
+                && !names_a_type(&name, &ann, type_registry, builtin_types, import_ctx)
+            {
                 ctx.unknown_types.insert(name.clone());
                 let suggestion = if let Some((module, short)) = name.rsplit_once('.') {
                     import_ctx
@@ -7973,6 +8132,7 @@ fn check_annotation_types(
                     let params: Vec<_> = ann
                         .ancestors()
                         .flat_map(|item| generic_param_names(&item))
+                        .chain(inherited.into_iter().flatten().cloned())
                         .collect();
                     closest_name(
                         &name,
@@ -9488,7 +9648,7 @@ fn infer_fn_def(
     if !where_constraints.is_empty() {
         fn_constraints.insert(
             env_key.clone(),
-            FnConstraints::declared(
+            FnConstraints::provisional(
                 ctx,
                 &where_constraints,
                 &type_params,
@@ -9567,6 +9727,11 @@ fn infer_fn_def(
     if let Some(ref ret_ann) = return_type_annotation {
         let _ = ctx.unify(ret_ann.clone(), body_ty.clone(), origin);
     }
+    let ret_ty = match return_type_annotation {
+        Some(ret_ann) => Ok(ret_ann),
+        None => join_returns(ctx, body_ty, returns),
+    };
+    let fn_ty = ret_ty.map(|ret_ty| Ty::fun(param_types.clone(), ret_ty));
     let open_decodes = finish_fn_body(
         ctx,
         enclosing,
@@ -9574,6 +9739,8 @@ fn infer_fn_def(
         &where_constraints,
         &type_params,
         &param_types,
+        fn_ty.as_ref().ok(),
+        self_var,
         &env_key,
         fn_constraints,
         type_registry,
@@ -9581,18 +9748,9 @@ fn infer_fn_def(
     );
 
     env.pop_scope();
+    let fn_ty = fn_ty?;
+    check_open_decodes(ctx, open_decodes?, &fn_ty);
 
-    let ret_ty = match return_type_annotation {
-        Some(ret_ann) => ret_ann,
-        None => join_returns(ctx, body_ty, returns)?,
-    };
-    let fn_ty = Ty::Fun(param_types, Box::new(ret_ty));
-    ctx.settle_nat_constraints_since(0);
-    check_open_decodes(ctx, open_decodes, &fn_ty);
-
-    ctx.unify(self_var, fn_ty.clone(), ConstraintOrigin::Builtin)?;
-
-    ctx.settle_nat_constraints_since(0);
     ctx.leave_level();
     let scheme = ctx.generalize(fn_ty.clone());
 
@@ -17797,6 +17955,109 @@ fn infer_json_expr(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signature_locations_survive_tuple_row_specialization_and_export() {
+        let mut ctx = InferCtx::new();
+        ctx.enter_level();
+        let first = ctx.fresh_var();
+        let second = ctx.fresh_var();
+        let tail = ctx.fresh_var();
+        let result = ctx.fresh_var();
+        let signature = Ty::fun(
+            vec![Ty::tuple_row(
+                vec![first.clone(), second.clone()],
+                tail.clone(),
+            )],
+            Ty::fun(vec![Ty::list(first.clone())], result.clone()),
+        );
+        let first_path = SignatureLocation::find(&signature, &first).unwrap();
+        let second_path = SignatureLocation::find(&signature, &second).unwrap();
+        let tail_path = SignatureLocation::find(&signature, &tail).unwrap();
+        let result_path = SignatureLocation::find(&signature, &result).unwrap();
+        let callback_arg = SignatureLocation(vec![
+            SignatureStep::Result,
+            SignatureStep::Parameter(0),
+            SignatureStep::ApplicationArgument(0),
+        ]);
+
+        ctx.leave_level();
+        let scheme = ctx.generalize(signature.clone());
+        let instance = ctx.instantiate(&scheme);
+        let first_handle = first_path.project(&instance).unwrap();
+        let second_handle = second_path.project(&instance).unwrap();
+        let tail_handle = tail_path.project(&instance).unwrap();
+        assert_ne!(first_handle, second_handle);
+        assert_eq!(callback_arg.project(&instance), Some(first_handle.clone()));
+
+        let concrete = Ty::fun(
+            vec![Ty::Tuple(vec![Ty::int(), Ty::string(), Ty::bool()])],
+            Ty::fun(vec![Ty::list(Ty::int())], Ty::bool()),
+        );
+        ctx.unify(
+            instance.clone(),
+            concrete.clone(),
+            ConstraintOrigin::Builtin,
+        )
+        .unwrap();
+        let normalized = ctx.resolve(instance);
+        for (path, handle, expected) in [
+            (&first_path, first_handle, Ty::int()),
+            (&second_path, second_handle, Ty::string()),
+            (&tail_path, tail_handle, Ty::Tuple(vec![Ty::bool()])),
+        ] {
+            assert_eq!(ctx.resolve(handle), expected);
+            assert_eq!(path.project(&normalized), Some(expected));
+        }
+        assert_eq!(callback_arg.project(&normalized), Some(Ty::int()));
+        assert_eq!(result_path.project(&normalized), Some(Ty::bool()));
+
+        let exported = Scheme::normalize_from_ty(signature);
+        let mut importer = InferCtx::new();
+        let _ = importer.fresh_var(); // The exporting context's variable IDs are not shared.
+        let instance = importer.instantiate(&exported);
+        let closed = Ty::fun(
+            vec![Ty::Tuple(vec![Ty::bool(), Ty::string()])],
+            Ty::fun(vec![Ty::list(Ty::bool())], Ty::int()),
+        );
+        importer
+            .unify(instance.clone(), closed, ConstraintOrigin::Builtin)
+            .unwrap();
+        let normalized = importer.resolve(instance);
+        assert_eq!(first_path.project(&normalized), Some(Ty::bool()));
+        assert_eq!(second_path.project(&normalized), Some(Ty::string()));
+        assert_eq!(tail_path.project(&normalized), Some(Ty::Tuple(vec![])));
+        assert_eq!(result_path.project(&normalized), Some(Ty::int()));
+    }
+
+    #[test]
+    fn signature_locations_distinguish_tuple_suffixes_and_application_arguments() {
+        let a = Ty::Var(TyVar(0));
+        let b = Ty::Var(TyVar(1));
+        let tail = Ty::Var(TyVar(2));
+        let nested = Ty::tuple_row(
+            vec![a.clone()],
+            Ty::tuple_row(vec![b.clone()], tail.clone()),
+        );
+        let flat = nested.clone().normalize_tuple_row();
+        let element = SignatureLocation::find(&nested, &b).unwrap();
+        let rest = SignatureLocation::find(&nested, &tail).unwrap();
+        assert_eq!(element.project(&flat), Some(b.clone()));
+        assert_eq!(rest.project(&flat), Some(tail.clone()));
+        let longer = Ty::tuple_row(vec![a, b, Ty::bool()], tail.clone());
+        assert_eq!(
+            rest.project(&longer),
+            Some(Ty::tuple_row(vec![Ty::bool()], tail))
+        );
+        let first_arg = SignatureLocation(vec![SignatureStep::ApplicationArgument(0)]);
+        let first_element = SignatureLocation(vec![SignatureStep::TupleElement(0)]);
+        let first_rest = SignatureLocation(vec![SignatureStep::TupleRest(0)]);
+        assert_eq!(first_arg.project(&flat), None);
+        assert_eq!(first_element.project(&Ty::list(Ty::int())), None);
+        assert_eq!(first_rest.project(&Ty::list(Ty::int())), None);
+        assert_eq!(SignatureLocation::find(&flat, &Ty::Var(TyVar(99))), None);
+        assert_eq!(SignatureLocation::find(&flat, &Ty::int()), None);
+    }
 
     #[test]
     fn ordinary_if_branches_restore_local_frame() {
