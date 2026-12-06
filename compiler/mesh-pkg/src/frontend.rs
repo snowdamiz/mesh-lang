@@ -193,7 +193,7 @@ pub fn check(target: Target<'_>, options: &CheckOptions<'_>) -> Frontend {
         Target::Source { path, text } => load_source(path, text),
     };
     match loaded {
-        Ok(loaded) => analyze(loaded, options),
+        Ok(loaded) => analyze(loaded, options.test_builtins),
         Err(diagnostic) => load_failure(diagnostic),
     }
 }
@@ -257,13 +257,64 @@ pub fn register_frozen_worker_original(
     }
 }
 
+/// Terminal diagnostics of the original ordinary frontend only. Neither a
+/// successful frontend nor a source block completes project preparation.
+#[derive(Debug, PartialEq)]
+pub enum WorkerOriginalFrontend {
+    Finished(Vec<Diagnostic>),
+    BlockedBySource(Vec<Diagnostic>),
+    DeferredUncontrolledWork,
+    Stopped(WorkStopped),
+}
+
+/// Original-only diagnostic entry for an approved isolated worker. The caller
+/// must own the process lifetime and enforce its deadline and cancellation:
+/// parsing, graph linking and semantic analysis are not cooperative. The
+/// controlled ledger accounts for the saved lock and original module inputs,
+/// not compiler internals.
+/// This entry never stages tests, discovers project files or returns analysis.
+pub fn check_frozen_worker_original(
+    frozen: &FrozenProject,
+    work: &WorkControl<'_>,
+) -> WorkerOriginalFrontend {
+    if work.remaining_allowance().is_none() {
+        return WorkerOriginalFrontend::DeferredUncontrolledWork;
+    }
+    let result = match register_frozen_modules_with_lock(
+        frozen,
+        &frozen.modules()[frozen.root()],
+        None,
+        work,
+    ) {
+        Ok(registered) => {
+            finish_frozen_frontend(frozen, registered, None, work).map_err(DiscoveryError::Stopped)
+        }
+        Err(error) => Err(error),
+    };
+    let outcome = match result {
+        Ok(frontend) if frontend.has_errors() => {
+            WorkerOriginalFrontend::BlockedBySource(frontend.diagnostics)
+        }
+        Ok(frontend) => WorkerOriginalFrontend::Finished(frontend.diagnostics),
+        Err(DiscoveryError::Rule(diagnostic)) => {
+            WorkerOriginalFrontend::BlockedBySource(vec![diagnostic])
+        }
+        Err(DiscoveryError::Stopped(reason)) => WorkerOriginalFrontend::Stopped(reason),
+    };
+    // A stop wins even over source diagnostics or an empty successful result.
+    match work.checkpoint() {
+        Ok(()) => outcome,
+        Err(reason) => WorkerOriginalFrontend::Stopped(reason),
+    }
+}
+
 /// Check the ordinary frontend against only the immutable captured inputs.
 /// The disk frontend and this path share file registration, parsing, linking,
 /// contextual owner selection, test transformation and semantic analysis.
 ///
 /// Currently only file registration is cooperative. An editor policy may
 /// reach that boundary but must not start the parser/linker or type checker;
-/// full checked results are available only under the unrestricted CLI policy.
+/// this entry returns full checked results only under the unrestricted CLI policy.
 /// This is never CLI test staging, build preparation or proof validation.
 pub fn check_frozen(
     frozen: &FrozenProject,
@@ -297,25 +348,18 @@ pub fn check_frozen(
     } else {
         None
     };
-    // The CLI's native-binding resolver parses the saved root lock even
-    // for an ordinary path-only project. It does not use lock pins to
-    // select path dependencies. Reuse that parser, without invoking native
-    // resolution or reading a second lock. Lock parsing is not admitted
-    // under the editor policy.
-    if work.remaining_allowance().is_none() {
-        if let Some(lock) = frozen.input(&root.join("mesh.lock")) {
-            if let Err(diagnostic) = crate::Lockfile::from_source(&lock.source_file()) {
-                return Ok(load_failure(diagnostic));
-            }
-        }
-    }
     let entry_file = frozen.entry().map(|entry| root.join(entry));
     let entry_override = prepared_test
         .as_ref()
         .zip(entry_file.as_deref())
         .map(|(test, entry)| (entry, test.program.text.as_str()));
     let root_files = test.map_or_else(|| frozen.modules()[root].as_slice(), |test| test.modules());
-    let registered = match register_frozen_modules(frozen, root_files, entry_override, work) {
+    let registration = if work.remaining_allowance().is_none() {
+        register_frozen_modules_with_lock(frozen, root_files, entry_override, work)
+    } else {
+        register_frozen_modules(frozen, root_files, entry_override, work)
+    };
+    let registered = match registration {
         Ok(registered) => registered,
         Err(DiscoveryError::Stopped(reason)) => return Err(reason.into()),
         Err(DiscoveryError::Rule(diagnostic)) => return Ok(load_failure(diagnostic)),
@@ -323,14 +367,29 @@ pub fn check_frozen(
     if work.remaining_allowance().is_some() {
         return Err(FrozenCheckError::Deferred(FrozenStage::ParseAndLink));
     }
-    let project = match registered.finish_frozen(frozen) {
+    finish_frozen_frontend(frozen, registered, prepared_test, work)
+        .map_err(FrozenCheckError::Stopped)
+}
+
+fn finish_frozen_frontend(
+    frozen: &FrozenProject,
+    registered: RegisteredModules,
+    prepared_test: Option<PreparedTest>,
+    work: &WorkControl<'_>,
+) -> Result<Frontend, WorkStopped> {
+    let root = frozen.root();
+    work.checkpoint()?;
+    let project = registered.finish_frozen(frozen);
+    work.checkpoint()?;
+    let project = match project {
         Ok(project) => project,
         Err(diagnostic) => {
+            let entry_file = frozen.entry().map(|entry| root.join(entry));
             return Ok(load_failure(relocate_test_load_error(
                 prepared_test.as_ref(),
                 entry_file.as_deref(),
                 diagnostic,
-            )))
+            )));
         }
     };
     let mut loaded = Loaded {
@@ -343,14 +402,33 @@ pub fn check_frozen(
         test_entry: None,
         test_map: None,
     };
-    let options = CheckOptions {
-        test_builtins: test.is_some(),
-        ..CheckOptions::cli()
-    };
+    let test_builtins = prepared_test.is_some();
     if let Some(test) = prepared_test {
         loaded = finish_test(loaded, test);
     }
-    Ok(analyze(loaded, &options))
+    work.checkpoint()?;
+    let frontend = analyze(loaded, test_builtins);
+    work.checkpoint()?;
+    Ok(frontend)
+}
+
+fn register_frozen_modules_with_lock(
+    frozen: &FrozenProject,
+    root_files: &[PathBuf],
+    entry_override: Option<(&Path, &str)>,
+    work: &WorkControl<'_>,
+) -> Result<RegisteredModules, DiscoveryError<Diagnostic>> {
+    // The CLI's native-binding resolver parses the saved root lock even for
+    // an ordinary path-only project. Reuse that parser without native
+    // resolution or a disk read. The cooperative editor cannot enter it.
+    work.charge(1)?;
+    if let Some(lock) = frozen.input(&frozen.root().join("mesh.lock")) {
+        work.charge(lock.text().len())?;
+        let parsed = crate::Lockfile::from_source(&lock.source_file());
+        work.checkpoint()?;
+        parsed?;
+    }
+    register_frozen_modules(frozen, root_files, entry_override, work)
 }
 
 fn register_frozen_modules(
@@ -637,7 +715,7 @@ fn finish_test(mut loaded: Loaded, test: PreparedTest) -> Loaded {
     loaded
 }
 
-fn analyze(loaded: Loaded, options: &CheckOptions<'_>) -> Frontend {
+fn analyze(loaded: Loaded, test_builtins: bool) -> Frontend {
     let Loaded {
         root,
         manifest,
@@ -658,7 +736,7 @@ fn analyze(loaded: Loaded, options: &CheckOptions<'_>) -> Frontend {
     }
     let declared = declarations.is_empty();
     diagnostics.extend(declarations);
-    let checked = project::check_project(&project, options.test_builtins);
+    let checked = project::check_project(&project, test_builtins);
     if declared {
         let blocked = blocked_by_parse_errors(&project);
         for &id in &project.compilation_order {

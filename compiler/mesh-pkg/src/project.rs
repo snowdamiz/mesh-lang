@@ -692,8 +692,9 @@ impl RegisteredModules {
         Ok(())
     }
 
-    /// Only the offline/CLI frontend may enter the currently non-cooperative
-    /// parser, graph linker and contextual-owner construction.
+    /// Non-cooperative parser, graph linker and contextual-owner construction.
+    /// Only the offline frontend and the explicit isolated-worker frontend
+    /// policy may enter this stage.
     pub(crate) fn finish_frozen(
         self,
         frozen: &snapshot::FrozenProject,
