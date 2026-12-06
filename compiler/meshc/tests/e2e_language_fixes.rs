@@ -1078,6 +1078,173 @@ end
 // ── Loops, calls and closures ──────────────────────────────────────────
 
 #[test]
+fn invalid_top_level_let_and_for_patterns_report_e0054() {
+    for (source, pattern) in [
+        ("fn main() do\n  let None = Some(42)\n  println(\"#{None}\")\nend", "None"),
+        ("fn main() do\n  let Foo = 123\n  println(\"#{Foo}\")\nend", "Foo"),
+        ("fn main() do\n  let xs = for None in [Some(1), Some(2)] do \"#{None}\" end\n  println(\"#{xs}\")\nend", "None"),
+        ("type Wrap do\n  W(Int)\nend\nfn main() do\n  let W(x) = W(1)\n  println(\"#{x}\")\nend", "W(x)"),
+        ("fn main() do\n  let xs = for Some(x) in [Some(1), None] do x end\n  println(\"#{xs}\")\nend", "Some(x)"),
+        ("fn main() do\n  let x as y = 1\n  println(\"#{x} #{y}\")\nend", "x as y"),
+        ("fn main() do\n  let xs = for x as y in [1, 2] do x + y end\n  println(\"#{xs}\")\nend", "x as y"),
+    ] {
+        for opt_level in ["0", "2"] {
+            let built = build_with_args(source, &["--json", "--opt-level", opt_level]);
+            assert!(!built.ok, "{source}: unexpectedly built at O{opt_level}");
+            let diagnostics = parse_json_diagnostics(&built.stderr);
+            let diagnostic = diagnostics.iter().find(|d| d["code"] == "E0054")
+                .unwrap_or_else(|| panic!("{source}: {diagnostics:?}"));
+            assert_eq!(diagnostic["severity"], "error");
+            let span = &diagnostic["spans"][0];
+            let start = span["start"].as_u64().unwrap() as usize;
+            let end = span["end"].as_u64().unwrap() as usize;
+            assert_eq!(&source[start..end], pattern, "{source}");
+        }
+    }
+}
+
+#[test]
+fn invalid_map_entry_binders_report_e0054() {
+    for (source, rejected) in [
+        ("fn main() do\n  let values = for {k, None} in %{1 => Some(42)} do \"#{k}:#{None}\" end\n  println(\"#{values}\")\nend", "None"),
+        ("fn main() do\n  let values = for {Foo, Bar} in %{1 => 2} do Foo + Bar end\n  println(\"#{values}\")\nend", "Foo"),
+        ("fn main() do\n  let values = for {k, k} in %{1 => 2} do k end\n  println(\"#{values}\")\nend", "k"),
+    ] {
+        let start = source.find("} in").unwrap();
+        let start = if rejected == "k" {
+            source[..start].rfind(rejected).unwrap()
+        } else {
+            source[..start].find(rejected).unwrap()
+        };
+        for opt_level in ["0", "2"] {
+            let built = build_with_args(source, &["--json", "--opt-level", opt_level]);
+            assert!(!built.ok, "{source}: unexpectedly built at O{opt_level}");
+            let diagnostics = parse_json_diagnostics(&built.stderr);
+            let diagnostic = diagnostics.iter().find(|d| d["code"] == "E0054")
+                .unwrap_or_else(|| panic!("{source}: {diagnostics:?}"));
+            assert_eq!(diagnostic["severity"], "error");
+            assert_eq!(diagnostic["spans"][0]["start"], start);
+            assert_eq!(diagnostic["spans"][0]["end"], start + rejected.len());
+        }
+    }
+}
+
+#[test]
+fn valid_map_entry_binders_bind_values_at_both_optimization_levels() {
+    let source = r##"
+fn main() do
+  let m = %{1 => 7}
+  let sums = for {k, v} in m do k + v end
+  let vals = for {_, v} in m do v end
+  let keys = for {k, _} in m do k end
+  let ignored = for {_, _} in m do 42 end
+  let unicode = for {四季, 値} in m do 四季 + 値 end
+  let private_values = for {_key, _value} in m do _key + _value end
+  let contextual_as = for {as, v} in m do as + v end
+  println("#{sums} #{vals} #{keys} #{ignored} #{unicode} #{private_values} #{contextual_as}")
+end
+"##;
+    for opt_level in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(source, &["--opt-level", opt_level])),
+            "[8] [7] [1] [42] [8] [8] [8]\n"
+        );
+    }
+}
+
+#[test]
+fn lowercase_qualified_binding_patterns_report_p0002() {
+    for (body, expected) in [
+        ("let foo.Point { x } = Point { x: 2 }", "="),
+        ("let foo.Point { x } :: Point = Point { x: 2 }", "="),
+        ("let foo.Point { x } :: Int = Point { x: 2 }", "="),
+        (
+            "let xs = for foo.Point { x } in [Point { x: 2 }] do x end",
+            "in",
+        ),
+    ] {
+        let source = format!("struct Point do\n  x :: Int\nend\nfn main() do\n  {body}\nend");
+        let dot = source.find(".Point").unwrap();
+        for opt_level in ["0", "2"] {
+            let built = build_with_args(&source, &["--json", "--opt-level", opt_level]);
+            assert!(!built.ok, "{source}: unexpectedly built at O{opt_level}");
+            let diagnostics = parse_json_diagnostics(&built.stderr);
+            assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
+            let diagnostic = &diagnostics[0];
+            assert_eq!(diagnostic["code"], "P0002", "{source}");
+            assert_eq!(diagnostic["severity"], "error", "{source}");
+            assert_eq!(
+                diagnostic["message"],
+                format!("expected `{expected}`, found `.`"),
+                "{source}"
+            );
+            assert_eq!(diagnostic["spans"][0]["start"], dot, "{source}");
+            assert_eq!(diagnostic["spans"][0]["end"], dot + 1, "{source}");
+        }
+    }
+}
+
+#[test]
+fn uppercase_qualified_binding_patterns_preserve_existing_grammar() {
+    let source = r##"
+struct Point do
+  x :: Int
+end
+fn main() do
+  let Geo.Point { x } = Point { x: 2 }
+  let xs = for Geo.Point { x } in [Point { x: 3 }] do x end
+  println("#{x} #{xs}")
+end
+"##;
+    let typed = source.replace("Geo.Point { x } = ", "Geo.Point { x } :: Point = ");
+    let pattern = "Geo.Point { x } :: Point";
+    let start = typed.find(pattern).unwrap();
+    for opt_level in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(source, &["--opt-level", opt_level])),
+            "2 [3]\n"
+        );
+        let built = build_with_args(&typed, &["--json", "--opt-level", opt_level]);
+        assert!(!built.ok, "unexpectedly built at O{opt_level}");
+        let diagnostics = parse_json_diagnostics(&built.stderr);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        let diagnostic = &diagnostics[0];
+        assert_eq!(diagnostic["code"], "E0054");
+        assert_eq!(diagnostic["severity"], "error");
+        assert_eq!(diagnostic["spans"][0]["start"], start);
+        assert_eq!(diagnostic["spans"][0]["end"], start + pattern.len());
+    }
+}
+
+#[test]
+fn valid_top_level_let_and_for_patterns_still_bind_values() {
+    let source = r##"
+struct Point do
+  x :: Int
+end
+
+fn main() do
+  let value :: Int = 2
+  let _ = 99
+  let (a, _) = (3, 99)
+  let Point { x } = Point { x: 4 }
+  let doubled = for n in [value, a] do n * 2 end
+  let ignored = for _ in [1, 2] do 5 end
+  let sums = for (n, m) in [(1, 2)] do n + m end
+  let xs = for Point { x } in [Point { x: 6 }] do x end
+  let map_values = for {k, v} in %{1 => 7} do k + v end
+  println("#{value} #{a} #{x} #{doubled} #{ignored} #{sums} #{xs} #{map_values}")
+end
+"##;
+    for opt_level in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(source, &["--opt-level", opt_level])),
+            "2 3 4 [4, 6] [5, 5] [3] [6] [8]\n"
+        );
+    }
+}
+
+#[test]
 fn for_loops_destructure_tuple_patterns() {
     let source = r##"
 fn main() do
@@ -4061,6 +4228,157 @@ end
             ),
         ]
     );
+}
+
+#[test]
+fn duplicate_parameters_are_rejected_across_clauses_and_closures() {
+    let cases = [
+        (
+            "fn same(a, a) -> Int = a\n\nfn main() do\n  println(\"#{same(1, 2)}\")\nend\n",
+            "E0068",
+            "parameter `a` is defined twice",
+            ", a)",
+            2usize,
+            1usize,
+        ),
+        (
+            "fn same(a, a) -> Int do\n  a\nend\n\nfn main() do\n  println(\"#{same(1, 2)}\")\nend\n",
+            "E0068",
+            "parameter `a` is defined twice",
+            ", a)",
+            2,
+            1,
+        ),
+        (
+            "fn mixed(Some(a), a) -> Int = a\nfn mixed(None, a) = a\n\nfn main() do\n  println(\"#{mixed(Some(10), 20)} #{mixed(None, 30)}\")\nend\n",
+            "E0057",
+            "`a` is bound twice in one pattern",
+            ", a)",
+            2,
+            1,
+        ),
+        (
+            "fn mixed(a, Some(a)) -> Int = a\nfn mixed(a, None) = a\n\nfn main() do\n  println(\"#{mixed(10, Some(20))} #{mixed(30, None)}\")\nend\n",
+            "E0057",
+            "`a` is bound twice in one pattern",
+            "Some(a)",
+            0,
+            7,
+        ),
+        (
+            "fn f(a, a) -> Int when a > 0 do\n  a\nend\n\nfn main() do\n  println(\"#{f(1, 2)}\")\nend\n",
+            "E0068",
+            "parameter `a` is defined twice",
+            ", a)",
+            2,
+            1,
+        ),
+        (
+            "fn f(0, 0) -> Int = 99\nfn f(a, a) = a\n\nfn main() do\n  println(\"#{f(0, 0)} #{f(1, 2)}\")\nend\n",
+            "E0068",
+            "parameter `a` is defined twice",
+            ", a)",
+            2,
+            1,
+        ),
+        (
+            "fn main() do\n  let f = fn (a, a) -> a end\n  println(\"#{f(1, 2)}\")\nend\n",
+            "E0068",
+            "parameter `a` is defined twice",
+            ", a)",
+            2,
+            1,
+        ),
+        (
+            "fn main() do\n  let f = fn 0, 0 -> 99 | a, a -> a end\n  println(\"#{f(0, 0)} #{f(1, 2)}\")\nend\n",
+            "E0068",
+            "parameter `a` is defined twice",
+            ", a ->",
+            2,
+            1,
+        ),
+        (
+            "fn main() do\n  let f = fn Some(a), a -> a | None, a -> a end\n  println(\"#{f(Some(10), 20)} #{f(None, 30)}\")\nend\n",
+            "E0057",
+            "`a` is bound twice in one pattern",
+            ", a ->",
+            2,
+            1,
+        ),
+        (
+            "fn apply(x :: Int, y :: Int, f :: Fun(Int, Int) -> Int) -> Int do\n  f(x, y)\nend\n\nfn main() do\n  let r = apply(1, 2) do |a, a|\n    a\n  end\n  println(\"#{r}\")\nend\n",
+            "E0068",
+            "parameter `a` is defined twice",
+            ", a|",
+            2,
+            1,
+        ),
+    ];
+
+    for (source, expected_code, expected_message, anchor, offset, len) in cases {
+        let built = build(source, true);
+        assert!(
+            !built.ok,
+            "expected duplicate parameter rejection for:\n{source}\nstdout: {}\nstderr: {}",
+            built.stdout, built.stderr
+        );
+        let diags = parse_json_diagnostics(&built.stderr);
+        let errors: Vec<(&str, &str, usize, usize)> = diags
+            .iter()
+            .filter(|d| d["severity"] == "error")
+            .map(|d| {
+                (
+                    d["code"].as_str().unwrap(),
+                    d["message"].as_str().unwrap(),
+                    d["spans"][0]["start"].as_u64().unwrap() as usize,
+                    d["spans"][0]["end"].as_u64().unwrap() as usize,
+                )
+            })
+            .collect();
+        let expected_start = source.find(anchor).expect("anchor") + offset;
+        assert_eq!(
+            errors,
+            [(
+                expected_code,
+                expected_message,
+                expected_start,
+                expected_start + len,
+            )],
+            "{source}\n{}",
+            built.stderr
+        );
+    }
+
+    let valid = r##"
+fn mixed(Some(a), b) -> Int = a + b
+fn mixed(None, a) = a
+
+fn pick((a, _) | (_, a), b) -> Int = a + b
+
+fn drop_eq(_, _) -> Int = 7
+fn drop_do(_, _) -> Int do
+  8
+end
+
+fn outer(a :: Int) -> Int do
+  let inner = fn (a :: Int) -> a + 1 end
+  inner(a)
+end
+
+fn apply(x :: Int, y :: Int, f :: Fun(Int, Int) -> Int) -> Int do
+  f(x, y)
+end
+
+fn main() do
+  let c1 = fn Some(a), b -> a + b | None, a -> a end
+  let c2 = fn (_, _) -> 9 end
+  let c3 = apply(4, 5) do |a, b|
+    a + b
+  end
+  println("#{mixed(Some(10), 20)} #{mixed(None, 30)} #{pick((1, 2), 3)} #{drop_eq(1, 2)} #{drop_do(1, 2)} #{outer(41)} #{c1(Some(2), 3)} #{c1(None, 6)} #{c2(1, 2)} #{c3}")
+end
+"##;
+    assert_eq!(run(valid), "30 30 4 7 8 42 5 6 9 9\n");
 }
 
 #[test]
