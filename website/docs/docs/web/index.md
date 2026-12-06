@@ -259,6 +259,8 @@ end
 
 `JSON` aliases `Json`. `Json.encode` accepts `Int`, `Float`, `Bool`, `String`, tuples (arrays), `Option` (`None` is `null`), `List` and `Map<String, V>` of supported values, and types with `deriving(Json)`.
 
+Non-finite `Float` values (NaN and positive or negative infinity) encode as `null`.
+
 Encoding preserves key order: literal order, struct declaration order, map insertion order, or parsed text order. Duplicate parsed keys keep their first position and last value.
 
 | Function | Returns | Description |

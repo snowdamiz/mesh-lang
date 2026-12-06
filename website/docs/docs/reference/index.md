@@ -69,7 +69,7 @@ unsupported. See [Modules](/docs/language-basics/#modules).
 | Regex | `~r/pattern/ims`; the pattern may span physical source lines until an unescaped `/`; supported flags are `i`, `m`, and `s` |
 | List | `[one, two]` |
 | Tuple | `(one, two)` |
-| Map | `%{key => value}` |
+| Map | `%{key => value}` (duplicate keys keep the last value) |
 | JSON object | `json { bare_key: expression }` |
 | Struct | `Point { x: 1, y: 2 }` |
 | Struct update | `%{point \| x: 3}` |
@@ -203,9 +203,10 @@ A trailing `do |x| ... end` closure becomes the
 last argument of a call, method call, or pipe step. In the heads of `if`,
 `while`, `case`, and `for`, `do` always opens the body.
 
-Methods on `String`, `Int`, `Float`, `Bytes`, `List`, `Map`, `Set`, or `Range`
-fall back to the matching module function: `xs.contains(x)` is
-`List.contains(xs, x)`. Interface methods take precedence. See [Method-Call Syntax](/docs/language-basics/#method-call-syntax).
+Methods on `String`, `Int`, `Float`, `Bytes`, `List`, `Map`, `Set`, `Range`,
+`Option`, or `Result` fall back to the matching
+module function: `xs.contains(x)` is `List.contains(xs, x)`. Interface methods
+take precedence. See [Method-Call Syntax](/docs/language-basics/#method-call-syntax).
 
 ## Built-in functions
 
@@ -328,6 +329,10 @@ Division or remainder by zero panics; `-9223372036854775808 / -1` wraps.
 operators. `compare` and `Ord` use IEEE 754 total ordering, including
 signed zeros and NaNs. Conversions to `Int` saturate and turn NaN into `0`.
 See [Integer and Float Arithmetic](/docs/language-basics/#integer-and-float-arithmetic).
+
+Float `%` is truncating remainder (`fmod`), taking the dividend's sign.
+Arithmetic and comparisons do not implicitly mix `Int` and `Float`; convert explicitly
+with `Float.from` or `Int.to_float`.
 
 ## Structs, sum types, and aliases
 

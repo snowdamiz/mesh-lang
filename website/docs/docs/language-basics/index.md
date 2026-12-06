@@ -172,7 +172,9 @@ let mixed = :notFound
 ```
 
 Atoms support `==`, `!=`, patterns, and map keys.
-They print as names (`"#{:ready}"` is `ready`):
+They print as names (`"#{:ready}"` is `ready`). Both `inspect(:ready)` and `:ready.inspect()` return the quoted name (`"ready"`); `inspect([:ready])` returns `[ready]` and `inspect(Some(:ready))` returns `Some(ready)`.
+
+Atoms work in patterns:
 
 ```mesh
 fn label(status) -> String do
@@ -327,6 +329,10 @@ Operators, from lowest to highest precedence (binary infix operators are left-as
   return overflow as an error instead.
 
 `Float` follows IEEE 754. `0.0 / 0.0` is NaN, `1.0 / 0.0` is infinity, and NaN is unequal to every value, including itself. `Float.to_int`, `Math.floor`, `Math.ceil`, and `Math.round` saturate to the nearest `Int` limit for out-of-range inputs and return `0` for NaN.
+
+Float `%` computes truncating remainder (`fmod`), taking the dividend's sign; a zero divisor or an infinite dividend yields NaN.
+
+Arithmetic and comparisons do not implicitly mix `Int` and `Float` (E0001). Convert explicitly with `Float.from` or `Int.to_float`.
 
 **Float comparison.** The operators `==`, `!=`, `<`, `<=`, `>`, and `>=`
 on two `Float` values retain IEEE semantics: signed zeros are equal, and
@@ -1322,7 +1328,7 @@ end
 
 ### Method-Call Syntax
 
-Call `String`, `Int`, `Float`, `Bytes`, `List`, `Map`, `Set`, and `Range` functions as methods. `value.fn(args)` means `Module.fn(value, args)`:
+Call `String`, `Int`, `Float`, `Bytes`, `List`, `Map`, `Set`, `Range`, `Option`, and `Result` functions as methods. `value.fn(args)` means `Module.fn(value, args)`:
 
 ```mesh
 fn main() do
@@ -1413,7 +1419,7 @@ Keys are bare identifiers, and values are Mesh expressions serialized by type:
 |-----------|-------------|
 | `String`  | `"quoted string"` |
 | `Int`     | `42` (unquoted number) |
-| `Float`   | `3.14` (unquoted) |
+| `Float`   | `3.14` (unquoted); NaN and positive or negative infinity encode as `null` |
 | `Bool`    | `true` / `false` |
 | `nil`     | `null` |
 | `Option<T>` | `null` (None) or the value (Some) |
