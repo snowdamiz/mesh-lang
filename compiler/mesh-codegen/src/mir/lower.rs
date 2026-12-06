@@ -1703,11 +1703,15 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    fn is_string_map_key(key: &Ty) -> bool {
+        matches!(key, Ty::Con(tc) if matches!(tc.name.as_str(), "String" | "Atom"))
+    }
+
     /// The runtime key type tag of the map literal at `range`: 1 for String
-    /// keys, 0 (compared as words) for any other.
+    /// and Atom keys, 0 otherwise.
     fn infer_map_key_type(&self, range: TextRange) -> i64 {
         match self.types.get(&range).and_then(ty_head) {
-            Some(("Map", [key, ..])) if *key == Ty::string() => 1,
+            Some(("Map", [key, ..])) if Self::is_string_map_key(key) => 1,
             _ => 0,
         }
     }
@@ -10169,7 +10173,7 @@ impl<'a> Lowerer<'a> {
         // Map to runtime name
         let runtime_name = map_builtin_name(&prefixed);
         // Map keys that are not words or strings compare by the
-        // key type's Eq; String keys from a list or an iterator
+        // key type's Eq; String and Atom keys from a list or an iterator
         // make a string-keyed map.
         let table_op = runtime_name
             .strip_prefix("mesh_map_")
@@ -10194,7 +10198,7 @@ impl<'a> Lowerer<'a> {
                 .filter(|(name, _)| *name == type_name)
                 .and_then(|(_, args)| args.first().cloned());
             if let Some(key) = key {
-                let string = matches!(&key, Ty::Con(tc) if tc.name == "String");
+                let string = Self::is_string_map_key(&key);
                 let (params, ret) = (params.to_vec(), Box::new(ret.clone()));
                 if let Some(helper) =
                     self.resolve_table_by(collection, op, &params, &ret, &key, string)
@@ -19917,6 +19921,52 @@ end
             "set",
             &Ty::Var(mesh_typeck::ty::TyVar(0))
         ));
+    }
+
+    #[test]
+    fn atom_map_literals_use_text_keys() {
+        for (key, tag) in [(":ready", 1), ("\"ready\"", 1), ("1", 0)] {
+            let mir = lower(&format!("fn main() do %{{{key} => 1}} end"));
+            let body = function_body(&mir, "mesh_main");
+            assert!(
+                contains(&body, |node| {
+                    matches!(node, MirExpr::Call { func, args, .. }
+                    if matches!(func.as_ref(), MirExpr::Var(name, _) if name == "mesh_map_new_typed")
+                        && matches!(args.as_slice(), [MirExpr::IntLit(actual, _)] if *actual == tag))
+                }),
+                "{key}: {body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn atom_map_builders_use_text_keys() {
+        for (expression, op) in [
+            ("Map.from_list([(:ready, 1)])", "from_list"),
+            ("Iter.from([(:ready, 1)]) |> Map.collect()", "collect"),
+        ] {
+            let mir = lower(&format!("fn main() do {expression} end"));
+            let body = function_body(&mir, "mesh_main");
+            let prefix = format!("__map_{op}_");
+            assert!(
+                calls_where(&body, |name| name.starts_with(&prefix)),
+                "{expression}"
+            );
+            let wrapper = mir
+                .functions
+                .iter()
+                .find(|function| function.name.starts_with(&prefix))
+                .unwrap();
+            assert!(
+                contains(&wrapper.body, |node| {
+                    matches!(node, MirExpr::Call { func, args, .. }
+                    if matches!(func.as_ref(), MirExpr::Var(name, _) if name == &format!("mesh_map_{op}_by"))
+                        && matches!(args.get(1), Some(MirExpr::IntLit(1, _))))
+                }),
+                "{expression}: {:?}",
+                wrapper.body
+            );
+        }
     }
 
     /// Every escape a string literal may hold is the character it names.

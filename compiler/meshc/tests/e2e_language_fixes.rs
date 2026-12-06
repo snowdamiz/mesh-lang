@@ -2782,6 +2782,102 @@ end
 }
 
 #[test]
+fn atom_map_literals_compare_keys_by_content() {
+    let source = r##"
+fn ready() -> Atom do :ready end
+
+fn main() do
+  let m = %{:ready => 1, :waiting => 2}
+  println("#{Map.has_key(m, ready())} #{Map.has_key(m, :done)}")
+  println("#{Map.get(m, ready())} #{Map.get(m, :waiting)}")
+  let updated = Map.put(m, ready(), 3)
+  println("#{Map.size(updated)} #{Map.get(updated, :ready)} #{Map.get(m, :ready)}")
+  println("#{Map.size(Map.delete(updated, ready()))} #{Map.has_key(Map.delete(updated, ready()), :ready)}")
+  println("#{m == %{ready() => 1, :waiting => 2}} #{m == %{:done => 1, :waiting => 2}}")
+  let duplicate = %{:ready => 1, ready() => 9}
+  println("#{Map.size(duplicate)} #{Map.get(duplicate, :ready)}")
+end
+"##;
+    for opt in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(source, &["--opt-level", opt])),
+            "true false\n1 2\n2 3 1\n1 false\ntrue false\n1 9\n",
+            "O{opt}"
+        );
+    }
+}
+
+#[test]
+fn atom_map_from_list_compares_keys_by_content() {
+    let source = r##"
+fn ready() -> Atom do :ready end
+
+fn main() do
+  let m = Map.from_list([(:ready, 1), (:waiting, 2), (ready(), 3)])
+  println("#{Map.has_key(m, :ready)} #{Map.has_key(m, :done)}")
+  println("#{Map.size(m)} #{Map.get(m, ready())} #{Map.get(m, :waiting)}")
+  println("#{m == %{:ready => 3, :waiting => 2}}")
+end
+"##;
+    for opt in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(source, &["--opt-level", opt])),
+            "true false\n2 3 2\ntrue\n",
+            "O{opt}"
+        );
+    }
+}
+
+#[test]
+fn atom_map_collect_compares_keys_by_content() {
+    let source = r##"
+fn ready() -> Atom do :ready end
+
+fn main() do
+  let m = Iter.from([(:ready, 1), (:waiting, 2), (ready(), 3)]) |> Map.collect()
+  println("#{Map.has_key(m, :ready)} #{Map.has_key(m, :done)}")
+  println("#{Map.size(m)} #{Map.get(m, ready())} #{Map.get(m, :waiting)}")
+  println("#{m == %{:ready => 3, :waiting => 2}}")
+end
+"##;
+    for opt in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(source, &["--opt-level", opt])),
+            "true false\n2 3 2\ntrue\n",
+            "O{opt}"
+        );
+    }
+}
+
+#[test]
+fn atom_map_text_and_word_key_controls() {
+    let source = r##"
+fn ready() -> Atom do :ready end
+
+fn main() do
+  println("#{ready() == :ready} #{ready() == :waiting}")
+  let m = Map.put(Map.new(), :ready, 1)
+  println("#{Map.get(m, ready())} #{Map.has_key(m, :waiting)}")
+  let s = Set.from_list([:ready, ready(), :waiting])
+  println("#{Set.size(s)} #{Set.contains(s, ready())} #{Set.contains(s, :done)}")
+  let string_map = %{"ready" => 1, "waiting" => 2}
+  let string_list = Map.from_list([("ready", 1), ("ready", 3)])
+  println("#{Map.get(string_map, "ready")} #{Map.has_key(string_map, "done")} #{Map.size(string_list)} #{Map.get(string_list, "ready")}")
+  let int_map = %{1 => 1, 2 => 2}
+  let int_list = Map.from_list([(1, 1), (1, 3)])
+  println("#{Map.get(int_map, 1)} #{Map.has_key(int_map, 3)} #{Map.size(int_list)} #{Map.get(int_list, 1)}")
+end
+"##;
+    for opt in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(source, &["--opt-level", opt])),
+            "true false\n1 false\n2 true false\n1 false 1 3\n1 false 1 3\n",
+            "O{opt}"
+        );
+    }
+}
+
+#[test]
 fn iterators_carry_their_element_types() {
     let source = r##"
 struct P do
