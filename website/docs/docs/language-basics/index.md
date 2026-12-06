@@ -1221,6 +1221,8 @@ Both `import Module` and `from Module import name` also make the module's public
 
 Glob imports are not supported. Private names cannot be imported. A selective import of a private function reports E0035. A qualified call to a private function reports E0074 because private functions are not exported.
 
+Public interfaces from other project modules can be used without an import. Mesh adds an implicit dependency on the interface's module so it can check that module first. If the dependency would create a cycle, Mesh skips the edge. An `impl` whose interface is then unavailable reports E0071 at the interface name. Move the interface to a module that does not depend on the implementing module, or remove the reverse dependency. Cycles made of explicit imports report M0201 instead.
+
 Public function base names, plus all struct, sum type, interface, actor, service, and supervisor names (even private), are project-wide. A public function can be overloaded by arity in its own module, but another module cannot declare a public function with the same base name, even at a different arity. Conflicts report both definitions. Identical structs or sum types in different modules are allowed.
 
 Declare an explicit module with `module...do...end` and export names with `pub`:

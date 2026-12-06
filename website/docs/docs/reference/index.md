@@ -38,7 +38,9 @@ Standard-library modules need no import. Module blocks cannot reuse file module
 names. Qualified names work in calls, annotations
 (`p :: Geo.Point`), struct literals (`Geo.Point { x: 1, y: 2 }`), constructors
 and constructor patterns (`Shapes.Circle(r)`), and `impl` headers
-(`impl Geo.Describe for Geo.Point`).
+(`impl Geo.Describe for Geo.Point`). Public interfaces do not require an import.
+Mesh skips implicit interface dependencies that would create a module cycle;
+an `impl` of an unavailable interface reports [E0071](/docs/errors/#e0071).
 
 Both import forms also bring the imported module's public structs, sum types
 and their variants, and type aliases into unqualified scope, even if a

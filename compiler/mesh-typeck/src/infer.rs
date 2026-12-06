@@ -7862,6 +7862,7 @@ fn check_impl_header(
             ctx.errors.push(TypeError::UnknownInterface {
                 name: name.text().to_string(),
                 span: name.text_range(),
+                cycle: None,
             });
         }
     }
