@@ -16677,9 +16677,9 @@ fn eager_operands(expr: &mut MirExpr) -> Vec<&mut MirExpr> {
             iterator: operand, ..
         } => vec![operand],
         MirExpr::Call { func, args, .. } => {
-            // A bare callee name has no evaluation effects. In particular,
-            // an inline builtin is not a standalone function value.
-            if matches!(func.as_ref(), MirExpr::Var(..)) {
+            // A bare non-Never callee name has no evaluation effects; an
+            // inline builtin is not a standalone function value.
+            if matches!(func.as_ref(), MirExpr::Var(_, ty) if *ty != MirType::Never) {
                 args.iter_mut().collect()
             } else {
                 std::iter::once(&mut **func).chain(args).collect()
@@ -17626,6 +17626,113 @@ mod tests {
         // Ignore type errors for MIR lowering tests -- we test lowering, not typeck.
         lower_to_mir(&parse, &typeck, "", &empty_pub_fns, &HashMap::new())
             .expect("MIR lowering failed")
+    }
+
+    #[test]
+    fn never_callee_variable_terminates_before_arguments() {
+        let mut expr = MirExpr::Call {
+            source_span: None,
+            func: Box::new(MirExpr::Var("f".into(), MirType::Never)),
+            args: vec![MirExpr::Call {
+                source_span: None,
+                func: Box::new(MirExpr::Var(
+                    "mark".into(),
+                    MirType::FnPtr(vec![], Box::new(MirType::Int)),
+                )),
+                args: vec![],
+                ty: MirType::Int,
+            }],
+            ty: MirType::Unit,
+        };
+
+        stop_at_never(&mut expr);
+
+        assert!(
+            matches!(&expr, MirExpr::Block(ops, MirType::Never)
+                if matches!(ops.as_slice(), [MirExpr::Var(name, MirType::Never)] if name == "f")),
+            "{expr:?}"
+        );
+    }
+
+    #[test]
+    fn never_callee_named_call_keeps_only_evaluated_arguments() {
+        for (name, arity) in [("ordinary_function", 3), ("mesh_math_max", 2)] {
+            let mut args = vec![
+                MirExpr::IntLit(1, MirType::Int),
+                MirExpr::Return(Box::new(MirExpr::IntLit(42, MirType::Int)), None),
+            ];
+            if arity == 3 {
+                args.push(MirExpr::IntLit(3, MirType::Int));
+            }
+            let mut expr = MirExpr::Call {
+                source_span: None,
+                func: Box::new(MirExpr::Var(
+                    name.into(),
+                    MirType::FnPtr(vec![MirType::Int; arity], Box::new(MirType::Int)),
+                )),
+                args,
+                ty: MirType::Int,
+            };
+
+            stop_at_never(&mut expr);
+
+            assert!(
+                matches!(&expr, MirExpr::Block(ops, MirType::Never)
+                    if matches!(ops.as_slice(), [MirExpr::IntLit(1, _), MirExpr::Return(_, _)])),
+                "{expr:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn never_callee_computed_call_keeps_evaluation_order() {
+        let mut expr = MirExpr::Call {
+            source_span: None,
+            func: Box::new(MirExpr::Call {
+                source_span: None,
+                func: Box::new(MirExpr::Var(
+                    "get_fn".into(),
+                    MirType::FnPtr(
+                        vec![],
+                        Box::new(MirType::FnPtr(vec![MirType::Int], Box::new(MirType::Int))),
+                    ),
+                )),
+                args: vec![],
+                ty: MirType::FnPtr(vec![MirType::Int], Box::new(MirType::Int)),
+            }),
+            args: vec![MirExpr::Return(
+                Box::new(MirExpr::IntLit(42, MirType::Int)),
+                None,
+            )],
+            ty: MirType::Int,
+        };
+
+        stop_at_never(&mut expr);
+
+        assert!(
+            matches!(&expr, MirExpr::Block(ops, MirType::Never)
+                if matches!(ops.as_slice(), [MirExpr::Call { func, .. }, MirExpr::Return(_, _)]
+                    if matches!(func.as_ref(), MirExpr::Var(name, _) if name == "get_fn"))),
+            "{expr:?}"
+        );
+
+        let mut expr = MirExpr::Call {
+            source_span: None,
+            func: Box::new(MirExpr::Return(
+                Box::new(MirExpr::IntLit(43, MirType::Int)),
+                None,
+            )),
+            args: vec![MirExpr::IntLit(1, MirType::Int)],
+            ty: MirType::Int,
+        };
+
+        stop_at_never(&mut expr);
+
+        assert!(
+            matches!(&expr, MirExpr::Block(ops, MirType::Never)
+                if matches!(ops.as_slice(), [MirExpr::Return(_, _)])),
+            "{expr:?}"
+        );
     }
 
     #[test]

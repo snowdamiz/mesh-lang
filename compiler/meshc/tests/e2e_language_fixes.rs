@@ -1557,6 +1557,91 @@ end
     }
 }
 
+#[test]
+fn never_returning_captured_callee_does_not_prevent_compilation() {
+    let source = r##"
+fn run_unit(h :: Fun() -> ()) do
+  h()
+end
+
+fn main() do
+  if false do
+    let f = panic("unused")
+    run_unit(fn () -> f(1) end)
+  else
+    println("ok")
+  end
+end
+"##;
+    for opt in ["0", "2"] {
+        let built = build_with_args(source, &["--opt-level", opt]);
+        assert_eq!(run_built(&built), "ok\n");
+    }
+}
+
+#[test]
+fn never_returning_collection_elements_can_be_used_as_callees() {
+    let source = r##"
+fn main() do
+  let xs :: List<Int> = []
+  let ys = List.map(xs, fn x -> panic("unused") end)
+  let zs = List.map(ys, fn f -> f(1) end)
+  println("#{List.length(zs)}")
+end
+"##;
+    for opt in ["0", "2"] {
+        let built = build_with_args(source, &["--opt-level", opt]);
+        assert_eq!(run_built(&built), "0\n");
+    }
+}
+
+#[test]
+fn never_returning_computed_callee_operands_preserve_evaluation_order() {
+    let source = r##"
+fn mark(label :: String) -> Int do
+  println(label)
+  1
+end
+
+fn get_fn() -> Fun(Int) -> Int do
+  println("callee")
+  fn x -> x end
+end
+
+fn choose() -> Int do
+  (get_fn())(return 42)
+end
+
+fn skip() -> Int do
+  (return 43)(mark("skipped"))
+end
+
+fn main() do
+  println("#{choose()}")
+  println("#{skip()}")
+end
+"##;
+    for opt in ["0", "2"] {
+        let built = build_with_args(source, &["--opt-level", opt]);
+        assert_eq!(run_built(&built), "callee\n42\n43\n");
+    }
+}
+
+#[test]
+fn never_returning_job_and_timer_callbacks_compile() {
+    for source in [
+        r#"fn main() do let _job = Job.async(fn () -> panic("unused") end) end"#,
+        r#"fn main() do Timer.apply_after(100, fn () -> panic("unused") end) end"#,
+        r#"fn main() do let _job = Job.async(fn () -> 8 end) end"#,
+        r#"fn main() do Timer.apply_after(100, fn () -> println("normal") end) end"#,
+    ] {
+        for opt in ["0", "2"] {
+            let built = build_with_args(source, &["--opt-level", opt]);
+            assert!(built.ok, "{source} -O{opt}: {}", built.stderr);
+        }
+    }
+}
+
 // ── Actors ─────────────────────────────────────────────────────────────
 
 /// Lines of output, sorted: separate actors print in no fixed order.
