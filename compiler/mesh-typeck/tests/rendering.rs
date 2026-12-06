@@ -5,7 +5,7 @@
 use mesh_common::span::Span;
 use mesh_diagnostics::{Code, Format, Reporter, SourceFile};
 use mesh_parser::ParseError;
-use mesh_typeck::error::{ConstraintOrigin, TypeError};
+use mesh_typeck::error::{ConstraintOrigin, InterfaceDependencyCycle, TypeError};
 use mesh_typeck::ty::{Ty, TyVar};
 use rowan::TextRange;
 
@@ -419,6 +419,15 @@ fn one_of_each() -> Vec<TypeError> {
         TypeError::UnknownInterface {
             name: "name".to_string(),
             span: span(19, 24),
+            cycle: None,
+        },
+        TypeError::UnknownInterface {
+            name: "name".to_string(),
+            span: span(19, 24),
+            cycle: Some(InterfaceDependencyCycle {
+                module: "Numbers".to_string(),
+                interface_module: "Greeting".to_string(),
+            }),
         },
         TypeError::InvalidLiteral {
             reason: "reason".to_string(),
