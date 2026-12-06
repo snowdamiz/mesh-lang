@@ -2361,6 +2361,34 @@ end
     assert_eq!(output, "12\n");
 }
 
+#[test]
+fn selective_imports_disambiguate_equal_module_path_suffixes() {
+    let output = compile_multifile_and_run(&[
+        (
+            "billing/policy.mpl",
+            "fn helper() -> Int = 10\npub fn invoice() -> Int = helper() + 1\npub fn rebate() -> Int = 2\n",
+        ),
+        (
+            "support/policy.mpl",
+            "fn helper() -> Int = 20\npub fn escalate() -> Int = helper() + 3\n",
+        ),
+        (
+            "main.mpl",
+            r##"from Billing.Policy import (
+  invoice,
+  rebate,
+)
+from Support.Policy import escalate
+
+fn main() do
+  println("#{invoice()} #{rebate()} #{escalate()}")
+end
+"##,
+        ),
+    ]);
+    assert_eq!(output, "11 2 23\n");
+}
+
 /// Phase 39 XMOD-05: Cross-module function that returns a struct, accessed via qualified call.
 /// Verifies struct definitions from imported modules work correctly through codegen.
 #[test]

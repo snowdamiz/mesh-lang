@@ -40,6 +40,10 @@ names. Qualified names work in calls, annotations
 and constructor patterns (`Shapes.Circle(r)`), and `impl` headers
 (`impl Geo.Describe for Geo.Point`).
 
+Both import forms also bring the imported module's public structs, sum types
+and their variants, and type aliases into unqualified scope, even if a
+selective import does not list those types.
+
 Only parenthesized selective imports can span lines. Glob imports are
 unsupported. See [Modules](/docs/language-basics/#modules).
 
