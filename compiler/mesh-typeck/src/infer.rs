@@ -538,9 +538,12 @@ fn finish_fn_body(
         (0..param_types.len()).find(|&i| ctx.resolve(param_types[i].clone()) == ty)
     };
     let mut inferred = Vec::new();
-    for (ty, trait_name) in inferred_bounds {
-        if let Some(index) = param_of(ctx, &ty) {
-            inferred.push((index, trait_name));
+    if !inferred_bounds.is_empty() {
+        let signature = ctx.resolve(Ty::fun(param_types.to_vec(), Ty::Never));
+        for (ty, trait_name) in inferred_bounds {
+            if let Some(path) = signature_type_path(&signature, &ctx.resolve(ty)) {
+                inferred.push((path, trait_name));
+            }
         }
     }
     let mut concat_params = Vec::new();
@@ -554,12 +557,10 @@ fn finish_fn_body(
         let entry = fn_constraints
             .entry(env_key.to_string())
             .or_insert_with(|| FnConstraints {
-                where_constraints: Vec::new(),
-                param_type_param_names: vec![None; param_types.len()],
-                inferred_bounds: Vec::new(),
+                trait_bounds: Vec::new(),
                 concat_params: Vec::new(),
             });
-        entry.inferred_bounds.extend(inferred);
+        entry.trait_bounds.extend(inferred);
         entry.concat_params.extend(concat_params);
     }
     check_rigid_type_params(ctx, def, type_params);
@@ -679,30 +680,30 @@ fn check_open_decodes(ctx: &mut InferCtx, decodes: Vec<(Ty, TextRange)>, signatu
 /// What a function requires of its arguments beyond their types (its
 /// where-clause, the traits its body needs of parameters it leaves open,
 /// being joinable), required of `params`: a call's argument types, or the
-/// parameter types of the function used as a value. Checked once the
+/// parameter types of the function used as a value. Trait bounds use the
+/// instantiated `signature`, including its result for declared bounds. Checked once the
 /// enclosing function is done, or handed on to its own callers when a type
 /// is open there too. `span` is the call's, or the function value's.
 fn require_constraints(
     ctx: &mut InferCtx,
     constraints: &FnConstraints,
     params: &[Ty],
+    signature: &Ty,
     span: TextRange,
 ) {
     let origin = ConstraintOrigin::FnArg {
         call_site: span,
         param_idx: 0,
     };
-    for (index, trait_name) in &constraints.inferred_bounds {
-        if let Some(param) = params.get(*index) {
-            ctx.operand_traits
-                .push((param.clone(), trait_name.clone(), origin.clone()));
-        }
-    }
-    for (type_param, trait_name) in &constraints.where_constraints {
-        for (param, name) in params.iter().zip(&constraints.param_type_param_names) {
-            if name.as_ref() == Some(type_param) {
+    if !constraints.trait_bounds.is_empty() {
+        let signature = ctx.resolve(signature.clone());
+        for (path, trait_name) in &constraints.trait_bounds {
+            if let Some(ty) = path
+                .iter()
+                .try_fold(&signature, |ty, &index| ty.parts().nth(index))
+            {
                 ctx.operand_traits
-                    .push((param.clone(), trait_name.clone(), origin.clone()));
+                    .push((ty.clone(), trait_name.clone(), origin.clone()));
             }
         }
     }
@@ -769,18 +770,61 @@ fn is_called(expr: &Expr) -> bool {
 /// `check_call`): exported with its scheme, for calls from other modules.
 #[derive(Clone, Debug)]
 pub struct FnConstraints {
-    /// Where-clause constraints: (type_param_name, trait_name).
-    where_constraints: Vec<(String, String)>,
-    /// For each function parameter (by index), the type parameter name it
-    /// was annotated with (if any). Used to resolve type params from call-site
-    /// argument types after instantiation + unification.
-    param_type_param_names: Vec<Option<String>>,
-    /// Traits the body needs of a parameter whose type is inferred, not
-    /// declared (`fn add(a, b) do a + b end` needs Add of both): by
-    /// parameter index. Each call hands them on to its arguments.
-    inferred_bounds: Vec<(usize, String)>,
+    /// Each declared or inferred bound's path through the function
+    /// signature's `Ty::parts` to an occurrence of the bounded type
+    /// variable, and its trait. The same path identifies the specialized
+    /// type at every use.
+    trait_bounds: Vec<(Vec<usize>, String)>,
     /// Parameters, by index, that the body joins with `<>` or `++`.
     concat_params: Vec<(usize, &'static str)>,
+}
+
+fn signature_type_path(ty: &Ty, param: &Ty) -> Option<Vec<usize>> {
+    fn find_path(ty: &Ty, param: &Ty, path: &mut Vec<usize>) -> bool {
+        if ty == param {
+            return true;
+        }
+        for (index, part) in ty.parts().enumerate() {
+            path.push(index);
+            if find_path(part, param, path) {
+                return true;
+            }
+            path.pop();
+        }
+        false
+    }
+
+    let mut path = Vec::new();
+    find_path(ty, param, &mut path).then_some(path)
+}
+
+impl FnConstraints {
+    fn declared(
+        ctx: &mut InferCtx,
+        where_constraints: &[(String, String)],
+        type_params: &FxHashMap<String, Ty>,
+        params: &[Ty],
+        result: Option<&Ty>,
+    ) -> Self {
+        let signature = ctx.resolve(Ty::fun(
+            params.to_vec(),
+            result.cloned().unwrap_or(Ty::Never),
+        ));
+        let trait_bounds = where_constraints
+            .iter()
+            .filter_map(|(name, trait_name)| {
+                let param = ctx.resolve(type_params.get(name)?.clone());
+                if !matches!(param, Ty::Var(_)) {
+                    return None;
+                }
+                signature_type_path(&signature, &param).map(|path| (path, trait_name.clone()))
+            })
+            .collect();
+        Self {
+            trait_bounds,
+            concat_params: Vec::new(),
+        }
+    }
 }
 
 // ── Standard Library Module Resolution (Phase 8) ──────────────────────
@@ -6662,29 +6706,6 @@ fn infer_multi_clause_fn(
             .map(|ty| with_declared_type_params(&ty, &type_params))
     });
 
-    // Store fn constraints if any.
-    if !where_constraints.is_empty() {
-        let param_type_param_names = first
-            .param_list()
-            .iter()
-            .flat_map(|list| list.params())
-            .map(|param| {
-                param
-                    .type_annotation()
-                    .and_then(|ann| annotation_type_param(&ann, &type_params))
-            })
-            .collect();
-        fn_constraints.insert(
-            env_key.clone(),
-            FnConstraints {
-                where_constraints: where_constraints.clone(),
-                param_type_param_names,
-                inferred_bounds: Vec::new(),
-                concat_params: Vec::new(),
-            },
-        );
-    }
-
     // ── Step 3: Infer each clause (like case arms) ─────────────────────
 
     let enclosing = enter_fn_body(ctx, &where_constraints, &type_params);
@@ -6700,7 +6721,7 @@ fn infer_multi_clause_fn(
     let mut arm_has_guard: Vec<bool> = Vec::new();
     let mut arm_spans: Vec<TextRange> = Vec::new();
 
-    for clause in clauses {
+    for (clause_idx, clause) in clauses.iter().enumerate() {
         env.push_scope();
 
         // Insert type params into scope.
@@ -6715,6 +6736,19 @@ fn infer_multi_clause_fn(
             types,
             type_registry,
         )?);
+
+        if clause_idx == 0 && !where_constraints.is_empty() {
+            fn_constraints.insert(
+                env_key.clone(),
+                FnConstraints::declared(
+                    ctx,
+                    &where_constraints,
+                    &type_params,
+                    &param_types,
+                    return_type_annotation.as_ref(),
+                ),
+            );
+        }
 
         // Process guard expression if present.
         // A guard is any `Bool` expression; one the parser could not
@@ -9402,7 +9436,6 @@ fn infer_fn_def(
     insert_function_type_params(env, &type_params);
 
     let mut param_types = Vec::new();
-    let mut param_type_param_names: Vec<Option<String>> = Vec::new();
 
     if let Some(param_list) = fn_.param_list() {
         let mut names: Vec<String> = Vec::new();
@@ -9420,16 +9453,16 @@ fn infer_fn_def(
             }
         }
         for param in param_list.params() {
-            let (param_ty, tp_name) = if let Some(ann) = param.type_annotation() {
+            let param_ty = if let Some(ann) = param.type_annotation() {
                 if let Some(name) = annotation_type_param(&ann, &type_params) {
-                    (type_params[&name].clone(), Some(name))
+                    type_params[&name].clone()
                 } else if let Some(full_ty) = resolve_type_annotation(ctx, &ann, type_registry) {
-                    (with_declared_type_params(&full_ty, &type_params), None)
+                    with_declared_type_params(&full_ty, &type_params)
                 } else {
-                    (ctx.fresh_var(), None)
+                    ctx.fresh_var()
                 }
             } else {
-                (ctx.fresh_var(), None)
+                ctx.fresh_var()
             };
 
             if let Some(name_tok) = param.name() {
@@ -9437,20 +9470,7 @@ fn infer_fn_def(
                 env.insert(name_text, Scheme::mono(param_ty.clone()));
             }
             param_types.push(param_ty);
-            param_type_param_names.push(tp_name);
         }
-    }
-
-    if !where_constraints.is_empty() {
-        fn_constraints.insert(
-            env_key.clone(),
-            FnConstraints {
-                where_constraints: where_constraints.clone(),
-                param_type_param_names,
-                inferred_bounds: Vec::new(),
-                concat_params: Vec::new(),
-            },
-        );
     }
 
     // Parse return type annotation.
@@ -9465,6 +9485,18 @@ fn infer_fn_def(
         resolve_type_annotation(ctx, &ann, type_registry)
             .map(|ty| with_declared_type_params(&ty, &type_params))
     });
+    if !where_constraints.is_empty() {
+        fn_constraints.insert(
+            env_key.clone(),
+            FnConstraints::declared(
+                ctx,
+                &where_constraints,
+                &type_params,
+                &param_types,
+                return_type_annotation.as_ref(),
+            ),
+        );
+    }
     // A generic declaration is rejected already: its parameters have no
     // ABI type, and were shown as `?12`.
     if is_native && type_params.is_empty() {
@@ -10204,7 +10236,7 @@ fn infer_expr_here(
             constraints_key(ctx, env, expr, span).and_then(|key| fn_constraints.get(&key)),
             &resolved,
         ) {
-            require_constraints(ctx, constraints, params, span);
+            require_constraints(ctx, constraints, params, &resolved, span);
         }
     }
 
@@ -12087,7 +12119,7 @@ fn check_call(
     if let Some(constraints) =
         constraints_key(ctx, env, callee_expr, call_range).and_then(|key| fn_constraints.get(&key))
     {
-        require_constraints(ctx, constraints, &arg_types, call_range);
+        require_constraints(ctx, constraints, &arg_types, &resolved_callee, call_range);
     }
 
     Ok(ret_var)

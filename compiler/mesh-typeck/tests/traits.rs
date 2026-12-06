@@ -141,6 +141,98 @@ fn test_where_clause_unsatisfied() {
     );
 }
 
+#[test]
+fn declared_bounds_follow_compound_signature_types() {
+    let prelude = r#"
+interface Label do
+  fn label(self) -> String
+end
+impl Label for String do
+  fn label(self) -> String = self
+end
+impl Label for Bool do
+  fn label(self) -> String = "bool"
+end
+fn count<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)
+fn nested<T>(x :: (Int, Option<List<T>>)) -> Int where T: Label = 7
+fn direct<T>(x :: T) -> Int where T: Label = 1
+fn empty<T>() -> List<T> where T: Label = []
+fn forward<T>(xs :: List<T>) -> Int where T: Label = count(xs)
+fn apply(f, x) = f(x)
+"#;
+    for (body, call) in [
+        ("count([1])", "count([1])"),
+        ("nested((1, Some([1])))", "nested((1, Some([1])))"),
+        ("direct(1)", "direct(1)"),
+        ("let xs :: List<Int> = empty()", "empty()"),
+        ("forward([1])", "forward([1])"),
+        ("apply(count, [1])", "count"),
+        ("count([\"ok\"])\n  count([1])", "count([1])"),
+    ] {
+        let source = format!("{prelude}fn main() do\n  {body}\nend\n");
+        let result = check_source(&source);
+        assert_eq!(result.errors.len(), 1, "{body}: {:?}", result.errors);
+        let error = &result.errors[0];
+        assert!(
+            matches!(error, TypeError::TraitNotSatisfied { ty, trait_name, .. }
+                if *ty == Ty::int() && trait_name == "Label"),
+            "{body}: {error:?}"
+        );
+        let span = error.span().expect("call span");
+        assert_eq!(
+            &source[u32::from(span.start()) as usize..u32::from(span.end()) as usize],
+            call,
+            "{body}"
+        );
+        assert!(u32::from(span.start()) as usize >= prelude.len(), "{body}");
+    }
+    let bad_forward = format!("{prelude}fn unbounded<T>(xs :: List<T>) -> Int = count(xs)");
+    assert_has_error(
+        &check_source(&bad_forward),
+        |e| {
+            matches!(e, TypeError::UnboundedTypeParam { param, trait_name, .. }
+            if param == "T" && trait_name == "Label")
+        },
+        "nested call must require the bound of its caller",
+    );
+    let good = format!(
+        "{prelude}fn main() do\n  count([\"a\"])\n  count([true])\n  nested((1, Some([\"a\"])))\n  direct(true)\n  let xs :: List<String> = empty()\n  forward(xs)\n  apply(count, [true])\nend"
+    );
+    let result = check_source(&good);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+}
+
+#[test]
+fn inferred_callers_keep_declared_bounds_inside_parameter_types() {
+    let prelude = r#"
+interface Label do
+  fn label(self) -> String
+end
+impl Label for String do
+  fn label(self) -> String = self
+end
+fn count<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)
+fn relay(xs) = count(xs)
+"#;
+    let bad = format!("{prelude}fn main() do relay([1]) end");
+    let result = check_source(&bad);
+    assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+    let error = &result.errors[0];
+    assert!(
+        matches!(error, TypeError::TraitNotSatisfied { ty, trait_name, .. }
+        if *ty == Ty::int() && trait_name == "Label"),
+        "{error:?}"
+    );
+    let span = error.span().expect("call span");
+    assert_eq!(
+        &bad[u32::from(span.start()) as usize..u32::from(span.end()) as usize],
+        "relay([1])"
+    );
+    let good = format!("{prelude}fn main() do relay([\"ok\"]) end");
+    let result = check_source(&good);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+}
+
 /// 7. Multiple constraints on same type param.
 #[test]
 fn test_multiple_where_constraints() {

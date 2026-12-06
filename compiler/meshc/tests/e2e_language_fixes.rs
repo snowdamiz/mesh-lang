@@ -754,6 +754,58 @@ end
 }
 
 #[test]
+fn declared_bounds_on_compound_types_reject_the_wrong_call() {
+    let source = r##"
+interface Label do
+  fn label(self) -> String
+end
+impl Label for String do
+  fn label(self) -> String = self
+end
+fn count<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)
+fn first() -> Int = count(["ok"])
+fn second() -> Int = count([1])
+fn main() do
+  println("#{first()}")
+  println("#{second()}")
+end
+"##;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let project = dir.path().join("main.mpl");
+    std::fs::write(&project, source).expect("main.mpl");
+    let output = Command::new(find_meshc())
+        .args(["check", "--json"])
+        .arg(&project)
+        .output()
+        .expect("meshc check");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    let diagnostics = parse_json_diagnostics(&stderr);
+    assert_eq!(diagnostics.len(), 1, "{stderr}");
+    let error = &diagnostics[0];
+    assert_eq!(error["code"], "E0006", "{stderr}");
+    assert_eq!(
+        error["message"], "`Int` does not implement `Label`",
+        "{stderr}"
+    );
+    let start = source.find("count([1])").unwrap();
+    assert_eq!(error["spans"][0]["start"], start, "{stderr}");
+    assert_eq!(
+        error["spans"][0]["end"],
+        start + "count([1])".len(),
+        "{stderr}"
+    );
+
+    let valid = source.replace("count([1])", "count([\"next\", \"caller\"])");
+    for opt in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(&valid, &["--opt-level", opt])),
+            "1\n2\n"
+        );
+    }
+}
+
+#[test]
 fn generic_function_specializes_per_source_type() {
     let source = r##"
 fn each<T>(xs :: List<T>) -> List<String> where T: Display do
