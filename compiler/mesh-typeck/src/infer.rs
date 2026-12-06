@@ -11,9 +11,9 @@
 //! - Struct definitions, struct literals, and field access (03-03)
 
 use mesh_parser::ast::expr::{
-    BinaryExpr, BreakExpr, CallExpr, CaseExpr, ClosureExpr, ContinueExpr, Expr, FieldAccess,
-    ForInExpr, IfExpr, JsonExpr, LinkExpr, ListLiteral, Literal, MapLiteral, NameRef, PipeExpr,
-    ReceiveExpr, ReturnExpr, SelfExpr, SendExpr, SlotPipeExpr, SpawnExpr, StructLiteral,
+    BinaryExpr, BreakExpr, CallExpr, CaseExpr, ClosureExpr, ContinueExpr, DestructureBinding, Expr,
+    FieldAccess, ForInExpr, IfExpr, JsonExpr, LinkExpr, ListLiteral, Literal, MapLiteral, NameRef,
+    PipeExpr, ReceiveExpr, ReturnExpr, SelfExpr, SendExpr, SlotPipeExpr, SpawnExpr, StructLiteral,
     StructUpdate, TryExpr, TupleExpr, UnaryExpr, WhileExpr,
 };
 use mesh_parser::ast::item::{
@@ -9319,16 +9319,7 @@ fn validate_let_destructuring_element(
                 });
             }
 
-            if !binders.insert(name.clone()) {
-                return Err(TypeError::InvalidLetPattern {
-                    reason: format!(
-                        "the names a pattern binds must be unique; `{name}` is repeated"
-                    ),
-                    span: identifier.syntax().text_range(),
-                });
-            }
-
-            Ok(())
+            validate_unique_let_binder(name, identifier.syntax().text_range(), binders)
         }
         _ => Err(TypeError::InvalidLetPattern {
             reason: "a `let` or `for` pattern must match every value (use `case` to match some)"
@@ -9336,6 +9327,41 @@ fn validate_let_destructuring_element(
             span: pattern.syntax().text_range(),
         }),
     }
+}
+
+fn validate_unique_let_binder(
+    name: String,
+    span: TextRange,
+    binders: &mut FxHashSet<String>,
+) -> Result<(), TypeError> {
+    if !binders.insert(name.clone()) {
+        return Err(TypeError::InvalidLetPattern {
+            reason: format!("the names a pattern binds must be unique; `{name}` is repeated"),
+            span,
+        });
+    }
+    Ok(())
+}
+
+fn validate_map_entry_binding(binding: &DestructureBinding) -> Result<(), TypeError> {
+    let mut binders = FxHashSet::default();
+    for name in binding.names() {
+        let Some(text) = name.text() else {
+            continue;
+        };
+        if text == "_" {
+            continue;
+        }
+        let span = name.syntax().text_range();
+        if text.starts_with(char::is_uppercase) {
+            return Err(TypeError::InvalidLetPattern {
+                reason: "the names a pattern binds must start with a lowercase letter".to_string(),
+                span,
+            });
+        }
+        validate_unique_let_binder(text, span, &mut binders)?;
+    }
+    Ok(())
 }
 
 /// Infer a named function definition: `fn name(params) [-> RetType] [where T: Trait] do body end`
@@ -12621,11 +12647,16 @@ fn infer_for_in(
     // A pattern binding (`for (a, b) in pairs`) is checked like a `let`
     // pattern against the element type; a map yields `(key, value)`.
     let pattern = for_in.pattern();
-    if let Some(pat) = &pattern {
-        if let Err(error) = validate_let_destructuring_pattern(pat) {
-            ctx.errors.push(error.clone());
-            return Err(error);
-        }
+    let validation = if let Some(pat) = &pattern {
+        validate_let_destructuring_pattern(pat)
+    } else if let Some(binding) = for_in.destructure_binding() {
+        validate_map_entry_binding(&binding)
+    } else {
+        Ok(())
+    };
+    if let Err(error) = validation {
+        ctx.errors.push(error.clone());
+        return Err(error);
     }
     // Push a new scope only after validating the loop binding.
     env.push_scope();

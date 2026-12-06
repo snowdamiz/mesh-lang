@@ -1104,6 +1104,55 @@ fn invalid_top_level_let_and_for_patterns_report_e0054() {
 }
 
 #[test]
+fn invalid_map_entry_binders_report_e0054() {
+    for (source, rejected) in [
+        ("fn main() do\n  let values = for {k, None} in %{1 => Some(42)} do \"#{k}:#{None}\" end\n  println(\"#{values}\")\nend", "None"),
+        ("fn main() do\n  let values = for {Foo, Bar} in %{1 => 2} do Foo + Bar end\n  println(\"#{values}\")\nend", "Foo"),
+        ("fn main() do\n  let values = for {k, k} in %{1 => 2} do k end\n  println(\"#{values}\")\nend", "k"),
+    ] {
+        let start = source.find("} in").unwrap();
+        let start = if rejected == "k" {
+            source[..start].rfind(rejected).unwrap()
+        } else {
+            source[..start].find(rejected).unwrap()
+        };
+        for opt_level in ["0", "2"] {
+            let built = build_with_args(source, &["--json", "--opt-level", opt_level]);
+            assert!(!built.ok, "{source}: unexpectedly built at O{opt_level}");
+            let diagnostics = parse_json_diagnostics(&built.stderr);
+            let diagnostic = diagnostics.iter().find(|d| d["code"] == "E0054")
+                .unwrap_or_else(|| panic!("{source}: {diagnostics:?}"));
+            assert_eq!(diagnostic["severity"], "error");
+            assert_eq!(diagnostic["spans"][0]["start"], start);
+            assert_eq!(diagnostic["spans"][0]["end"], start + rejected.len());
+        }
+    }
+}
+
+#[test]
+fn valid_map_entry_binders_bind_values_at_both_optimization_levels() {
+    let source = r##"
+fn main() do
+  let m = %{1 => 7}
+  let sums = for {k, v} in m do k + v end
+  let vals = for {_, v} in m do v end
+  let keys = for {k, _} in m do k end
+  let ignored = for {_, _} in m do 42 end
+  let unicode = for {四季, 値} in m do 四季 + 値 end
+  let private_values = for {_key, _value} in m do _key + _value end
+  let contextual_as = for {as, v} in m do as + v end
+  println("#{sums} #{vals} #{keys} #{ignored} #{unicode} #{private_values} #{contextual_as}")
+end
+"##;
+    for opt_level in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(source, &["--opt-level", opt_level])),
+            "[8] [7] [1] [42] [8] [8] [8]\n"
+        );
+    }
+}
+
+#[test]
 fn valid_top_level_let_and_for_patterns_still_bind_values() {
     let source = r##"
 struct Point do

@@ -183,6 +183,78 @@ fn invalid_top_level_let_and_for_patterns_are_rejected_at_the_pattern() {
     }
 }
 
+#[test]
+fn for_map_entry_bindings_reject_constructors_and_repeated_names() {
+    for (binding, rejected, reason) in [
+        ("k, None", "None", "lowercase"),
+        ("Foo, Bar", "Foo", "lowercase"),
+        ("k, Bar", "Bar", "lowercase"),
+        ("k, k", "k", "unique"),
+    ] {
+        let source = format!("for {{{binding}}} in %{{1 => Some(42)}} do 0 end");
+        let result = check_source(&source);
+        assert_eq!(result.errors.len(), 1, "{source}: {:?}", result.errors);
+        let error = &result.errors[0];
+        assert!(
+            matches!(error, TypeError::InvalidLetPattern { reason: actual, .. } if actual.contains(reason)),
+            "{source}: {error:?}"
+        );
+        let span = error.span().unwrap();
+        let start = source.find(binding).unwrap() + binding.rfind(rejected).unwrap();
+        assert_eq!(usize::from(span.start()), start, "{source}");
+        assert_eq!(usize::from(span.end()), start + rejected.len(), "{source}");
+    }
+}
+
+#[test]
+fn for_map_entry_bindings_accept_names_and_wildcards() {
+    for (binding, body) in [
+        ("k, v", "k + v"),
+        ("_, v", "v"),
+        ("k, _", "k"),
+        ("_, _", "0"),
+        ("四季, 値", "四季 + 値"),
+        ("_key, _value", "_key + _value"),
+        ("as, v", "as + v"),
+    ] {
+        let source = format!("for {{{binding}}} in %{{1 => 2}} do {body} end");
+        assert_result_type(&check_source(&source), Ty::list(Ty::int()));
+    }
+}
+
+#[test]
+fn let_destructuring_retains_its_cons_pattern_grammar() {
+    for (prefix, pattern, value) in [
+        ("", "(x, y) :: (Int, String)", "(2, \"hi\")"),
+        ("", "(x, y) :: (Int, Int)", "(2, \"hi\")"),
+        (
+            "struct Point do x :: Int end\n",
+            "Point { x } :: Point",
+            "Point { x: 2 }",
+        ),
+        (
+            "struct Point do x :: Int end\n",
+            "Point { x } :: Int",
+            "Point { x: 2 }",
+        ),
+    ] {
+        let source = format!("{prefix}let {pattern} = {value}");
+        let result = check_source(&source);
+        assert_eq!(result.errors.len(), 1, "{source}: {:?}", result.errors);
+        let error = &result.errors[0];
+        assert!(
+            matches!(error, TypeError::InvalidLetPattern { .. }),
+            "{source}: {error:?}"
+        );
+        let span = error.span().unwrap();
+        assert_eq!(
+            &source[usize::from(span.start())..usize::from(span.end())],
+            pattern,
+            "{source}"
+        );
+    }
+}
+
 // ── Function Inference ─────────────────────────────────────────────────
 
 #[test]

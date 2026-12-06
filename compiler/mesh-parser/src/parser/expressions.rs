@@ -867,7 +867,10 @@ pub(crate) fn parse_let_binding(p: &mut Parser) {
     p.advance(); // LET_KW
 
     // Parse the pattern: identifier, tuple, wildcard, etc.
-    if super::patterns::at_binding_pattern(p, false) {
+    if super::patterns::at_destructuring_pattern(p) {
+        // After a destructuring pattern, `::` still introduces a cons pattern.
+        super::patterns::parse_pattern(p);
+    } else if super::patterns::at_binding_pattern(p, false) {
         super::patterns::parse_param_pattern(p);
     } else if p.at(SyntaxKind::IDENT) {
         let name = p.open();
