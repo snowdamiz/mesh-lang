@@ -1076,6 +1076,11 @@ impl GuardClause {
 ast_node!(SupervisorDef, SUPERVISOR_DEF);
 
 impl SupervisorDef {
+    /// The visibility modifier, if present.
+    pub fn visibility(&self) -> Option<Visibility> {
+        child_node(&self.syntax)
+    }
+
     /// The supervisor name.
     pub fn name(&self) -> Option<Name> {
         child_node(&self.syntax)

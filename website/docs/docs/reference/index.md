@@ -13,6 +13,10 @@ for examples and explanation.
 Mesh files end in `.mpl`. The executable entrypoint defaults to `main.mpl`;
 `[package].entrypoint` overrides it.
 
+The root `main.mpl` is unnamed for ordinary source imports: importing it as
+`Main` is error `E0031`. Nested paths such as `lib/main.mpl` remain named
+modules (`Lib.Main`).
+
 ```mesh
 module Billing do
   pub fn total(items :: List<Int>) -> Int do
@@ -38,6 +42,10 @@ and constructor patterns (`Shapes.Circle(r)`), and `impl` headers
 Mesh skips implicit interface dependencies that would create a module cycle;
 an `impl` of an unavailable interface reports [E0071](/docs/errors/#e0071).
 
+Both import forms also bring the imported module's public structs, sum types
+and their variants, and type aliases into unqualified scope, even if a
+selective import does not list those types.
+
 Only parenthesized selective imports can span lines. Glob imports are
 unsupported. See [Modules](/docs/language-basics/#modules).
 
@@ -51,7 +59,7 @@ unsupported. See [Modules](/docs/language-basics/#modules).
 | Nested block comment | `#= outer #= inner =# outer =#` |
 | Statements | A newline ends a statement, unless the line ends in `=` or an infix operator or the next line starts with one (other than `-` and `%`); two statements on one line need `;` between them |
 | Identifier | Starts with `_` or a Unicode alphabetic code point; later characters may be `_` or a Unicode alphanumeric code point |
-| Integer | Decimal, `0x` hexadecimal, `0b` binary, or `0o` octal (prefixes may be uppercase); `_` separators are accepted; at most `9223372036854775807` in any radix, and `-9223372036854775808` may be written |
+| Integer | Decimal, `0x` hexadecimal, `0b` binary, or `0o` octal (prefixes may be uppercase); `_` separators are ignored within the digit run after the first digit or radix prefix, with at least one valid digit; at most `9223372036854775807` in any radix; the minimum may be written with unary `-` directly before the magnitude of 2^63 in any radix (for example `-9223372036854775808` or `-0x8000000000000000`), without parentheses |
 | Float | Decimal and scientific notation; any literal with an exponent, such as `1e3`, is a `Float` |
 | Boolean | `true`, `false` |
 | Unit | `nil` or `()` |
@@ -68,11 +76,13 @@ unsupported. See [Modules](/docs/language-basics/#modules).
 
 Both `"#{expression}"` (preferred) and `"${expression}"` interpolate.
 
-Malformed or out-of-range numbers are compile errors: `0b102`,
-`0xffffffffffffffff`, and `1e999`.
+Malformed literals, out-of-range integers, and non-finite float overflow
+are compile errors: `0b102`, `0xffffffffffffffff`, and `1e999`. Float
+literals can underflow to `0.0` under IEEE 754 rounding, as in `1e-999`.
 
-A heredoc removes the opening newline and final indent-only line, dedents to
-the closing quotes, and normalizes source `\r\n` to `\n`. In a longer run of
+A heredoc removes the opening newline and final indent-only line, removes up
+to the closing delimiter's leading space/tab count from each content line
+(counting each space or tab as one character), and normalizes source `\r\n` to `\n`. In a longer run of
 quotes, the last three close it: `"""say "hi""""` is `say "hi"`.
 Heredocs also work as patterns. See [Heredoc Strings](/docs/language-basics/#heredoc-strings).
 
@@ -96,7 +106,7 @@ that consume encoded JSON. See [JSON](/docs/web/#json) for `Json.parse`,
 | `Json` | Structured JSON value with implicit String compatibility |
 | `Atom` | Named atom such as `:ok`; has `Eq`, `Display`, `Debug`, and `Hash`, and matches as a literal pattern |
 | `Regex` | Compiled regular expression |
-| `()` | Unit |
+| `()` / `Unit` | Unit |
 | `Option<T>` / `T?` | `Some(T)` or `None`; a tuple takes the shorthand too: `(Int, String)?` |
 | `Result<T, E>` / `T!E` | `Ok(T)` or `Err(E)`; for example `(Int, Int)!String` |
 | `List<T>` | Immutable list |
@@ -112,6 +122,10 @@ that consume encoded JSON. See [JSON](/docs/web/#json) for `Json.parse`,
 Modules define other opaque types, including database connections, pools, HTTP
 values, WebSocket messages, dates, jobs, iterators, and cluster bootstrap records.
 `Ordering` has constructors `Less`, `Equal`, and `Greater`.
+
+In an annotation for a non-indexed generic type or alias such as `List` or
+`Pair`, omitting all type arguments leaves them to inference. An explicit
+argument list must have the declared number of arguments (E0085).
 
 ## Bindings and functions
 
@@ -154,7 +168,9 @@ and `small(1 | 2)`. In a parameter, `:: Type`
 annotates a name or pattern (`0 :: Int`); a lowercase name, `_`, or a list
 pattern after `::` makes a cons pattern. Clauses use `= expression` or
 `do ... end`. The first clause of a same-name, same-arity group sets its
-visibility, generics, return type, and `where` bounds. Catch-all clauses go last.
+visibility, generics, return type, and `where` bounds. An unguarded catch-all
+before later clauses of a named function is an error (E0022). Shadowed
+specific clauses warn (W0001).
 
 The compiler lowers direct self-calls in tail position to a loop, including
 through blocks, `let` continuations, `if` branches, `case` or `match` arms,
@@ -177,6 +193,9 @@ end
 fn 0 -> "zero" | n when n > 0 -> "positive" | _ -> "negative" end
 ```
 
+A multi-clause closure with an unguarded catch-all before later clauses warns
+(W0001) about the unreachable clauses rather than reporting E0022.
+
 Closures capture lexical bindings. Calls support positional and keyword
 arguments (keywords form one final map), field and method chaining, and
 postfix `?` on `Option` and `Result`. Positional arguments come first.
@@ -184,9 +203,9 @@ A trailing `do |x| ... end` closure becomes the
 last argument of a call, method call, or pipe step. In the heads of `if`,
 `while`, `case`, and `for`, `do` always opens the body.
 
-Methods on `String`, `List`, `Map`, `Set`, or `Range` fall back to the matching
-module function: `xs.contains(x)` is `List.contains(xs, x)`. Interface methods
-take precedence. See [Method-Call Syntax](/docs/language-basics/#method-call-syntax).
+Methods on `String`, `Int`, `Float`, `Bytes`, `List`, `Map`, `Set`, or `Range`
+fall back to the matching module function: `xs.contains(x)` is
+`List.contains(xs, x)`. Interface methods take precedence. See [Method-Call Syntax](/docs/language-basics/#method-call-syntax).
 
 ## Built-in functions
 
@@ -228,22 +247,30 @@ Supported patterns are:
 - struct patterns such as `Point { x: 0, y }` and `Geo.Point { x }`: `field: pattern`
   matches a field, a field alone binds a variable of its name, and omitted
   fields match anything;
-- qualified or unqualified constructors and their payload patterns;
+- qualified or unqualified constructors and their payload patterns (in a
+  `case` or `match` arm with `->`, a bare payload-bearing constructor ignores
+  all payload fields);
 - cons patterns such as `head :: tail`;
 - list patterns such as `[]` and `[a, b]`, which match exactly that length;
 - or-patterns such as `one | two`;
 - alias patterns such as `pattern as whole`.
 
-Both sides of an or-pattern must bind the same names. `let` and `for` require
-patterns that match every value: names, `_`, and tuples or structs of those
-patterns.
+Both sides of an or-pattern must bind the same names. W0001 reports unreachable
+whole arms, not duplicate alternatives inside a single or-pattern. `let` and
+`for` require patterns that match every value: names, `_`, and tuples or structs
+of those patterns.
 
 An arm body is an expression, a `-> do ... end` block, or indented statements
 on the following lines. `return` is an expression, so
 `None -> return -1` leaves the function.
 
+Separate adjacent `case` or `match` arms with a newline or `;`. Arms on the
+same line without a separator are a parse error (P0001).
+
 `when` guards on `case`, `match`, `receive`, function clauses, and multi-clause
-closures accept any `Bool` expression.
+closures accept any `Bool` expression. In a `case` or `match` arm with an
+or-pattern, alternatives are tried left to right. The guard runs for each
+matching alternative; a false guard allows later alternatives to be tried.
 
 A `case` or `match` arm without `->` rebuilds the matched value: `Ok(value)` means
 `Ok(value) -> Ok(value)`. The rebuilt value takes the type of the whole
@@ -272,7 +299,7 @@ or `(key, value)`. See [Iterators](/docs/iterators/).
 
 ## Pipes and operators
 
-Operators are listed from lower to higher precedence:
+Operators are listed from lower to higher precedence; binary infix operators are left-associative:
 
 | Precedence group | Operators |
 | --- | --- |
@@ -291,12 +318,15 @@ Operators are listed from lower to higher precedence:
 `|>` supplies the first argument, `|N>` argument N (N >= 2). Multiline
 pipes may lead or end a line.
 
-Arithmetic and comparisons use built-in interfaces. Both `<>` and `++`
+Arithmetic and comparisons use built-in interfaces. Comparisons do not chain
+mathematically; write `1 < 2 and 2 < 3` rather than `1 < 2 < 3`. Both `<>` and `++`
 join strings or lists of the same type.
 
 `Int` division truncates toward zero and `%` takes the dividend's sign.
 Division or remainder by zero panics; `-9223372036854775808 / -1` wraps.
-`Float` follows IEEE 754. Conversions to `Int` saturate and turn NaN into `0`.
+`Float` follows IEEE 754 for arithmetic and raw equality and relational
+operators. `compare` and `Ord` use IEEE 754 total ordering, including
+signed zeros and NaNs. Conversions to `Int` saturate and turn NaN into `0`.
 See [Integer and Float Arithmetic](/docs/language-basics/#integer-and-float-arithmetic).
 
 ## Structs, sum types, and aliases

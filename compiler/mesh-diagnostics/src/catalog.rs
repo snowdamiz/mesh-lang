@@ -725,7 +725,7 @@ catalog! {
     },
     InvalidConcat = E0073 "invalid-concat" Error {
         title: "concatenation of values that are not strings or lists",
-        summary: "`<>` joins strings and `++` joins lists, and these operands are neither.",
+        summary: "Both `<>` and `++` join two strings or two lists of the same type; the reported operand type does not support concatenation.",
         repair: "Convert the operands to strings first, as `\"#{a}#{b}\"`, or use the operator their type has, such as `+` for numbers.",
         topic: "syntax",
         example: (
@@ -845,8 +845,8 @@ catalog! {
     },
     TypeArgumentCount = E0085 "type-argument-count" Error {
         title: "wrong number of type arguments",
-        summary: "A generic type is named with another number of type arguments than it declares.",
-        repair: "Pass exactly as many type arguments as the type declares, as `Option<Int>`.",
+        summary: "A type has an explicit type argument list with a different number of arguments than it declares.",
+        repair: "If you supply type arguments, give exactly as many as the type declares, as in `Option<Int>`. For non-indexed generic types and aliases such as `List` and `Pair`, you can omit all type arguments in an annotation and leave them to inference.",
         topic: "types",
         example: (
             "fn main() do\n  let _x :: Option<Int, String> = None\nend\n",
@@ -1024,8 +1024,8 @@ catalog! {
         ),
     },
     DuplicatePubFnAcrossModules = E0103 "duplicate-pub-fn-across-modules" Error {
-        title: "public function symbol shared by multiple modules",
-        summary: "Two modules export a public function with the same compiler symbol. Calls could run only one of the definitions even when the import names the other module.",
+        title: "public function name or symbol shared by multiple modules",
+        summary: "Two modules export public functions with the same base name, even at different arities, or with the same compiler symbol. Overloads within one module are allowed.",
         repair: "Rename all but one public function and update its callers, or make the other functions private if their callers are in the same module.",
         topic: "projects",
         example: (

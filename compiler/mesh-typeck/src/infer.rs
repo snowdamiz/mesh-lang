@@ -6783,7 +6783,11 @@ fn infer_multi_clause_fn(
 
         // Unify with return type annotation if present.
         if let Some(ref ret_ann) = return_type_annotation {
-            ctx.unify(ret_ann.clone(), body_ty, ConstraintOrigin::Builtin)?;
+            ctx.unify(
+                ret_ann.clone(),
+                body_ty,
+                ConstraintOrigin::Expr { span: body_span },
+            )?;
         }
 
         env.pop_scope();
@@ -6990,6 +6994,11 @@ fn register_import(
             };
             // The module's functions, structs and variants, for `Module.name`.
             let mut functions = mod_exports.functions.clone();
+            functions.extend(mod_exports.supervisor_defs.clone());
+            ctx.qualified_supervisors.insert(
+                module.clone(),
+                mod_exports.supervisor_defs.keys().cloned().collect(),
+            );
             for (name, def) in &mod_exports.struct_defs {
                 let struct_ty = imported_struct_ty(ctx, name, &module, def);
                 functions.insert(name.clone(), Scheme::mono(struct_ty));
@@ -7137,6 +7146,16 @@ fn import_name(
         ctx.imported_function_origins
             .insert(name.clone(), mod_exports.module_name.clone());
         ctx.imported_functions.push(name);
+    } else if let Some(scheme) = mod_exports.supervisor_defs.get(&name) {
+        env.insert_binding(
+            name.clone(),
+            scheme.clone(),
+            Some(FunctionReference::Supervisor(name.clone())),
+            None,
+        );
+        ctx.imported_function_origins
+            .insert(name.clone(), mod_exports.module_name.clone());
+        ctx.imported_functions.push(name);
     } else if let Some(service) = mod_exports.service_defs.get(&name) {
         register_imported_service(ctx, env, &name, service);
     } else if mod_exports.type_aliases.contains_key(&name) || mod_exports.interfaces.contains(&name)
@@ -7159,6 +7178,7 @@ fn import_name(
                 .chain(mod_exports.sum_type_defs.keys())
                 .chain(mod_exports.service_defs.keys())
                 .chain(mod_exports.actor_defs.keys())
+                .chain(mod_exports.supervisor_defs.keys())
                 .chain(mod_exports.type_aliases.keys())
                 .chain(mod_exports.interfaces.iter()),
         );
@@ -14158,10 +14178,17 @@ fn infer_field_access(
             if scheme.ty.is_callable_theorem() {
                 return Err(theorem_requires_application(ctx, fa.syntax().text_range()));
             }
-            ctx.function_references.insert(
-                fa.syntax().text_range(),
-                crate::FunctionReference::Imported(field_name),
-            );
+            let reference = if ctx
+                .qualified_supervisors
+                .get(&base_name)
+                .is_some_and(|names| names.contains(&field_name))
+            {
+                FunctionReference::Supervisor(field_name)
+            } else {
+                FunctionReference::Imported(field_name)
+            };
+            ctx.function_references
+                .insert(fa.syntax().text_range(), reference);
             return Ok(ctx.instantiate(&scheme));
         }
         if let Some(scheme) = module_variant(ctx, &base_name, &field_name)
@@ -15996,7 +16023,12 @@ fn infer_supervisor_def(
     let fn_ty = Ty::Fun(vec![], Box::new(pid_ty.clone()));
 
     let scheme = ctx.generalize(fn_ty.clone());
-    env.insert(sup_name, scheme);
+    env.insert_binding(
+        sup_name.clone(),
+        scheme,
+        Some(FunctionReference::Supervisor(sup_name)),
+        None,
+    );
 
     let resolved = ctx.resolve(fn_ty);
     types.insert(sup_def.syntax().text_range(), resolved.clone());

@@ -519,6 +519,20 @@ impl<'src> Parser<'src> {
         }
     }
 
+    /// Whether the last non-comment token consumed was a statement separator.
+    pub(crate) fn just_consumed_separator(&self) -> bool {
+        self.tokens[..self.pos]
+            .iter()
+            .rev()
+            .find(|token| {
+                !matches!(
+                    token.kind,
+                    TokenKind::Comment | TokenKind::DocComment | TokenKind::ModuleDocComment
+                )
+            })
+            .is_some_and(|token| matches!(token.kind, TokenKind::Newline | TokenKind::Semicolon))
+    }
+
     pub(crate) fn eat_newlines(&mut self) {
         while self.pos < self.tokens.len() {
             let kind = &self.tokens[self.pos].kind;
