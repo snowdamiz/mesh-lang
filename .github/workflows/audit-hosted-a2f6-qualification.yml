@@ -13,7 +13,7 @@ jobs:
     name: Exact parent and candidate ordinary gates
     if: github.repository == 'snowdamiz/mesh-lang'
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_DEBUG: line-tables-only

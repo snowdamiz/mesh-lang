@@ -19,6 +19,14 @@ TREES = {
 }
 BRANCH = "refs/heads/audit/hosted-a2f6-qualification-carrier-bff5"
 ARTIFACTS = ("meshc", "libmesh_rt.a", "libmesh_test_rt.a")
+BUILD_GRAPHS = {
+    "combined": ("meshc", "mesh-rt", "mesh-test-rt"),
+    "standalone": ("mesh-rt", "mesh-test-rt"),
+}
+RUNTIME_OVERRIDES = {
+    "MESH_RT_LIB_PATH": "libmesh_rt.a",
+    "MESH_TEST_RT_LIB_PATH": "libmesh_test_rt.a",
+}
 TEST_DELTAS = {
     b"compiler/meshc/tests/e2e.rs",
     b"compiler/meshc/tests/e2e_language_fixes.rs",
@@ -54,6 +62,7 @@ CONTROLS = (
     ("meshc", "e2e", "e2e_utf8_byte_length"),
     ("meshc", "e2e", "e2e_bytes_compare_by_content"),
     ("meshc", "e2e", "e2e_optimization_levels"),
+    ("meshc", "e2e_performance", "e2e_performance"),
 )
 FIXTURES = {
     "numbers": (
@@ -73,6 +82,7 @@ ROOTS = {"parent": ROOT / "parent", "candidate": ROOT / "candidate"}
 SCRATCH = TEMP / "a2f6-scratch"
 EVIDENCE = TEMP / "a2f6-evidence"
 TARGETS = {side: SCRATCH / (side + "-target") for side in ROOTS}
+PINS = {side: SCRATCH / (side + "-pins") / "debug" for side in ROOTS}
 ENV = os.environ.copy()
 COMMANDS = []
 COUNTS = {}
@@ -84,6 +94,8 @@ def require(condition, explanation):
 
 
 def note(name, data):
+    require(re.fullmatch(r"[A-Za-z0-9_.-]+", name) and name not in (".", ".."),
+            "unsafe evidence filename")
     (EVIDENCE / name).write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
 
 
@@ -105,7 +117,13 @@ def side_env(side):
     }
 
 
+def runtime_env(side):
+    return {variable: str(PINS[side] / archive)
+            for variable, archive in RUNTIME_OVERRIDES.items()}
+
+
 def run(label, argv, cwd, *, timeout=900, side=None, extra=None):
+    require(re.fullmatch(r"[A-Za-z0-9_-]+", label), "unsafe command evidence label")
     argv = [str(arg) for arg in argv]
     overrides = side_env(side) if side else {}
     overrides.update(extra or {})
@@ -169,33 +187,73 @@ def manifest(side):
             for row in raw.split(b"\0") if row and row.split(b"\t", 1)[1] not in TEST_DELTAS}
 
 
-def artifacts(side):
-    return {name: sha_file(TARGETS[side] / "debug" / name) for name in ARTIFACTS}
+def artifacts(directory):
+    return {name: sha_file(directory / name) for name in ARTIFACTS}
 
 
-def build(side):
-    run(f"{side}-build", ["cargo", "build", "--locked", "--offline",
-         "-p", "meshc", "-p", "mesh-rt", "-p", "mesh-test-rt"], ROOTS[side],
+def build(side, graph, lock_hash):
+    packages = BUILD_GRAPHS[graph]
+    run(f"{side}-{graph}-build", ["cargo", "build", "--locked", "--offline",
+         *(arg for package in packages for arg in ("-p", package))], ROOTS[side],
         timeout=1800, side=side)
-    source_version(side, "initial")
-    result = artifacts(side)
-    note(f"{side}-artifact-sha256.json", result)
+    result = artifacts(TARGETS[side] / "debug")
+    actual_lock = sha_file(ROOTS[side] / "Cargo.lock")
+    note(f"{side}-{graph}-profile.json", {
+        "packages": packages, "artifact_sha256": result, "cargo_lock_sha256": actual_lock,
+    })
+    require(actual_lock == lock_hash, f"{side}: {graph} build changed Cargo.lock")
     return result
 
 
-def source_version(side, phase):
+def source_version(side, phase, directory):
     run(f"{phase}-{side}-source-version", ["sh", "scripts/verify-meshc-source-version.sh",
-         TARGETS[side] / "debug/meshc"], ROOTS[side], side=side, timeout=60)
+         directory / "meshc"], ROOTS[side], side=side, timeout=60)
 
 
-def verify_count(label, out, count):
+def pin_mode(name):
+    return 0o555 if name == "meshc" else 0o444
+
+
+def verify_pins(side, expected, phase):
+    directory = PINS[side]
+    actual = artifacts(directory)
+    modes = {name: (directory / name).stat().st_mode & 0o777 for name in ARTIFACTS}
+    note(f"{side}-{phase}-pins.json", {
+        "artifact_sha256": actual, "modes": modes, "directory": str(directory),
+        "runtime_environment": runtime_env(side),
+    })
+    require(actual == expected and modes == {name: pin_mode(name) for name in ARTIFACTS},
+            f"{side}: {phase} pinned artifacts changed")
+
+
+def build_and_pin(side, lock_hash):
+    combined = build(side, "combined", lock_hash)
+    source_version(side, "combined", TARGETS[side] / "debug")
+    # The e2e helper builds these two runtime packages without meshc.
+    # Match that graph on both sides and keep its archives warm for the tests.
+    standalone = build(side, "standalone", lock_hash)
+    require(standalone["meshc"] == combined["meshc"], f"{side}: standalone build changed meshc")
+    PINS[side].mkdir(parents=True)
+    for name in ARTIFACTS:
+        pinned = PINS[side] / name
+        shutil.copy2(TARGETS[side] / "debug" / name, pinned)
+        pinned.chmod(pin_mode(name))
+    verify_pins(side, standalone, "initial")
+    source_version(side, "pinned", PINS[side])
+    return standalone
+
+
+def verify_count(label, out, names):
+    count = len(names)
     running = re.findall(rb"(?m)^running (\d+) tests?\s*$", out)
+    passed = re.findall(rb"(?m)^test (.+) \.\.\. ok\s*$", out)
     results = re.findall(
         rb"(?m)^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured;",
         out,
     )
     require(running == [str(count).encode()] and
-            results == [(str(count).encode(), b"0", b"0", b"0")],
+            results == [(str(count).encode(), b"0", b"0", b"0")] and
+            sorted(passed) == sorted(name.encode() for name in names),
             f"{label}: expected {count} actual passes and no failures or ignores")
     COUNTS[label] = count
     note("test-counts.json", COUNTS)
@@ -206,15 +264,15 @@ def exact(group, package, target, name):
     label = f"{group}-{name}"
     out, _, _ = run(label, ["cargo", "test", "--locked", "--offline", "-p", package,
                            "--test", target, name, "--", "--exact", "--test-threads", "1"],
-                    ROOTS["candidate"], side="candidate")
-    verify_count(label, out, 1)
+                    ROOTS["candidate"], side="candidate", extra=runtime_env("candidate"))
+    verify_count(label, out, (name,))
 
 
 def prepare_warm_binary(target):
     out, _, _ = run(f"warm-setup-{target}",
                     ["cargo", "test", "--locked", "--offline", "-p", "meshc",
                      "--test", target, "--no-run", "--message-format=json"],
-                    ROOTS["candidate"], side="candidate")
+                    ROOTS["candidate"], side="candidate", extra=runtime_env("candidate"))
     messages = [json.loads(line) for line in out.splitlines()]
     matches = [Path(msg["executable"]).resolve() for msg in messages
                if msg.get("reason") == "compiler-artifact" and msg.get("executable")
@@ -229,24 +287,26 @@ def warm_added():
     binaries = {target: prepare_warm_binary(target) for target in ("e2e_language_fixes", "e2e")}
     out, _, _ = run("warm-list-family6",
                     [binaries["e2e_language_fixes"], "family6_", "--list"],
-                    ROOTS["candidate"], side="candidate", timeout=30)
-    listed = re.findall(rb"(?m)^(\w+): test$", out)
+                    ROOTS["candidate"], side="candidate", extra=runtime_env("candidate"),
+                    timeout=30)
+    listed = re.findall(rb"(?m)^(.+): test$", out)
     require(set(listed) == {name.encode() for name in ADDED} and len(listed) == len(ADDED),
             "warm family6 filter is not exactly the five approved tests")
     note("warm-binaries.json", {key: {"path": str(path), "sha256": sha_file(path)}
                                 for key, path in binaries.items()})
     start = time.monotonic()
     try:
-        for target, name, count, flags in (
-            ("e2e_language_fixes", "family6_", 5, []),
-            ("e2e", CROSS_MODULE, 1, ["--exact"]),
+        for target, name, names, flags in (
+            ("e2e_language_fixes", "family6_", ADDED, []),
+            ("e2e", CROSS_MODULE, (CROSS_MODULE,), ["--exact"]),
         ):
             label = f"warm-{target}"
             remaining = 60 - (time.monotonic() - start)
             require(remaining > 0, "warm budget exhausted")
             out, _, _ = run(label, [binaries[target], name, *flags, "--test-threads", "1"],
-                            ROOTS["candidate"], side="candidate", timeout=remaining)
-            verify_count(label, out, count)
+                            ROOTS["candidate"], side="candidate", extra=runtime_env("candidate"),
+                            timeout=remaining)
+            verify_count(label, out, names)
         require(time.monotonic() - start <= 60, "warm added-test aggregate exceeded 60 seconds")
     finally:
         elapsed = time.monotonic() - start
@@ -272,7 +332,7 @@ def verified_fixtures():
     return fixtures
 
 
-def matched_o0(fixtures):
+def matched_o0(fixtures, pinned_hashes):
     samples = []
     for round_no, sides in enumerate(
         (("parent", "candidate"), ("candidate", "parent"), ("parent", "candidate")), start=1
@@ -285,16 +345,19 @@ def matched_o0(fixtures):
                 (project / "main.mpl").write_bytes(program)
                 binary = project / "program"
                 _, _, build_time = run(
-                    label + "-build", [TARGETS[side] / "debug/meshc", "build", project,
+                    label + "-build", [PINS[side] / "meshc", "build", project,
                                        "--no-color", "--opt-level", "0", "-o", binary],
-                    ROOTS[side], side=side, timeout=60,
+                    ROOTS[side], side=side, extra=runtime_env(side), timeout=60,
                 )
-                out, err, run_time = run(label + "-run", [binary], ROOTS[side], side=side, timeout=60)
+                out, err, run_time = run(label + "-run", [binary], ROOTS[side], side=side,
+                                         extra=runtime_env(side), timeout=60)
                 require(out == expected and not err,
                         f"{label}: actual output differs from prior oracle or stderr is nonempty")
                 samples.append({"round": round_no, "side": side, "workload": name,
                                 "opt_level": 0, "build_s": build_time, "run_s": run_time,
-                                "total_s": build_time + run_time, "stdout_sha256": sha_bytes(out)})
+                                "total_s": build_time + run_time, "stdout_sha256": sha_bytes(out),
+                                "runtime_graph": "standalone", "runtime_environment": runtime_env(side),
+                                "artifact_sha256": pinned_hashes[side]})
                 note("matched-o0-samples.json", samples)
     summary = {}
     for name in fixtures:
@@ -322,12 +385,21 @@ def main():
         require(shutil.which(checker) is None, f"external checker on PATH: {checker}")
     for variable in ("MESH_VERIFY_Z3", "MESH_VERIFY_LEAN", "MESH_VERIFY_BUILD_BACKEND"):
         require(variable not in ENV, f"external checker/backend setting: {variable}")
+    for variable in RUNTIME_OVERRIDES:
+        require(variable not in ENV, f"unexpected initial runtime override: {variable}")
+    # The nested runtime build in test_artifacts.rs drops these settings.
+    # Reject them up front so its build profile agrees with the explicit warm-up.
+    for variable in ENV:
+        require(not ("RUSTFLAGS" in variable or variable.startswith("RUSTC_") or
+                     "CARGO_LLVM_COV" in variable),
+                f"unexpected runtime build flag setting: {variable}")
     note("environment.json", {
         "runner_environment": os.environ["RUNNER_ENVIRONMENT"], "image": os.environ.get("ImageOS"),
         "image_version": os.environ.get("ImageVersion"), "runner_arch": os.environ.get("RUNNER_ARCH"),
         "run_id": os.environ["GITHUB_RUN_ID"], "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
         "carrier_sha": os.environ["GITHUB_SHA"], "carrier_ref": BRANCH, "parent": PARENT,
         "candidate": CANDIDATE, "checker_free": True,
+        "runtime_overrides_initially_unset": sorted(RUNTIME_OVERRIDES),
         "build_environment": {k: ENV[k] for k in (
             "CARGO_HOME", "TMPDIR", "LLVM_SYS_211_PREFIX", "CARGO_BUILD_JOBS",
             "CARGO_PROFILE_DEV_DEBUG", "CARGO_PROFILE_TEST_DEBUG", "CARGO_INCREMENTAL")},
@@ -367,20 +439,10 @@ def main():
     run("candidate-fetch-offline", ["cargo", "fetch", "--locked", "--offline"],
         ROOTS["candidate"], side="candidate", timeout=120)
 
-    parent_hashes = build("parent")
-    # Keep only the parent's verified compiler and static runtimes. This
-    # controls disk demand while retaining the exact artifacts for all O0 runs.
-    parent_target = TARGETS["parent"]
-    retained = SCRATCH / "parent-retained"
-    (retained / "debug").mkdir(parents=True)
-    for artifact in ARTIFACTS:
-        shutil.move(parent_target / "debug" / artifact, retained / "debug" / artifact)
-    shutil.rmtree(parent_target)
-    TARGETS["parent"] = retained
-    require(artifacts("parent") == parent_hashes, "parent artifact retention changed bytes")
-    source_version("parent", "retained")
-
-    candidate_hashes = build("candidate")
+    parent_hashes = build_and_pin("parent", lock_hash)
+    # Recover space for the candidate cold build; the parent pins are independent copies.
+    shutil.rmtree(TARGETS["parent"])
+    candidate_hashes = build_and_pin("candidate", lock_hash)
     for package, target, name in BOOT:
         exact("boot", package, target, name)
     for name in ADDED:
@@ -389,7 +451,7 @@ def main():
     for package, target, name in CONTROLS:
         exact("control", package, target, name)
     for topic in ("types", "strings", "collections"):
-        out, err, _ = run(f"guide-{topic}", [TARGETS["candidate"] / "debug/meshc", "guide", topic],
+        out, err, _ = run(f"guide-{topic}", [PINS["candidate"] / "meshc", "guide", topic],
                           ROOTS["candidate"], side="candidate", timeout=60)
         banner, separator, body = out.partition(b"\n\n")
         expected = (ROOTS["candidate"] / f"tools/skill/mesh/references/{topic}.md").read_bytes()
@@ -400,22 +462,29 @@ def main():
     warm_added()
     run("cpu-count", ["nproc"], CARRIER, timeout=30)
     run("load-before-o0", ["uptime"], CARRIER, timeout=30)
-    matched_o0(fixtures)
+    matched_o0(fixtures, {"parent": parent_hashes, "candidate": candidate_hashes})
     run("load-after-o0", ["uptime"], CARRIER, timeout=30)
     run("disk-after", ["df", "-h", str(TEMP)], CARRIER, timeout=30)
 
     for side, commit, before in (("parent", PARENT, parent_hashes),
                                  ("candidate", CANDIDATE, candidate_hashes)):
-        source_version(side, "final")
+        source_version(side, "final-pinned", PINS[side])
         verify_checkout(side, commit, "final")
-        after = artifacts(side)
-        note(f"{side}-final-artifact-sha256.json", after)
-        require(after == before, f"{side}: compiler/runtime artifacts changed")
-    require(sum(COUNTS.values()) == 31, "incomplete selected ordinary test counts")
+        verify_pins(side, before, "final")
+        actual_lock = sha_file(ROOTS[side] / "Cargo.lock")
+        note(f"{side}-final-lock.json", {"cargo_lock_sha256": actual_lock})
+        require(actual_lock == lock_hash, f"{side}: Cargo.lock changed")
+    source_version("candidate", "final-live", TARGETS["candidate"] / "debug")
+    after = artifacts(TARGETS["candidate"] / "debug")
+    note("candidate-final-standalone-profile.json", {
+        "packages": BUILD_GRAPHS["standalone"], "artifact_sha256": after,
+    })
+    require(after == candidate_hashes, "candidate: live standalone artifacts changed")
+    require(sum(COUNTS.values()) == 32, "incomplete selected ordinary test counts")
     note("summary.json", {
         "status": "PASS", "parent": PARENT, "candidate": CANDIDATE,
-        "boot": 3, "added": 6, "controls_including_sc5": 16,
-        "warm_repeat": 6, "total_test_executions": 31, "matched_successful_o0": 12,
+        "boot": 3, "added": 6, "controls_including_sc5": 17,
+        "warm_repeat": 6, "total_test_executions": 32, "matched_successful_o0": 12,
         "scope": "supplementary ordinary qualification only; not integration or release",
     })
 
