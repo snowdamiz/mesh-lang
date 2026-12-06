@@ -997,8 +997,8 @@ pub extern "C-unwind" fn mesh_actor_stop() -> ! {
 
 /// Receive the first mailbox message matching `predicate`, leaving all other
 /// messages queued in their original order. Null when none comes before the
-/// deadline, and, in an actor, when the program is ending and no other
-/// actor is left running to send one.
+/// deadline, or for an untimed receive at idle shutdown. An unelapsed finite
+/// receive at idle shutdown stops the actor instead of returning a timeout.
 pub(crate) fn actor_receive_matching<F>(timeout_ms: i64, predicate: F) -> *const u8
 where
     F: Fn(&Message) -> bool,
@@ -1042,8 +1042,16 @@ fn receive_with<T>(
             return Some(value);
         }
         let expired = deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline);
-        if timeout_ms == 0 || expired || ending {
+        if timeout_ms == 0 || expired {
             proc.set_live_state(ProcessState::Ready);
+            return None;
+        }
+        if ending {
+            proc.set_live_state(ProcessState::Ready);
+            if deadline.is_some() {
+                drop(proc);
+                mesh_actor_stop();
+            }
             return None;
         }
         if in_coroutine {
