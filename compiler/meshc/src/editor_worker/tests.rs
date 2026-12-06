@@ -157,8 +157,10 @@ fn original_frontend_roundtrip_restores_ordered_diagnostics_and_sources() {
         (Stage::CheckOriginalFrontend, BTreeMap::new()),
         // The same ordinary type errors do not turn registration into checking.
         (Stage::RegisterOriginal, edited.clone()),
-        (Stage::CheckOriginalFrontend, edited),
+        (Stage::CheckOriginalFrontend, edited.clone()),
+        (Stage::CheckOriginalAndPrepareOrdinary, edited),
         (Stage::CheckOriginalFrontend, BTreeMap::new()),
+        (Stage::CheckOriginalAndPrepareOrdinary, BTreeMap::new()),
     ]
     .into_iter()
     .enumerate()
@@ -197,6 +199,13 @@ fn original_frontend_roundtrip_restores_ordered_diagnostics_and_sources() {
         let diagnostics = match observation {
             WorkerObservation::FrontendFinished(diagnostics) if overlays.is_empty() => diagnostics,
             WorkerObservation::FrontendBlocked(diagnostics) if !overlays.is_empty() => diagnostics,
+            WorkerObservation::OriginalPreparation {
+                frontend,
+                preparation:
+                    PreparationOutcome::Deferred(
+                        proof_free_preparation::DeferredReason::AmbiguousArtifactIntent,
+                    ),
+            } if overlays.is_empty() && stage == Stage::CheckOriginalAndPrepareOrdinary => frontend,
             other => panic!("unexpected original frontend observation: {other:?}"),
         };
         assert_eq!(diagnostics, expected.diagnostics);
@@ -222,4 +231,104 @@ fn original_frontend_roundtrip_restores_ordered_diagnostics_and_sources() {
     }
     assert_eq!(std::fs::read_to_string(path).unwrap(), valid);
     assert_eq!(std::fs::read_to_string(helper).unwrap(), valid_helper);
+}
+
+#[test]
+fn ordinary_preparation_worker_reports_pre_emission_diagnostic() {
+    use mesh_diagnostics::Code;
+    use mesh_pkg::frontend::{check_frozen, FrozenTarget};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let main = root.join("main.mpl");
+    let router = root.join("router.mpl");
+    let conflicting = "from Handler import serve\nfn main() do\n  let _ = HTTP.router() |> HTTP.on_get(\"/first\", HTTP.clustered(2, serve))\nend\n";
+    let setup = "from Handler import serve\npub fn setup() do\n  HTTP.router() |> HTTP.on_get(\"/second\", HTTP.clustered(3, serve))\nend\n";
+    for (path, text) in [
+        (
+            "mesh.toml",
+            "[package]\nname = \"ordinary-prep\"\nversion = \"0.1.0\"\nentrypoint = \"main.mpl\"\n",
+        ),
+        ("main.mpl", conflicting),
+        (
+            "handler.mpl",
+            "pub fn serve(_req :: Request) -> Response do\n  HTTP.response(200, \"ok\")\nend\n",
+        ),
+        ("router.mpl", setup),
+    ] {
+        std::fs::write(root.join(path), text).unwrap();
+    }
+
+    let cancelled = AtomicBool::new(false);
+    let observe = |overlays: BTreeMap<PathBuf, Arc<str>>| {
+        let work = WorkControl::editor(
+            &cancelled,
+            Instant::now() + Duration::from_secs(30),
+            MAX_GRANT,
+        );
+        let before = work.remaining_allowance().unwrap();
+        let frozen = FrozenProject::capture(&root, &overlays, &work).unwrap();
+        let capture_units = before - work.remaining_allowance().unwrap();
+        let expected = check_frozen(&frozen, FrozenTarget::Original, &WorkControl::cli()).unwrap();
+        assert!(!expected.has_errors(), "{:?}", expected.diagnostics);
+        let observation = WorkerClient::in_process()
+            .run(
+                &frozen,
+                &overlays,
+                &work,
+                1,
+                Stage::CheckOriginalAndPrepareOrdinary,
+                capture_units,
+            )
+            .unwrap();
+        let WorkerObservation::OriginalPreparation {
+            frontend,
+            preparation,
+        } = observation
+        else {
+            panic!("expected original frontend and preparation observation");
+        };
+        assert_eq!(frontend, expected.diagnostics);
+        (frontend, preparation)
+    };
+
+    let (_, PreparationOutcome::Blocked(diagnostics)) = observe(BTreeMap::new()) else {
+        panic!("expected ordinary declaration diagnostic");
+    };
+    let [diagnostic] = diagnostics.as_slice() else {
+        panic!("unexpected preparation findings: {diagnostics:?}");
+    };
+    assert_eq!(diagnostic.code(), Code::ClusterDeclarationInvalid);
+    assert!(diagnostic.file().is_none());
+    assert!(diagnostic.message().contains("replication counts"));
+    assert!(diagnostic.message().contains("serve"));
+
+    let clean_router: Arc<str> = "pub fn setup() do nil end\n".into();
+    let simple_main: Arc<str> = "fn main() do nil end\n".into();
+    assert_eq!(
+        observe(BTreeMap::from([
+            (main.clone(), simple_main),
+            (router.clone(), clean_router.clone())
+        ]))
+        .1,
+        PreparationOutcome::Prepared(vec![])
+    );
+    for (ambiguous, warning) in [
+        ("fn label(0) -> Int = 0\nfn label(n) -> Int = n\n", true),
+        ("@export(\"echo_bytes\")\npub fn echo(request :: Bytes) -> Bytes ! String do\n  Ok(request)\nend\nfn main() do nil end\n", false),
+    ] {
+        let (frontend, preparation) = observe(BTreeMap::from([
+            (main.clone(), Arc::from(ambiguous)),
+            (router.clone(), clean_router.clone()),
+        ]));
+        assert_eq!(
+            preparation,
+            PreparationOutcome::Deferred(proof_free_preparation::DeferredReason::AmbiguousArtifactIntent)
+        );
+        if warning {
+            assert!(frontend.iter().any(|d| d.code() == Code::NonFirstClauseAnnotation));
+        }
+    }
+    assert_eq!(std::fs::read_to_string(&main).unwrap(), conflicting);
+    assert_eq!(std::fs::read_to_string(&router).unwrap(), setup);
 }

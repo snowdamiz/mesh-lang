@@ -1,5 +1,6 @@
-//! Private one-shot original-project registration or ordinary frontend.
-//! The parent owns revalidation and publication; no later stage is admitted.
+//! Private one-shot original-project diagnostics. The parent owns
+//! revalidation and publication; only ordinary proof-free preparation may
+//! continue a successful original frontend.
 
 mod process;
 use process::Executable;
@@ -26,7 +27,9 @@ use std::{
     time::Instant,
 };
 
-const PROTOCOL: u32 = 2;
+use crate::proof_free_preparation::{self, OriginalObservation, Status};
+
+const PROTOCOL: u32 = 3;
 // The existing scheduler's whole-job allowance, not a new admission budget.
 const MAX_GRANT: usize = 512 * 1024;
 
@@ -43,6 +46,7 @@ struct JobId(u64);
 pub(crate) enum Stage {
     RegisterOriginal,
     CheckOriginalFrontend,
+    CheckOriginalAndPrepareOrdinary,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,8 +79,23 @@ enum WorkerStatus {
     RegistrationBlocked(WireDiagnostic),
     FrontendFinished(Vec<WireDiagnostic>),
     FrontendBlocked(Vec<WireDiagnostic>),
+    OriginalPreparation {
+        frontend: Vec<WireDiagnostic>,
+        preparation: PreparationOutcome<WireDiagnostic>,
+    },
     Deferred(DeferredReason),
     Stopped(StopReason),
+}
+
+/// Stage terminal only, never overall PrepareProject completion. A deferred
+/// continuation carries no diagnostics and cannot erase frontend findings.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PreparationOutcome<D> {
+    Prepared(Vec<D>),
+    Blocked(Vec<D>),
+    Deferred(proof_free_preparation::DeferredReason),
+    DiagnosticUnavailable,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,9 +118,12 @@ impl WorkerStatus {
     fn matches_stage(&self, stage: Stage) -> bool {
         match self {
             Self::Registered | Self::RegistrationBlocked(_) => stage == Stage::RegisterOriginal,
-            Self::FrontendFinished(_) | Self::FrontendBlocked(_) => {
-                stage == Stage::CheckOriginalFrontend
-            }
+            Self::FrontendFinished(_) => stage == Stage::CheckOriginalFrontend,
+            Self::FrontendBlocked(_) => matches!(
+                stage,
+                Stage::CheckOriginalFrontend | Stage::CheckOriginalAndPrepareOrdinary
+            ),
+            Self::OriginalPreparation { .. } => stage == Stage::CheckOriginalAndPrepareOrdinary,
             Self::Deferred(_) | Self::Stopped(_) => true,
         }
     }
@@ -274,6 +296,10 @@ pub(crate) enum WorkerObservation {
     RegistrationBlocked(Diagnostic),
     FrontendFinished(Vec<Diagnostic>),
     FrontendBlocked(Vec<Diagnostic>),
+    OriginalPreparation {
+        frontend: Vec<Diagnostic>,
+        preparation: PreparationOutcome<Diagnostic>,
+    },
     Deferred(DeferredReason),
 }
 
@@ -438,6 +464,16 @@ impl<'p, 'w, 'c> WorkerAttempt<'p, 'w, 'c> {
             }
             WorkerStatus::FrontendFinished(values) => self.restore_frontend(values, false)?,
             WorkerStatus::FrontendBlocked(values) => self.restore_frontend(values, true)?,
+            WorkerStatus::OriginalPreparation {
+                frontend,
+                preparation,
+            } => match self.restore_diagnostics(frontend, false)? {
+                Some(frontend) => WorkerObservation::OriginalPreparation {
+                    frontend,
+                    preparation: self.restore_preparation(preparation)?,
+                },
+                None => WorkerObservation::Deferred(DeferredReason::DiagnosticUnavailable),
+            },
             WorkerStatus::Deferred(reason) => WorkerObservation::Deferred(reason),
             WorkerStatus::Stopped(reason) => return Err(AttemptError::Stopped(reason.into())),
         };
@@ -450,6 +486,38 @@ impl<'p, 'w, 'c> WorkerAttempt<'p, 'w, 'c> {
         values: Vec<WireDiagnostic>,
         blocked: bool,
     ) -> Result<WorkerObservation, AttemptError> {
+        Ok(match self.restore_diagnostics(values, blocked)? {
+            Some(diagnostics) if blocked => WorkerObservation::FrontendBlocked(diagnostics),
+            Some(diagnostics) => WorkerObservation::FrontendFinished(diagnostics),
+            None => WorkerObservation::Deferred(DeferredReason::DiagnosticUnavailable),
+        })
+    }
+
+    fn restore_preparation(
+        &self,
+        outcome: PreparationOutcome<WireDiagnostic>,
+    ) -> Result<PreparationOutcome<Diagnostic>, AttemptError> {
+        Ok(match outcome {
+            PreparationOutcome::Prepared(values) => {
+                match self.restore_diagnostics(values, false)? {
+                    Some(diagnostics) => PreparationOutcome::Prepared(diagnostics),
+                    None => PreparationOutcome::DiagnosticUnavailable,
+                }
+            }
+            PreparationOutcome::Blocked(values) => match self.restore_diagnostics(values, true)? {
+                Some(diagnostics) => PreparationOutcome::Blocked(diagnostics),
+                None => PreparationOutcome::DiagnosticUnavailable,
+            },
+            PreparationOutcome::Deferred(reason) => PreparationOutcome::Deferred(reason),
+            PreparationOutcome::DiagnosticUnavailable => PreparationOutcome::DiagnosticUnavailable,
+        })
+    }
+
+    fn restore_diagnostics(
+        &self,
+        values: Vec<WireDiagnostic>,
+        blocked: bool,
+    ) -> Result<Option<Vec<Diagnostic>>, AttemptError> {
         let mut diagnostics = Vec::new();
         for value in values {
             self.work.charge(1)?;
@@ -460,34 +528,25 @@ impl<'p, 'w, 'c> WorkerAttempt<'p, 'w, 'c> {
                 Ok(diagnostic) => diagnostics.push(diagnostic),
                 Err(_) => {
                     self.work.checkpoint()?;
-                    return Ok(WorkerObservation::Deferred(
-                        DeferredReason::DiagnosticUnavailable,
-                    ));
+                    return Ok(None);
                 }
             }
         }
         if blocked != diagnostics.iter().any(|d| d.severity() == Severity::Error) {
-            return Ok(WorkerObservation::Deferred(
-                DeferredReason::DiagnosticUnavailable,
-            ));
+            return Ok(None);
         }
-        Ok(if blocked {
-            WorkerObservation::FrontendBlocked(diagnostics)
-        } else {
-            WorkerObservation::FrontendFinished(diagnostics)
-        })
+        Ok(Some(diagnostics))
     }
 }
 
 // Charge visits and variable-sized fields before projecting the collection;
 // explicit source comparisons also charge exact bytes in SourceTable::id.
 // The serialized reply remains subject to the separate parent-owned frame cap.
-fn project_frontend(
+fn project_diagnostics(
     diagnostics: Vec<Diagnostic>,
-    blocked: bool,
     sources: &SourceTable,
     work: &WorkControl<'_>,
-) -> Result<WorkerStatus, WorkStopped> {
+) -> Result<Option<Vec<WireDiagnostic>>, WorkStopped> {
     let mut values = Vec::new();
     for diagnostic in diagnostics {
         for text in [
@@ -513,22 +572,68 @@ fn project_frontend(
             Ok(value) => values.push(value),
             Err(_) => {
                 work.checkpoint()?;
-                return Ok(WorkerStatus::Deferred(
-                    DeferredReason::DiagnosticUnavailable,
-                ));
+                return Ok(None);
             }
         }
     }
     work.checkpoint()?;
-    Ok(if blocked {
-        WorkerStatus::FrontendBlocked(values)
-    } else {
-        WorkerStatus::FrontendFinished(values)
+    Ok(Some(values))
+}
+
+fn project_frontend(
+    diagnostics: Vec<Diagnostic>,
+    blocked: bool,
+    sources: &SourceTable,
+    work: &WorkControl<'_>,
+) -> Result<WorkerStatus, WorkStopped> {
+    Ok(match project_diagnostics(diagnostics, sources, work)? {
+        Some(values) if blocked => WorkerStatus::FrontendBlocked(values),
+        Some(values) => WorkerStatus::FrontendFinished(values),
+        None => WorkerStatus::Deferred(DeferredReason::DiagnosticUnavailable),
+    })
+}
+
+fn project_original(
+    observation: OriginalObservation,
+    sources: &SourceTable,
+    work: &WorkControl<'_>,
+) -> Result<WorkerStatus, WorkStopped> {
+    Ok(match observation {
+        OriginalObservation::FrontendUncontrolled => {
+            WorkerStatus::Deferred(DeferredReason::UncontrolledWork)
+        }
+        OriginalObservation::FrontendBlocked(diagnostics) => {
+            project_frontend(diagnostics, true, sources, work)?
+        }
+        OriginalObservation::FrontendFinished {
+            diagnostics,
+            preparation,
+        } => {
+            let Some(frontend) = project_diagnostics(diagnostics, sources, work)? else {
+                return Ok(WorkerStatus::Deferred(
+                    DeferredReason::DiagnosticUnavailable,
+                ));
+            };
+            let preparation = match preparation.status {
+                Status::Deferred(reason) => PreparationOutcome::Deferred(reason),
+                status => match project_diagnostics(preparation.diagnostics, sources, work)? {
+                    Some(values) if status == Status::BlockedBySource => {
+                        PreparationOutcome::Blocked(values)
+                    }
+                    Some(values) => PreparationOutcome::Prepared(values),
+                    None => PreparationOutcome::DiagnosticUnavailable,
+                },
+            };
+            WorkerStatus::OriginalPreparation {
+                frontend,
+                preparation,
+            }
+        }
     })
 }
 
 // Consume exactly one typed original-only request. No project discovery,
-// external commands, selected-test transformation or later compiler stages.
+// external commands, selected-test transformation, emission or verification.
 fn run_once(
     request: Payload<WorkerRequest>,
     expected: Identity,
@@ -585,6 +690,11 @@ fn run_once(
                 }
                 WorkerOriginalFrontend::Stopped(reason) => return Err(reason),
             },
+            Stage::CheckOriginalAndPrepareOrdinary => project_original(
+                proof_free_preparation::prepare_original(&frozen, &work)?,
+                &sources,
+                &work,
+            )?,
         };
         work.checkpoint()?;
         Ok(status)
@@ -595,15 +705,35 @@ fn run_once(
             Ok(status)
         })
         .unwrap_or_else(|reason| WorkerStatus::Stopped(reason.into()));
-    let remaining = work.remaining_allowance().unwrap() as u32;
-    Payload::encode(
-        &WorkerReply {
-            identity,
-            charged: grant.get() - remaining,
-            status,
-        },
-        reply_limit.get() as usize,
-    )
+    let mut reply = WorkerReply {
+        identity,
+        charged: grant.get() - work.remaining_allowance().unwrap() as u32,
+        status,
+    };
+    let limit = reply_limit.get() as usize;
+    match Payload::encode(&reply, limit) {
+        Ok(payload) => Ok(payload),
+        Err(error) => {
+            let WorkerStatus::OriginalPreparation { preparation, .. } = &mut reply.status else {
+                return Err(error);
+            };
+            if !matches!(
+                preparation,
+                PreparationOutcome::Prepared(_) | PreparationOutcome::Blocked(_)
+            ) {
+                return Err(error);
+            }
+            // The bounded failed attempt also consumed child work. If the
+            // frontend alone fits, retain it instead of losing it to the
+            // additional diagnostics. A stop still wins for the whole job.
+            match work.charge(limit) {
+                Ok(()) => *preparation = PreparationOutcome::DiagnosticUnavailable,
+                Err(reason) => reply.status = WorkerStatus::Stopped(reason.into()),
+            }
+            reply.charged = grant.get() - work.remaining_allowance().unwrap() as u32;
+            Payload::encode(&reply, limit)
+        }
+    }
 }
 
 // The production constructor never substitutes in-process computation for

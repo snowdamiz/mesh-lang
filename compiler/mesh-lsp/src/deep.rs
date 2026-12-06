@@ -104,6 +104,9 @@ pub struct DeepReadSet {
 pub struct DeepPhaseOutcome {
     pub phase: DeepPhase,
     pub diagnostics: Vec<Diagnostic>,
+    /// Later diagnostic-only findings in the same phase. If this group cannot
+    /// be mapped, retain the already mapped original group with partial coverage.
+    pub continuation: Vec<Diagnostic>,
     pub coverage: SourceCoverage,
 }
 
@@ -574,6 +577,46 @@ impl ReadView<'_, '_> {
     }
 }
 
+/// Each group retains its own targets until every finding can be mapped.
+/// No extra ledger or publication phase is created for a continuation.
+fn map_group(
+    view: &ReadView<'_, '_>,
+    diagnostics: &[Diagnostic],
+) -> Result<(BTreeMap<Url, Vec<PublishedDiagnostic>>, PhaseTargets), MappingError> {
+    let mut mapped = BTreeMap::new();
+    let mut targets = PhaseTargets::default();
+    for diagnostic in diagnostics {
+        view.work.charge(1)?;
+        merge_group(&mut mapped, view.map(diagnostic, &mut targets)?, view.work)?;
+    }
+    Ok((mapped, targets))
+}
+
+fn merge_group(
+    mapped: &mut BTreeMap<Url, Vec<PublishedDiagnostic>>,
+    group: impl IntoIterator<Item = (Url, Vec<PublishedDiagnostic>)>,
+    work: &WorkControl<'_>,
+) -> Result<(), WorkStopped> {
+    for (uri, diagnostics) in group {
+        let existing = mapped.entry(uri).or_default();
+        for diagnostic in diagnostics {
+            work.charge(1)?;
+            let mut duplicate = false;
+            for prior in existing.iter() {
+                work.charge(1)?;
+                if prior.lsp == diagnostic.lsp {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if !duplicate {
+                existing.push(diagnostic);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validate the owned read view once, then admit each phase independently.
 /// No capture or filesystem reads occur while mapping diagnostic locations.
 pub(crate) fn validate_snapshot(
@@ -713,41 +756,39 @@ pub(crate) fn validate_snapshot(
             coverage: Some(phase.coverage),
             ..Default::default()
         };
-        let mut targets = PhaseTargets::default();
         if matches!(
             phase.coverage,
             SourceCoverage::DeadlineExpired(_) | SourceCoverage::BudgetExceeded(_)
         ) {
             first_incomplete.get_or_insert(phase.coverage);
         } else {
-            let mut failed = None;
-            for diagnostic in &phase.diagnostics {
-                work.charge(1)?;
-                match view.map(diagnostic, &mut targets) {
-                    Ok(grouped) => {
-                        for (uri, diagnostics) in grouped {
-                            let existing = mapped.by_uri.entry(uri).or_default();
-                            for diagnostic in diagnostics {
-                                if !existing.iter().any(|prior| prior.lsp == diagnostic.lsp) {
-                                    existing.push(diagnostic);
-                                }
+            match map_group(&view, &phase.diagnostics) {
+                Ok((original, targets)) => {
+                    mapped.by_uri = original;
+                    result.open_primary_uris.extend(targets.open_primaries);
+                    result.closed_targets.extend(targets.closed);
+                    if !phase.continuation.is_empty() {
+                        match map_group(&view, &phase.continuation) {
+                            Ok((additional, targets)) => {
+                                merge_group(&mut mapped.by_uri, additional, work)?;
+                                result.open_primary_uris.extend(targets.open_primaries);
+                                result.closed_targets.extend(targets.closed);
                             }
+                            Err(MappingError::Unpublishable(message)) => {
+                                let coverage = SourceCoverage::Partial(message);
+                                mapped.coverage = Some(coverage);
+                                first_incomplete.get_or_insert(coverage);
+                            }
+                            Err(MappingError::Stopped(reason)) => return Err(reason),
                         }
                     }
-                    Err(MappingError::Unpublishable(message)) => {
-                        failed = Some(SourceCoverage::Partial(message));
-                        break;
-                    }
-                    Err(MappingError::Stopped(reason)) => return Err(reason),
                 }
-            }
-            if let Some(coverage) = failed {
-                mapped.by_uri.clear();
-                mapped.coverage = Some(coverage);
-                first_incomplete.get_or_insert(coverage);
-            } else {
-                result.open_primary_uris.extend(targets.open_primaries);
-                result.closed_targets.extend(targets.closed);
+                Err(MappingError::Unpublishable(message)) => {
+                    let coverage = SourceCoverage::Partial(message);
+                    mapped.coverage = Some(coverage);
+                    first_incomplete.get_or_insert(coverage);
+                }
+                Err(MappingError::Stopped(reason)) => return Err(reason),
             }
         }
         result.phases.insert(key, mapped);
@@ -840,6 +881,7 @@ mod tests {
             phases: vec![DeepPhaseOutcome {
                 phase: DeepPhase::PrepareProject,
                 diagnostics: findings,
+                continuation: Vec::new(),
                 coverage,
             }],
             coverage,
@@ -903,6 +945,88 @@ mod tests {
     }
 
     #[test]
+    fn continuation_mapping_deferral_retains_original_findings() {
+        use mesh_diagnostics::Code;
+
+        struct Findings(DeepValidation);
+        impl DeepValidator for Findings {
+            fn validate(
+                &self,
+                _: &DeepSnapshot,
+                _: &WorkControl<'_>,
+            ) -> Result<DeepValidation, WorkStopped> {
+                Ok(self.0.clone())
+            }
+        }
+        let root = std::env::temp_dir().join("ordinary-continuation-mapping");
+        let path = root.join("main.mpl");
+        let uri = Url::from_file_path(&path).unwrap();
+        let text = "fn label(0) -> Int = 0\nfn label(n) -> Int = n\nfn main() do nil end\n";
+        let file = SourceFile::new(&path, text);
+        let snapshot = DeepSnapshot {
+            root,
+            generation: 1,
+            dependency_roots: vec![],
+            dependency_roots_complete: true,
+            overlays: vec![OpenSource {
+                uri: uri.clone(),
+                path,
+                version: 1,
+                text_generation: 1,
+                kind: DocumentKind::Mesh,
+                scope: OverlayScope::Root,
+                text: Arc::from(text),
+            }],
+        };
+        let coverage = SourceCoverage::Partial("ordinary diagnostic stages, no proof verdict");
+        let original = Diagnostic::in_file(
+            Code::NonFirstClauseAnnotation,
+            &file,
+            "later clause annotation is ignored",
+        )
+        .at(Span::new(3, 9), "");
+        let additional = Diagnostic::in_file(
+            Code::ClusterDeclarationInvalid,
+            &file,
+            "additional preparation finding",
+        )
+        .at(Span::new(3, 9), "");
+        // The existing mapper deliberately does not publish line-only diagnostics.
+        let unavailable = Diagnostic::at_line(
+            Code::ClusterDeclarationInvalid,
+            file,
+            1,
+            "line-only preparation finding",
+        );
+        let cancelled = AtomicBool::new(false);
+        let work = WorkControl::editor(&cancelled, Instant::now() + Duration::from_secs(3), 4096);
+        let result = validate_snapshot(
+            &snapshot,
+            &Findings(DeepValidation {
+                read_set: None,
+                phases: vec![DeepPhaseOutcome {
+                    phase: DeepPhase::PrepareProject,
+                    diagnostics: vec![original],
+                    continuation: vec![additional, unavailable],
+                    coverage,
+                }],
+                coverage,
+            }),
+            &work,
+        )
+        .unwrap();
+        assert_eq!(result.coverage, SourceCoverage::Partial(SPAN));
+        let published = &result.phases[&DeepPhase::PrepareProject].by_uri[&uri];
+        assert_eq!(published.len(), 1);
+        assert!(published[0]
+            .lsp
+            .message
+            .contains("later clause annotation is ignored"));
+        assert_eq!(result.open_primary_uris, BTreeSet::from([uri]));
+        assert!(result.closed_targets.is_empty());
+    }
+
+    #[test]
     fn validate_snapshot_enforces_root_primary_allows_dep_related_and_defers_closed_or_dep_primary()
     {
         use mesh_common::span::Span;
@@ -921,6 +1045,7 @@ mod tests {
                     phases: vec![DeepPhaseOutcome {
                         phase: DeepPhase::PrepareProject,
                         diagnostics: self.0.clone(),
+                        continuation: Vec::new(),
                         coverage: SourceCoverage::Partial("fake diagnostic-only phase"),
                     }],
                     coverage: SourceCoverage::Partial("fake diagnostic-only phase"),
@@ -1140,6 +1265,7 @@ mod tests {
         let phase = |phase, diagnostics| DeepPhaseOutcome {
             phase,
             diagnostics,
+            continuation: Vec::new(),
             coverage: NOTICE,
         };
         let validation = DeepValidation {

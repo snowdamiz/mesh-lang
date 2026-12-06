@@ -2,8 +2,8 @@
 //!
 //! The existing declaration scans and written law grammar stay on the
 //! foundation path. Deep jobs admit the isolated frozen original frontend
-//! only. No build/test preparation, MIR lowering or mathematical checking
-//! is admitted by the deep worker.
+//! and its narrow ordinary proof-free source-preparation continuation.
+//! Selected-test preparation, emission and mathematical checking stay held.
 
 use mesh_common::work_control::{WorkControl, WorkStopped};
 use mesh_diagnostics::SourceFile;
@@ -15,7 +15,9 @@ use mesh_lsp::{
 use mesh_pkg::frontend::Analysis;
 use mesh_pkg::project::snapshot::{CaptureError, FrozenPackage, FrozenProject, FrozenReadSetError};
 
-use crate::editor_worker::{AttemptError, Stage, WorkerClient, WorkerObservation};
+use crate::editor_worker::{
+    AttemptError, PreparationOutcome, Stage, WorkerClient, WorkerObservation,
+};
 
 pub(crate) struct Validator {
     worker: WorkerClient,
@@ -26,7 +28,7 @@ impl Validator {
     pub(crate) fn new() -> Self {
         Self {
             worker: WorkerClient::new(),
-            stage: Stage::CheckOriginalFrontend,
+            stage: Stage::CheckOriginalAndPrepareOrdinary,
         }
     }
 
@@ -178,6 +180,7 @@ impl DeepValidator for Validator {
                 phases.push(DeepPhaseOutcome {
                     phase: DeepPhase::PrepareProject,
                     diagnostics,
+                    continuation: Vec::new(),
                     coverage: SourceCoverage::Partial(coverage),
                 });
                 coverage
@@ -187,6 +190,31 @@ impl DeepValidator for Validator {
                 phases.push(DeepPhaseOutcome {
                     phase: DeepPhase::PrepareProject,
                     diagnostics,
+                    continuation: Vec::new(),
+                    coverage: SourceCoverage::Partial(coverage),
+                });
+                coverage
+            }
+            Ok(WorkerObservation::OriginalPreparation { frontend, preparation }) => {
+                let (continuation, coverage) = match preparation {
+                    PreparationOutcome::Prepared(diagnostics) => (
+                        diagnostics,
+                        "Deep diagnostics incomplete: frozen original-entry frontend and ordinary proof-free executable source preparation checked and inputs revalidated; selected-test preparation, native proof checks and emission/link not run.",
+                    ),
+                    PreparationOutcome::Blocked(diagnostics) => (
+                        diagnostics,
+                        "Deep diagnostics incomplete: frozen original-entry frontend checked and ordinary proof-free executable source preparation blocked by source diagnostics; inputs revalidated. Selected-test preparation, native proof checks and emission/link not run.",
+                    ),
+                    PreparationOutcome::Deferred(_) => (Vec::new(), frontend_coverage(&frozen, false)),
+                    PreparationOutcome::DiagnosticUnavailable => (
+                        Vec::new(),
+                        "Deep diagnostics incomplete: frozen original-entry frontend checked and inputs revalidated; ordinary source-preparation diagnostics unavailable. Selected-test preparation, native proof checks and emission/link not run.",
+                    ),
+                };
+                phases.push(DeepPhaseOutcome {
+                    phase: DeepPhase::PrepareProject,
+                    diagnostics: frontend,
+                    continuation,
                     coverage: SourceCoverage::Partial(coverage),
                 });
                 coverage

@@ -47,8 +47,6 @@ mod migrate;
 mod mir_preparation;
 mod plaintext_report;
 mod proof;
-// Source-owner candidate only; the editor worker does not select this stage.
-#[cfg_attr(not(test), allow(dead_code))]
 mod proof_free_preparation;
 mod proof_gates;
 mod skills;

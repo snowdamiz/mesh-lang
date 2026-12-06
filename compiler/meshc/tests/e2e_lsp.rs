@@ -1982,6 +1982,119 @@ fn lsp_frontend_worker_publishes_original_type_diagnostic_and_restores_saved_sou
 }
 
 #[test]
+fn lsp_ordinary_preparation_worker_reports_pre_emission_diagnostic() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let manifest = package_manifest("ordinary-preparation", "main.mpl");
+    let main = "from Handler import serve\nfn main() do\n  let _ = HTTP.router() |> HTTP.on_get(\"/first\", HTTP.clustered(2, serve))\nend\n";
+    let setup = "from Handler import serve\npub fn setup() do\n  HTTP.router() |> HTTP.on_get(\"/second\", HTTP.clustered(3, serve))\nend\n";
+    let files = [
+        ("mesh.toml", manifest.as_str()),
+        ("main.mpl", main),
+        (
+            "handler.mpl",
+            "pub fn serve(_req :: Request) -> Response do\n  HTTP.response(200, \"ok\")\nend\n",
+        ),
+        ("router.mpl", setup),
+    ];
+    for (path, source) in files {
+        write_file(&root.join(path), source).unwrap();
+    }
+    let main_uri = file_uri(&root.join("main.mpl"));
+    let manifest_uri = file_uri(&root.join("mesh.toml"));
+    let mut session = LspSession::new(
+        &root,
+        artifact_dir("ordinary-preparation-worker"),
+        "ordinary-preparation-worker",
+    );
+    session.request("initialize", json!({"capabilities": {}}));
+    session.notify("initialized", json!({}));
+    let mut generation = 0;
+    let mut terminal = |session: &mut LspSession, coverage: &str| {
+        let notice = session.recv_matching("ordinary preparation terminal notice", |message| {
+            message["method"] == "window/logMessage"
+                && message["params"]["message"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(" (deep generation "))
+        });
+        let text = notice["params"]["message"].as_str().unwrap();
+        let (reported_root, rest) = text.split_once(" (deep generation ").unwrap();
+        let (current, actual_coverage) = rest.split_once("): ").unwrap();
+        let current: u64 = current.parse().unwrap();
+        assert_eq!(Path::new(reported_root), root);
+        assert!(current > generation);
+        generation = current;
+        assert_eq!(actual_coverage, coverage);
+
+        // The parent publishes before its terminal notice. The foundation
+        // can also find the declaration conflict, so check the last merged
+        // manifest publication, not a first match or an extra duplicate.
+        let mut last = None;
+        session.pending.retain(|message| {
+            if message["method"] == "textDocument/publishDiagnostics"
+                && message["params"]["uri"] == manifest_uri
+                && message["params"]["version"].is_null()
+            {
+                last = Some(message["params"]["diagnostics"].as_array().unwrap().clone());
+                false
+            } else {
+                true
+            }
+        });
+        last.expect("manifest publication through terminal notice")
+    };
+
+    session.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": main_uri, "languageId": "mesh", "version": 1, "text": main}}),
+    );
+    let diagnostics = terminal(&mut session, "Deep diagnostics incomplete: frozen original-entry frontend checked and ordinary proof-free executable source preparation blocked by source diagnostics; inputs revalidated. Selected-test preparation, native proof checks and emission/link not run.");
+    assert_eq!(a2_codes(&diagnostics), ["CFG0001"]);
+    assert_eq!(diagnostics[0]["severity"], 1);
+    assert_eq!(
+        diagnostics[0]["range"],
+        json!({"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}})
+    );
+    assert!(diagnostics[0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("replication counts"));
+
+    // A source entry file without main is not sufficient executable intent.
+    // The original frontend still checks it; do not synthesize B0302.
+    let library = "pub fn answer() -> Int do 1 end\n";
+    session.notify(
+        "textDocument/didChange",
+        json!({"textDocument": {"uri": main_uri, "version": 2}, "contentChanges": [{"text": library}]}),
+    );
+    assert!(terminal(&mut session, "Deep diagnostics incomplete: frozen original-entry frontend checked and source and law inputs revalidated; build/test preparation, MIR and native proof checks not run.").is_empty());
+    let mut last_main = None;
+    session.pending.retain(|message| {
+        if message["method"] == "textDocument/publishDiagnostics"
+            && message["params"]["uri"] == main_uri
+            && message["params"]["version"] == 2
+        {
+            last_main = Some(message["params"]["diagnostics"].as_array().unwrap().clone());
+            false
+        } else {
+            true
+        }
+    });
+    assert!(last_main.expect("original frontend publication").is_empty());
+    assert_eq!(
+        session.request_without_params("shutdown")["result"],
+        Value::Null
+    );
+    assert!(session.exits_within(Duration::from_secs(5)));
+    assert!(session.child.try_wait().unwrap().unwrap().success());
+    assert!(session.stderr_output().is_empty());
+    assert_eq!(fs::read_dir(&root).unwrap().count(), files.len());
+    for (path, text) in files {
+        assert_eq!(fs::read_to_string(root.join(path)).unwrap(), text);
+    }
+}
+
+#[test]
 fn lsp_path_dependency_overlay_lock_watch_and_did_save_preserve_truthful_partial_status() {
     use mesh_pkg::lockfile::{LockedPackage, Lockfile};
     use std::collections::BTreeMap;
@@ -2040,7 +2153,7 @@ fn lsp_path_dependency_overlay_lock_watch_and_did_save_preserve_truthful_partial
     session.notify("initialized", json!({}));
 
     let routed = "Deep diagnostics incomplete: frozen original-entry and path dependency frontend checked and source, dependency and law inputs revalidated; build/test preparation, MIR and native proof checks not run.";
-    let local = "Deep diagnostics incomplete: frozen original-entry frontend checked and source and law inputs revalidated; build/test preparation, MIR and native proof checks not run.";
+    let local = "Deep diagnostics incomplete: frozen original-entry frontend and ordinary proof-free executable source preparation checked and inputs revalidated; selected-test preparation, native proof checks and emission/link not run.";
     let mut generations = BTreeMap::new();
     let mut wait = |session: &mut LspSession, roots: &[&Path]| {
         let mut remaining: std::collections::BTreeSet<_> = roots.iter().copied().collect();

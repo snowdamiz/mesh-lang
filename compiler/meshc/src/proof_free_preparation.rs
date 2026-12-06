@@ -1,4 +1,4 @@
-//! Original-project source preparation for a future isolated child stage.
+//! Original-project source preparation for the isolated diagnostic child.
 //! This owner has no transport, publication, proof or emission entry point.
 
 use std::collections::HashMap;
@@ -9,10 +9,12 @@ use mesh_diagnostics::Diagnostic;
 use mesh_parser::SyntaxKind;
 use mesh_pkg::frontend::{self, Analysis, WorkerOriginalAnalysisError};
 use mesh_pkg::project::snapshot::FrozenProject;
+use serde::{Deserialize, Serialize};
 
 use crate::{mir_preparation, source_lowering, BuildArtifact, BuildDeclarations};
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum DeferredReason {
     UncontrolledWork,
     PendingMembership,
@@ -20,6 +22,9 @@ pub(crate) enum DeferredReason {
     AnalysisUnavailable,
     EmbeddedProofOrProofSource,
     AutonomousConfiguration,
+    AmbiguousArtifactIntent,
+    StandaloneLawInputs,
+    SelectedTest,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -38,9 +43,20 @@ pub(crate) struct Observation {
     pub(crate) diagnostics: Vec<Diagnostic>,
 }
 
+/// A continuation is separate from the original frontend, even when it
+/// cannot proceed. Diagnostics from a deferred continuation are not findings.
+#[derive(Debug)]
+pub(crate) enum OriginalObservation {
+    FrontendBlocked(Vec<Diagnostic>),
+    FrontendUncontrolled,
+    FrontendFinished {
+        diagnostics: Vec<Diagnostic>,
+        preparation: Observation,
+    },
+}
+
 enum Incomplete {
     Deferred(DeferredReason),
-    BlockedBySource,
     Diagnostic(Diagnostic),
     Stopped(WorkStopped),
 }
@@ -72,21 +88,154 @@ impl From<mir_preparation::PreparationError> for Incomplete {
     }
 }
 
-/// Consume only captured original inputs with explicit artifact intent. The
-/// future caller must own the isolated process's deadline and cancellation:
-/// the existing frontend, lowering and handler planning are non-cooperative.
-/// The captured-input ledger, cooperative MIR merge and entry check use the
-/// same work control; checkpoints do not meter compiler internals.
-pub(crate) fn prepare(
+/// Analyze the original input once, retaining its ordinary findings for
+/// every artifact shape. Only the isolated child may call this continuation:
+/// compiler internals are not cooperatively metered.
+pub(crate) fn prepare_original(
+    frozen: &FrozenProject,
+    work: &WorkControl<'_>,
+) -> Result<OriginalObservation, WorkStopped> {
+    prepare_with_intent(frozen, work, |analysis| {
+        ordinary_artifact(frozen, analysis, work)
+    })
+}
+
+fn prepare_with_intent(
+    frozen: &FrozenProject,
+    work: &WorkControl<'_>,
+    artifact_intent: impl FnOnce(&Analysis) -> Result<BuildArtifact, Incomplete>,
+) -> Result<OriginalObservation, WorkStopped> {
+    let frontend = match frontend::analyze_frozen_worker_original(frozen, work) {
+        Ok(frontend) => frontend,
+        Err(WorkerOriginalAnalysisError::DeferredUncontrolledWork) => {
+            return Ok(OriginalObservation::FrontendUncontrolled);
+        }
+        Err(WorkerOriginalAnalysisError::BlockedBySource(diagnostic)) => {
+            return Ok(OriginalObservation::FrontendBlocked(vec![diagnostic]));
+        }
+        Err(WorkerOriginalAnalysisError::Stopped(reason)) => return Err(reason),
+    };
+    if frontend.has_errors() {
+        return Ok(OriginalObservation::FrontendBlocked(frontend.diagnostics));
+    }
+    let preparation = observe(work, |diagnostics| {
+        let analysis = frontend
+            .analysis
+            .ok_or(DeferredReason::AnalysisUnavailable)?;
+        let artifact = artifact_intent(&analysis)?;
+        prepare_checked(analysis, artifact, work, diagnostics)
+    })?;
+    Ok(OriginalObservation::FrontendFinished {
+        diagnostics: frontend.diagnostics,
+        preparation,
+    })
+}
+
+/// The saved manifest has an entrypoint, but no artifact kind. Admit only
+/// an explicitly configured source entry with a written zero-argument main
+/// and no library exports in the captured project. Never use the CLI default
+/// to guess an artifact for an entryless or potentially library project.
+fn ordinary_artifact(
+    frozen: &FrozenProject,
+    analysis: &Analysis,
+    work: &WorkControl<'_>,
+) -> Result<BuildArtifact, Incomplete> {
+    if !frozen.pending().is_empty() {
+        return Err(DeferredReason::PendingMembership.into());
+    }
+    if frozen.test().is_some() {
+        return Err(DeferredReason::SelectedTest.into());
+    }
+    if frozen.entry().is_none() {
+        return Err(DeferredReason::MissingBuildEntrypoint.into());
+    }
+    if !frozen.laws().paths.is_empty() {
+        return Err(DeferredReason::StandaloneLawInputs.into());
+    }
+    if analysis
+        .manifest
+        .as_ref()
+        .and_then(|manifest| manifest.package.entrypoint.as_ref())
+        .is_none()
+    {
+        return Err(DeferredReason::AmbiguousArtifactIntent.into());
+    }
+    let project = &analysis.project;
+    let entry = project
+        .compilation_order
+        .iter()
+        .find(|&&id| project.graph.get(id).is_entry)
+        .ok_or(DeferredReason::AnalysisUnavailable)?;
+    let mut has_main = false;
+    for function in project.module_parses[entry.0 as usize].tree().fn_defs() {
+        work.charge(1)?;
+        if function.name().and_then(|name| name.text()).as_deref() == Some("main")
+            && function.native_decl().is_none()
+            && function
+                .param_list()
+                .is_some_and(|params| params.params().next().is_none())
+        {
+            has_main = true;
+        }
+    }
+    if !has_main {
+        return Err(DeferredReason::AmbiguousArtifactIntent.into());
+    }
+    for parse in &project.module_parses {
+        work.charge(1)?;
+        for element in parse.syntax().descendants_with_tokens() {
+            work.charge(1)?;
+            if element.kind() == SyntaxKind::EXPORT_DECORATOR_DECL {
+                return Err(DeferredReason::AmbiguousArtifactIntent.into());
+            }
+        }
+    }
+    work.checkpoint()?;
+    Ok(BuildArtifact::Executable)
+}
+
+/// Explicit artifact intent for the independently owned preparation controls.
+#[cfg(test)]
+fn prepare(
     frozen: &FrozenProject,
     artifact: BuildArtifact,
     work: &WorkControl<'_>,
 ) -> Result<Observation, WorkStopped> {
+    match prepare_with_intent(frozen, work, |_| {
+        if !frozen.pending().is_empty() {
+            return Err(DeferredReason::PendingMembership.into());
+        }
+        if frozen.entry().is_none() {
+            return Err(DeferredReason::MissingBuildEntrypoint.into());
+        }
+        Ok(artifact)
+    })? {
+        OriginalObservation::FrontendUncontrolled => {
+            observe(work, |_| Err(DeferredReason::UncontrolledWork.into()))
+        }
+        OriginalObservation::FrontendBlocked(diagnostics) => Ok(Observation {
+            status: Status::BlockedBySource,
+            diagnostics,
+        }),
+        OriginalObservation::FrontendFinished {
+            mut diagnostics,
+            mut preparation,
+        } => {
+            diagnostics.append(&mut preparation.diagnostics);
+            preparation.diagnostics = diagnostics;
+            Ok(preparation)
+        }
+    }
+}
+
+fn observe(
+    work: &WorkControl<'_>,
+    compute: impl FnOnce(&mut Vec<Diagnostic>) -> Result<(), Incomplete>,
+) -> Result<Observation, WorkStopped> {
     let mut diagnostics = Vec::new();
-    let status = match prepare_source(frozen, artifact, work, &mut diagnostics) {
+    let status = match compute(&mut diagnostics) {
         Ok(()) => Status::ProofFreeSourcePrepared,
         Err(Incomplete::Deferred(reason)) => Status::Deferred(reason),
-        Err(Incomplete::BlockedBySource) => Status::BlockedBySource,
         Err(Incomplete::Diagnostic(diagnostic)) => {
             // The lowering sink leaves its terminal error for the caller.
             diagnostics.push(diagnostic);
@@ -101,39 +250,12 @@ pub(crate) fn prepare(
     })
 }
 
-fn prepare_source(
-    frozen: &FrozenProject,
+fn prepare_checked(
+    analysis: Analysis,
     artifact: BuildArtifact,
     work: &WorkControl<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<(), Incomplete> {
-    if work.remaining_allowance().is_none() {
-        return Err(DeferredReason::UncontrolledWork.into());
-    }
-    work.checkpoint()?;
-    if !frozen.pending().is_empty() {
-        return Err(DeferredReason::PendingMembership.into());
-    }
-    // The CLI build (including library artifacts) requires a source
-    // entrypoint before analysis. The frozen *check* view can be entryless;
-    // do not invent a module or substitute its B0302 diagnostic for that
-    // earlier missing-file rule. An entry file without fn main is different.
-    if frozen.entry().is_none() {
-        return Err(DeferredReason::MissingBuildEntrypoint.into());
-    }
-    let frontend =
-        frontend::analyze_frozen_worker_original(frozen, work).map_err(|error| match error {
-            WorkerOriginalAnalysisError::DeferredUncontrolledWork => {
-                DeferredReason::UncontrolledWork.into()
-            }
-            WorkerOriginalAnalysisError::BlockedBySource(diagnostic) => diagnostic.into(),
-            WorkerOriginalAnalysisError::Stopped(reason) => Incomplete::Stopped(reason),
-        })?;
-    let blocked = frontend.has_errors();
-    diagnostics.extend(frontend.diagnostics);
-    if blocked {
-        return Err(Incomplete::BlockedBySource);
-    }
     let Analysis {
         manifest,
         entry,
@@ -142,24 +264,13 @@ fn prepare_source(
         mut clustered_execution_plan,
         files,
         ..
-    } = frontend
-        .analysis
-        .ok_or(DeferredReason::AnalysisUnavailable)?;
+    } = analysis;
     let entry_relative_path = entry.ok_or(DeferredReason::AnalysisUnavailable)?;
     let entry_mir_idx = project
         .compilation_order
         .iter()
         .position(|id| project.graph.get(*id).is_entry)
         .ok_or(DeferredReason::AnalysisUnavailable)?;
-
-    // The CLI's declaration checks precede embedded inventory/lowering.
-    let replicas = crate::default_cluster_replicas(manifest.as_ref());
-    crate::apply_default_cluster_replicas(&mut clustered_execution_plan, replicas);
-    let BuildDeclarations {
-        clustered_route_handler_plan,
-        library_exports,
-    } = crate::prepare_build_declarations(&project, &checked, &files, replicas)?;
-    work.checkpoint()?;
 
     // Conservatively establish the empty-inventory ordinary branch without
     // invoking the proof inventory/verification pipeline. Even an embedded
@@ -193,6 +304,25 @@ fn prepare_source(
     }
     work.checkpoint()?;
 
+    // The editor is not admitting autonomous runtime configuration. Defer
+    // before doing any deeper preparation rather than return a later finding.
+    if manifest
+        .as_ref()
+        .and_then(|manifest| manifest.autonomous_cluster.as_ref())
+        .is_some_and(|config| config.mode == mesh_pkg::ClusterMode::Autonomous)
+    {
+        return Err(DeferredReason::AutonomousConfiguration.into());
+    }
+
+    // The CLI's declaration checks precede embedded inventory/lowering.
+    let replicas = crate::default_cluster_replicas(manifest.as_ref());
+    crate::apply_default_cluster_replicas(&mut clustered_execution_plan, replicas);
+    let BuildDeclarations {
+        clustered_route_handler_plan,
+        library_exports,
+    } = crate::prepare_build_declarations(&project, &checked, &files, replicas)?;
+    work.checkpoint()?;
+
     let mut sources = HashMap::new();
     for (index, parse) in project.module_parses.iter().enumerate() {
         work.charge(1)?;
@@ -216,17 +346,6 @@ fn prepare_source(
         &library_exports,
         work,
     )?;
-
-    // The CLI validates autonomous runtime configuration after merge and
-    // before entry/handler planning. Do not skip that applicable stage and
-    // claim success or report a later diagnostic ahead of it.
-    if manifest
-        .as_ref()
-        .and_then(|manifest| manifest.autonomous_cluster.as_ref())
-        .is_some_and(|config| config.mode == mesh_pkg::ClusterMode::Autonomous)
-    {
-        return Err(DeferredReason::AutonomousConfiguration.into());
-    }
 
     if artifact == BuildArtifact::Executable {
         mir_preparation::check_artifact_entry(
