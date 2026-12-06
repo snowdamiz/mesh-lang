@@ -1088,16 +1088,24 @@ The server takes full-document updates. It checks unsaved edits in their
 installed packages. It checks standalone files individually and lints files
 that parse.
 
-For small, successfully type-checked sources, the compiler also runs the
+For small, successfully type-checked sources, the compiler also runs
 source-only build declaration checks for clustered route counts and duplicate
-`@export` symbols. The language-server log reports the incomplete coverage:
-MIR lowering, artifact entry checks, and native mathematical proof checking
-are not performed by this editor path. The `.law` document selector enables
-written law syntax diagnostics only in VS Code, including unsaved buffers
-using language ID `mesh-law`. It does not perform project law discovery,
-binding, or verification. Run `meshc build`, `meshc test`, and `meshc verify` explicitly
-for the remaining diagnostics. The editor does not emit artifacts, invoke
-external checkers, or execute user code.
+`@export` symbols. A bounded diagnostic worker checks captured project inputs
+in a separate process. The worker can check the original project frontend and
+ordinary proof-free executable preparation before emission. If exactly one
+root-owned test file is open and captured, the worker can check that test's
+frontend without replacing original project diagnostics.
+
+VS Code attaches the server to `.law` files using language ID `mesh-law`,
+including unsaved buffers. The server checks written law syntax. The worker
+can also discover, bind, and check supported plain standalone laws with the
+native checker. Named, embedded, contextual, and other unsupported proof
+forms remain outside this diagnostic pass.
+
+The language-server log reports partial coverage and deferred work. Run
+`meshc build`, `meshc test`, and `meshc verify` for authoritative results.
+The editor does not emit or link artifacts, invoke external checkers, or
+execute user code.
 
 The server publishes diagnostics to the files they concern. Editing one
 file can refresh or clear diagnostics in others. Diagnostics

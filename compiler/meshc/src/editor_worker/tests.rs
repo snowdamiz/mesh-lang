@@ -50,7 +50,14 @@ fn original_registration_roundtrip_retains_parent_ledger_and_revalidates() {
         decoded.grant.get() as usize + reserve.total(),
         after_projection + request.len()
     );
-    let reply = run_once(request, attempt.identity, &AtomicBool::new(false), deadline).unwrap();
+    let reply = run_once(
+        request,
+        attempt.identity,
+        &AtomicBool::new(false),
+        deadline,
+        WorkerLocation::InProcess,
+    )
+    .unwrap();
     assert!(matches!(
         reply.decode().unwrap().status,
         WorkerStatus::Registered
@@ -59,7 +66,7 @@ fn original_registration_roundtrip_retains_parent_ledger_and_revalidates() {
     let reply_bytes = reply.len();
     assert!(child_work > 0);
     assert_eq!(
-        attempt.accept(reply, &overlays).unwrap(),
+        attempt.accept(reply, &overlays).unwrap().original,
         WorkerObservation::Registered
     );
     // The parent spent its own work on recapture, in addition to the actual
@@ -89,7 +96,14 @@ fn ordinary_overlay_edit_supersedes_registration() {
         capture_units,
     )
     .unwrap();
-    let reply = run_once(request, attempt.identity, &AtomicBool::new(false), deadline).unwrap();
+    let reply = run_once(
+        request,
+        attempt.identity,
+        &AtomicBool::new(false),
+        deadline,
+        WorkerLocation::InProcess,
+    )
+    .unwrap();
     assert!(matches!(
         reply.decode().unwrap().status,
         WorkerStatus::Registered
@@ -116,7 +130,14 @@ fn ordinary_cancellation_discards_completed_registration() {
         capture_units,
     )
     .unwrap();
-    let reply = run_once(request, attempt.identity, &AtomicBool::new(false), deadline).unwrap();
+    let reply = run_once(
+        request,
+        attempt.identity,
+        &AtomicBool::new(false),
+        deadline,
+        WorkerLocation::InProcess,
+    )
+    .unwrap();
     assert!(matches!(
         reply.decode().unwrap().status,
         WorkerStatus::Registered
@@ -185,12 +206,19 @@ fn original_frontend_roundtrip_restores_ordered_diagnostics_and_sources() {
         )
         .unwrap();
         let after_projection = work.remaining_allowance().unwrap();
-        let reply = run_once(request, attempt.identity, &AtomicBool::new(false), deadline).unwrap();
+        let reply = run_once(
+            request,
+            attempt.identity,
+            &AtomicBool::new(false),
+            deadline,
+            WorkerLocation::InProcess,
+        )
+        .unwrap();
         let decoded = reply.decode().unwrap();
         assert_eq!(decoded.identity, attempt.identity);
         let child_work = decoded.charged as usize;
         let reply_bytes = reply.len();
-        let observation = attempt.accept(reply, &overlays).unwrap();
+        let observation = attempt.accept(reply, &overlays).unwrap().original;
         assert!(work.remaining_allowance().unwrap() < after_projection - child_work - reply_bytes);
         if stage == Stage::RegisterOriginal {
             assert_eq!(observation, WorkerObservation::Registered);
@@ -280,7 +308,8 @@ fn ordinary_preparation_worker_reports_pre_emission_diagnostic() {
                 Stage::CheckOriginalAndPrepareOrdinary,
                 capture_units,
             )
-            .unwrap();
+            .unwrap()
+            .original;
         let WorkerObservation::OriginalPreparation {
             frontend,
             preparation,
