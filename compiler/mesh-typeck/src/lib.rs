@@ -452,9 +452,9 @@ pub struct TypeckResult {
     /// Ownership modes keyed by the direct callee spelling/symbol used by lowering.
     pub function_ownership: FxHashMap<String, Vec<ParamOwnership>>,
     /// What each function requires of a call's arguments beyond their types
-    /// (its where-clause, the bounds its body infers of them), by the name
-    /// `collect_exports` exports it under.
-    pub fn_constraints: FxHashMap<String, FnConstraints>,
+    /// (its where-clause, the bounds its body infers of them), by declaration
+    /// range, matching the type that `collect_exports` exports.
+    pub fn_constraints: FxHashMap<TextRange, FnConstraints>,
     /// Associated types reached through a type parameter: (the variable
     /// standing for the type, trait, associated type name, receiver type).
     /// A specialization knows the receiver, and so the associated type.
@@ -593,7 +593,8 @@ pub fn collect_exports(parse: &mesh_parser::Parse, typeck: &TypeckResult) -> Exp
                 exports.plaintext_types.insert(name.clone());
             }
         }
-        let ty = typeck.types.get(&item.syntax().text_range());
+        let item_range = item.syntax().text_range();
+        let ty = typeck.types.get(&item_range);
         match item {
             Item::FnDef(fn_def) => {
                 let Some(ty) = ty else {
@@ -610,7 +611,7 @@ pub fn collect_exports(parse: &mesh_parser::Parse, typeck: &TypeckResult) -> Exp
                 } else {
                     name
                 };
-                if let Some(constraints) = typeck.fn_constraints.get(&export_name) {
+                if let Some(constraints) = typeck.fn_constraints.get(&item_range) {
                     exports
                         .function_constraints
                         .insert(export_name.clone(), constraints.clone());

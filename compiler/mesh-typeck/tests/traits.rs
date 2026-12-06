@@ -637,6 +637,116 @@ fn a_parameters_inferred_bounds_hold_for_every_call_form() {
     assert!(check_source(&fine).errors.is_empty());
 }
 
+#[test]
+fn signature_bounds_follow_the_resolved_lexical_binding() {
+    let defs = SIGNATURE_LABEL.replace("fn count<T>", "pub fn count<T>");
+    for (shadow, body) in [
+        ("let count = fn x -> x end", "count(1)"),
+        ("let count = fn x -> x end", "let f = count\n f(1)"),
+        ("let count = fn xs -> List.length(xs) end", "count([1])"),
+        ("let (count, _) = (fn x -> x end, 0)", "count(1)"),
+    ] {
+        let src = format!("{defs}{shadow}\nfn main() do {body} end\n");
+        let parsed = mesh_parser::parse(&src);
+        let result = mesh_typeck::check(&parsed);
+        assert!(result.errors.is_empty(), "{shadow}: {:?}", result.errors);
+        // The public function's signature is independent of its lexical shadow.
+        let exports = mesh_typeck::collect_exports(&parsed, &result);
+        assert!(exports.function_constraints.contains_key("count"));
+    }
+    assert_signature_bound_case(
+        "",
+        "let count = fn x -> x end\n count(1)",
+        "count([1])",
+        "count([1])",
+        Ty::int(),
+        "Label",
+    );
+}
+
+#[test]
+fn signature_bounds_follow_the_resolved_import_binding() {
+    let mut imports = ImportContext::empty();
+    let bounded = mesh_parser::parse(&format!(
+        "{SIGNATURE_LABEL}pub fn length<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)\npub fn worker<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)"
+    ));
+    let unbounded = mesh_parser::parse(
+        "pub fn length(x :: Int) -> Int = x\npub fn worker(x :: Int) -> Int = x",
+    );
+    for (path, module) in [("One.Bounds", &bounded), ("Two.Bounds", &unbounded)] {
+        let result = mesh_typeck::check(module);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        imports.module_exports.insert(
+            path.into(),
+            ModuleExports::new(path.into(), &mesh_typeck::collect_exports(module, &result)),
+        );
+    }
+    for source in [
+        "from One.Bounds import length\nfrom String import length\nfn main() do length(\"hi\") end",
+        "from One.Bounds import length\nfrom Two.Bounds import length\nfn main() do length(1) end",
+        "import One.Bounds\nimport Two.Bounds\nfn main() do Bounds.length(1) end",
+        "from One.Bounds import length\nlet length = fn x -> x end\nfn main() do length(1) end",
+        "from One.Bounds import worker\nactor worker(n :: Int) do n end\nfn main() do worker(1) end",
+        "from One.Bounds import length\nfn length(xs) = List.length(xs)\nfn main() do length([1]) end",
+        "import One.Bounds\nfrom One.Bounds import length\nfn length(x :: Int) -> Int = x\nfn main() do length(1)\n Bounds.length([\"ok\"]) end",
+        "from Two.Bounds import length\nfrom One.Bounds import length\nfn main() do length([\"ok\"]) end",
+        "import Two.Bounds\nimport One.Bounds\nfn main() do Bounds.length([\"ok\"]) end",
+    ] {
+        // The import itself carries its exported trait registry in a project;
+        // these synthetically supplied modules only exercise name resolution.
+        let source = format!("{SIGNATURE_LABEL}{source}");
+        let result = mesh_typeck::check_with_imports(&mesh_parser::parse(&source), &imports);
+        assert!(result.errors.is_empty(), "{source}: {:?}", result.errors);
+    }
+    for (prefix, call) in [
+        (
+            "import One.Bounds\nfrom One.Bounds import length\nfrom String import length",
+            "Bounds.length([1])",
+        ),
+        (
+            "from Two.Bounds import length\nfrom One.Bounds import length",
+            "length([1])",
+        ),
+        ("import Two.Bounds\nimport One.Bounds", "Bounds.length([1])"),
+    ] {
+        let source = format!("{SIGNATURE_LABEL}{prefix}\nfn main() do {call} end");
+        let result = mesh_typeck::check_with_imports(&mesh_parser::parse(&source), &imports);
+        assert_eq!(result.errors.len(), 1, "{source}: {:?}", result.errors);
+        let error = &result.errors[0];
+        assert!(
+            matches!(error, TypeError::TraitNotSatisfied { ty, trait_name, .. }
+            if *ty == Ty::int() && trait_name == "Label"),
+            "{error:?}"
+        );
+        let span = error.span().expect("call span");
+        let start = u32::from(span.start()) as usize;
+        let end = u32::from(span.end()) as usize;
+        assert_eq!(&source[start..end], call);
+    }
+}
+
+#[test]
+fn signature_annotation_generics_stay_in_their_inline_module() {
+    let valid = r#"
+module Bounds do
+  pub fn count_nonempty<T>([]) -> Int where T: Label = 0
+  fn count_nonempty(xs :: List<T>) = List.length(xs)
+end
+"#;
+    let source = format!("{SIGNATURE_LABEL}{valid}");
+    let result = check_source(&source);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let invalid = format!(
+        "{SIGNATURE_LABEL}{}",
+        valid.replace("List<T>", "List<Misspelled>")
+    );
+    let result = check_source(&invalid);
+    assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+    assert!(
+        matches!(&result.errors[0], TypeError::UnknownType { name, .. } if name == "Misspelled")
+    );
+}
+
 /// An imported function requires of its callers' arguments what it would
 /// of calls in its own module: its where-clause and the bounds its body
 /// infers. Neither crossed the module boundary, and a `Box` with no

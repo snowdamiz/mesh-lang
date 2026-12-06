@@ -945,6 +945,150 @@ pub fn count_nonempty(a, b) = a + b
 }
 
 #[test]
+fn named_signature_bounds_do_not_follow_shadowed_bindings() {
+    let module = r#"
+pub interface Label do
+  fn label(self) -> String
+end
+impl Label for String do
+  fn label(self) -> String = self
+end
+pub fn length<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)
+pub fn count<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)
+"#;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("bounds.mpl"), module).unwrap();
+    let main = project.join("main.mpl");
+    let check = |source: &str| {
+        std::fs::write(&main, source).unwrap();
+        let output = Command::new(find_meshc())
+            .args(["check", "--json"])
+            .arg(&project)
+            .output()
+            .expect("meshc check");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            matches!(output.status.code(), Some(0 | 1)),
+            "{source}: {stderr}"
+        );
+        (output.status.code(), parse_json_diagnostics(&stderr))
+    };
+    for body in [
+        "let count = fn x -> x end\nfn main() do count(1) end",
+        "let count = fn xs -> List.length(xs) end\nfn main() do count([1]) end",
+        "let count = fn x -> x end\nfn main() do let f = count\n f(1) end",
+    ] {
+        let source = format!("from Bounds import count\n{body}");
+        let (status, diagnostics) = check(&source);
+        // Project checking disallows module-level lets. The typechecker must
+        // not crash or add a trait failure from the now-shadowed declaration.
+        assert_eq!(status, Some(1), "{source}: {diagnostics:?}");
+        assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
+        assert_eq!(diagnostics[0]["code"], "E0080");
+    }
+    let imports = "import Bounds\nfrom Bounds import length\nfrom String import length";
+    let valid = format!("{imports}\nfn main() do length(\"hi\")\n Bounds.length([\"ok\"]) end");
+    assert_eq!(check(&valid), (Some(0), vec![]));
+    let invalid = valid.replace("Bounds.length([\"ok\"])", "Bounds.length([1])");
+    let (status, diagnostics) = check(&invalid);
+    assert_eq!(status, Some(1));
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0]["code"], "E0006");
+    assert_eq!(
+        diagnostics[0]["message"],
+        "`Int` does not implement `Label`"
+    );
+    let span = &diagnostics[0]["spans"][0];
+    assert_eq!(span["file"], main.to_str().unwrap());
+    assert_eq!(span["start"], invalid.find("Bounds.length([1])").unwrap());
+    assert_eq!(
+        span["end"],
+        invalid.find("Bounds.length([1])").unwrap() + "Bounds.length([1])".len()
+    );
+
+    std::fs::write(
+        project.join("other.mpl"),
+        "pub fn count(x :: Int) -> Int = x\n",
+    )
+    .unwrap();
+    let (status, diagnostics) =
+        check("from Bounds import count\nfrom Other import count\nfn main() do count(1) end");
+    assert_eq!(status, Some(1));
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0]["code"], "E0103");
+    assert_eq!(
+        diagnostics[0]["message"],
+        "public function `count` is defined in more than one module"
+    );
+}
+
+#[test]
+fn inline_module_later_clause_uses_its_own_generic_scope() {
+    let source = r#"
+interface Label do
+  fn label(self) -> String
+end
+impl Label for String do
+  fn label(self) -> String = self
+end
+module Bounds do
+  pub fn count_nonempty<T>([]) -> Int where T: Label = 0
+  fn count_nonempty(xs :: List<T>) = List.length(xs)
+end
+import Bounds
+fn main() do
+  Bounds.count_nonempty(["ok"])
+end
+"#;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let main = dir.path().join("main.mpl");
+    let check = |source: &str| {
+        std::fs::write(&main, source).unwrap();
+        let output = Command::new(find_meshc())
+            .args(["check", "--json"])
+            .arg(dir.path())
+            .output()
+            .expect("meshc check");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        (output.status.code(), parse_json_diagnostics(&stderr))
+    };
+    assert_eq!(check(source), (Some(0), vec![]));
+    let invalid = source.replace(
+        "Bounds.count_nonempty([\"ok\"])",
+        "Bounds.count_nonempty([1])",
+    );
+    let (status, diagnostics) = check(&invalid);
+    assert_eq!(status, Some(1));
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0]["code"], "E0006");
+    assert_eq!(
+        diagnostics[0]["message"],
+        "`Int` does not implement `Label`"
+    );
+    let span = &diagnostics[0]["spans"][0];
+    assert_eq!(span["file"], main.to_str().unwrap());
+    assert_eq!(
+        span["start"],
+        invalid.find("Bounds.count_nonempty([1])").unwrap()
+    );
+    assert_eq!(
+        span["end"],
+        invalid.find("Bounds.count_nonempty([1])").unwrap() + "Bounds.count_nonempty([1])".len()
+    );
+
+    let unknown = source
+        .replace("List<T>", "List<Misspelled>")
+        .replace("Bounds.count_nonempty([\"ok\"])", "1");
+    let (status, diagnostics) = check(&unknown);
+    assert_eq!(status, Some(1));
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0]["code"], "E0069");
+    assert_eq!(diagnostics[0]["message"], "unknown type `Misspelled`");
+}
+
+#[test]
 fn generic_function_specializes_per_source_type() {
     let source = r##"
 fn each<T>(xs :: List<T>) -> List<String> where T: Display do
