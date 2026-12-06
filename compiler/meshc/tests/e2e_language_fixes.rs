@@ -63,6 +63,110 @@ fn run_built(built: &Build) -> String {
     String::from_utf8_lossy(&output.stdout).to_string()
 }
 
+fn assert_apply_after_output(source: &str, expected: &str) {
+    for level in ["0", "2"] {
+        let built = build_with_args(source, &["--opt-level", level]);
+        assert!(built.ok, "O{level} build failed:\n{}", built.stderr);
+        let child = Command::new(built.dir.path().join("project/project"))
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("run binary");
+        let output = artifacts::wait_with_timeout(child, std::time::Duration::from_secs(5))
+            .expect("program should exit");
+        assert!(output.status.success(), "O{level}: {output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            expected,
+            "O{level}"
+        );
+        assert!(output.stderr.is_empty(), "O{level}: {output:?}");
+    }
+}
+
+#[test]
+fn pending_apply_after_does_not_run_at_idle_shutdown() {
+    assert_apply_after_output(
+        r#"
+fn main() do
+  Timer.apply_after(15_000, fn () -> println("unexpected_callback") end)
+  println("main_returning")
+end
+"#,
+        "main_returning\n",
+    );
+}
+
+#[test]
+fn apply_after_runs_while_channel_recv_keeps_program_alive() {
+    assert_apply_after_output(
+        r#"
+actor waiter(ch :: Channel<Int>) do
+  case Channel.recv(ch, 1_200_000_000) do
+    Ok(value) -> println("got=#{value}")
+    Err(err) -> println("err=#{err}")
+  end
+end
+
+fn run() -> Int!String do
+  let ch = Channel.bounded(2, :reject_newest)?
+  spawn(waiter, ch)
+  Timer.apply_after(250, fn () do
+    let _ = Channel.try_send(ch, 42)
+    0
+  end)
+  Ok(0)
+end
+
+fn main() do
+  case run() do
+    Ok(_) -> println("main_returning")
+    Err(err) -> println("setup=#{err}")
+  end
+end
+"#,
+        "main_returning\ngot=42\n",
+    );
+}
+
+#[test]
+fn apply_after_runs_while_actor_sleep_keeps_program_alive() {
+    assert_apply_after_output(
+        r#"
+actor sleeper() do
+  Timer.sleep(800)
+  println("sleeper_done")
+end
+
+fn main() do
+  spawn(sleeper)
+  Timer.apply_after(250, fn () -> println("timer_ran") end)
+  println("main_returning")
+end
+"#,
+        "main_returning\ntimer_ran\nsleeper_done\n",
+    );
+}
+
+#[test]
+fn apply_after_runs_while_job_sleep_keeps_program_alive() {
+    assert_apply_after_output(
+        r#"
+fn main() do
+  let _ = Job.async(fn () do
+    Timer.sleep(800)
+    println("job_done")
+    0
+  end)
+  Timer.apply_after(250, fn () -> println("timer_ran") end)
+  Timer.apply_after(15_000, fn () -> println("unexpected_callback") end)
+  println("main_returning")
+end
+"#,
+        "main_returning\ntimer_ran\njob_done\n",
+    );
+}
+
 /// Build and run, also returning the compiler's stderr (warnings).
 fn run_with_build_stderr(source: &str) -> (String, String) {
     let built = build(source, false);
