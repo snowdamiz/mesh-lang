@@ -27,7 +27,7 @@ flags include `--opt-level <level>` (`0` debug, `1` less, `2` release; default
 `0`), `--emit-llvm`, `--target <triple>`, and `--plaintext-report <path>`. Run
 `meshc plaintext-report [dir] [--output PATH] [--check PATH]` to list every
 `declassify` and `@display` export as JSON, and
-`meshc migrate [up|down|status|generate <name>] [dir]` for PostgreSQL
+`meshc migrate [dir] [up|down|status|generate <name>]` for PostgreSQL
 migrations. `meshc fmt` accepts `--line-width` and `--indent-size`.
 
 `mesh.toml` supports `[package]` (`entrypoint` selects a non-default entry file),
