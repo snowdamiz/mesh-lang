@@ -141,7 +141,7 @@ jobs:
             archive="$RUNNER_TEMP/LLVM-21.1.8-Linux-X64.tar.xz"
             curl -fsSL --retry 3 --retry-all-errors \
               https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/LLVM-21.1.8-Linux-X64.tar.xz -o "$archive"
-            sha256sum "$archive"
+            printf '%s  %s\n' 'b3b7f2801d15d50736acea3c73982994d025b01c2f035b91ae3b49d1b575732b' "$archive" | sha256sum --check
             prefix="$RUNNER_TEMP/mesh-parity-llvm"
             mkdir "$prefix"
             tar xf "$archive" --strip-components=1 -C "$prefix"
