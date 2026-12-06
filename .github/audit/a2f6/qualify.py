@@ -431,7 +431,7 @@ def main():
     run("cargo-version", ["cargo", "--version"], CARRIER, timeout=30)
     run("host-cc", ["cc", "--version"], CARRIER, timeout=30)
     for tool in ("llvm-config", "clang", "ld.lld"):
-        out, _, _ = run(tool + "-version", [Path(ENV["LLVM_SYS_211_PREFIX"]) / "bin" / tool, "--version"],
+        out, _, _ = run(tool.replace(".", "-") + "-version", [Path(ENV["LLVM_SYS_211_PREFIX"]) / "bin" / tool, "--version"],
                         CARRIER, timeout=30)
         require(b"21.1.8" in out, f"{tool}: wrong LLVM version")
     run("fetch-locked", ["cargo", "fetch", "--locked"], ROOTS["parent"],
