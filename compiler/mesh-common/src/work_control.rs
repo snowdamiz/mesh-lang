@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Interruption by the caller's work policy, not an algorithm's verdict.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +60,14 @@ impl<'a> WorkControl<'a> {
     /// Unspent editor allowance; CLI has no additional allowance.
     pub fn remaining_allowance(&self) -> Option<usize> {
         self.editor.as_ref().map(|editor| editor.remaining.get())
+    }
+
+    /// Time left for a subordinate computation. The caller still owns the
+    /// absolute deadline (including transport and cleanup).
+    pub fn remaining_time(&self) -> Option<Duration> {
+        self.editor
+            .as_ref()
+            .map(|editor| editor.deadline.saturating_duration_since(Instant::now()))
     }
 
     /// Check without spending allowance. A stop, once observed, is sticky.

@@ -12,10 +12,31 @@ use mesh_lsp::{
     OverlayScope, ProjectAnchor, SourceCoverage, SourceStop, SourceValidator, SourceWork,
     ValidationOutcome,
 };
-use mesh_pkg::frontend::{self, Analysis, FrozenCheckError, FrozenStage, FrozenTarget};
+use mesh_pkg::frontend::Analysis;
 use mesh_pkg::project::snapshot::{CaptureError, FrozenPackage, FrozenProject, FrozenReadSetError};
 
-pub(crate) struct Validator;
+use crate::editor_worker::{
+    AttemptError, DeferredReason, RegistrationClient, RegistrationObservation,
+};
+
+pub(crate) struct Validator {
+    worker: RegistrationClient,
+}
+
+impl Validator {
+    pub(crate) fn new() -> Self {
+        Self {
+            worker: RegistrationClient::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn for_unit_tests() -> Self {
+        Self {
+            worker: RegistrationClient::in_process(),
+        }
+    }
+}
 
 const MAX_SOURCE_BYTES: usize = 64 * 1024;
 const MAX_MODULES: usize = 64;
@@ -106,6 +127,7 @@ impl DeepValidator for Validator {
                 ));
             }
         }
+        let before_capture = work.remaining_allowance().ok_or(WorkStopped::Allowance)?;
         let captured = (|| {
             let frozen = FrozenProject::capture(&snapshot.root, &overlays, work)?;
             // The server's earlier saved manifest scan selected the overlays.
@@ -118,25 +140,18 @@ impl DeepValidator for Validator {
             {
                 return Err(CaptureError::Changed);
             }
-            let frontend = frontend::check_frozen(&frozen, FrozenTarget::Original, work);
-            if let Err(FrozenCheckError::Stopped(reason)) = &frontend {
-                return Err(CaptureError::Stopped(*reason));
-            }
-            // Validate the original read set after the actual shared frontend
-            // work, including a deferred or failed registration.
-            frozen.revalidate(&overlays, work)?;
-            Ok((frozen, frontend))
+            Ok(frozen)
         })();
-        let (frozen, frontend) = match captured {
-            Ok(captured) => captured,
-            Err(CaptureError::Stopped(reason)) => return Err(reason),
-            Err(CaptureError::Changed) => return Ok(incomplete_capture("Deep diagnostics incomplete: saved project inputs changed during capture or frontend registration.")),
-            Err(CaptureError::Unavailable(_)) => return Ok(incomplete_capture("Deep diagnostics incomplete: saved project inputs unavailable.")),
-            Err(CaptureError::Deferred(_)) => return Ok(incomplete_capture("Deep diagnostics incomplete: this project's input mode is not admitted for frozen capture.")),
+        let frozen = match captured {
+            Ok(frozen) => frozen,
+            Err(error) => return capture_failure(error),
         };
-        let coverage = match frontend {
-            Err(FrozenCheckError::Stopped(reason)) => return Err(reason),
-            Err(FrozenCheckError::Deferred(FrozenStage::ParseAndLink)) => {
+        let capture_units = before_capture - work.remaining_allowance().unwrap();
+        let registration =
+            self.worker
+                .register(&frozen, &overlays, work, snapshot.generation, capture_units);
+        let coverage = match registration {
+            Ok(RegistrationObservation::Registered) => {
                 if frozen.modules().len() > 1 {
                     if frozen.pending().is_empty() {
                         "Deep diagnostics incomplete: frozen original-entry and path dependency file modules registered and source, dependency and law inputs revalidated; parsing, graph linking, type checking, MIR and native proof checks not run."
@@ -149,12 +164,15 @@ impl DeepValidator for Validator {
                     "Deep diagnostics incomplete: frozen original-entry file modules registered and source and law inputs revalidated; parsing, graph linking, type checking, MIR and native proof checks not run."
                 }
             }
-            Err(FrozenCheckError::Deferred(_)) => "Deep diagnostics incomplete: frozen frontend target not admitted.",
-            // A registration rule may already return a load diagnostic.
-            // Closed and fileless finding ownership is not yet qualified for
-            // deep publication. The foundation owns existing load diagnostics.
-            Ok(frontend) if frontend.analysis.is_none() => "Deep diagnostics incomplete: frozen frontend registration failed; no checked deep analysis or native proof checks.",
-            Ok(_) => "Deep diagnostics incomplete: checked frozen frontend findings are not admitted for deep publication; MIR and native proof checks not run.",
+            // The parent checks diagnostic source mapping but still does not
+            // admit deep findings. The foundation owns existing load errors.
+            Ok(RegistrationObservation::BlockedBySource(_)
+                | RegistrationObservation::Deferred(DeferredReason::DiagnosticUnavailable)) => "Deep diagnostics incomplete: frozen frontend registration failed; no checked deep analysis or native proof checks.",
+            Ok(RegistrationObservation::Deferred(_)) => "Deep diagnostics incomplete: frozen worker registration deferred; no checked deep analysis or native proof checks.",
+            Err(AttemptError::Stopped(reason)) => return Err(reason),
+            Err(AttemptError::Revalidation(error)) => return capture_failure(error),
+            Err(AttemptError::FrozenInput) => return Ok(incomplete_capture("Deep diagnostics incomplete: frozen project inputs unavailable for worker registration.")),
+            Err(_) => return Ok(incomplete_capture("Deep diagnostics incomplete: isolated registration worker unavailable; no checked deep analysis or native proof checks.")),
         };
         let read_set = match frozen.read_set(work) {
             Ok(read_set) => read_set,
@@ -199,6 +217,15 @@ impl DeepValidator for Validator {
             phases: Vec::new(),
             coverage: SourceCoverage::Partial(coverage),
         })
+    }
+}
+
+fn capture_failure(error: CaptureError) -> Result<DeepValidation, WorkStopped> {
+    match error {
+        CaptureError::Stopped(reason) => Err(reason),
+        CaptureError::Changed => Ok(incomplete_capture("Deep diagnostics incomplete: saved project inputs changed during capture or frontend registration.")),
+        CaptureError::Unavailable(_) => Ok(incomplete_capture("Deep diagnostics incomplete: saved project inputs unavailable.")),
+        CaptureError::Deferred(_) => Ok(incomplete_capture("Deep diagnostics incomplete: this project's input mode is not admitted for frozen capture.")),
     }
 }
 
@@ -310,7 +337,9 @@ mod tests {
         snapshot.dependency_roots = dependency_roots.into_iter().collect();
         assert_eq!(snapshot.dependency_roots, vec![dep.clone()]);
         let check = |snapshot: &DeepSnapshot, expected| {
-            let outcome = Validator.validate(snapshot, &work()).unwrap();
+            let outcome = Validator::for_unit_tests()
+                .validate(snapshot, &work())
+                .unwrap();
             assert!(outcome.phases.is_empty());
             assert_eq!(outcome.coverage, SourceCoverage::Partial(expected));
         };
@@ -437,7 +466,9 @@ mod tests {
                 Instant::now() + Duration::from_secs(5),
                 512 * 1024,
             );
-            let outcome = Validator.validate(snapshot, &work).unwrap();
+            let outcome = Validator::for_unit_tests()
+                .validate(snapshot, &work)
+                .unwrap();
             assert!(outcome.phases.is_empty());
             outcome
         };

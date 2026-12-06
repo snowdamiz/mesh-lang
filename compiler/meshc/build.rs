@@ -1,11 +1,13 @@
 #[path = "skill_validation.rs"]
 mod skill_validation;
 
-use std::collections::HashSet;
+use std::collections::{hash_map::DefaultHasher, HashSet};
 use std::fmt::Write;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 fn main() {
     let guide = "../../tools/skill/mesh";
@@ -17,6 +19,10 @@ fn main() {
         None => package_version,
     };
     println!("cargo:rustc-env=MESHC_LONG_VERSION={version}");
+    println!(
+        "cargo:rustc-env=MESHC_EDITOR_BUILD={}",
+        editor_build_stamp(&manifest_dir)
+    );
 
     let root = manifest_dir.join(guide);
     println!("cargo:rerun-if-changed={guide}");
@@ -74,6 +80,64 @@ fn main() {
     source.push_str("];\n");
     let output = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     fs::write(output.join("guide_files.rs"), source).expect("write the embedded Mesh guide");
+}
+
+// A local rebuild need not change the Git revision or package version. In
+// normal builds stamp the build script run; respect the repository's explicit
+// SOURCE_DATE_EPOCH reproducibility gate by stamping source content instead.
+// The editor also pins the actual executable file for the session lifetime.
+fn editor_build_stamp(manifest_dir: &Path) -> String {
+    println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
+    let mut inputs = vec![
+        manifest_dir.join("../../Cargo.toml"),
+        manifest_dir.join("../../Cargo.lock"),
+        manifest_dir.join("../../third_party"),
+        manifest_dir.join("../../tools/skill/mesh"),
+        manifest_dir.join("skill_validation.rs"),
+    ];
+    for entry in fs::read_dir(manifest_dir.join("..")).expect("read compiler crates") {
+        let path = entry.expect("compiler crate").path();
+        if path.join("Cargo.toml").is_file() {
+            inputs.extend(["Cargo.toml", "src", "build.rs"].map(|name| path.join(name)));
+        }
+    }
+    inputs.retain(|path| path.exists());
+    inputs.sort();
+    for path in &inputs {
+        watch(path);
+    }
+    if let Some(epoch) = std::env::var_os("SOURCE_DATE_EPOCH") {
+        // This is a reproducible build marker, not an authentication hash.
+        // Do not include absolute checkout or remap paths in the marker.
+        let mut hash = DefaultHasher::new();
+        epoch.hash(&mut hash);
+        for path in &inputs {
+            hash_build_input(path, &mut hash);
+        }
+        format!("reproducible-{:016x}", hash.finish())
+    } else {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("build clock");
+        format!("{}-{}", stamp.as_nanos(), std::process::id())
+    }
+}
+
+fn hash_build_input(path: &Path, hash: &mut DefaultHasher) {
+    path.file_name().hash(hash);
+    if path.is_dir() {
+        let mut entries: Vec<_> = fs::read_dir(path)
+            .expect("read build input directory")
+            .map(|entry| entry.expect("build input directory entry").path())
+            .collect();
+        entries.sort();
+        entries.len().hash(hash);
+        for entry in entries {
+            hash_build_input(&entry, hash);
+        }
+    } else {
+        fs::read(path).expect("read build input").hash(hash);
+    }
 }
 
 fn git_revision(workspace: &Path) -> Option<String> {

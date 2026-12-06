@@ -139,6 +139,9 @@ async fn run(validator: Option<Arc<dyn SourceValidator>>, deep: Option<Arc<dyn D
     let (service, socket) = LspService::new(|client| {
         MeshBackend::with_validators(client, validator.clone(), deep.clone())
     });
+    // Keep an explicit shutdown handle even if tower-lsp owns outstanding
+    // request futures when serve is dropped on exit or EOF.
+    let deep = service.inner().deep_scheduler();
     let exited = Arc::new(Notify::new());
     let service = ExitWatch {
         service,
@@ -150,6 +153,9 @@ async fn run(validator: Option<Arc<dyn SourceValidator>>, deep: Option<Arc<dyn D
     tokio::select! {
         () = Server::new(tokio::io::stdin(), tokio::io::stdout(), socket).serve(service) => {}
         () = exited.notified() => {}
+    }
+    if let Some(deep) = deep {
+        deep.shutdown();
     }
 }
 
