@@ -1603,6 +1603,38 @@ from Baz.Qux import { name1, name2 }
     }
 
     #[test]
+    fn whole_imports_with_equal_module_path_suffixes_are_ambiguous() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir(root.join("billing")).unwrap();
+        fs::create_dir(root.join("support")).unwrap();
+        fs::write(
+            root.join("billing/policy.mpl"),
+            "fn helper() -> Int = 10\npub fn invoice() -> Int = helper() + 1\npub fn rebate() -> Int = 2\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("support/policy.mpl"),
+            "fn helper() -> Int = 20\npub fn escalate() -> Int = helper() + 3\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("main.mpl"),
+            "import Billing.Policy\nimport Support.Policy\nfn main() do nil end\n",
+        )
+        .unwrap();
+
+        let diagnostic = build_module_graph(root).unwrap_err();
+        assert_eq!(diagnostic.code().id(), "M0202");
+        assert!(diagnostic
+            .message()
+            .contains("Ambiguous module qualifier `Policy`"));
+        assert!(diagnostic.message().contains("`Billing.Policy`"));
+        assert!(diagnostic.message().contains("`Support.Policy`"));
+        assert_eq!(diagnostic.file().unwrap().path(), root.join("main.mpl"));
+    }
+
+    #[test]
     fn test_build_module_graph_diamond() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();

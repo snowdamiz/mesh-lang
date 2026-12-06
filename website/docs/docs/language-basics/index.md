@@ -1185,7 +1185,9 @@ from Geometry import (
 )
 ```
 
-Glob imports are not supported. Private names cannot be imported.
+Both `import Module` and `from Module import name` also make the module's public structs, sum types and their variants, and type aliases available by their unqualified names, even when the selective import does not list those types.
+
+Glob imports are not supported. Private names cannot be imported. A selective import of a private function reports E0035. A qualified call to a private function reports E0074 because private functions are not exported.
 
 Public function names, plus all struct, sum type, interface, actor, service, and supervisor names (even private), are project-wide. Conflicts report both definitions. Identical structs or sum types in different modules are allowed.
 

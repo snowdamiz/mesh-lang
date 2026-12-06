@@ -2952,6 +2952,45 @@ end
     );
 }
 
+#[test]
+fn public_types_are_available_unqualified_after_either_import_form() {
+    let geo = r#"pub struct Point do
+  x :: Int
+  y :: Int
+end
+
+pub type Shape do
+  Dot
+  Line(Int)
+end
+
+pub type Distance = Int
+pub fn origin() -> Int = 0
+"#;
+    for import in ["import Geo", "from Geo import origin"] {
+        let source = format!(
+            r#"{import}
+
+fn measure(p :: Point, s :: Shape, d :: Distance) -> Int do
+  case s do
+    Dot -> p.x + d
+    Line(n) -> p.y + n + d
+  end
+end
+
+fn main() do
+  measure(Point {{ x: 2, y: 3 }}, Line(5), 4)
+end
+"#
+        );
+        assert_eq!(
+            errors_importing("Geo", geo, &source),
+            Vec::<String>::new(),
+            "{import}"
+        );
+    }
+}
+
 /// What an import cannot bring in: a name a module does not export or
 /// keeps private, a function a standard module does not have (it was left
 /// out without a word), or anything of a module that does not exist. The

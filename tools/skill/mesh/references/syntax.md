@@ -3,7 +3,7 @@
 ## Files, modules, and visibility
 
 - Source files use `.mpl`. An executable starts at `fn main()` in `main.mpl` by default. `[package].entrypoint` in `mesh.toml` can select another file.
-- A path such as `geo/points.mpl` gives the file module `Geo.Points`. `import Geo.Points` exposes qualified calls such as `Points.distance(p)`. `from Geo.Points import Point, distance` brings selected names into scope. Use parentheses around a selective import list that spans lines.
+- A path such as `geo/points.mpl` gives the file module `Geo.Points`. `import Geo.Points` exposes qualified calls such as `Points.distance(p)`. `from Geo.Points import Point, distance` brings selected names into scope. Both import forms also expose that module's public structs, sum types and their variants, and type aliases unqualified, even if not explicitly selected. Use parentheses around a selective import list that spans lines.
 - `pub` exports a declaration. `pub` is not allowed on struct fields, `actor`, `service`, or `impl` declarations. A named `module Name do ... end` is local to its file unless declared `pub module`. Standard-library modules such as `List` and `File` are in scope without imports.
 - `#` starts a line comment, `##` documents a declaration, `##!` documents a module, and `#= ... =#` is a nestable block comment. Newlines usually end statements. Separate statements on one line with `;`. A line continues inside delimiters or after `=` or an infix operator. A leading infix operator also continues the previous line, except `-` and `%`. Postfix `.` cannot start a continued line.
 - Strings interpolate with `#{expr}` (or `${expr}`) and support triple-quoted `"""..."""` heredocs. See [strings](strings.md).
