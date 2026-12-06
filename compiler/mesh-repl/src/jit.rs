@@ -2856,6 +2856,7 @@ fn eval_definition(input: &str, session: &mut ReplSession) -> Result<EvalResult,
     if !full_source.is_empty() {
         full_source.push('\n');
     }
+    let definition_start = full_source.len();
     full_source.push_str(input);
 
     // A `let` runs inside each evaluation's wrapper function (a top-level
@@ -2865,22 +2866,22 @@ fn eval_definition(input: &str, session: &mut ReplSession) -> Result<EvalResult,
         full_source = session.wrap_expression(&format!("{input}\n  ()")).0;
     }
 
-    let (_, typeck) = check_source(&full_source)?;
+    let (parse, typeck) = check_source(&full_source)?;
 
     // Extract the definition name for display
     let def_name = extract_definition_name(input);
 
-    // Extract the type of the definition for display (a binding's result is
-    // its wrapper function, not the binding).
-    let type_info = match typeck.result_type {
-        Some(ref result_ty) if !is_binding => result_ty.with_named_vars().to_string(),
-        _ => String::new(),
+    // A binding is checked inside a wrapper, not as a top-level definition.
+    let type_info = if is_binding {
+        None
+    } else {
+        definition_type(&parse, &typeck, definition_start)
     };
 
     // Store the definition for future inputs
     session.add_definition(input);
 
-    let display = if !type_info.is_empty() {
+    let display = if let Some(type_info) = type_info {
         format!("Defined: {} :: {}", def_name, type_info)
     } else {
         format!("Defined: {}", def_name)
@@ -2890,6 +2891,40 @@ fn eval_definition(input: &str, session: &mut ReplSession) -> Result<EvalResult,
         value: display,
         ty: "Definition".to_string(),
     })
+}
+
+/// The type of the submitted definition, not the last typed item in the session.
+fn definition_type(
+    parse: &mesh_parser::Parse,
+    typeck: &mesh_typeck::TypeckResult,
+    definition_start: usize,
+) -> Option<String> {
+    use mesh_parser::ast::{item::Item, AstNode};
+
+    let tree = parse.tree();
+    let item = tree
+        .items()
+        .find(|item| usize::from(item.syntax().text_range().end()) > definition_start)?;
+    let span = item.syntax().text_range();
+    let ty = match item {
+        Item::FnDef(function) => typeck.types.get(&span).or_else(|| {
+            // A multi-clause function's type is recorded on its first clause.
+            let name = function.name()?.text()?;
+            let arity = function.param_list().map_or(0, |p| p.params().count());
+            tree.fn_defs().find_map(|clause| {
+                if clause.name()?.text()? == name
+                    && clause.param_list().map_or(0, |p| p.params().count()) == arity
+                {
+                    typeck.types.get(&clause.syntax().text_range())
+                } else {
+                    None
+                }
+            })
+        }),
+        Item::ActorDef(_) | Item::ServiceDef(_) | Item::SupervisorDef(_) => typeck.types.get(&span),
+        _ => None,
+    }?;
+    Some(ty.with_named_vars().to_string())
 }
 
 /// `source` parsed and type-checked, or its errors as the REPL reports them.
@@ -3262,6 +3297,53 @@ mod tests {
         let mut session = ReplSession::new();
         let result = jit_eval("   ", &mut session).unwrap();
         assert_eq!(result.ty, "Unit");
+    }
+
+    #[test]
+    fn definition_displays_its_own_type_only() {
+        let mut session = ReplSession::new();
+        for (input, expected) in [
+            (
+                "fn double(x :: Int) -> Int do x * 2 end",
+                "Defined: double :: (Int) -> Int",
+            ),
+            ("struct Box do v :: Int end", "Defined: Box"),
+            ("type Choice do Yes\nNo end", "Defined: Choice"),
+            ("type Count = Int", "Defined: Count"),
+            ("module M do fn one() -> Int do 1 end end", "Defined: M"),
+            ("actor Ping() do 1 end", "Defined: Ping :: () -> Pid<a>"),
+            (
+                "interface Named do fn name(self) -> String end",
+                "Defined: Named",
+            ),
+            (
+                "impl Named for Box do fn name(self) -> String do \"box\" end end",
+                "Defined: Named",
+            ),
+            ("let x = 4", "Defined: x"),
+            (
+                "fn word() -> String do \"hello\" end",
+                "Defined: word :: () -> String",
+            ),
+        ] {
+            let result = jit_eval(input, &mut session).unwrap_or_else(|e| panic!("{input}: {e}"));
+            assert_eq!(crate::format_result(&result), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn additional_function_clause_displays_the_group_signature() {
+        let mut session = ReplSession::new();
+        session.add_definition(
+            "fn classify() -> String do \"zero\" end\n\
+             fn classify(true) = 1\n\
+             fn classify(false) = 0",
+        );
+        let result = jit_eval("fn classify(true) = 1", &mut session).unwrap();
+        assert_eq!(
+            crate::format_result(&result),
+            "Defined: classify :: (Bool) -> Int"
+        );
     }
 
     /// Evaluates real input end to end. Nothing did, and every evaluation
