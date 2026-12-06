@@ -2427,6 +2427,35 @@ end
     );
 }
 
+#[test]
+fn identifier_headed_parameter_patterns_are_typechecked() {
+    let source = r#"
+fn alias(x as y) -> Int = x + y
+fn either(a | a) -> Int = a
+
+fn main() do
+  let bare = fn x as y -> x + y end
+  let paren = fn (a | a) -> a + 1 end
+  let clauses = fn 0 -> 0 | n as whole -> n + whole end
+  alias(1) + either(2) + bare(3) + paren(4) + clauses(5)
+end
+"#;
+    let parsed = mesh_parser::parse(source);
+    assert!(parsed.ok(), "{:?}", parsed.errors());
+    assert_clean(source);
+
+    let source = "fn bad(x | y) -> Int = 0";
+    let parsed = mesh_parser::parse(source);
+    assert!(parsed.ok(), "{:?}", parsed.errors());
+    assert_eq!(
+        located_errors(source),
+        [(
+            "or-pattern binding mismatch: expected [x], found [y]".to_string(),
+            "x | y".to_string()
+        )]
+    );
+}
+
 /// A struct pattern may name the struct through an alias; an alias of a
 /// type that is no struct names no struct.
 #[test]
