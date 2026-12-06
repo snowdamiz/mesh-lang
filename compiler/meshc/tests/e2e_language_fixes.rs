@@ -62,7 +62,7 @@ fn run_built(built: &Build) -> String {
     String::from_utf8_lossy(&output.stdout).to_string()
 }
 
-fn assert_apply_after_output(source: &str, expected: &str) {
+fn assert_actor_program_output(source: &str, expected: &str) {
     for level in ["0", "2"] {
         let built = build_with_args(source, &["--opt-level", level]);
         assert!(built.ok, "O{level} build failed:\n{}", built.stderr);
@@ -85,7 +85,7 @@ fn assert_apply_after_output(source: &str, expected: &str) {
 
 #[test]
 fn pending_apply_after_does_not_run_at_idle_shutdown() {
-    assert_apply_after_output(
+    assert_actor_program_output(
         r#"
 fn main() do
   Timer.apply_after(15_000, fn () -> println("unexpected_callback") end)
@@ -98,7 +98,7 @@ end
 
 #[test]
 fn apply_after_runs_while_channel_recv_keeps_program_alive() {
-    assert_apply_after_output(
+    assert_actor_program_output(
         r#"
 actor waiter(ch :: Channel<Int>) do
   case Channel.recv(ch, 1_200_000_000) do
@@ -130,7 +130,7 @@ end
 
 #[test]
 fn apply_after_runs_while_actor_sleep_keeps_program_alive() {
-    assert_apply_after_output(
+    assert_actor_program_output(
         r#"
 actor sleeper() do
   Timer.sleep(800)
@@ -149,7 +149,7 @@ end
 
 #[test]
 fn apply_after_runs_while_job_sleep_keeps_program_alive() {
-    assert_apply_after_output(
+    assert_actor_program_output(
         r#"
 fn main() do
   let _ = Job.async(fn () do
@@ -163,6 +163,137 @@ fn main() do
 end
 "#,
         "main_returning\ntimer_ran\njob_done\n",
+    );
+}
+
+#[test]
+fn finite_receive_preserves_queued_messages_and_actual_deadlines() {
+    assert_actor_program_output(
+        r#"
+actor receiver(done :: Channel<Int>) do
+  send(self(), 41)
+  send(self(), 42)
+  let first = receive do
+    value -> value + 0
+    after 1_000 -> 0
+  end
+  println("first=#{first}")
+
+  let start = Monotonic.now_nanos()
+  let waited = receive do
+    after 25 -> 7
+  end
+  let elapsed = Monotonic.now_nanos() - start >= 25_000_000
+  println("waited=#{waited} elapsed=#{elapsed}")
+
+  let second = receive do
+    value -> value + 0
+    after 1_000 -> 0
+  end
+  println("second=#{second}")
+
+  let start = Monotonic.now_nanos()
+  let last = receive do
+    value -> value + 0
+    after 25 -> 9
+  end
+  let elapsed = Monotonic.now_nanos() - start >= 25_000_000
+  println("last=#{last} elapsed=#{elapsed}")
+  let _ = Channel.try_send(done, 1)
+end
+
+actor waiter(done :: Channel<Int>) do
+  case Channel.recv(done, 3_000_000_000) do
+    Ok(value) -> println("done=#{value}")
+    Err(err) -> println("err=#{err}")
+  end
+end
+
+fn main() do
+  case Channel.bounded(1, :reject_newest) do
+    Ok(done) ->
+      println("main_returning")
+      spawn(waiter, done)
+      spawn(receiver, done)
+      ()
+    Err(err) -> println("setup=#{err}")
+  end
+end
+"#,
+        "main_returning\nfirst=41\nwaited=7 elapsed=true\nsecond=42\nlast=9 elapsed=true\ndone=1\n",
+    );
+}
+
+#[test]
+fn unelapsed_finite_receives_end_normally_at_idle_shutdown() {
+    assert_actor_program_output(
+        r#"
+actor mixed(ready :: Channel<Int>) do
+  println("mixed_started")
+  let _ = Channel.try_send(ready, 1)
+  let result = receive do
+    value -> value + 0
+    after 15_000 ->
+      println("mixed_timeout")
+      0
+  end
+  println("mixed_result=#{result}")
+end
+
+actor after_only(ready :: Channel<Int>) do
+  println("after_started")
+  let _ = Channel.try_send(ready, 1)
+  let result = receive do
+    after 15_000 ->
+      println("after_timeout")
+      1
+  end
+  println("after_result=#{result}")
+end
+
+fn run() -> Int!String do
+  let ready = Channel.bounded(1, :reject_newest)?
+  spawn(mixed, ready)
+  let _ = Channel.recv(ready, 3_000_000_000)?
+  spawn(after_only, ready)
+  Channel.recv(ready, 3_000_000_000)
+end
+
+fn main() do
+  case run() do
+    Ok(_) -> println("main_returning")
+    Err(err) -> println("setup=#{err}")
+  end
+end
+"#,
+        "mixed_started\nafter_started\nmain_returning\n",
+    );
+}
+
+#[test]
+fn finite_receive_waits_for_a_productive_sleeping_sender() {
+    assert_actor_program_output(
+        r#"
+actor receiver() do
+  let value = receive do
+    message -> message + 0
+    after 15_000 -> 0
+  end
+  println("received=#{value}")
+end
+
+actor sender(target :: Pid<Int>) do
+  Timer.sleep(100)
+  send(target, 42)
+end
+
+fn main() do
+  let target = spawn(receiver)
+  println("main_returning")
+  spawn(sender, target)
+end
+"#,
+        "main_returning\nreceived=42\n",
     );
 }
 
