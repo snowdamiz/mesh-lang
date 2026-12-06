@@ -4327,6 +4327,157 @@ end
 }
 
 #[test]
+fn duplicate_parameters_are_rejected_across_clauses_and_closures() {
+    let cases = [
+        (
+            "fn same(a, a) -> Int = a\n\nfn main() do\n  println(\"#{same(1, 2)}\")\nend\n",
+            "E0068",
+            "parameter `a` is defined twice",
+            ", a)",
+            2usize,
+            1usize,
+        ),
+        (
+            "fn same(a, a) -> Int do\n  a\nend\n\nfn main() do\n  println(\"#{same(1, 2)}\")\nend\n",
+            "E0068",
+            "parameter `a` is defined twice",
+            ", a)",
+            2,
+            1,
+        ),
+        (
+            "fn mixed(Some(a), a) -> Int = a\nfn mixed(None, a) = a\n\nfn main() do\n  println(\"#{mixed(Some(10), 20)} #{mixed(None, 30)}\")\nend\n",
+            "E0057",
+            "`a` is bound twice in one pattern",
+            ", a)",
+            2,
+            1,
+        ),
+        (
+            "fn mixed(a, Some(a)) -> Int = a\nfn mixed(a, None) = a\n\nfn main() do\n  println(\"#{mixed(10, Some(20))} #{mixed(30, None)}\")\nend\n",
+            "E0057",
+            "`a` is bound twice in one pattern",
+            "Some(a)",
+            0,
+            7,
+        ),
+        (
+            "fn f(a, a) -> Int when a > 0 do\n  a\nend\n\nfn main() do\n  println(\"#{f(1, 2)}\")\nend\n",
+            "E0068",
+            "parameter `a` is defined twice",
+            ", a)",
+            2,
+            1,
+        ),
+        (
+            "fn f(0, 0) -> Int = 99\nfn f(a, a) = a\n\nfn main() do\n  println(\"#{f(0, 0)} #{f(1, 2)}\")\nend\n",
+            "E0068",
+            "parameter `a` is defined twice",
+            ", a)",
+            2,
+            1,
+        ),
+        (
+            "fn main() do\n  let f = fn (a, a) -> a end\n  println(\"#{f(1, 2)}\")\nend\n",
+            "E0068",
+            "parameter `a` is defined twice",
+            ", a)",
+            2,
+            1,
+        ),
+        (
+            "fn main() do\n  let f = fn 0, 0 -> 99 | a, a -> a end\n  println(\"#{f(0, 0)} #{f(1, 2)}\")\nend\n",
+            "E0068",
+            "parameter `a` is defined twice",
+            ", a ->",
+            2,
+            1,
+        ),
+        (
+            "fn main() do\n  let f = fn Some(a), a -> a | None, a -> a end\n  println(\"#{f(Some(10), 20)} #{f(None, 30)}\")\nend\n",
+            "E0057",
+            "`a` is bound twice in one pattern",
+            ", a ->",
+            2,
+            1,
+        ),
+        (
+            "fn apply(x :: Int, y :: Int, f :: Fun(Int, Int) -> Int) -> Int do\n  f(x, y)\nend\n\nfn main() do\n  let r = apply(1, 2) do |a, a|\n    a\n  end\n  println(\"#{r}\")\nend\n",
+            "E0068",
+            "parameter `a` is defined twice",
+            ", a|",
+            2,
+            1,
+        ),
+    ];
+
+    for (source, expected_code, expected_message, anchor, offset, len) in cases {
+        let built = build(source, true);
+        assert!(
+            !built.ok,
+            "expected duplicate parameter rejection for:\n{source}\nstdout: {}\nstderr: {}",
+            built.stdout, built.stderr
+        );
+        let diags = parse_json_diagnostics(&built.stderr);
+        let errors: Vec<(&str, &str, usize, usize)> = diags
+            .iter()
+            .filter(|d| d["severity"] == "error")
+            .map(|d| {
+                (
+                    d["code"].as_str().unwrap(),
+                    d["message"].as_str().unwrap(),
+                    d["spans"][0]["start"].as_u64().unwrap() as usize,
+                    d["spans"][0]["end"].as_u64().unwrap() as usize,
+                )
+            })
+            .collect();
+        let expected_start = source.find(anchor).expect("anchor") + offset;
+        assert_eq!(
+            errors,
+            [(
+                expected_code,
+                expected_message,
+                expected_start,
+                expected_start + len,
+            )],
+            "{source}\n{}",
+            built.stderr
+        );
+    }
+
+    let valid = r##"
+fn mixed(Some(a), b) -> Int = a + b
+fn mixed(None, a) = a
+
+fn pick((a, _) | (_, a), b) -> Int = a + b
+
+fn drop_eq(_, _) -> Int = 7
+fn drop_do(_, _) -> Int do
+  8
+end
+
+fn outer(a :: Int) -> Int do
+  let inner = fn (a :: Int) -> a + 1 end
+  inner(a)
+end
+
+fn apply(x :: Int, y :: Int, f :: Fun(Int, Int) -> Int) -> Int do
+  f(x, y)
+end
+
+fn main() do
+  let c1 = fn Some(a), b -> a + b | None, a -> a end
+  let c2 = fn (_, _) -> 9 end
+  let c3 = apply(4, 5) do |a, b|
+    a + b
+  end
+  println("#{mixed(Some(10), 20)} #{mixed(None, 30)} #{pick((1, 2), 3)} #{drop_eq(1, 2)} #{drop_do(1, 2)} #{outer(41)} #{c1(Some(2), 3)} #{c1(None, 6)} #{c2(1, 2)} #{c3}")
+end
+"##;
+    assert_eq!(run(valid), "30 30 4 7 8 42 5 6 9 9\n");
+}
+
+#[test]
 fn annotations_that_start_with_a_type_parameter_keep_the_rest() {
     // `-> (A, B)` was read as `-> A` and `:: T?` as `:: T`.
     let source = r##"
