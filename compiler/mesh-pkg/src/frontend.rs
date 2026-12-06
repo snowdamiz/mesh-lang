@@ -13,6 +13,7 @@ use mesh_diagnostics::{Code, Diagnostic, Failed, Reporter, Severity, SourceFile}
 use mesh_parser::ast::item::Item;
 use mesh_parser::ast::AstNode;
 use mesh_parser::syntax_kind::SyntaxKind;
+use mesh_typeck::error::TypeError;
 
 use crate::manifest::{
     plan_cluster_declarations, resolve_entrypoint, ClusteredDeclarationError,
@@ -379,10 +380,38 @@ fn analyze(loaded: Loaded, options: &CheckOptions<'_>) -> Frontend {
     let checked = project::check_project(&project, options.test_builtins);
     if declared {
         let blocked = blocked_by_parse_errors(&project);
+        let unnamed_main = project
+            .graph
+            .resolve("Main")
+            .is_some_and(|id| project::is_unnamed_main(project.graph.get(id)));
         for &id in &project.compilation_order {
             let idx = id.0 as usize;
             if !blocked[idx] {
-                diagnostics.extend(checked.typeck[idx].diagnostics(&files[idx]));
+                let result = &checked.typeck[idx];
+                let file = &files[idx];
+                diagnostics.extend(result.errors.iter().chain(&result.warnings).map(|error| {
+                    // The ordinary import context excludes the unnamed entry,
+                    // so type checking reports it as a missing module. Give
+                    // that error its project-specific repair here, without
+                    // bypassing parse suppression or diagnostic ordering.
+                    match error {
+                        TypeError::ImportModuleNotFound { module_name, span, .. }
+                            if unnamed_main && module_name == "Main" =>
+                        {
+                            Diagnostic::in_file(
+                                Code::ModuleNotFound,
+                                file,
+                                "`Main` is the unnamed entry module and cannot be imported",
+                            )
+                            .at(
+                                Span::new(span.start().into(), span.end().into()),
+                                "entry module is not importable",
+                            )
+                            .with_repair("Move shared definitions into a named module and import that module instead.")
+                        }
+                        _ => error.to_diagnostic(file),
+                    }
+                }));
             }
         }
     }
@@ -821,6 +850,100 @@ mod tests {
                 ("P0001", "util.mpl".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn root_main_import_diagnostics_follow_parse_errors() {
+        for source in [
+            "from Main import private retry\n",
+            "from Main import *\n",
+            "from Main import\n",
+        ] {
+            let parse = mesh_parser::parse(source);
+            assert!(!parse.ok(), "{source}");
+            let dir = project(&[
+                (
+                    "main.mpl",
+                    "fn retry() -> Bool = true\nfn main() do nil end\n",
+                ),
+                ("util.mpl", source),
+            ]);
+            let frontend = check(Target::Project { root: dir.path() }, &CheckOptions::cli());
+            assert_eq!(
+                found(&frontend),
+                [("P0001", "util.mpl".to_string())],
+                "{source}: {:?}",
+                frontend.diagnostics
+            );
+            assert!(frontend.analysis.is_some());
+        }
+    }
+
+    #[test]
+    fn root_main_import_errors_do_not_hide_independent_diagnostics() {
+        let dir = project(&[
+            ("main.mpl", "fn main() do nil end\n"),
+            ("first.mpl", "import Main\n"),
+            ("second.mpl", "from Main import value\n"),
+            ("broken.mpl", "from Main import *\n"),
+            ("other.mpl", "pub fn value() -> Int = \"wrong\"\n"),
+        ]);
+        let target = Target::Project { root: dir.path() };
+        let frontend = check(target, &CheckOptions::cli());
+        let mut diagnostics = found(&frontend);
+        diagnostics.sort_unstable();
+        assert_eq!(
+            diagnostics,
+            [
+                ("E0001", "other.mpl".to_string()),
+                ("E0031", "first.mpl".to_string()),
+                ("E0031", "second.mpl".to_string()),
+                ("P0001", "broken.mpl".to_string()),
+            ]
+        );
+        assert!(frontend.analysis.is_some());
+        let overlays = HashMap::from([(
+            dir.path().join("first.mpl").canonicalize().unwrap(),
+            "from Main import *\n".to_string(),
+        )]);
+        let frontend = check(target, &CheckOptions::editor(&overlays));
+        let mut diagnostics = found(&frontend);
+        diagnostics.sort_unstable();
+        assert_eq!(
+            diagnostics,
+            [
+                ("E0001", "other.mpl".to_string()),
+                ("E0031", "second.mpl".to_string()),
+                ("P0001", "broken.mpl".to_string()),
+                ("P0001", "first.mpl".to_string()),
+            ]
+        );
+        assert!(frontend.analysis.is_some());
+    }
+
+    #[test]
+    fn root_main_import_in_a_test_file_points_to_the_written_source() {
+        let test = "import Main\n\ntest(\"example\") do\n  assert(true)\nend\n";
+        let dir = project(&[
+            ("main.mpl", "fn main() do nil end\n"),
+            ("tests/example.test.mpl", test),
+        ]);
+        let path = dir.path().join("tests/example.test.mpl");
+        let frontend = check(
+            Target::TestFile {
+                root: dir.path(),
+                test: &path,
+            },
+            &CheckOptions::cli(),
+        );
+        let [d] = frontend.diagnostics.as_slice() else {
+            panic!("{:?}", frontend.diagnostics);
+        };
+        assert_eq!(d.code(), Code::ModuleNotFound);
+        assert_eq!(d.file().unwrap().path(), path);
+        assert_eq!(d.file().unwrap().text(), Some(test));
+        assert_eq!(d.line(), Some(1));
+        assert!(frontend.analysis.is_some());
     }
 
     #[test]

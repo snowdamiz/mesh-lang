@@ -1955,7 +1955,11 @@ fn assert_root_main_import_error(main: &str, util: &str) {
         .unwrap();
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert_eq!(result.status.code(), Some(1), "{stderr}");
-    let diagnostic: serde_json::Value = serde_json::from_str(&stderr).unwrap();
+    let diagnostics: Vec<serde_json::Value> = stderr
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let diagnostic = &diagnostics[0];
     assert_eq!(diagnostic["code"], "E0031", "{stderr}");
     assert!(
         diagnostic["message"].as_str().unwrap().contains("Main"),
@@ -1963,6 +1967,11 @@ fn assert_root_main_import_error(main: &str, util: &str) {
     );
     assert_eq!(diagnostic["file"], importer.to_str().unwrap(), "{stderr}");
     assert_eq!(diagnostic["line"], 1, "{stderr}");
+    assert_eq!(
+        diagnostic["fix"],
+        "Move shared definitions into a named module and import that module instead.",
+        "{stderr}"
+    );
 }
 
 #[test]

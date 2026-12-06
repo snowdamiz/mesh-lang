@@ -60,7 +60,7 @@ fn project_module_name(root: &Path, relative_path: &Path) -> Result<String, Diag
 
 /// The synthetic name for root `main.mpl` (or a standalone source), not a
 /// named module whose path happens to contain a `Main` segment.
-fn is_unnamed_main(module: &ModuleInfo) -> bool {
+pub(crate) fn is_unnamed_main(module: &ModuleInfo) -> bool {
     module.name == "Main" && (module.is_entry || module.path == Path::new(DEFAULT_ENTRYPOINT))
 }
 
@@ -776,24 +776,14 @@ fn link(
             }
         }
 
-        for (import_name, span) in import_declarations(&tree) {
+        for import_name in extract_imports(&tree) {
             match graph.resolve(&import_name) {
                 None => {
                     // Unknown import (stdlib or typo) -- skip silently.
                 }
-                Some(dep_id) if is_unnamed_main(graph.get(dep_id)) => {
-                    let file = SourceFile::new(
-                        root.join(&graph.get(id).path),
-                        module_sources[index].as_str(),
-                    );
-                    return Err(Diagnostic::in_file(
-                        Code::ModuleNotFound,
-                        &file,
-                        "`Main` is the unnamed entry module and cannot be imported",
-                    )
-                    .at(span, "entry module is not importable")
-                    .with_repair("Move shared definitions into a named module and import that module instead."));
-                }
+                // Like an unknown import, the unnamed entry is not an
+                // ordinary dependency. The frontend reports it after parsing.
+                Some(dep_id) if is_unnamed_main(graph.get(dep_id)) => {}
                 Some(dep_id) if dep_id == id => {
                     return Err(module_cycle_diagnostic(
                         root,
@@ -1611,7 +1601,16 @@ from Baz.Qux import { name1, name2 }
         ] {
             fs::write(root.join("main.mpl"), main).unwrap();
             fs::write(root.join("utils.mpl"), format!("{import}\n")).unwrap();
-            let diagnostic = build_module_graph(root).unwrap_err();
+            let (graph, _) = build_module_graph(root).unwrap();
+            let util = graph.resolve("Utils").unwrap();
+            assert!(graph.get(util).dependencies.is_empty());
+            let frontend = crate::frontend::check(
+                crate::frontend::Target::Project { root },
+                &crate::frontend::CheckOptions::cli(),
+            );
+            let [diagnostic] = frontend.diagnostics.as_slice() else {
+                panic!("{:?}", frontend.diagnostics);
+            };
             assert_eq!(diagnostic.code().id(), "E0031", "{diagnostic:?}");
             assert_eq!(diagnostic.file().unwrap().path(), root.join("utils.mpl"));
             assert_eq!(diagnostic.line(), Some(1));
