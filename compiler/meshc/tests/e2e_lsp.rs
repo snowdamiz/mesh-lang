@@ -1339,6 +1339,99 @@ fn lsp_law_only_project_captures_frozen_inputs_and_reports_incomplete_coverage()
 }
 
 #[test]
+fn lsp_registration_worker_completes_and_supersedes_ordinary_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let manifest = package_manifest("editor-worker-registration", "main.mpl");
+    let main = "fn main() do nil end\n";
+    let helper = "pub fn identity(n :: Int) -> Int do n end\n";
+    let law = "from Helper import identity\nlaw identity(n :: Int) -> Int do n end\n";
+    let files = [
+        ("mesh.toml", manifest.as_str()),
+        ("main.mpl", main),
+        ("helper.mpl", helper),
+        ("identity.law", law),
+    ];
+    for (path, source) in files {
+        write_file(&root.join(path), source).unwrap();
+    }
+    let uri = file_uri(&root.join("identity.law"));
+    let mut session = LspSession::new(
+        &root,
+        artifact_dir("registration-worker"),
+        "registration-worker",
+    );
+    session.request("initialize", json!({"capabilities": {}}));
+    session.notify("initialized", json!({}));
+    let is_deep = |message: &Value| {
+        message["method"] == "window/logMessage"
+            && message["params"]["message"]
+                .as_str()
+                .is_some_and(|text| text.contains(" (deep generation "))
+    };
+    let completed = |session: &mut LspSession| -> u64 {
+        let message = session.recv_matching("isolated registration completed", is_deep);
+        let text = message["params"]["message"].as_str().unwrap();
+        let (reported_root, rest) = text.split_once(" (deep generation ").unwrap();
+        let (generation, coverage) = rest.split_once("): ").unwrap();
+        assert_eq!(Path::new(reported_root), root.as_path());
+        // This notice is emitted only after a correlated registered reply,
+        // clean child exit, joined pipes and parent revalidation.
+        assert_eq!(coverage, "Deep diagnostics incomplete: frozen original-entry file modules registered and source and law inputs revalidated; parsing, graph linking, type checking, MIR and native proof checks not run.");
+        generation.parse().unwrap()
+    };
+    session.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": uri, "languageId": "mesh-law", "version": 1, "text": law}}),
+    );
+    assert!(session
+        .diagnostics_at(&uri, Some(1), "initial law syntax")
+        .is_empty());
+    let first = completed(&mut session);
+
+    for (version, edit) in [
+        (2, format!("# ordinary edit\n{law}")),
+        (3, format!("# revised edit\n{law}")),
+    ] {
+        session.notify(
+            "textDocument/didChange",
+            json!({"textDocument": {"uri": uri, "version": version}, "contentChanges": [{"text": edit}]}),
+        );
+        assert!(session
+            .diagnostics_at(&uri, Some(version), "edited law syntax")
+            .is_empty());
+    }
+    // A generation already published before the last edit is legal; after
+    // observing that edit's frontend publication only its deep job may win.
+    session.pending.retain(|message| {
+        if !is_deep(message) {
+            return true;
+        }
+        let text = message["params"]["message"].as_str().unwrap();
+        let (_, rest) = text.split_once(" (deep generation ").unwrap();
+        let (generation, _) = rest.split_once("): ").unwrap();
+        generation.parse::<u64>().unwrap() >= first + 2
+    });
+    assert_eq!(completed(&mut session), first + 2);
+
+    session.notify(
+        "textDocument/didChange",
+        json!({"textDocument": {"uri": uri, "version": 4}, "contentChanges": [{"text": law}]}),
+    );
+    assert!(session
+        .diagnostics_at(&uri, Some(4), "last law syntax")
+        .is_empty());
+    // Exit without a shutdown request, with another intent just admitted.
+    assert!(session.exits_within(Duration::from_secs(5)));
+    assert!(session.child.try_wait().unwrap().unwrap().success());
+    assert!(session.stderr_output().is_empty());
+    assert_eq!(fs::read_dir(&root).unwrap().count(), files.len());
+    for (path, source) in files {
+        assert_eq!(fs::read_to_string(root.join(path)).unwrap(), source);
+    }
+}
+
+#[test]
 fn lsp_path_dependency_overlay_lock_watch_and_did_save_preserve_truthful_partial_status() {
     use mesh_pkg::lockfile::{LockedPackage, Lockfile};
     use std::collections::BTreeMap;

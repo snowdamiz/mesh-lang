@@ -39,7 +39,6 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod cluster;
 mod editor_diagnostics;
-#[cfg(test)]
 mod editor_worker;
 mod explain;
 mod guide;
@@ -479,6 +478,12 @@ fn main() {
 }
 
 fn run() {
+    if editor_worker::is_worker_invocation() {
+        if editor_worker::entry().is_err() {
+            process::exit(1);
+        }
+        return;
+    }
     let cli = Cli::parse_or_report();
     let mut reporter = Reporter::stderr(Format::for_cli(cli.json, cli.no_color));
     // Lint findings are warnings, which fail no build; failing on them is
@@ -609,7 +614,7 @@ fn dispatch(cli: Cli, reporter: &mut Reporter) -> Result<(), Failed> {
             let rt = tokio::runtime::Runtime::new()
                 .map_err(|e| Diagnostic::internal(format!("Failed to create tokio runtime: {e}")))
                 .reported(reporter)?;
-            let validator = std::sync::Arc::new(editor_diagnostics::Validator);
+            let validator = std::sync::Arc::new(editor_diagnostics::Validator::new());
             rt.block_on(mesh_lsp::run_server_with_validators(
                 validator.clone(),
                 validator,

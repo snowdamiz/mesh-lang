@@ -11,13 +11,13 @@ fn fixture() -> PathBuf {
         .unwrap()
 }
 
-// Explicit test reservation, not an admitted production reserve calculation.
-fn reserve() -> ParentReserve {
-    ParentReserve {
-        request_bytes: NonZeroU32::new(32 * 1024).unwrap(),
-        reply_bytes: NonZeroU32::new(16 * 1024).unwrap(),
-        revalidation_units: NonZeroUsize::new(64 * 1024).unwrap(),
-    }
+fn capture(
+    overlays: &BTreeMap<PathBuf, Arc<str>>,
+    work: &WorkControl<'_>,
+) -> (FrozenProject, usize) {
+    let before = work.remaining_allowance().unwrap();
+    let frozen = FrozenProject::capture(&fixture(), overlays, work).unwrap();
+    (frozen, before - work.remaining_allowance().unwrap())
 }
 
 #[test]
@@ -25,19 +25,26 @@ fn original_registration_roundtrip_retains_parent_ledger_and_revalidates() {
     let cancelled = AtomicBool::new(false);
     let deadline = Instant::now() + Duration::from_secs(30);
     let work = WorkControl::editor(&cancelled, deadline, MAX_GRANT);
-    let root = fixture();
     let overlays = BTreeMap::new();
-    let frozen = FrozenProject::capture(&root, &overlays, &work).unwrap();
+    let (frozen, capture_units) = capture(&overlays, &work);
     let after_capture = work.remaining_allowance().unwrap();
     let (attempt, request) =
-        RegistrationAttempt::prepare(&frozen, &work, BUILD, JOB, reserve()).unwrap();
+        RegistrationAttempt::prepare(&frozen, &work, BUILD, JOB, capture_units).unwrap();
     let after_projection = work.remaining_allowance().unwrap();
     assert!(after_projection < after_capture);
+    let decoded = request.decode().unwrap();
+    let reserve = ParentReserve::derive(
+        after_projection + request.len(),
+        capture_units,
+        decoded.bundle.membership().len(),
+    )
+    .unwrap();
     assert_eq!(
-        request.decode().unwrap().grant.get() as usize + reserve().total(),
+        decoded.grant.get() as usize + reserve.total(),
         after_projection + request.len()
     );
-    let reply = register_once(request, BUILD, &AtomicBool::new(false), deadline).unwrap();
+    let reply =
+        register_once(request, attempt.identity, &AtomicBool::new(false), deadline).unwrap();
     assert!(matches!(
         reply.decode().unwrap().status,
         RegistrationStatus::Registered
@@ -66,10 +73,11 @@ fn ordinary_overlay_edit_supersedes_registration() {
     let cancelled = AtomicBool::new(false);
     let deadline = Instant::now() + Duration::from_secs(30);
     let work = WorkControl::editor(&cancelled, deadline, MAX_GRANT);
-    let frozen = FrozenProject::capture(&root, &overlays, &work).unwrap();
+    let (frozen, capture_units) = capture(&overlays, &work);
     let (attempt, request) =
-        RegistrationAttempt::prepare(&frozen, &work, BUILD, JOB, reserve()).unwrap();
-    let reply = register_once(request, BUILD, &AtomicBool::new(false), deadline).unwrap();
+        RegistrationAttempt::prepare(&frozen, &work, BUILD, JOB, capture_units).unwrap();
+    let reply =
+        register_once(request, attempt.identity, &AtomicBool::new(false), deadline).unwrap();
     assert!(matches!(
         reply.decode().unwrap().status,
         RegistrationStatus::Registered
@@ -86,10 +94,11 @@ fn ordinary_cancellation_discards_completed_registration() {
     let deadline = Instant::now() + Duration::from_secs(30);
     let work = WorkControl::editor(&cancelled, deadline, MAX_GRANT);
     let overlays = BTreeMap::new();
-    let frozen = FrozenProject::capture(&fixture(), &overlays, &work).unwrap();
+    let (frozen, capture_units) = capture(&overlays, &work);
     let (attempt, request) =
-        RegistrationAttempt::prepare(&frozen, &work, BUILD, JOB, reserve()).unwrap();
-    let reply = register_once(request, BUILD, &AtomicBool::new(false), deadline).unwrap();
+        RegistrationAttempt::prepare(&frozen, &work, BUILD, JOB, capture_units).unwrap();
+    let reply =
+        register_once(request, attempt.identity, &AtomicBool::new(false), deadline).unwrap();
     assert!(matches!(
         reply.decode().unwrap().status,
         RegistrationStatus::Registered

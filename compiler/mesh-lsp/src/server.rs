@@ -1357,7 +1357,7 @@ pub struct MeshBackend {
     /// sent, so that an older text's cannot be sent after a newer one's.
     publishing: Arc<tokio::sync::Mutex<()>>,
     validator: Option<Arc<dyn SourceValidator>>,
-    deep: Option<DeepScheduler>,
+    deep: Option<Arc<DeepScheduler>>,
 }
 
 impl MeshBackend {
@@ -1381,7 +1381,7 @@ impl MeshBackend {
         let documents = Arc::new(Mutex::new(Documents::default()));
         let deep = deep_validator.map(|validator| {
             let documents = documents.clone();
-            DeepScheduler::new(move |intent, work| {
+            Arc::new(DeepScheduler::new(move |intent, work| {
                 let scan = discover_saved_path_dependencies(&intent.root, work)?;
                 work.checkpoint()?;
                 let mut snapshot = documents
@@ -1391,7 +1391,7 @@ impl MeshBackend {
                 snapshot.normalize();
                 work.checkpoint()?;
                 crate::deep::validate_snapshot(&snapshot, validator.as_ref(), work)
-            })
+            }))
         });
         Self {
             client,
@@ -1400,6 +1400,10 @@ impl MeshBackend {
             validator,
             deep,
         }
+    }
+
+    pub(crate) fn deep_scheduler(&self) -> Option<Arc<DeepScheduler>> {
+        self.deep.clone()
     }
 
     /// Invalidate before publishing any frontend update, and admit only a
@@ -1632,8 +1636,10 @@ impl LanguageServer for MeshBackend {
     }
 
     async fn shutdown(&self) -> Result<()> {
-        let _publishing = self.publishing.lock().await;
-        self.documents.lock().unwrap().cancel_all();
+        {
+            let _publishing = self.publishing.lock().await;
+            self.documents.lock().unwrap().cancel_all();
+        }
         if let Some(deep) = &self.deep {
             deep.shutdown();
         }

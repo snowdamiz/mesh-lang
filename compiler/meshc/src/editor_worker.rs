@@ -1,5 +1,9 @@
-//! Registration-only owner seam. Compiled only in tests until executable
-//! identity, framed process supervision and the parent reservation are qualified.
+//! Private one-shot frozen original registration. Nothing here admits a
+//! checked frontend, build/test preparation, or a publishable deep finding.
+
+mod process;
+use process::Executable;
+pub(crate) use process::{entry, is_worker_invocation};
 
 use mesh_common::work_control::{WorkControl, WorkStopped};
 use mesh_diagnostics::{
@@ -23,8 +27,8 @@ const PROTOCOL: u32 = 1;
 // The existing scheduler's whole-job allowance, not a new admission budget.
 const MAX_GRANT: usize = 512 * 1024;
 
-// Opaque here: obtaining the identity of a running executable is a separate
-// transport prerequisite. Test tokens do not establish build equivalence.
+// The process client derives this from the embedded build stamp, compiled
+// version, and pinned executable file identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct BuildIdentity([u8; 32]);
 
@@ -64,7 +68,7 @@ enum RegistrationStatus {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum DeferredReason {
+pub(crate) enum DeferredReason {
     FrozenInput,
     UncontrolledRegistration,
     DiagnosticUnavailable,
@@ -99,11 +103,12 @@ impl From<StopReason> for WorkStopped {
 }
 
 #[derive(Debug)]
-enum AttemptError {
+pub(crate) enum AttemptError {
     UncontrolledWork,
     IdentityMismatch,
     InvalidGrant,
     PayloadUnavailable,
+    ProcessUnavailable,
     Stopped(WorkStopped),
     FrozenInput,
     Revalidation(CaptureError),
@@ -133,9 +138,7 @@ impl From<CaptureError> for AttemptError {
     }
 }
 
-// A bounded in-memory payload, not a pipe frame or a process lifetime.
-// The owning parent charges actual payload bytes on send/receive; both
-// decoded values use the existing same-version DTOs.
+// The same capped JSON payload is used by the in-memory seam and framed I/O.
 struct Payload<T> {
     bytes: Vec<u8>,
     kind: PhantomData<T>,
@@ -241,14 +244,16 @@ impl SourceTable {
 
 // An observation is not a DeepPhase result and has no publication eligibility.
 #[derive(Debug, PartialEq)]
-enum RegistrationObservation {
+pub(crate) enum RegistrationObservation {
     Registered,
     BlockedBySource(Diagnostic),
     Deferred(DeferredReason),
 }
 
-// Explicit caller reservation for this test-only seam. Production must derive
-// conservative sizes from the admitted job before allowing a process launch.
+// Revalidation reserves the original measured capture cost for unchanged
+// inputs plus bounded membership comparison/projection. Changed membership
+// can cost more; the parent ledger then stops rather than accepting a result.
+// Reply mapping gets a second reply-sized reservation for source visits.
 struct ParentReserve {
     request_bytes: NonZeroU32,
     reply_bytes: NonZeroU32,
@@ -256,6 +261,27 @@ struct ParentReserve {
 }
 
 impl ParentReserve {
+    fn derive(
+        remaining: usize,
+        capture_units: usize,
+        membership: usize,
+    ) -> Result<Self, AttemptError> {
+        let revalidation = capture_units
+            .saturating_add(membership.saturating_mul(3))
+            .saturating_add(1);
+        let available = remaining
+            .checked_sub(revalidation)
+            .ok_or(WorkStopped::Allowance)?;
+        let request = available / 3;
+        let reply = (available / 8).min(16 * 1024);
+        Ok(Self {
+            request_bytes: NonZeroU32::new(request as u32).ok_or(WorkStopped::Allowance)?,
+            reply_bytes: NonZeroU32::new(reply as u32).ok_or(WorkStopped::Allowance)?,
+            revalidation_units: NonZeroUsize::new(revalidation.saturating_add(reply))
+                .ok_or(WorkStopped::Allowance)?,
+        })
+    }
+
     fn total(&self) -> usize {
         (self.request_bytes.get() as usize)
             .saturating_add(self.reply_bytes.get() as usize)
@@ -280,26 +306,27 @@ impl<'p, 'w, 'c> RegistrationAttempt<'p, 'w, 'c> {
         work: &'w WorkControl<'c>,
         build: BuildIdentity,
         job: JobId,
-        parent_reserve: ParentReserve,
+        capture_units: usize,
     ) -> Result<(Self, Payload<RegistrationRequest>), AttemptError> {
         work.checkpoint()?;
         if work.remaining_allowance().is_none() {
             return Err(AttemptError::UncontrolledWork);
         }
-        if parent_reserve.request_bytes.get() as usize > MAX_GRANT
-            || parent_reserve.reply_bytes.get() as usize > MAX_GRANT
-        {
-            return Err(AttemptError::InvalidGrant);
-        }
         let bundle = frozen.to_bundle(work)?;
         let sources = SourceTable::new(&bundle, work)?;
-        let grant = work
+        // Charge the bounded hello/ack and frame headers up front, including
+        // attempts that stop before a reply arrives.
+        work.charge(process::CONTROL_ALLOWANCE)?;
+        let remaining = work
             .remaining_allowance()
-            .unwrap()
-            .min(MAX_GRANT)
+            .ok_or(AttemptError::UncontrolledWork)?
+            .min(MAX_GRANT);
+        let parent_reserve =
+            ParentReserve::derive(remaining, capture_units, bundle.membership().len())?;
+        let grant = remaining
             .checked_sub(parent_reserve.total())
             .and_then(|units| NonZeroU32::new(units as u32))
-            .ok_or(AttemptError::Stopped(WorkStopped::Allowance))?;
+            .ok_or(WorkStopped::Allowance)?;
         let identity = Identity {
             protocol: PROTOCOL,
             build,
@@ -313,7 +340,15 @@ impl<'p, 'w, 'c> RegistrationAttempt<'p, 'w, 'c> {
                 bundle,
             },
             parent_reserve.request_bytes.get() as usize,
-        )?;
+        );
+        // An unsuccessful bounded serialization also consumed parent work.
+        let request = match request {
+            Ok(request) => request,
+            Err(error) => {
+                work.charge(parent_reserve.request_bytes.get() as usize)?;
+                return Err(error);
+            }
+        };
         work.charge(request.len())?;
         Ok((
             Self {
@@ -335,16 +370,27 @@ impl<'p, 'w, 'c> RegistrationAttempt<'p, 'w, 'c> {
     ) -> Result<RegistrationObservation, AttemptError> {
         self.work.checkpoint()?;
         if reply.len() > self.reply_limit.get() as usize {
+            self.work
+                .charge(self.grant.get() as usize + self.reply_limit.get() as usize)?;
             return Err(AttemptError::PayloadUnavailable);
         }
         self.work.charge(reply.len())?;
-        let reply = reply.decode()?;
-        if self.identity != reply.identity {
-            return Err(AttemptError::IdentityMismatch);
-        }
-        if reply.charged > self.grant.get() {
-            return Err(AttemptError::InvalidGrant);
-        }
+        let decoded = reply.decode().and_then(|reply| {
+            if self.identity != reply.identity {
+                return Err(AttemptError::IdentityMismatch);
+            }
+            if reply.charged > self.grant.get() {
+                return Err(AttemptError::InvalidGrant);
+            }
+            Ok(reply)
+        });
+        let reply = match decoded {
+            Ok(reply) => reply,
+            Err(error) => {
+                self.work.charge(self.grant.get() as usize)?;
+                return Err(error);
+            }
+        };
         self.work.charge(reply.charged as usize)?;
         if let RegistrationStatus::Stopped(reason) = &reply.status {
             return Err(AttemptError::Stopped((*reason).into()));
@@ -377,7 +423,7 @@ impl<'p, 'w, 'c> RegistrationAttempt<'p, 'w, 'c> {
 // commands, selected-test transformation, syntax or later compiler stages.
 fn register_once(
     request: Payload<RegistrationRequest>,
-    worker_build: BuildIdentity,
+    expected: Identity,
     cancelled: &AtomicBool,
     deadline: Instant,
 ) -> Result<Payload<RegistrationReply>, AttemptError> {
@@ -387,7 +433,7 @@ fn register_once(
         reply_limit,
         bundle,
     } = request.decode()?;
-    if identity.protocol != PROTOCOL || identity.build != worker_build {
+    if identity.protocol != PROTOCOL || identity != expected {
         return Err(AttemptError::IdentityMismatch);
     }
     if (grant.get() as usize)
@@ -436,6 +482,87 @@ fn register_once(
         },
         reply_limit.get() as usize,
     )
+}
+
+// The production constructor never substitutes in-process registration for
+// an unavailable child. Unit tests of capture/projection explicitly select
+// the existing typed seam; actual process admission is tested over stdio.
+pub(crate) struct RegistrationClient {
+    backend: RegistrationBackend,
+}
+
+enum RegistrationBackend {
+    Process(Executable),
+    Unavailable,
+    #[cfg(test)]
+    InProcess,
+}
+
+impl RegistrationClient {
+    pub(crate) fn new() -> Self {
+        Self {
+            backend: match Executable::current() {
+                Ok(executable) => RegistrationBackend::Process(executable),
+                Err(_) => RegistrationBackend::Unavailable,
+            },
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_process() -> Self {
+        Self {
+            backend: RegistrationBackend::InProcess,
+        }
+    }
+
+    pub(crate) fn register(
+        &self,
+        frozen: &FrozenProject,
+        overlays: &BTreeMap<PathBuf, Arc<str>>,
+        work: &WorkControl<'_>,
+        generation: u64,
+        capture_units: usize,
+    ) -> Result<RegistrationObservation, AttemptError> {
+        let build = match &self.backend {
+            RegistrationBackend::Process(executable) => executable.identity(),
+            #[cfg(test)]
+            RegistrationBackend::InProcess => BuildIdentity([7; 32]),
+            RegistrationBackend::Unavailable => return Err(AttemptError::ProcessUnavailable),
+        };
+        let (attempt, request) =
+            RegistrationAttempt::prepare(frozen, work, build, JobId(generation), capture_units)?;
+        let remaining = work
+            .remaining_time()
+            .ok_or(AttemptError::UncontrolledWork)?;
+        let reply = match &self.backend {
+            RegistrationBackend::Process(executable) => executable.exchange(
+                attempt.identity,
+                remaining,
+                request,
+                attempt.reply_limit.get() as usize,
+                work,
+            ),
+            #[cfg(test)]
+            RegistrationBackend::InProcess => register_once(
+                request,
+                attempt.identity,
+                &AtomicBool::new(false),
+                Instant::now() + remaining,
+            ),
+            RegistrationBackend::Unavailable => Err(AttemptError::ProcessUnavailable),
+        };
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(error) => {
+                // With no terminal observation, conservatively consume the
+                // outstanding child/reply reservation. A sticky cancellation
+                // or deadline remains the disposition, never a source error.
+                work.charge(attempt.grant.get() as usize + attempt.reply_limit.get() as usize)?;
+                return Err(error);
+            }
+        };
+        attempt.accept(reply, overlays)
+    }
 }
 
 #[cfg(test)]
