@@ -1138,13 +1138,22 @@ fn main() do
 end
 ```
 
-A source file is a module named by its path. Mesh converts each directory and the file name to PascalCase and joins them with dots. The entry file, `main.mpl`, is unnamed.
+A source file is a module named by its path. Mesh converts each directory and the file name to PascalCase and joins them with dots. The root entry file, `main.mpl`, is unnamed in ordinary source imports.
 
 ```text
 main.mpl                  entry point
 geo/shapes.mpl            Geo.Shapes
 lib/linear_algebra.mpl    Lib.LinearAlgebra
+lib/main.mpl              Lib.Main
+main/helpers.mpl          Main.Helpers
 ```
+
+Neither `import Main` nor `from Main import name` can import the root entry
+file, even if the declarations are public and the imports form no cycle
+(`E0031`). A named module with `Main` as part of its path is still importable.
+If existing code imported definitions from the root entry file, move those
+definitions into a named module (for example, `shared.mpl`) and import that
+module from both the entry file and other callers.
 
 `import` exposes a module under its last path segment. Qualified names work in type annotations, struct literals, constructors and patterns, and `impl` headers (`impl Shapes.Describe for Shapes.Point`):
 

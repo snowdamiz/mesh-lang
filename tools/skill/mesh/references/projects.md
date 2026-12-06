@@ -57,6 +57,11 @@ imports collide when two modules share the last segment (such as `A.Utils` and
 self-imports are rejected. Declare a function `pub` to make it importable.
 Built-in modules such as `List` need no import.
 
+The root `main.mpl` is unnamed for ordinary source imports. Both `import Main`
+and `from Main import name` are errors (`E0031`) when they target that entry
+file. Move shared declarations into a named module and import it instead.
+Named paths such as `lib/main.mpl` (`Lib.Main`) remain importable.
+
 Project discovery rejects visible symlinks, skips hidden directories and
 top-level `tests/`, and stops at nested `mesh.toml` directories. `module Name do ... end`
 defines a file-local module, and `pub module` allows imports from other files.

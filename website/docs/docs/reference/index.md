@@ -13,6 +13,10 @@ for examples and explanation.
 Mesh files end in `.mpl`. The executable entrypoint defaults to `main.mpl`;
 `[package].entrypoint` overrides it.
 
+The root `main.mpl` is unnamed for ordinary source imports: importing it as
+`Main` is error `E0031`. Nested paths such as `lib/main.mpl` remain named
+modules (`Lib.Main`).
+
 ```mesh
 module Billing do
   pub fn total(items :: List<Int>) -> Int do
