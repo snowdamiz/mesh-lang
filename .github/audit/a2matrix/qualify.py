@@ -745,7 +745,7 @@ def main():
             b"b3b7f2801d15d50736acea3c73982994d025b01c2f035b91ae3b49d1b575732b",
             "LLVM archive checksum evidence differs")
     for tool in ("llvm-config", "clang", "ld.lld"):
-        out, _, _ = run(tool + "-version", [Path(ENV["LLVM_SYS_211_PREFIX"]) / "bin" / tool, "--version"],
+        out, _, _ = run(tool.replace(".", "-") + "-version", [Path(ENV["LLVM_SYS_211_PREFIX"]) / "bin" / tool, "--version"],
                         CARRIER, timeout=30)
         require(b"21.1.8" in out, f"{tool}: wrong LLVM version")
     install_locked_wrapper()
