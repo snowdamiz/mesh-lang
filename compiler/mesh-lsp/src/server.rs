@@ -155,6 +155,59 @@ fn is_dependency_overlay_candidate(root: &Path, path: &Path, kind: DocumentKind)
         || (kind == DocumentKind::Mesh && is_dependency_module_path(root, path))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SavedPathKind {
+    MeshSource,
+    Law,
+    Manifest,
+    RootLock,
+}
+
+struct WatchedEvent {
+    path: PathBuf,
+    owner_root: Option<PathBuf>,
+    kind: SavedPathKind,
+}
+
+impl WatchedEvent {
+    fn from_uri(uri: &Url) -> Option<Self> {
+        Self::from_path(analysis::canonical_file_path(uri.as_str())?)
+    }
+
+    // Resolve ownership before taking either publication or document locks.
+    fn from_path(path: PathBuf) -> Option<Self> {
+        let kind = match path.file_name()?.to_str()? {
+            "mesh.toml" => SavedPathKind::Manifest,
+            "mesh.lock" => SavedPathKind::RootLock,
+            name if name.ends_with(".mpl") => SavedPathKind::MeshSource,
+            name if name.ends_with(".law") => SavedPathKind::Law,
+            _ => return None,
+        };
+        let owner_root = analysis::find_project_root(&path);
+        Some(Self {
+            path,
+            owner_root,
+            kind,
+        })
+    }
+
+    fn package<'a>(&'a self, roots: impl Iterator<Item = &'a PathBuf>) -> Option<&'a Path> {
+        self.owner_root.as_deref().or_else(|| {
+            roots
+                .filter(|root| self.path.starts_with(root))
+                .max_by_key(|root| root.components().count())
+                .map(PathBuf::as_path)
+        })
+    }
+
+    fn refreshes_source(&self) -> bool {
+        matches!(
+            self.kind,
+            SavedPathKind::MeshSource | SavedPathKind::Manifest
+        )
+    }
+}
+
 #[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
 enum DiagnosticScope {
     Project(PathBuf),
@@ -515,19 +568,45 @@ impl Documents {
         }
     }
 
-    fn watched(&mut self, paths: &[PathBuf]) -> Vec<Pending> {
-        let paths: Vec<_> = paths
-            .iter()
-            .filter(|path| {
-                path.extension().is_some_and(|ext| ext == "mpl")
-                    || path.file_name().is_some_and(|name| name == "mesh.toml")
+    fn foundation_watch_roots(&self, events: &[WatchedEvent]) -> BTreeSet<PathBuf> {
+        if self.stopped || !events.iter().any(WatchedEvent::refreshes_source) {
+            return BTreeSet::new();
+        }
+        self.open
+            .values()
+            .filter_map(|state| match &state.scope {
+                DiagnosticScope::Project(root) if state.kind != DocumentKind::Law => {
+                    Some(root.clone())
+                }
+                _ => None,
             })
-            .collect();
-        if self.stopped || paths.is_empty() {
+            .collect()
+    }
+
+    fn watched(
+        &mut self,
+        events: &[WatchedEvent],
+        live_deps: &HashMap<PathBuf, Vec<PathBuf>>,
+    ) -> Vec<Pending> {
+        if self.stopped || events.is_empty() {
             return vec![];
         }
+        // The existing foundation fallback supplements the authoritative deep
+        // index; it never installs deep edges. All disk reads were off-lock.
+        let known_roots: BTreeSet<_> = self
+            .deep_index
+            .projects
+            .keys()
+            .chain(self.deep_index.reverse_deps.keys())
+            .chain(live_deps.values().flatten())
+            .chain(
+                self.diagnostics
+                    .values()
+                    .flat_map(|scope| scope.owners.values())
+                    .flat_map(|owner| owner.dependency_roots.iter()),
+            )
+            .collect();
         let mut owners = HashSet::new();
-        let mut current_roots = HashMap::new();
         for state in self.open.values() {
             if state.kind == DocumentKind::Law {
                 continue;
@@ -536,21 +615,39 @@ impl Documents {
                 DiagnosticScope::Project(root) => {
                     let known =
                         &self.diagnostics[&state.scope].owners[&state.owner].dependency_roots;
-                    let deps = current_roots.entry(root).or_insert_with(|| {
-                        mesh_pkg::manifest::source_dependency_roots(root).unwrap_or_default()
-                    });
-                    paths.iter().any(|path| {
-                        path.starts_with(root)
-                            || known
-                                .iter()
-                                .chain(deps.iter())
-                                .any(|dep| path.starts_with(dep))
+                    let deps = || {
+                        known
+                            .iter()
+                            .chain(live_deps.get(root).into_iter().flatten())
+                            .chain(
+                                self.deep_index
+                                    .projects
+                                    .get(root)
+                                    .into_iter()
+                                    .flat_map(|owner| &owner.dependency_roots),
+                            )
+                    };
+                    events.iter().any(|event| match event.kind {
+                        SavedPathKind::RootLock => event.path == root.join("mesh.lock"),
+                        SavedPathKind::Law => false,
+                        SavedPathKind::Manifest => {
+                            event.path.starts_with(root)
+                                || deps().any(|dep| event.path.starts_with(dep))
+                        }
+                        SavedPathKind::MeshSource => event
+                            .package(known_roots.iter().copied())
+                            .is_some_and(|pkg| {
+                                pkg == root
+                                    || (is_dependency_module_path(pkg, &event.path)
+                                        && deps().any(|dep| dep == pkg))
+                            }),
                     })
                 }
-                DiagnosticScope::Loose(_) => state
-                    .path
-                    .as_ref()
-                    .is_some_and(|path| paths.contains(&path)),
+                DiagnosticScope::Loose(_) => state.path.as_ref().is_some_and(|path| {
+                    events
+                        .iter()
+                        .any(|event| event.refreshes_source() && &event.path == path)
+                }),
             };
             if affected {
                 owners.insert((state.scope.clone(), state.owner.clone()));
@@ -561,6 +658,9 @@ impl Documents {
             .filter_map(|(scope, owner)| self.owner_document(&scope, &owner))
             .collect();
         targets.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        if targets.is_empty() {
+            return vec![];
+        }
         self.last_generation += 1;
         let generation = self.last_generation;
         targets
@@ -662,36 +762,57 @@ impl Documents {
         roots.into_iter().collect()
     }
 
-    // Preserve the existing saved-file watcher routing until saved-path
-    // classification and didSave are implemented together.
-    fn affected_deep_roots(&self, paths: &[PathBuf]) -> Vec<PathBuf> {
-        let mut roots = BTreeSet::new();
-        for (root, owner) in &self.deep_index.projects {
-            if paths.iter().any(|path| {
-                path.starts_with(root)
-                    || owner
-                        .dependency_roots
-                        .iter()
-                        .any(|dep| path.starts_with(dep))
-            }) {
-                roots.insert(root.clone());
-            }
+    fn affected_deep_roots(&self, events: &[WatchedEvent]) -> Vec<PathBuf> {
+        if self.stopped {
+            return vec![];
         }
-        for state in self.open.values() {
-            if let Some(root) = &state.deep_root {
-                let known = self
-                    .diagnostics
-                    .get(&state.scope)
-                    .and_then(|scope| scope.owners.get(&state.owner));
-                if paths.iter().any(|path| {
-                    known.is_some_and(|owner| {
-                        owner
-                            .dependency_roots
-                            .iter()
-                            .any(|dep| path.starts_with(dep))
-                    })
-                }) {
-                    roots.insert(root.clone());
+        let projects = &self.deep_index.projects;
+        let reverse = &self.deep_index.reverse_deps;
+        let mut roots = BTreeSet::new();
+        for event in events {
+            match event.kind {
+                SavedPathKind::RootLock => {
+                    if let Some(root) = event
+                        .path
+                        .parent()
+                        .filter(|root| projects.contains_key(*root))
+                    {
+                        roots.insert(root.to_path_buf());
+                    }
+                }
+                SavedPathKind::Law => {
+                    if let Some(root) = event
+                        .package(projects.keys())
+                        .filter(|root| projects.contains_key(*root))
+                    {
+                        roots.insert(root.to_path_buf());
+                    }
+                }
+                SavedPathKind::MeshSource => {
+                    if let Some(pkg) = event.package(projects.keys().chain(reverse.keys())) {
+                        if projects.contains_key(pkg) {
+                            roots.insert(pkg.to_path_buf());
+                        }
+                        if is_dependency_module_path(pkg, &event.path) {
+                            if let Some(readers) = reverse.get(pkg) {
+                                roots.extend(readers.iter().cloned());
+                            }
+                        }
+                    }
+                }
+                SavedPathKind::Manifest => {
+                    // A manifest may create or remove a nested package boundary.
+                    roots.extend(
+                        projects
+                            .keys()
+                            .filter(|root| event.path.starts_with(root))
+                            .cloned(),
+                    );
+                    for (dep, readers) in reverse {
+                        if event.path.starts_with(dep) {
+                            roots.extend(readers.iter().cloned());
+                        }
+                    }
                 }
             }
         }
@@ -1385,6 +1506,48 @@ impl MeshBackend {
         self.publish_analyses(pending).await;
     }
 
+    async fn handle_saved_paths(&self, events: Vec<WatchedEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        // Preserve the live foundation dependency fallback without doing
+        // graph discovery inside the publication transaction.
+        let roots = self
+            .documents
+            .lock()
+            .unwrap()
+            .foundation_watch_roots(&events);
+        let live_deps = roots
+            .into_iter()
+            .map(|root| {
+                let deps = mesh_pkg::manifest::source_dependency_roots(&root).unwrap_or_default();
+                (root, deps)
+            })
+            .collect();
+        let pending = {
+            let _publishing = self.publishing.lock().await;
+            let (pending, clears) = {
+                let mut documents = self.documents.lock().unwrap();
+                if documents.stopped {
+                    return;
+                }
+                let pending = documents.watched(&events, &live_deps);
+                let clears = if self.deep.is_some() {
+                    let roots = documents.affected_deep_roots(&events);
+                    let changed = self.invalidate_deep(&mut documents, &roots);
+                    self.schedule_deep(&mut documents, roots);
+                    documents.flush_deep_clears(changed)
+                } else {
+                    vec![]
+                };
+                (pending, clears)
+            };
+            self.publish(clears).await;
+            pending
+        };
+        self.publish_analyses(pending).await;
+    }
+
     async fn publish_analyses(&self, pending: Vec<Pending>) {
         let mut queue = VecDeque::from(pending);
         while let Some(item) = queue.pop_front() {
@@ -1444,8 +1607,13 @@ impl LanguageServer for MeshBackend {
     async fn initialize(&self, _: InitializeParams) -> Result<InitializeResult> {
         Ok(InitializeResult {
             capabilities: ServerCapabilities {
-                text_document_sync: Some(TextDocumentSyncCapability::Kind(
-                    TextDocumentSyncKind::FULL,
+                text_document_sync: Some(TextDocumentSyncCapability::Options(
+                    TextDocumentSyncOptions {
+                        open_close: Some(true),
+                        change: Some(TextDocumentSyncKind::FULL),
+                        save: Some(TextDocumentSyncSaveOptions::Supported(true)),
+                        ..Default::default()
+                    },
                 )),
                 hover_provider: Some(HoverProviderCapability::Simple(true)),
                 definition_provider: Some(OneOf::Left(true)),
@@ -1509,38 +1677,24 @@ impl LanguageServer for MeshBackend {
         }
     }
 
+    async fn did_save(&self, params: DidSaveTextDocumentParams) {
+        self.handle_saved_paths(
+            WatchedEvent::from_uri(&params.text_document.uri)
+                .into_iter()
+                .collect(),
+        )
+        .await;
+    }
+
     async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
-        let paths = params
-            .changes
-            .iter()
-            .filter_map(|event| analysis::canonical_file_path(event.uri.as_str()))
-            .collect::<Vec<_>>();
-        let pending = {
-            let _publishing = self.publishing.lock().await;
-            let (pending, clears) = {
-                let mut documents = self.documents.lock().unwrap();
-                let pending = documents.watched(&paths);
-                let mut clears = vec![];
-                if self.deep.is_some() {
-                    let relevant: Vec<_> = paths
-                        .into_iter()
-                        .filter(|path| {
-                            path.extension()
-                                .is_some_and(|ext| ext == "mpl" || ext == "law")
-                                || path.file_name().is_some_and(|name| name == "mesh.toml")
-                        })
-                        .collect();
-                    let roots = documents.affected_deep_roots(&relevant);
-                    let changed = self.invalidate_deep(&mut documents, &roots);
-                    self.schedule_deep(&mut documents, roots);
-                    clears = documents.flush_deep_clears(changed);
-                }
-                (pending, clears)
-            };
-            self.publish(clears).await;
-            pending
-        };
-        self.publish_analyses(pending).await;
+        self.handle_saved_paths(
+            params
+                .changes
+                .iter()
+                .filter_map(|event| WatchedEvent::from_uri(&event.uri))
+                .collect(),
+        )
+        .await;
     }
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
@@ -1548,6 +1702,9 @@ impl LanguageServer for MeshBackend {
             let _publishing = self.publishing.lock().await;
             let (pending, clears) = {
                 let mut documents = self.documents.lock().unwrap();
+                if documents.stopped {
+                    return;
+                }
                 let uri = &params.text_document.uri;
                 let roots = if self.deep.is_some() {
                     documents.affected_open_deep_roots(uri)
@@ -2587,6 +2744,213 @@ mod tests {
         );
     }
 
+    fn watch_paths(docs: &mut Documents, paths: &[PathBuf]) -> Vec<Pending> {
+        let events: Vec<_> = paths
+            .iter()
+            .cloned()
+            .filter_map(WatchedEvent::from_path)
+            .collect();
+        let live_deps = docs
+            .foundation_watch_roots(&events)
+            .into_iter()
+            .map(|root| {
+                let deps = mesh_pkg::manifest::source_dependency_roots(&root).unwrap_or_default();
+                (root, deps)
+            })
+            .collect();
+        docs.watched(&events, &live_deps)
+    }
+
+    #[tokio::test]
+    async fn saved_root_lock_and_manifest_watchers_route_by_exact_ownership() {
+        use mesh_pkg::lockfile::{LockedPackage, Lockfile};
+
+        struct NoWork;
+        impl DeepValidator for NoWork {
+            fn validate(
+                &self,
+                _: &DeepSnapshot,
+                _: &WorkControl<'_>,
+            ) -> std::result::Result<crate::ValidationOutcome, WorkStopped> {
+                panic!("stopped server must never schedule validation")
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let app = base.join("app");
+        let dep = base.join("dep");
+        let other = base.join("other");
+        let law_text = "law identity(n :: Int) -> Int do n end\n";
+        for (root, name) in [(&app, "app"), (&dep, "dep"), (&other, "other")] {
+            std::fs::create_dir(root).unwrap();
+            let mut manifest = format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+            if root == &app {
+                manifest += "[dependencies]\ndep = { path = \"../dep\" }\n";
+            }
+            std::fs::write(root.join("mesh.toml"), manifest).unwrap();
+            std::fs::write(root.join("main.mpl"), MAIN).unwrap();
+            std::fs::write(root.join("identity.law"), law_text).unwrap();
+        }
+        Lockfile::new(vec![LockedPackage {
+            name: "dep".into(),
+            version: "".into(),
+            source: "../dep".into(),
+            revision: "local".into(),
+            sha256: None,
+        }])
+        .write(&app.join("mesh.lock"))
+        .unwrap();
+        Lockfile::new(vec![]).write(&dep.join("mesh.lock")).unwrap();
+        std::fs::write(dep.join("helper.mpl"), "pub fn size() -> Int do 1 end\n").unwrap();
+
+        let uri = |root: &Path, name: &str| Url::from_file_path(root.join(name)).unwrap();
+        let main = uri(&app, "main.mpl");
+        let law = uri(&app, "identity.law");
+        let dep_main = uri(&dep, "main.mpl");
+        let (service, _socket) = tower_lsp::LspService::new(|client| {
+            MeshBackend::with_validators(client, None, Some(Arc::new(NoWork)))
+        });
+        let backend = service.inner();
+        {
+            let mut docs = Documents::default();
+            docs.edit(&main, 1, MAIN.into());
+            docs.edit_document(&law, 1, law_text.into(), "mesh-law");
+            docs.edit(&uri(&other, "main.mpl"), 1, MAIN.into());
+
+            // Without a prior deep scan the foundation still reads ordinary
+            // path dependencies using its existing live dependency fallback.
+            for (root, name, expected) in [
+                (&app, "mesh.lock", vec![main.clone()]),
+                (&dep, "mesh.lock", vec![]),
+                (&dep, "helper.mpl", vec![main.clone()]),
+                (&dep, "mesh.toml", vec![main.clone()]),
+                (&dep, "main.mpl", vec![]),
+                (&dep, "identity.law", vec![]),
+            ] {
+                assert_eq!(
+                    watch_paths(&mut docs, &[root.join(name)])
+                        .into_iter()
+                        .map(|job| job.uri)
+                        .collect::<Vec<_>>(),
+                    expected,
+                    "{name}"
+                );
+            }
+            docs.edit(&dep_main, 1, MAIN.into());
+            let scan = discover_saved_path_dependencies(&app, &WorkControl::cli()).unwrap();
+            docs.deep_index.apply_dependency_scan(&app, &scan);
+            for (root, name, expected) in [
+                (&app, "mesh.lock", vec![app.clone()]),
+                (&dep, "mesh.lock", vec![dep.clone()]),
+                (&dep, "mesh.toml", vec![app.clone(), dep.clone()]),
+                (&dep, "helper.mpl", vec![app.clone(), dep.clone()]),
+                (&dep, "main.mpl", vec![dep.clone()]),
+                (&dep, "identity.law", vec![dep.clone()]),
+                (&dep, "tests/helper.mpl", vec![dep.clone()]),
+            ] {
+                let event = WatchedEvent::from_uri(&uri(root, name)).unwrap();
+                assert_eq!(docs.affected_deep_roots(&[event]), expected, "{name}");
+            }
+            // Nested package boundaries affect manifest readers, but not
+            // unrelated modules, laws or package locks.
+            let nested = dep.join("nested");
+            std::fs::create_dir(&nested).unwrap();
+            std::fs::write(
+                nested.join("mesh.toml"),
+                "[package]\nname = \"nested\"\nversion = \"0.1.0\"\n",
+            )
+            .unwrap();
+            for (name, expected) in [
+                ("mesh.toml", vec![app.clone(), dep.clone()]),
+                ("main.mpl", vec![]),
+                ("identity.law", vec![]),
+                ("mesh.lock", vec![]),
+            ] {
+                let event = WatchedEvent::from_uri(&uri(&nested, name)).unwrap();
+                assert_eq!(docs.affected_deep_roots(&[event]), expected, "{name}");
+            }
+
+            // Last non-law root document closes: the owner and reverse edge
+            // remain until the law closes, but foundation never runs on law.
+            docs.close(&main);
+            assert!(watch_paths(&mut docs, &[app.join("mesh.lock")]).is_empty());
+            assert_eq!(
+                docs.affected_deep_roots(&[
+                    WatchedEvent::from_uri(&uri(&app, "mesh.lock")).unwrap()
+                ]),
+                vec![app.clone()],
+            );
+            docs.close(&dep_main);
+            assert_eq!(
+                docs.affected_deep_roots(&[
+                    WatchedEvent::from_uri(&uri(&dep, "helper.mpl")).unwrap()
+                ]),
+                vec![app.clone()]
+            );
+            assert!(docs
+                .affected_deep_roots(&[WatchedEvent::from_uri(&uri(&dep, "mesh.lock")).unwrap()])
+                .is_empty());
+
+            // An ordinary deleted dependency directory still has a reverse
+            // membership until the next complete scan.
+            std::fs::remove_dir_all(&dep).unwrap();
+            let event = WatchedEvent::from_uri(&uri(&dep, "helper.mpl")).unwrap();
+            assert!(event.owner_root.is_none());
+            assert_eq!(docs.affected_deep_roots(&[event]), vec![app.clone()]);
+
+            // Leave a completed scope installed, then stop. A watch/save
+            // after shutdown must not even clear it or bump any generation.
+            let intent = docs.next_deep_intent(app.clone()).unwrap();
+            assert!(docs.current_deep(&intent));
+            docs.diagnostics
+                .get_mut(&DiagnosticScope::Loose(law.clone()))
+                .unwrap()
+                .deep = Some(DeepDiagnostics {
+                root: app.clone(),
+                by_uri: HashMap::new(),
+            });
+            docs.cancel_all();
+            *backend.documents.lock().unwrap() = docs;
+        }
+        let before = {
+            let docs = backend.documents.lock().unwrap();
+            (
+                docs.last_revision,
+                docs.last_generation,
+                docs.last_deep_generation,
+            )
+        };
+        backend
+            .did_change_watched_files(DidChangeWatchedFilesParams {
+                changes: vec![FileEvent {
+                    uri: uri(&app, "mesh.lock"),
+                    typ: FileChangeType::CHANGED,
+                }],
+            })
+            .await;
+        backend
+            .did_save(DidSaveTextDocumentParams {
+                text_document: TextDocumentIdentifier { uri: law.clone() },
+                text: None,
+            })
+            .await;
+        {
+            let docs = backend.documents.lock().unwrap();
+            assert_eq!(
+                (
+                    docs.last_revision,
+                    docs.last_generation,
+                    docs.last_deep_generation
+                ),
+                before
+            );
+            assert!(docs.diagnostics[&DiagnosticScope::Loose(law)]
+                .deep
+                .is_some());
+        }
+        backend.shutdown().await.unwrap();
+    }
+
     #[test]
     fn law_language_id_is_isolated_and_ordinary_watches_refresh_only_mesh() {
         let (temp, uris) = test_project(&[("main.mpl", MAIN), ("tests/a.law", "")]);
@@ -2616,12 +2980,14 @@ mod tests {
             assert_eq!(updates[0].version, Some(7));
             assert_eq!(codes(&updates[0]), ["P0201"]);
             assert!(docs.analysis(uri).is_none());
-            assert!(docs
-                .watched(&[
+            assert!(watch_paths(
+                &mut docs,
+                &[
                     temp.path().join("tests/a.law"),
                     loose.to_file_path().unwrap()
-                ])
-                .is_empty());
+                ]
+            )
+            .is_empty());
             let (_, clears) = docs.close(uri);
             assert_eq!(
                 clears,
@@ -2632,7 +2998,7 @@ mod tests {
                 }]
             );
         }
-        let jobs = docs.watched(&[main.to_file_path().unwrap()]);
+        let jobs = watch_paths(&mut docs, &[main.to_file_path().unwrap()]);
         assert_eq!(jobs.len(), 1);
         assert!(main_job.cancelled.load(Ordering::Relaxed));
         assert!(docs.is_current(&jobs[0]));
@@ -2660,9 +3026,9 @@ mod tests {
         let main = Url::from_file_path(app.join("main.mpl")).unwrap();
         let mut docs = Documents::default();
         open(&mut docs, &main, MAIN);
-        assert!(docs.watched(&[dep.join("identity.law")]).is_empty());
+        assert!(watch_paths(&mut docs, &[dep.join("identity.law")]).is_empty());
         for path in [dep.join("helper.mpl"), dep.join("mesh.toml")] {
-            let jobs = docs.watched(&[path]);
+            let jobs = watch_paths(&mut docs, &[path]);
             assert_eq!(jobs.len(), 1);
             assert_eq!(jobs[0].uri, main);
             docs.finish(&jobs[0], analyzed(&jobs[0])).unwrap();

@@ -914,3 +914,255 @@ async fn dependency_overlay_edits_and_close_fan_out_to_all_reading_projects() {
     .await
     .expect("ordinary multi-reader scheduling, publications and shutdown finish");
 }
+
+#[tokio::test]
+async fn did_save_and_root_lock_watch_advance_deep_generation_without_did_change() {
+    use mesh_common::work_control::{WorkControl, WorkStopped};
+    use mesh_diagnostics::{Code, Diagnostic, SourceFile};
+    use mesh_lsp::{
+        DeepSnapshot, DeepValidator, OpenSource, OverlayScope, SourceCoverage, ValidationOutcome,
+    };
+    use mesh_pkg::lockfile::{LockedPackage, Lockfile};
+    use std::sync::{mpsc, Arc};
+
+    struct Started {
+        snapshot: DeepSnapshot,
+        saved_law: bool,
+        release: mpsc::Sender<()>,
+    }
+    struct Barrier {
+        starts: tokio::sync::mpsc::UnboundedSender<Started>,
+        stops: tokio::sync::mpsc::UnboundedSender<(u64, Result<(), WorkStopped>)>,
+    }
+    impl DeepValidator for Barrier {
+        fn validate(
+            &self,
+            snapshot: &DeepSnapshot,
+            work: &WorkControl<'_>,
+        ) -> Result<ValidationOutcome, WorkStopped> {
+            let (release, gate) = mpsc::channel();
+            self.starts
+                .send(Started {
+                    snapshot: DeepSnapshot {
+                        root: snapshot.root.clone(),
+                        generation: snapshot.generation,
+                        dependency_roots: snapshot.dependency_roots.clone(),
+                        dependency_roots_complete: snapshot.dependency_roots_complete,
+                        overlays: snapshot
+                            .overlays
+                            .iter()
+                            .map(|source| OpenSource {
+                                uri: source.uri.clone(),
+                                path: source.path.clone(),
+                                version: source.version,
+                                text_generation: source.text_generation,
+                                kind: source.kind,
+                                scope: source.scope.clone(),
+                                text: source.text.clone(),
+                            })
+                            .collect(),
+                    },
+                    saved_law: snapshot.root.join("preview.law").is_file(),
+                    release,
+                })
+                .unwrap();
+            let stop = loop {
+                if let Err(reason) = work.checkpoint() {
+                    break Err(reason);
+                }
+                match gate.recv_timeout(Duration::from_millis(2)) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break work.checkpoint(),
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                }
+            };
+            self.stops.send((snapshot.generation, stop)).unwrap();
+            stop?;
+            let diagnostics = snapshot
+                .overlays
+                .iter()
+                .filter(|source| {
+                    source.scope == OverlayScope::Root && source.path.ends_with("preview.law")
+                })
+                .map(|source| {
+                    Diagnostic::in_file(
+                        Code::ExportSymbolCollision,
+                        &SourceFile::new(&source.path, source.text.as_ref()),
+                        "fake saved-input finding",
+                    )
+                })
+                .collect();
+            Ok(ValidationOutcome {
+                diagnostics,
+                coverage: SourceCoverage::Partial("fake saved-input phase"),
+            })
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let app = base.join("app");
+    let dep = base.join("dep");
+    let dep2 = base.join("dep2");
+    let main_text = "fn main() do nil end\n";
+    let law_text = "law identity(n :: Int) -> Int do n end\n";
+    let helper_text = "pub fn identity(n :: Int) -> Int do n end\n";
+    let helper_open = "pub fn identity(n :: Int) -> Int do n + 0 end\n";
+    let manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ndep = { path = \"../dep\" }\n";
+    for (root, name) in [(&app, "app"), (&dep, "dep"), (&dep2, "dep2")] {
+        fs::create_dir(root).unwrap();
+        fs::write(root.join("main.mpl"), main_text).unwrap();
+        fs::write(
+            root.join("mesh.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+        )
+        .unwrap();
+    }
+    fs::write(app.join("mesh.toml"), manifest).unwrap();
+    fs::write(dep2.join("util.mpl"), helper_text).unwrap();
+    let lock = LockedPackage {
+        name: "dep".into(),
+        version: String::new(),
+        source: "../dep".into(),
+        revision: "local".into(),
+        sha256: None,
+    };
+    // An ordinary lockfile reconciliation on disk, initially with no resolved entries.
+    Lockfile::new(vec![]).write(&app.join("mesh.lock")).unwrap();
+    let law_path = app.join("preview.law");
+    let law = Url::from_file_path(&law_path).unwrap().to_string();
+    let util = Url::from_file_path(dep2.join("util.mpl"))
+        .unwrap()
+        .to_string();
+    let (starts, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let (stops, mut stopped) = tokio::sync::mpsc::unbounded_channel();
+    let validator = Arc::new(Barrier { starts, stops });
+    let mut client = Client::start_with(move |client| {
+        mesh_lsp::server::MeshBackend::with_validators(client, None, Some(validator))
+    });
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let init = client
+            .request("initialize", json!({"capabilities": {}}))
+            .await;
+        assert_eq!(
+            init["capabilities"]["textDocumentSync"],
+            json!({
+                "openClose": true, "change": 1, "save": true
+            })
+        );
+        client.notify("initialized", json!({})).await;
+        open(&mut client, &law, 1, law_text).await;
+        assert!(client.diagnostics(&law, 1).await.is_empty());
+        let first = started.recv().await.unwrap();
+        assert_eq!(first.snapshot.root, app);
+        assert!(!first.saved_law);
+        let epoch = first.snapshot.overlays[0].text_generation;
+        assert_eq!(first.snapshot.overlays[0].text.as_ref(), law_text);
+        fs::write(&law_path, law_text).unwrap();
+        client
+            .notify(
+                "textDocument/didSave",
+                json!({"textDocument": {"uri": law}}),
+            )
+            .await;
+        assert_eq!(
+            stopped.recv().await.unwrap(),
+            (first.snapshot.generation, Err(WorkStopped::Cancelled))
+        );
+
+        let saved = started.recv().await.unwrap();
+        assert_eq!(saved.snapshot.root, app);
+        assert!(saved.saved_law);
+        assert!(saved.snapshot.generation > first.snapshot.generation);
+        let source = &saved.snapshot.overlays[0];
+        assert_eq!(
+            (source.version, source.text_generation, source.text.as_ref()),
+            (1, epoch, law_text)
+        );
+        saved.release.send(()).unwrap();
+        assert_eq!(
+            stopped.recv().await.unwrap(),
+            (saved.snapshot.generation, Ok(()))
+        );
+        let diagnostics = client.diagnostics(&law, 1).await;
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0]["code"], "E0108");
+
+        fs::write(
+            app.join("mesh.lock"),
+            format!("{}\n", Lockfile::new(vec![lock]).to_string().unwrap()),
+        )
+        .unwrap();
+        client.notify("workspace/didChangeWatchedFiles", json!({
+            "changes": [{"uri": Url::from_file_path(app.join("mesh.lock")).unwrap(), "type": 2}]
+        })).await;
+        assert!(client.diagnostics(&law, 1).await.is_empty());
+        let locked = started.recv().await.unwrap();
+        assert_eq!(locked.snapshot.root, app);
+        assert!(locked.snapshot.generation > saved.snapshot.generation);
+        assert_eq!(locked.snapshot.overlays[0].text_generation, epoch);
+        locked.release.send(()).unwrap();
+        assert_eq!(
+            stopped.recv().await.unwrap(),
+            (locked.snapshot.generation, Ok(()))
+        );
+        assert_eq!(client.diagnostics(&law, 1).await[0]["code"], "E0108");
+
+        open(&mut client, &util, 1, helper_open).await;
+        assert!(client.diagnostics(&util, 1).await.is_empty());
+        let opened = started.recv().await.unwrap();
+        assert_eq!(opened.snapshot.root, dep2);
+        opened.release.send(()).unwrap();
+        assert_eq!(
+            stopped.recv().await.unwrap(),
+            (opened.snapshot.generation, Ok(()))
+        );
+
+        fs::write(
+            app.join("mesh.toml"),
+            format!("{manifest}dep2 = {{ path = \"../dep2\" }}\n"),
+        )
+        .unwrap();
+        client.notify("workspace/didChangeWatchedFiles", json!({
+            "changes": [{"uri": Url::from_file_path(app.join("mesh.toml")).unwrap(), "type": 2}]
+        })).await;
+        assert!(client.diagnostics(&law, 1).await.is_empty());
+        let routed = started.recv().await.unwrap();
+        assert_eq!(routed.snapshot.root, app);
+        assert!(routed.snapshot.generation > locked.snapshot.generation);
+        assert_eq!(
+            routed.snapshot.dependency_roots,
+            vec![dep.clone(), dep2.clone()]
+        );
+        assert!(routed.snapshot.dependency_roots_complete);
+        let dependency = routed
+            .snapshot
+            .overlays
+            .iter()
+            .find(|source| source.uri.as_str() == util)
+            .unwrap();
+        assert_eq!(dependency.version, 1);
+        assert_eq!(dependency.text.as_ref(), helper_open);
+        assert_eq!(
+            dependency.scope,
+            OverlayScope::PathDependency {
+                package_root: dep2.clone()
+            }
+        );
+        routed.release.send(()).unwrap();
+        assert_eq!(
+            stopped.recv().await.unwrap(),
+            (routed.snapshot.generation, Ok(()))
+        );
+        assert_eq!(client.diagnostics(&law, 1).await[0]["code"], "E0108");
+        assert_eq!(
+            fs::read_to_string(dep2.join("util.mpl")).unwrap(),
+            helper_text
+        );
+        assert!(client.request("shutdown", json!(null)).await.is_null());
+        assert!(started.try_recv().is_err());
+        client.notify("exit", json!(null)).await;
+    })
+    .await
+    .expect("ordinary save, lock and manifest routing and shutdown finish");
+}
