@@ -16,6 +16,7 @@ use mesh_typeck::ty::{NatIndex, Ty, TyCon, TyVar};
 use mesh_typeck::{TypeRegistry, VariantFieldInfo};
 use sha2::{Digest, Sha256};
 
+use crate::verify::OwnerManifestSource;
 use crate::verify_solver::EncodingError;
 
 pub(super) struct KernelModel {
@@ -162,7 +163,7 @@ struct ProjectOwners {
 }
 
 impl ProjectOwners {
-    fn new(project: &ProjectData, package: &str) -> Self {
+    fn new(project: &ProjectData, package: &str, manifests: OwnerManifestSource<'_>) -> Self {
         let modules = project
             .graph
             .modules
@@ -174,10 +175,9 @@ impl ProjectOwners {
                 let package = if let Some(owner) = project.direct_path_context_owner(module.id) {
                     owner.package.clone()
                 } else if let Some(root) = &module.dependency_root {
-                    mesh_pkg::manifest::Manifest::from_file(&root.join("mesh.toml"))
+                    manifests
+                        .package_name(root)
                         .map_err(|error| crate::diagnostic_reason(&error))?
-                        .package
-                        .name
                 } else {
                     package.to_owned()
                 };
@@ -431,8 +431,17 @@ impl<'a> ModelSession<'a> {
 
     /// Attach exact owners from the checked project, in lowering order. The
     /// reference path does not require the additional project replay identity.
-    pub(crate) fn with_project_owners(mut self, project: &ProjectData, package: &str) -> Self {
-        self.project_owners = Some(ProjectOwners::new(project, package));
+    pub(crate) fn with_project_owners(self, project: &ProjectData, package: &str) -> Self {
+        self.with_project_owners_from(project, package, OwnerManifestSource::Disk)
+    }
+
+    pub(crate) fn with_project_owners_from(
+        mut self,
+        project: &ProjectData,
+        package: &str,
+        manifests: OwnerManifestSource<'_>,
+    ) -> Self {
+        self.project_owners = Some(ProjectOwners::new(project, package, manifests));
         self
     }
 
@@ -4741,18 +4750,35 @@ mod tests {
         let id = project.compilation_order[0];
         let module = &mut project.graph.modules[id.0 as usize];
         module.path = dependency.path().join("inline.mpl");
-        let root_owners = ProjectOwners::new(&project, "root");
+        let root_owners = ProjectOwners::new(&project, "root", OwnerManifestSource::Disk);
         assert_eq!(root_owners.module(id).unwrap().package, "root");
 
         let module = &mut project.graph.modules[id.0 as usize];
         module.path = "inline.mpl".into();
         module.dependency_root = Some(dependency.path().to_owned());
-        let dependency_owners = ProjectOwners::new(&project, "root");
+        let dependency_owners = ProjectOwners::new(&project, "root", OwnerManifestSource::Disk);
         assert_eq!(dependency_owners.module(id).unwrap().package, "dependency");
         assert_eq!(
             dependency_owners.module(id).unwrap().module,
             root_owners.module(id).unwrap().module
         );
+
+        let frozen = mesh_pkg::project::snapshot::FrozenProject::capture(
+            dependency.path(),
+            &BTreeMap::new(),
+            &mesh_common::work_control::WorkControl::cli(),
+        )
+        .unwrap();
+        project.graph.modules[id.0 as usize].dependency_root = Some(frozen.root().to_owned());
+        std::fs::remove_file(dependency.path().join("mesh.toml")).unwrap();
+        let session = ModelSession::new(&[], &[]).with_project_owners_from(
+            &project,
+            "root",
+            OwnerManifestSource::Frozen(&frozen),
+        );
+        let owner = session.project_owners.as_ref().unwrap().module(id).unwrap();
+        assert_eq!(owner.package, "dependency");
+        assert_eq!(owner.module, root_owners.module(id).unwrap().module);
     }
 
     #[test]

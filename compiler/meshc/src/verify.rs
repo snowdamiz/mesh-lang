@@ -37,6 +37,33 @@ mod logic;
 mod private_helpers;
 pub(crate) use logic::EntryLogic;
 
+/// Package names for owner metadata, selected independently of verification policy.
+#[derive(Clone, Copy)]
+pub(crate) enum OwnerManifestSource<'a> {
+    Disk,
+    // Stage 4 prerequisite only; no editor native phase selects this yet.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Frozen(&'a mesh_pkg::project::snapshot::FrozenProject),
+}
+
+impl OwnerManifestSource<'_> {
+    pub(crate) fn package_name(self, root: &Path) -> Result<String, Diagnostic> {
+        match self {
+            Self::Disk => mesh_pkg::Manifest::from_file(&root.join("mesh.toml"))
+                .map(|manifest| manifest.package.name),
+            Self::Frozen(project) => project
+                .manifest(root)
+                .map(|manifest| manifest.package.name.clone())
+                .ok_or_else(|| {
+                    Diagnostic::new(
+                        Code::ManifestUnreadable,
+                        format!("Missing captured package manifest for '{}'", root.display()),
+                    )
+                }),
+        }
+    }
+}
+
 pub(crate) enum BuildProofs<'a> {
     Native,
     Capture(&'a [&'a Path], &'a mut EntryLogic),
@@ -6091,6 +6118,30 @@ mod frozen_law_source_tests {
         write(&app, "laws/a/same.law", KEEP);
         fs::remove_file(app.join("laws/b/same.law")).unwrap();
         fs::remove_file(workspace.join("dep/mesh.toml")).unwrap();
+        let manifests = OwnerManifestSource::Frozen(&frozen);
+        assert_eq!(manifests.package_name(&app).unwrap(), "app_pkg");
+        assert_eq!(
+            manifests.package_name(&workspace.join("dep")).unwrap(),
+            "dep_pkg"
+        );
+        let captured_groups = binding
+            .collected
+            .logic
+            .inventory_with_manifest_source("app_pkg", manifests)
+            .unwrap();
+        let group_targets = |groups: Vec<logic::PackageTheorems<'_>>| {
+            groups
+                .into_iter()
+                .map(|group| {
+                    group
+                        .theorems
+                        .into_iter()
+                        .map(|t| t.entry.target)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(group_targets(captured_groups), group_targets(groups));
         let again = collect_frozen_law_sources(&frozen, &analysis, &work).unwrap();
         assert_eq!(again.inputs(), binding.inputs());
         assert_eq!(

@@ -162,9 +162,17 @@ pub(super) struct PackageTheorems<'a> {
 
 impl PackagePrograms {
     pub(super) fn inventory(&self, package: &str) -> Result<Vec<PackageTheorems<'_>>, String> {
+        self.inventory_with_manifest_source(package, OwnerManifestSource::Disk)
+    }
+
+    pub(super) fn inventory_with_manifest_source(
+        &self,
+        package: &str,
+        manifests: OwnerManifestSource<'_>,
+    ) -> Result<Vec<PackageTheorems<'_>>, String> {
         self.inventory_with_package_names(package, |root| {
-            mesh_pkg::Manifest::from_file(&root.join("mesh.toml"))
-                .map(|manifest| manifest.package.name)
+            manifests
+                .package_name(root)
                 .map_err(|error| error.message().to_string())
         })
     }

@@ -2,6 +2,7 @@
 //! No Lean text, new admission rules, or recursive global definitions.
 use super::dependent_builtins as builtin;
 use super::model::*;
+use crate::verify::OwnerManifestSource;
 use crate::verify_solver::EncodingError;
 use mesh_codegen::mir::UnaryOp;
 use mesh_typeck::ty::TyCon;
@@ -348,6 +349,26 @@ pub(crate) fn checked_family_owners(
     session: &ModelSession<'_>,
     model: &DependentModel,
 ) -> Result<BTreeMap<GlobalId, OwnedFamily>> {
+    checked_family_owners_with_manifests(
+        project,
+        checked,
+        package,
+        displaced,
+        session,
+        model,
+        OwnerManifestSource::Disk,
+    )
+}
+
+pub(crate) fn checked_family_owners_with_manifests(
+    project: &mesh_pkg::project::ProjectData,
+    checked: &mesh_pkg::project::CheckedProject,
+    package: &str,
+    displaced: &[&Path],
+    session: &ModelSession<'_>,
+    model: &DependentModel,
+    manifests: OwnerManifestSource<'_>,
+) -> Result<BTreeMap<GlobalId, OwnedFamily>> {
     let declarations = super::nominal_declarations(project, checked);
     if model.families.len() != session.family_definitions().len() {
         return Err(unsupported("family ownership table disagrees with model"));
@@ -373,13 +394,14 @@ pub(crate) fn checked_family_owners(
             return Err(unsupported("missing declaring module for family owner"));
         };
         let (owner_package, path) = if let Some(root) = &module.dependency_root {
-            let manifest = mesh_pkg::manifest::Manifest::from_file(&root.join("mesh.toml"))
+            let owner_package = manifests
+                .package_name(root)
                 .map_err(|error| crate::diagnostic_reason(&error))?;
             let path = module
                 .path
                 .strip_prefix(root)
                 .map_err(|_| unsupported("dependency family outside its package"))?;
-            (manifest.package.name, path.to_owned())
+            (owner_package, path.to_owned())
         } else {
             (package.to_owned(), module.path.clone())
         };
