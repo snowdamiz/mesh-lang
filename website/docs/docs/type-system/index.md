@@ -16,7 +16,7 @@ Mesh uses Hindley-Milner-style static typing, with inference, unification, let p
 | `U64`, `U128`, `I128` | Checked wide protocol integers |
 | `Json` | Typed JSON value, implicitly compatible with `String` at call sites |
 | `Atom`, `Regex` | Symbol and compiled-regex values |
-| `()` | Unit; `nil` is the equivalent value spelling |
+| `()` / `Unit` | Unit. Both `()` and `nil` denote the unit value. |
 | `(A, B)` | Tuple |
 | `Fun(A, B) -> R` | Function |
 | `List<T>`, `Map<K, V>` | Parametric collections |
@@ -30,6 +30,8 @@ Mesh uses Hindley-Milner-style static typing, with inference, unification, let p
 `U64`, `U128`, and `I128` are opaque checked values. Construct them through their modules, not literals. Their arithmetic returns `Result` on overflow or underflow.
 
 The `?` and `!` suffixes also work on tuples. `(Int, String)?` is `Option<(Int, String)>`, and `(Int, Int)!String` is `Result<(Int, Int), String>`.
+
+In an annotation for non-indexed generic types and aliases such as `List` and `Pair`, you can omit all type arguments and leave them to inference. For example, `xs :: List` infers the element type. For `type Pair<A, B> = (A, B)`, `p :: Pair` infers both arguments, but `p :: Pair<Int>` is an error (E0085).
 
 ## Type Inference
 
@@ -283,7 +285,7 @@ fn is_complete<T>(outcome :: Outcome<T>) -> Bool do
 end
 ```
 
-Use qualified or unqualified constructors (`Outcome.Complete(value)` or `Complete(value)`). Patterns destructure named and unnamed fields by position. A variant name belongs to one sum type per module. Local variants shadow imported ones, which remain reachable by qualification (`GroupTreeError.InvalidMember`).
+Use qualified or unqualified constructors (`Outcome.Complete(value)` or `Complete(value)`). Patterns destructure named and unnamed fields by position. In a `case` or `match` arm with `->`, a bare payload-bearing constructor matches the variant and ignores all its payload fields. A variant name belongs to one sum type per module. Local variants shadow imported ones, which remain reachable by qualification (`GroupTreeError.InvalidMember`).
 
 Match variants by name with `case`:
 
@@ -379,7 +381,7 @@ fn main() do
 end
 ```
 
-An `impl` requires a non-generic type. Mesh rejects headers such as `impl Greeter for Box` (for `Box<T>`) and `impl Greeter for List<Int>`. Generic types can use `deriving(...)`.
+An `impl` requires a non-generic type. Mesh rejects `impl Greeter for Box` for a generic `Box<T>` with E0076. A header such as `impl Greeter for List<Int>` is a parse error (P0001). Generic types can use `deriving(...)`.
 
 Interfaces can be generic and require associated types. An `impl` may omit methods that have a default body:
 
@@ -536,7 +538,7 @@ Mesh provides these compiler-known traits:
 | `Add`, `Sub`, `Mul`, `Div`, `Mod` | Binary numeric operators with associated `Output` |
 | `Neg` | Unary `-` with associated `Output` |
 | `Eq` | `==` and `!=` |
-| `Ord` | `<`, `>`, `<=`, `>=`, plus `compare` returning `Ordering`; an impl defines `lt(self, other) -> Bool`, and `compare` follows from it |
+| `Ord` | `lt` returning `Bool` and `compare` returning `Ordering`; also `<`, `>`, `<=`, `>=` except for raw Float operators, which retain IEEE semantics. An impl defines `lt(self, other) -> Bool`, and `compare` follows from it |
 | `Not` | Boolean negation |
 | `Display` | `to_string()` and interpolation |
 | `Debug` | `inspect()` |
@@ -554,6 +556,15 @@ Mesh provides these compiler-known traits:
 - Different constructors order as `Some(...) < None` for `Option`, and `Ok(...) < Err(...)` for `Result`.
 - Tuples, lists, `Option`, `Result`, and `Ordering` support `to_string()`, `inspect()`, and interpolation. `(1, "a")` prints as `(1, a)`, and `Some(2.5)` as `Some(2.5)`. `inspect()` quotes and escapes strings at every level, so a list holding `a"b` inspects as `["a\"b"]`.
 - Floats print a decimal point (`0.0`, `-0.0`, `42.0`, `1.0e20`, `1.5e-7`), except `inf`, `-inf`, and `NaN`.
+
+For `Float`, `Ord` uses [IEEE total ordering](/docs/language-basics/#integer-and-float-arithmetic),
+not the raw Float relational operators. Derived records and sum types,
+tuples, and lists compare Float fields or elements by this total order,
+including in their relational operators. Their structural equality
+still uses IEEE Float equality, so `compare(a, b) == Equal` need not
+agree with `a == b` for types containing Float. For generic `T` with an
+`Ord` bound, use `compare(a, b)` to request total ordering: `a < b`
+still has IEEE behavior when `T` is Float.
 
 Derived traits use each field's type, including generic instantiations. A `List<String>` field prints as a list of strings, compares by element, and hashes consistently with `==`. Each instantiation such as `Box<List<Int>>` gets its own impl.
 
@@ -879,7 +890,9 @@ end
 
 ### Automatic TryInto
 
-`TryFrom<F>` provides `TryInto` on the source type automatically. Annotate the result of `.try_into()` to select the target:
+`TryFrom<F>` provides `TryInto` on the source type automatically. When only one implementation matches the source type, the compiler can infer the result of `.try_into()`. If multiple targets match, the expected result type selects the target. Without that context, the call is ambiguous (E0065).
+
+For example, annotate the result to select the target:
 
 ```mesh
 # No TryInto impl needed -- derived automatically from TryFrom<Int> for PositiveInt

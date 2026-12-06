@@ -372,7 +372,7 @@ pub extern "C-unwind" fn mesh_iter_sum(iter: *mut u8) -> i64 {
             if (*opt_ref).tag == 1 {
                 break;
             }
-            sum += (*opt_ref).value as i64;
+            sum = sum.wrapping_add((*opt_ref).value as i64);
         }
         sum
     }

@@ -1028,6 +1028,12 @@ fn parse_case_expr(p: &mut Parser) -> MarkClosed {
         if p.has_error() {
             break;
         }
+
+        // Indented arm bodies may already have consumed their separator.
+        if !p.at_line_end() && !p.at(SyntaxKind::SEMICOLON) && !p.just_consumed_separator() {
+            p.error("expected a newline or `;` between case arms");
+            break;
+        }
     }
 
     p.expect_end("`case` block", do_span);
@@ -1049,7 +1055,7 @@ fn parse_match_arm(p: &mut Parser) {
         expr(p);
     }
 
-    if !p.has_error() && p.at_line_end() {
+    if !p.has_error() && (p.at_line_end() || p.at(SyntaxKind::SEMICOLON)) {
         p.close(m, SyntaxKind::MATCH_ARM);
         return;
     }
@@ -1368,10 +1374,11 @@ fn parse_closure_body_block(p: &mut Parser) {
 ///
 /// After `fn`, bare params can be:
 /// - IDENT followed by `,`, `->`, `when`, `do`, `::`, `as`, or `|`
-/// - INT_LITERAL/FLOAT_LITERAL/TRUE_KW/FALSE_KW/NIL_KW (pattern params)
+/// - INT_LITERAL/FLOAT_LITERAL/TRUE_KW/FALSE_KW/NIL_KW/ATOM_LITERAL (pattern params)
 /// - MINUS followed by INT_LITERAL/FLOAT_LITERAL (negative literal pattern)
 /// - IDENT `_` (wildcard)
 /// - Uppercase IDENT followed by `(` (constructor pattern like `Some(x)`)
+/// - Uppercase qualified constructor, with or without arguments (`Option.Some(x)`, `Option.None`)
 fn looks_like_bare_closure_params(p: &Parser) -> bool {
     match p.current() {
         // Regular identifier param
@@ -1384,7 +1391,10 @@ fn looks_like_bare_closure_params(p: &Parser) -> bool {
             // pattern, also module-qualified (`Shape.Circle(r)`, `Geo.Point { x }`)
             if text.starts_with(|c: char| c.is_uppercase())
                 && (matches!(p.nth(1), SyntaxKind::L_PAREN | SyntaxKind::L_BRACE)
-                    || super::patterns::at_destructuring_pattern(p))
+                    || super::patterns::at_destructuring_pattern(p)
+                    || (p.nth(1) == SyntaxKind::DOT
+                        && p.nth(2) == SyntaxKind::IDENT
+                        && p.nth_text(2).starts_with(|c: char| c.is_uppercase())))
             {
                 return true;
             }
@@ -1406,6 +1416,7 @@ fn looks_like_bare_closure_params(p: &Parser) -> bool {
         | SyntaxKind::TRUE_KW
         | SyntaxKind::FALSE_KW
         | SyntaxKind::NIL_KW
+        | SyntaxKind::ATOM_LITERAL
         | SyntaxKind::STRING_START
         | SyntaxKind::L_BRACKET => true,
         // Negative literal pattern
@@ -1544,6 +1555,7 @@ pub(crate) fn parse_fn_clause_param(p: &mut Parser) {
                 | SyntaxKind::TRUE_KW
                 | SyntaxKind::FALSE_KW
                 | SyntaxKind::NIL_KW
+                | SyntaxKind::ATOM_LITERAL
                 | SyntaxKind::STRING_START
         ),
     };

@@ -4,7 +4,7 @@
 
 Strings are immutable UTF-8 text. `"Hello, #{name}"` interpolates an expression through `Display`. `${expr}` is an alternate spelling. Quotes inside an interpolated expression belong to that expression.
 
-String escapes include `\n`, `\t`, `\r`, `\0`, `\\`, `\"`, and `\u{1F389}`. Escape the first character in `\#{` or `\${` for a literal interpolation marker. A triple-quoted heredoc supports the same escapes and interpolation, as well as ordinary double quotes and newlines. In multiline form, it drops the opening newline and the closing indentation line, and removes the closing delimiter's indentation from content lines.
+String escapes include `\n`, `\t`, `\r`, `\0`, `\\`, `\"`, and `\u{1F389}`. Escape the first character in `\#{` or `\${` for a literal interpolation marker. A triple-quoted heredoc supports the same escapes and interpolation, as well as ordinary double quotes and newlines. In multiline form, it drops the opening newline and the closing indentation line, and removes up to the closing delimiter's leading space/tab count from each content line (counting each space or tab as one character).
 
 ```mesh
 fn main() do
