@@ -9373,3 +9373,403 @@ fn family7_io_read_line_contracts() {
         "Err_nonempty=true\n"
     );
 }
+
+// Ordinary local coordination. The program-level receives are bounded, and
+// the process has an independent timeout so a missing reply cannot hang CI.
+fn run_local_coordination(source: &str, level: &str, workers: Option<&str>) -> String {
+    let built = build_with_args(source, &["--opt-level", level]);
+    assert!(built.ok, "build failed:\n{}", built.stderr);
+    let mut command = Command::new(built.dir.path().join("project/project"));
+    if let Some(workers) = workers {
+        command
+            .env("MESH_SCHEDULER_MIN_WORKERS", workers)
+            .env("MESH_SCHEDULER_MAX_WORKERS", workers);
+    }
+    let child = command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("run binary");
+    let output = artifacts::wait_with_timeout(child, std::time::Duration::from_secs(12))
+        .unwrap_or_else(|timed_out| panic!("{timed_out}"));
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "level {level}: {}",
+        artifacts::command_output_text(&output)
+    );
+    String::from_utf8(output.stdout).expect("UTF-8 output")
+}
+
+const LOCAL_TYPED: &str = r##"actor echo(r :: Pid<Int>) do
+  receive do
+    n -> send(r, n + 1)
+    after 2000 -> panic("echo timeout")
+  end
+end
+actor coordinator() do
+  let a = spawn(echo, self())
+  let b = spawn(echo, self())
+  println("#{a} #{b} #{a == a} #{a != b}")
+  send(a, 41)
+  let v = receive do n -> n + 0 after 2000 -> -1 end
+  println("first=#{v}")
+  send(b, 9)
+  let x = receive do n -> n + 0 after 2000 -> -1 end
+  println("second=#{x}")
+end
+fn main() do
+  spawn(coordinator)
+end
+"##;
+
+const LOCAL_FIFO_SINGLE: &str = r##"actor collector(parent :: Pid<Int>, acc :: Int, count :: Int) do
+  receive do
+    n ->
+      if count == 3 do
+        send(parent, acc * 10 + n)
+      else
+        collector(parent, acc * 10 + n, count + 1)
+      end
+    after 2000 -> send(parent, -1)
+  end
+end
+actor driver() do
+  let p = spawn(collector, self(), 0, 1)
+  let a = send(p, 1)
+  let b = p |> send(2)
+  let c = 3 |2> send(p)
+  let v = receive do n -> n + 0 after 2000 -> -2 end
+  println("#{a} #{b} #{c} #{v}")
+end
+fn main() do
+  spawn(driver)
+end
+"##;
+
+const LOCAL_FIFO_MULTI_V2: &str = r##"actor collector(parent :: Pid<Int>, remaining :: Int) do
+  receive do
+    n ->
+      send(parent, n + 0)
+      if remaining > 1 do
+        collector(parent, remaining - 1)
+      end
+    after 2000 ->
+      send(parent, -1)
+      ()
+  end
+end
+actor sender(target :: Pid<Int>, a :: Int, b :: Int) do
+  send(target, a)
+  send(target, b)
+end
+actor driver() do
+  let p = spawn(collector, self(), 4)
+  spawn(sender, p, 1, 2)
+  spawn(sender, p, 10, 20)
+  let a = receive do n -> n + 0 after 2000 -> -1 end
+  let b = receive do n -> n + 0 after 2000 -> -2 end
+  let c = receive do n -> n + 0 after 2000 -> -3 end
+  let d = receive do n -> n + 0 after 2000 -> -4 end
+  println("#{a} #{b} #{c} #{d}")
+end
+fn main() do
+  spawn(driver)
+end
+"##;
+
+const LOCAL_GROUPED: &str = r##"actor child(parent :: Pid<Int>) do
+  receive do
+    n -> send(parent, n + 1)
+    after 2000 -> send(parent, -1)
+  end
+end
+actor pair(parent :: Pid<Int>) do
+  let peer = spawn grouped(child, self())
+  send(peer, 41)
+  let n = receive do x -> x + 0 after 2000 -> -2 end
+  send(parent, n)
+  send(parent, if peer != self() do 1 else 0 end)
+end
+actor coordinator() do
+  let p = spawn grouped(pair, self())
+  let v = receive do n -> n + 0 after 2000 -> -3 end
+  let x = receive do n -> n + 0 after 2000 -> -4 end
+  println("#{v} #{x} #{p != self()}")
+end
+fn main() do
+  spawn(coordinator)
+end
+"##;
+
+const LOCAL_JOBS: &str = r##"fn fmt_int(r :: Result<Int, String>) -> String do
+  case r do
+    Ok(n) -> "ok:#{n}"
+    Err(e) -> "err:#{e}"
+  end
+end
+
+fn main() do
+  let first = Job.async(fn () -> 1 end)
+  let second = Job.async(fn () -> 2 end)
+  println("first=#{fmt_int(Job.await(first))}")
+  println("second=#{fmt_int(Job.await_timeout(second, 3000))}")
+  let mapped = Job.map([1, 2, 3], fn (x) -> x * 10 end)
+  println("map=#{String.join(List.map(mapped, fn (r) -> fmt_int(r) end), ",")}")
+  let empty :: List<Int> = []
+  println("empty_len=#{List.length(Job.map(empty, fn (x) -> x + 1 end))}")
+end
+"##;
+
+const LOCAL_TIMERS: &str = r##"actor sleeper(done :: Channel<String>) do
+  send(self(), 17)
+  Timer.send_after(self(), 5, 23)
+  let start = Monotonic.now_nanos()
+  let result = receive do
+    after 30 -> 42
+  end
+  let elapsed = Monotonic.now_nanos() - start
+  let first = receive do n -> n + 0 after 1000 -> -1 end
+  let second = receive do n -> n + 0 after 1000 -> -1 end
+  let start2 = Monotonic.now_nanos()
+  let third = receive do n -> n + 0 after 20 -> 77 end
+  let elapsed2 = Monotonic.now_nanos() - start2
+  let _ = Channel.try_send(done, "#{result} #{first} #{second} #{elapsed >= 30000000} #{third} #{elapsed2 >= 20000000}")
+end
+
+actor reminder(start_ns :: Int, done :: Channel<String>) do
+  let msg = receive do
+    m -> m
+    after 3000 -> "timeout"
+  end
+  let elapsed = Monotonic.now_nanos() - start_ns
+  let _ = Channel.try_send(done, "send_after=#{msg}:#{elapsed >= 35000000}")
+end
+
+actor plain_target(done :: Channel<String>) do
+  let msg = receive do
+    m -> m
+    after 3000 -> "timeout"
+  end
+  let _ = Channel.try_send(done, "plain_fn=#{msg}")
+end
+
+fn notify_plain() -> Int do
+  send(Process.whereis("ordinary-timer-target"), "from_plain_fn")
+end
+
+fn run() -> Int!String do
+  let done = Channel.bounded(2, :reject_newest)?
+  let start = Monotonic.now_nanos()
+  Timer.sleep(30)
+  println("sleep_ok=#{Monotonic.now_nanos() - start >= 30000000}")
+
+  let _ = spawn(sleeper, done)
+  println(Channel.recv(done, 3_000_000_000)?)
+
+  let t0 = Monotonic.now_nanos()
+  let target :: Pid<String> = spawn(reminder, t0, done)
+  Timer.send_after(target, 35, "ping-#{1 + 2}")
+  println(Channel.recv(done, 3_000_000_000)?)
+
+  let plain :: Pid<String> = spawn(plain_target, done)
+  let registered = Process.register("ordinary-timer-target", plain)
+  println("registered=#{registered}")
+  Timer.apply_after(10, notify_plain)
+  println(Channel.recv(done, 3_000_000_000)?)
+  Ok(0)
+end
+
+fn main() do
+  case run() do
+    Ok(_) -> println("done")
+    Err(e) -> println("err=#{e}")
+  end
+end
+"##;
+
+const LOCAL_CHANNELS: &str = r##"fn run() -> Int!String do
+  let fifo = Channel.bounded(4, :reject_newest)?
+  let first_status = Channel.try_send(fifo, 10)?
+  let second_status = Channel.try_send(fifo, 20)?
+  println("fifo_status=#{first_status},#{second_status}")
+  println("fifo_depth=#{Channel.depth(fifo)},#{Channel.byte_depth(fifo)},#{Channel.dropped(fifo)}")
+  let first = Channel.recv(fifo, 0)?
+  let second = Channel.recv(fifo, 0)?
+  println("fifo_out=#{first},#{second}")
+  println("fifo_after=#{Channel.depth(fifo)},#{Channel.dropped(fifo)}")
+
+  let latest = Channel.bounded(3, :latest_only)?
+  let _ = Channel.try_send(latest, "x")?
+  let _ = Channel.try_send(latest, "y")?
+  let _ = Channel.try_send(latest, "z")?
+  println("latest_depth=#{Channel.depth(latest)},#{Channel.byte_depth(latest)},#{Channel.dropped(latest)}")
+  let timeout = Duration.millis(10)?
+  let value = Channel.recv(latest, timeout)?
+  println("latest_out=#{value}")
+  println("latest_after=#{Channel.depth(latest)},#{Channel.byte_depth(latest)},#{Channel.dropped(latest)}")
+  Ok(0)
+end
+
+fn main() do
+  case run() do
+    Ok(_) -> println("done")
+    Err(e) -> println("err=#{e}")
+  end
+end
+"##;
+
+const LOCAL_RANDOM: &str = r##"fn main() do
+  let lowest = -9223372036854775807 - 1
+  let highest = 9223372036854775807
+  let s42 = Random.seed(42)
+  let s0 = Random.seed(0)
+  let sneg = Random.seed(-1)
+  println("seed42=#{s42} seed0=#{s0} seedneg=#{sneg}")
+
+  let (s1, v1) = Random.next_int(s42, 1, 100)
+  let (s1b, v1b) = Random.next_int(s42, 1, 100)
+  println("step1=#{s1} #{v1} same=#{s1 == s1b && v1 == v1b}")
+
+  let (s2, v_single) = Random.next_int(s1, 5, 5)
+  let (s3, v_neg_single) = Random.next_int(s2, -7, -7)
+  println("single=#{s2} #{v_single} neg_single=#{s3} #{v_neg_single}")
+
+  let (s4, v_neg_range) = Random.next_int(s3, -100, -50)
+  println("neg_range=#{s4} #{v_neg_range} in_bounds=#{v_neg_range >= -100 && v_neg_range <= -50}")
+
+  let (s5, v_full) = Random.next_int(s42, lowest, highest)
+  println("full=#{s5} #{v_full} in_bounds=#{v_full >= lowest && v_full <= highest}")
+
+  let (s0_a, v0_a) = Random.next_int(0, 0, highest)
+  let (s0_b, v0_b) = Random.next_int(s0, 0, highest)
+  println("zero_raw=#{s0_a} #{v0_a} eq_seeded=#{s0_a == s0_b && v0_a == v0_b}")
+
+  let (p1_s, p1_v) = Random.next_unit_ppm(s42)
+  let (p2_s, p2_v) = Random.next_unit_ppm(p1_s)
+  let (p3_s, p3_v) = Random.next_unit_ppm(p2_s)
+  println("ppm1=#{p1_s} #{p1_v} ok=#{p1_v >= 0 && p1_v < 1000000}")
+  println("ppm2=#{p2_s} #{p2_v} ok=#{p2_v >= 0 && p2_v < 1000000}")
+  println("ppm3=#{p3_s} #{p3_v} ok=#{p3_v >= 0 && p3_v < 1000000}")
+end
+"##;
+
+#[test]
+fn local_actor_typed_pids_and_single_sender_fifo() {
+    for level in ["0", "2"] {
+        let output = run_local_coordination(LOCAL_TYPED, level, None);
+        let lines: Vec<_> = output.lines().collect();
+        assert_eq!(lines.len(), 3, "{output}");
+        let fields: Vec<_> = lines[0].split_whitespace().collect();
+        assert_eq!(fields.len(), 4, "{output}");
+        for pid in &fields[..2] {
+            let id = pid
+                .strip_prefix("<0.")
+                .and_then(|id| id.strip_suffix('>'))
+                .and_then(|id| id.parse::<u64>().ok())
+                .expect("local PID");
+            assert_ne!(id, 0, "{output}");
+        }
+        assert_ne!(fields[0], fields[1], "{output}");
+        assert_eq!(&fields[2..], ["true", "true"], "{output}");
+        assert_eq!(&lines[1..], ["first=42", "second=10"], "{output}");
+
+        assert_eq!(
+            run_local_coordination(LOCAL_FIFO_SINGLE, level, None),
+            "0 0 0 123\n"
+        );
+        assert_eq!(
+            run_local_coordination(LOCAL_GROUPED, level, None),
+            "42 1 true\n"
+        );
+    }
+}
+
+#[test]
+fn local_actor_fifo_is_per_sender_not_global() {
+    for level in ["0", "2"] {
+        for workers in [None, Some("1")] {
+            let output = run_local_coordination(LOCAL_FIFO_MULTI_V2, level, workers);
+            let messages: Vec<i32> = output
+                .split_whitespace()
+                .map(|n| n.parse().expect("integer reply"))
+                .collect();
+            let mut sorted = messages.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, [1, 2, 10, 20], "{output}");
+            let position = |n| messages.iter().position(|&value| value == n).unwrap();
+            assert!(position(1) < position(2), "{output}");
+            assert!(position(10) < position(20), "{output}");
+        }
+    }
+}
+
+#[test]
+fn ordinary_local_jobs_return_results_in_input_order() {
+    for level in ["0", "2"] {
+        assert_eq!(
+            run_local_coordination(LOCAL_JOBS, level, None),
+            concat!(
+                "first=ok:1\n",
+                "second=ok:2\n",
+                "map=ok:10,ok:20,ok:30\n",
+                "empty_len=0\n",
+            )
+        );
+    }
+}
+
+#[test]
+fn live_local_timers_deliver_and_preserve_queued_messages() {
+    for level in ["0", "2"] {
+        assert_eq!(
+            run_local_coordination(LOCAL_TIMERS, level, None),
+            concat!(
+                "sleep_ok=true\n",
+                "42 17 23 true 77 true\n",
+                "send_after=ping-3:true\n",
+                "registered=0\n",
+                "plain_fn=from_plain_fn\n",
+                "done\n",
+            )
+        );
+    }
+}
+
+#[test]
+fn local_channel_fifo_and_latest_only_without_capacity_pressure() {
+    for level in ["0", "2"] {
+        assert_eq!(
+            run_local_coordination(LOCAL_CHANNELS, level, None),
+            concat!(
+                "fifo_status=0,0\n",
+                "fifo_depth=2,16,0\n",
+                "fifo_out=10,20\n",
+                "fifo_after=0,0\n",
+                "latest_depth=1,8,2\n",
+                "latest_out=z\n",
+                "latest_after=0,0,2\n",
+                "done\n",
+            )
+        );
+    }
+}
+
+#[test]
+fn deterministic_random_state_and_unit_draws_match_golden_values() {
+    for level in ["0", "2"] {
+        assert_eq!(
+            run_local_coordination(LOCAL_RANDOM, level, None),
+            concat!(
+                "seed42=42 seed0=-7046029254386353131 seedneg=-1\n",
+                "step1=1409286176 1 same=true\n",
+                "single=47299340976525346 5 neg_single=142435135655313518 -7\n",
+                "neg_range=4637185482584944939 -78 in_bounds=true\n",
+                "full=1409286176 -2968352952645082208 in_bounds=true\n",
+                "zero_raw=285734347287933762 973819730272012410 eq_seeded=true\n",
+                "ppm1=1409286176 693600 ok=true\n",
+                "ppm2=47299340976525346 505498 ok=true\n",
+                "ppm3=142435135655313518 217846 ok=true\n",
+            )
+        );
+    }
+}

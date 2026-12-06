@@ -1,12 +1,12 @@
 ---
 title: Environment Variables
-description: Every environment variable meshc, meshpkg, the installers, and the Mesh runtime read, with accepted values, defaults, and effects.
+description: Public environment variables meshc, meshpkg, the installers, and the Mesh runtime read, with accepted values, defaults, and effects.
 ---
 
 # Environment Variables
 
 Set these variables before starting Mesh tools or compiled programs. This
-reference excludes application-defined variables read through `Env.get`.
+reference excludes application-defined variables read through `Env.get` and internal diagnostic toggles.
 
 In the tables, **program** means the runtime of any executable built by
 `meshc`. **Controller**, **gateway**, and **worker** refer to programs with
@@ -239,6 +239,7 @@ tables above.
 
 | Variable | Read by | Accepted values | Default | Effect |
 | --- | --- | --- | --- | --- |
+| `MESH_GROUPED_STEP` | `meshc build` | `0` | Unset (enabled at optimization level 2 or higher) | Disables worker-stack step lowering for untimed scalar grouped receive loops. See [Grouped actors](/docs/concurrency/#keep-communicating-actors-on-one-worker) to compare implementations. |
 | `MESH_GC_STRESS` | Program | Any value, even `0` | Unset | Collects every actor heap at every opportunity to expose values the collector cannot see. Very slow. |
 
 ## Set by Mesh
