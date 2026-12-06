@@ -1560,6 +1560,155 @@ end
     assert_eq!(output, "2 0 -1 [0] 40\n");
 }
 
+#[test]
+fn short_circuit_skips_diverging_rhs() {
+    for (op, mixed, skip, take) in [
+        ("and", "or", "false", "true"),
+        ("&&", "||", "false", "true"),
+        ("or", "and", "true", "false"),
+        ("||", "&&", "true", "false"),
+    ] {
+        let source = r##"fn f(a :: Bool) -> Bool do
+  a OP panic("unreachable")
+end
+fn boom() do
+  panic("unreachable call")
+end
+fn call_never(a :: Bool) -> Bool do
+  a OP boom()
+end
+fn nested(a :: Bool, b :: Bool) -> Bool do
+  a OP (b OP panic("nested"))
+end
+fn mixed(a :: Bool, b :: Bool) -> Bool do
+  a OP (b MIX panic("mixed"))
+end
+fn main() do
+  let r = SKIP OP panic("unreachable")
+  println("#{r} #{f(SKIP)}")
+  println("#{(f(SKIP) OP panic("outer")) OP panic("last")}")
+  println("#{SKIP OP (TAKE OP panic("nested"))}")
+  println("#{nested(TAKE, SKIP)} #{mixed(TAKE, TAKE)} #{call_never(SKIP)}")
+end
+"##
+        .replace("OP", op)
+        .replace("MIX", mixed)
+        .replace("SKIP", skip)
+        .replace("TAKE", take);
+        for opt in ["0", "2"] {
+            assert_eq!(
+                compile_and_run_with(&source, &["--opt-level", opt]),
+                format!("{skip} {skip}\n{skip}\n{skip}\n{skip} {take} {skip}\n"),
+                "{op} at O{opt}"
+            );
+        }
+    }
+}
+
+#[test]
+fn short_circuit_taken_panic_ends_the_program() {
+    for (op, skip, take) in [
+        ("and", "false", "true"),
+        ("&&", "false", "true"),
+        ("or", "true", "false"),
+        ("||", "true", "false"),
+    ] {
+        let source = r##"fn f(a :: Bool) -> Bool do
+  a OP panic("taken rhs")
+end
+fn main() do
+  println("#{f(SKIP)}")
+  println("#{f(TAKE)}")
+  println("after")
+end
+"##
+        .replace("OP", op)
+        .replace("SKIP", skip)
+        .replace("TAKE", take);
+        for opt in ["0", "2"] {
+            let (_guard, project_dir) = project(&source);
+            let build = meshc_build(&project_dir, &["--opt-level", opt])
+                .output()
+                .unwrap();
+            assert!(build.status.success(), "{op} at O{opt}: {}", stderr(&build));
+            let run = Command::new(project_dir.join("project")).output().unwrap();
+            assert_eq!(
+                run.status.code(),
+                Some(101),
+                "{op} at O{opt}: {}",
+                stderr(&run)
+            );
+            assert_eq!(String::from_utf8_lossy(&run.stdout), format!("{skip}\n"));
+            assert!(
+                stderr(&run).contains("[R0001] Error: taken rhs"),
+                "{}",
+                stderr(&run)
+            );
+        }
+    }
+}
+
+#[test]
+fn short_circuit_return_break_and_continue_only_when_taken() {
+    for (op, skip, take) in [
+        ("and", "false", "true"),
+        ("&&", "false", "true"),
+        ("or", "true", "false"),
+        ("||", "true", "false"),
+    ] {
+        let source = r##"fn early(a :: Bool) -> Int do
+  let _ = a OP (return 42)
+  7
+end
+fn partial(a :: Bool, b :: Bool) -> Int do
+  let r = a OP (if b do return 42 else TAKE end)
+  if r do 1 else 0 end
+end
+fn partial_skip(a :: Bool, b :: Bool) -> Int do
+  let r = a OP (if b do return 42 else SKIP end)
+  if r do 1 else 0 end
+end
+fn compound(a :: Bool, b :: Bool) -> Int do
+  let _ = a OP (if b do return 42 else return 43 end)
+  7
+end
+fn mark(b :: Bool) -> Bool do
+  println("effect")
+  b
+end
+fn main() do
+  println("#{early(SKIP)} #{early(TAKE)}")
+  println("#{partial(SKIP, true)} #{partial(TAKE, false)} #{partial(TAKE, true)}")
+  println("#{partial_skip(TAKE, false)} #{partial_skip(TAKE, true)}")
+  println("#{compound(SKIP, true)} #{compound(TAKE, true)} #{compound(TAKE, false)}")
+  for a in [SKIP, TAKE, SKIP] do
+    let _ = a OP break
+    println("before break")
+  end
+  for a in [SKIP, TAKE, SKIP] do
+    let _ = a OP continue
+    println("not continued")
+  end
+  println("#{SKIP OP mark(TAKE)}")
+  println("#{TAKE OP mark(SKIP)}")
+end
+"##
+        .replace("OP", op)
+        .replace("SKIP", skip)
+        .replace("TAKE", take);
+        let (skipped, taken) = if skip == "false" { (0, 1) } else { (1, 0) };
+        for opt in ["0", "2"] {
+            assert_eq!(
+                compile_and_run_with(&source, &["--opt-level", opt]),
+                format!(
+                    "7 42\n{skipped} {taken} 42\n{skipped} 42\n7 42 43\nbefore break\nnot continued\nnot continued\n{skip}\neffect\n{skip}\n"
+                ),
+                "{op} at O{opt}"
+            );
+        }
+    }
+}
+
 /// A resource's scope that ends in a receive whose every arm panics has
 /// no way out to release the resource at: nothing is appended after it.
 #[test]
