@@ -8,8 +8,8 @@
 use mesh_common::work_control::{WorkControl, WorkStopped};
 use mesh_diagnostics::SourceFile;
 use mesh_lsp::{
-    DeepSnapshot, DeepValidator, SourceCoverage, SourceStop, SourceValidator, SourceWork,
-    ValidationOutcome,
+    DeepSnapshot, DeepValidation, DeepValidator, SourceCoverage, SourceStop, SourceValidator,
+    SourceWork, ValidationOutcome,
 };
 use mesh_pkg::frontend::{self, Analysis, FrozenCheckError, FrozenStage, FrozenTarget};
 use mesh_pkg::project::snapshot::{CaptureError, FrozenProject};
@@ -92,7 +92,7 @@ impl DeepValidator for Validator {
         &self,
         snapshot: &DeepSnapshot,
         work: &WorkControl<'_>,
-    ) -> Result<ValidationOutcome, WorkStopped> {
+    ) -> Result<DeepValidation, WorkStopped> {
         let mut overlays = std::collections::BTreeMap::new();
         for source in &snapshot.overlays {
             work.charge(1)?;
@@ -159,11 +159,8 @@ impl DeepValidator for Validator {
     }
 }
 
-fn incomplete_capture(message: &'static str) -> ValidationOutcome {
-    ValidationOutcome {
-        diagnostics: vec![],
-        coverage: SourceCoverage::Partial(message),
-    }
+fn incomplete_capture(message: &'static str) -> DeepValidation {
+    DeepValidation::incomplete(SourceCoverage::Partial(message))
 }
 
 fn stopped(reason: SourceStop) -> ValidationOutcome {
@@ -271,7 +268,7 @@ mod tests {
         assert_eq!(snapshot.dependency_roots, vec![dep.clone()]);
         let check = |snapshot: &DeepSnapshot, expected| {
             let outcome = Validator.validate(snapshot, &work()).unwrap();
-            assert!(outcome.diagnostics.is_empty());
+            assert!(outcome.phases.is_empty());
             assert_eq!(outcome.coverage, SourceCoverage::Partial(expected));
         };
         let registered = "Deep diagnostics incomplete: frozen original-entry and path dependency file modules registered and source, dependency and law inputs revalidated; parsing, graph linking, type checking, MIR and native proof checks not run.";

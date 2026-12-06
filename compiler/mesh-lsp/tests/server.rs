@@ -513,7 +513,9 @@ async fn a_bool_comparison_is_a_preferred_quick_fix_to_the_value() {
 async fn deep_project_worker_does_not_block_frontend_and_rejects_old_generation() {
     use mesh_common::work_control::{WorkControl, WorkStopped};
     use mesh_diagnostics::{Code, Diagnostic, SourceFile};
-    use mesh_lsp::{DeepSnapshot, DeepValidator, SourceCoverage, ValidationOutcome};
+    use mesh_lsp::{
+        DeepPhase, DeepPhaseOutcome, DeepSnapshot, DeepValidation, DeepValidator, SourceCoverage,
+    };
     use std::sync::{mpsc, Arc};
 
     struct Barrier {
@@ -525,7 +527,7 @@ async fn deep_project_worker_does_not_block_frontend_and_rejects_old_generation(
             &self,
             snapshot: &DeepSnapshot,
             work: &WorkControl<'_>,
-        ) -> Result<ValidationOutcome, WorkStopped> {
+        ) -> Result<DeepValidation, WorkStopped> {
             let source = &snapshot.overlays[0];
             let (release, gate) = mpsc::channel();
             self.starts
@@ -548,12 +550,17 @@ async fn deep_project_worker_does_not_block_frontend_and_rejects_old_generation(
             };
             self.stops.send((snapshot.generation, stop)).unwrap();
             stop?;
-            Ok(ValidationOutcome {
-                diagnostics: vec![Diagnostic::in_file(
-                    Code::ExportSymbolCollision,
-                    &SourceFile::new(&source.path, source.text.as_ref()),
-                    "fake diagnostic-only finding",
-                )],
+            Ok(DeepValidation {
+                read_set: None,
+                phases: vec![DeepPhaseOutcome {
+                    phase: DeepPhase::PrepareProject,
+                    diagnostics: vec![Diagnostic::in_file(
+                        Code::ExportSymbolCollision,
+                        &SourceFile::new(&source.path, source.text.as_ref()),
+                        "fake diagnostic-only finding",
+                    )],
+                    coverage: SourceCoverage::Partial("fake deep coverage, no proof verdict"),
+                }],
                 coverage: SourceCoverage::Partial("fake deep coverage, no proof verdict"),
             })
         }
@@ -663,7 +670,10 @@ async fn deep_project_worker_does_not_block_frontend_and_rejects_old_generation(
 async fn dependency_overlay_edits_and_close_fan_out_to_all_reading_projects() {
     use mesh_common::work_control::{WorkControl, WorkStopped};
     use mesh_diagnostics::{Code, Diagnostic, SourceFile};
-    use mesh_lsp::{DeepSnapshot, DeepValidator, OverlayScope, SourceCoverage, ValidationOutcome};
+    use mesh_lsp::{
+        DeepPhase, DeepPhaseOutcome, DeepSnapshot, DeepValidation, DeepValidator, OverlayScope,
+        SourceCoverage,
+    };
     use std::path::PathBuf;
     use std::sync::{mpsc, Arc};
 
@@ -684,7 +694,7 @@ async fn dependency_overlay_edits_and_close_fan_out_to_all_reading_projects() {
             &self,
             snapshot: &DeepSnapshot,
             work: &WorkControl<'_>,
-        ) -> Result<ValidationOutcome, WorkStopped> {
+        ) -> Result<DeepValidation, WorkStopped> {
             let (release, gate) = mpsc::channel();
             let helper = snapshot
                 .overlays
@@ -723,8 +733,13 @@ async fn dependency_overlay_edits_and_close_fan_out_to_all_reading_projects() {
             } else {
                 vec![]
             };
-            Ok(ValidationOutcome {
-                diagnostics,
+            Ok(DeepValidation {
+                read_set: None,
+                phases: vec![DeepPhaseOutcome {
+                    phase: DeepPhase::PrepareProject,
+                    diagnostics,
+                    coverage: SourceCoverage::Partial("fake deep phase"),
+                }],
                 coverage: SourceCoverage::Partial("fake deep phase"),
             })
         }
@@ -920,7 +935,8 @@ async fn did_save_and_root_lock_watch_advance_deep_generation_without_did_change
     use mesh_common::work_control::{WorkControl, WorkStopped};
     use mesh_diagnostics::{Code, Diagnostic, SourceFile};
     use mesh_lsp::{
-        DeepSnapshot, DeepValidator, OpenSource, OverlayScope, SourceCoverage, ValidationOutcome,
+        DeepPhase, DeepPhaseOutcome, DeepSnapshot, DeepValidation, DeepValidator, OpenSource,
+        OverlayScope, SourceCoverage,
     };
     use mesh_pkg::lockfile::{LockedPackage, Lockfile};
     use std::sync::{mpsc, Arc};
@@ -939,7 +955,7 @@ async fn did_save_and_root_lock_watch_advance_deep_generation_without_did_change
             &self,
             snapshot: &DeepSnapshot,
             work: &WorkControl<'_>,
-        ) -> Result<ValidationOutcome, WorkStopped> {
+        ) -> Result<DeepValidation, WorkStopped> {
             let (release, gate) = mpsc::channel();
             self.starts
                 .send(Started {
@@ -991,8 +1007,13 @@ async fn did_save_and_root_lock_watch_advance_deep_generation_without_did_change
                     )
                 })
                 .collect();
-            Ok(ValidationOutcome {
-                diagnostics,
+            Ok(DeepValidation {
+                read_set: None,
+                phases: vec![DeepPhaseOutcome {
+                    phase: DeepPhase::PrepareProject,
+                    diagnostics,
+                    coverage: SourceCoverage::Partial("fake saved-input phase"),
+                }],
                 coverage: SourceCoverage::Partial("fake saved-input phase"),
             })
         }
@@ -1165,4 +1186,333 @@ async fn did_save_and_root_lock_watch_advance_deep_generation_without_did_change
     })
     .await
     .expect("ordinary save, lock and manifest routing and shutdown finish");
+}
+
+#[tokio::test]
+async fn deep_phase_closed_file_and_manifest_anchor_publish_dedup_and_clear_on_close() {
+    use mesh_common::{
+        span::Span,
+        work_control::{WorkControl, WorkStopped},
+    };
+    use mesh_diagnostics::{Code, Diagnostic, SourceFile};
+    use mesh_lsp::{
+        CapturedSource, CapturedSourceOrigin, DeepPhase, DeepPhaseOutcome, DeepReadSet,
+        DeepSnapshot, DeepValidation, DeepValidator, OverlayScope, ProjectAnchor, SourceCoverage,
+        SourceValidator, SourceWork, ValidationOutcome,
+    };
+    use mesh_pkg::frontend::Analysis;
+    use mesh_pkg::lockfile::{LockedPackage, Lockfile};
+    use std::{
+        path::PathBuf,
+        sync::{mpsc, Arc},
+    };
+
+    const MANIFEST: &str = "# proj 😀\n[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ndep = { path = \"../dep\" }\n";
+    const LAW: &str = "# note 😃\nlaw identity(n :: Int) -> Int do n end\n";
+    const UPDATED: &str = "# note 😃\nlaw identity(n :: Int) -> Int do n + 0 end\n";
+    const FLAGS: &str = "# note 😃\npub fn flags() -> Int do 1 end\n";
+    const HELPER: &str = "# note 😃\npub fn helper() -> Int do 1 end\n";
+    const COVERAGE: SourceCoverage = SourceCoverage::Partial("fake ordinary phase");
+    struct Fast;
+    impl SourceValidator for Fast {
+        fn prepare(&self, _: &Analysis, _: &SourceWork) -> ValidationOutcome {
+            ValidationOutcome {
+                diagnostics: vec![],
+                coverage: COVERAGE,
+            }
+        }
+        fn law_syntax(&self, _: &SourceFile, _: &SourceWork) -> ValidationOutcome {
+            ValidationOutcome {
+                diagnostics: vec![],
+                coverage: COVERAGE,
+            }
+        }
+    }
+    struct Barrier {
+        starts: tokio::sync::mpsc::UnboundedSender<(u64, mpsc::Sender<()>)>,
+        stops: tokio::sync::mpsc::UnboundedSender<(u64, Result<(), WorkStopped>)>,
+        dep: PathBuf,
+    }
+    impl DeepValidator for Barrier {
+        fn validate(
+            &self,
+            snapshot: &DeepSnapshot,
+            work: &WorkControl<'_>,
+        ) -> Result<DeepValidation, WorkStopped> {
+            let (release, gate) = mpsc::channel();
+            self.starts.send((snapshot.generation, release)).unwrap();
+            let stop = loop {
+                if let Err(reason) = work.checkpoint() {
+                    break Err(reason);
+                }
+                match gate.recv_timeout(Duration::from_millis(2)) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break work.checkpoint(),
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                }
+            };
+            self.stops.send((snapshot.generation, stop)).unwrap();
+            stop?;
+            let flags_path = snapshot.root.join("flags.mpl");
+            let law_path = snapshot.root.join("keep.law");
+            let manifest_path = snapshot.root.join("mesh.toml");
+            let helper_path = self.dep.join("helper.mpl");
+            let mut sources: Vec<_> = snapshot
+                .overlays
+                .iter()
+                .map(|source| CapturedSource {
+                    path: source.path.clone(),
+                    scope: source.scope.clone(),
+                    origin: CapturedSourceOrigin::Overlay,
+                    text: source.text.clone(),
+                })
+                .collect();
+            for (path, scope, text) in [
+                (flags_path.clone(), OverlayScope::Root, FLAGS),
+                (manifest_path.clone(), OverlayScope::Root, MANIFEST),
+                (
+                    helper_path.clone(),
+                    OverlayScope::PathDependency {
+                        package_root: self.dep.clone(),
+                    },
+                    HELPER,
+                ),
+            ] {
+                if !sources.iter().any(|source| source.path == path) {
+                    sources.push(CapturedSource {
+                        path,
+                        scope,
+                        origin: CapturedSourceOrigin::SavedDisk,
+                        text: text.into(),
+                    });
+                }
+            }
+            let file = |path: &PathBuf| {
+                let source = sources.iter().find(|source| &source.path == path).unwrap();
+                SourceFile::new(&source.path, source.text.clone())
+            };
+            let flags = file(&flags_path);
+            let law = file(&law_path);
+            let helper = file(&helper_path);
+            let span = Span::new(7, 11);
+            let anchor = Diagnostic::new(Code::ArtifactEntryMissing, "fake manifest finding");
+            let root =
+                Diagnostic::in_file(Code::LawFalsified, &flags, "fake root finding").at(span, "");
+            let written = Diagnostic::in_file(Code::LawFalsified, &law, "fake law finding")
+                .at(span, "")
+                .with_label_in(&flags, span, "root flags")
+                .with_label_in(&helper, span, "dependency helper");
+            Ok(DeepValidation {
+                read_set: Some(DeepReadSet {
+                    project_anchor: Some(ProjectAnchor::Manifest {
+                        path: manifest_path,
+                        text: MANIFEST.into(),
+                    }),
+                    sources,
+                    revalidated: true,
+                }),
+                phases: vec![
+                    DeepPhaseOutcome {
+                        phase: DeepPhase::PrepareProject,
+                        diagnostics: vec![anchor.clone(), root],
+                        coverage: COVERAGE,
+                    },
+                    DeepPhaseOutcome {
+                        phase: DeepPhase::StandaloneNativeVerify,
+                        diagnostics: vec![anchor, written],
+                        coverage: COVERAGE,
+                    },
+                ],
+                coverage: COVERAGE,
+            })
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let app = base.join("app");
+    let dep = base.join("dep");
+    fs::create_dir(&app).unwrap();
+    fs::create_dir(&dep).unwrap();
+    fs::write(app.join("mesh.toml"), MANIFEST).unwrap();
+    fs::write(
+        dep.join("mesh.toml"),
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(app.join("main.mpl"), "fn main() do nil end\n").unwrap();
+    fs::write(app.join("keep.law"), LAW).unwrap();
+    fs::write(app.join("flags.mpl"), FLAGS).unwrap();
+    fs::write(dep.join("helper.mpl"), HELPER).unwrap();
+    Lockfile::new(vec![LockedPackage {
+        name: "dep".into(),
+        version: String::new(),
+        source: "../dep".into(),
+        revision: "local".into(),
+        sha256: None,
+    }])
+    .write(&app.join("mesh.lock"))
+    .unwrap();
+    let uri = |path| Url::from_file_path(path).unwrap();
+    let keep = uri(app.join("keep.law"));
+    let flags = uri(app.join("flags.mpl"));
+    let manifest = uri(app.join("mesh.toml"));
+    let helper = uri(dep.join("helper.mpl"));
+    let (starts, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let (stops, mut stopped) = tokio::sync::mpsc::unbounded_channel();
+    let validator = Arc::new(Barrier { starts, stops, dep });
+    let mut client = Client::start_with(move |client| {
+        mesh_lsp::server::MeshBackend::with_validators(
+            client,
+            Some(Arc::new(Fast)),
+            Some(validator),
+        )
+    });
+    let range = json!({"start":{"line":0,"character":7},"end":{"line":0,"character":9}});
+    let anchor_range = json!({"start":{"line":0,"character":0},"end":{"line":0,"character":9}});
+    let check = |p: &Value, uri: &Url, version: Option<i32>, code: &str, range: &Value| {
+        assert_eq!(p["uri"], uri.as_str());
+        if let Some(version) = version {
+            assert_eq!(p["version"], version);
+        } else {
+            assert!(p.get("version").is_none(), "{p}");
+        }
+        assert_eq!(p["diagnostics"].as_array().unwrap().len(), 1, "{p}");
+        assert_eq!(p["diagnostics"][0]["code"], code);
+        assert_eq!(&p["diagnostics"][0]["range"], range);
+    };
+    let clear = |p: &Value, uri: &Url, version: Option<i32>| {
+        assert_eq!(p["uri"], uri.as_str());
+        if let Some(version) = version {
+            assert_eq!(p["version"], version);
+        } else {
+            assert!(p.get("version").is_none(), "{p}");
+        }
+        assert_eq!(p["diagnostics"], json!([]));
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        client
+            .request("initialize", json!({"capabilities": {}}))
+            .await;
+        client.notify("initialized", json!({})).await;
+        open(&mut client, keep.as_str(), 1, LAW).await;
+        clear(&published(&mut client).await, &keep, Some(1));
+        let (first, gate) = started.recv().await.unwrap();
+        gate.send(()).unwrap();
+        assert_eq!(stopped.recv().await.unwrap(), (first, Ok(())));
+        check(&published(&mut client).await, &flags, None, "V0001", &range);
+        let law = published(&mut client).await;
+        check(&law, &keep, Some(1), "V0001", &range);
+        let related = law["diagnostics"][0]["relatedInformation"]
+            .as_array()
+            .unwrap();
+        assert_eq!(related.len(), 2);
+        for (label, uri) in related.iter().zip([&flags, &helper]) {
+            assert_eq!(label["location"]["uri"], uri.as_str());
+            assert_eq!(label["location"]["range"], range);
+        }
+        check(
+            &published(&mut client).await,
+            &manifest,
+            None,
+            "B0302",
+            &anchor_range,
+        );
+
+        // Opening a formerly closed primary invalidates the whole generation;
+        // the open URI must wait for the versioned fast result, not a closed clear.
+        open(&mut client, flags.as_str(), 1, FLAGS).await;
+        clear(&published(&mut client).await, &keep, Some(1));
+        clear(&published(&mut client).await, &manifest, None);
+        clear(&published(&mut client).await, &flags, Some(1));
+        let (second, _second_gate) = started.recv().await.unwrap();
+        assert!(second > first);
+        change(&mut client, keep.as_str(), 2, UPDATED).await;
+        clear(&published(&mut client).await, &keep, Some(2));
+        assert_eq!(
+            stopped.recv().await.unwrap(),
+            (second, Err(WorkStopped::Cancelled))
+        );
+        let (third, gate) = started.recv().await.unwrap();
+        assert!(third > second);
+        gate.send(()).unwrap();
+        assert_eq!(stopped.recv().await.unwrap(), (third, Ok(())));
+        check(
+            &published(&mut client).await,
+            &flags,
+            Some(1),
+            "V0001",
+            &range,
+        );
+        check(
+            &published(&mut client).await,
+            &keep,
+            Some(2),
+            "V0001",
+            &range,
+        );
+        check(
+            &published(&mut client).await,
+            &manifest,
+            None,
+            "B0302",
+            &anchor_range,
+        );
+
+        // After the current generation republishes the manifest, an ordinary
+        // edit clears that live anchor immediately, before the next barrier.
+        // The previous mid-barrier edit could not repeat an already-sent clear.
+        change(&mut client, keep.as_str(), 3, LAW).await;
+        clear(&published(&mut client).await, &flags, Some(1));
+        clear(&published(&mut client).await, &manifest, None);
+        clear(&published(&mut client).await, &keep, Some(3));
+        let (fourth, gate) = started.recv().await.unwrap();
+        assert!(fourth > third);
+        gate.send(()).unwrap();
+        assert_eq!(stopped.recv().await.unwrap(), (fourth, Ok(())));
+        check(
+            &published(&mut client).await,
+            &flags,
+            Some(1),
+            "V0001",
+            &range,
+        );
+        check(
+            &published(&mut client).await,
+            &keep,
+            Some(3),
+            "V0001",
+            &range,
+        );
+        check(
+            &published(&mut client).await,
+            &manifest,
+            None,
+            "B0302",
+            &anchor_range,
+        );
+
+        client
+            .notify(
+                "textDocument/didClose",
+                json!({"textDocument":{"uri":flags}}),
+            )
+            .await;
+        clear(&published(&mut client).await, &flags, None);
+        clear(&published(&mut client).await, &keep, Some(3));
+        clear(&published(&mut client).await, &manifest, None);
+        client
+            .notify(
+                "textDocument/didClose",
+                json!({"textDocument":{"uri":keep}}),
+            )
+            .await;
+        clear(&published(&mut client).await, &keep, None);
+        assert!(client.request("shutdown", json!(null)).await.is_null());
+        client.notify("exit", json!(null)).await;
+    })
+    .await
+    .expect("ordinary phase publication and shutdown complete");
+    assert_eq!(fs::read_to_string(app.join("keep.law")).unwrap(), LAW);
+    assert_eq!(fs::read_to_string(app.join("flags.mpl")).unwrap(), FLAGS);
+    assert_eq!(fs::read_to_string(app.join("mesh.toml")).unwrap(), MANIFEST);
 }

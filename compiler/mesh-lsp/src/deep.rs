@@ -1,7 +1,7 @@
 //! One independently scheduled, cooperative diagnostic job per project.
 
-use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Condvar, Mutex,
@@ -15,7 +15,9 @@ use tower_lsp::lsp_types::Url;
 
 use crate::analysis::DocumentKind;
 use crate::diagnostics::PublishedDiagnostic;
-use crate::{SourceCoverage, ValidationOutcome};
+use crate::SourceCoverage;
+use mesh_common::span::Span;
+use mesh_diagnostics::{Diagnostic, SourceFile};
 
 const DEBOUNCE: Duration = Duration::from_millis(300);
 const DEADLINE: Duration = Duration::from_millis(750);
@@ -61,6 +63,67 @@ pub struct OpenSource {
     pub text: Arc<str>,
 }
 
+/// Independently owned diagnostic phase, ordered for deterministic publication.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DeepPhase {
+    PrepareProject,
+    PrepareTest(PathBuf),
+    StandaloneNativeVerify,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapturedSourceOrigin {
+    Overlay,
+    SavedDisk,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapturedSource {
+    pub path: PathBuf,
+    pub scope: OverlayScope,
+    pub origin: CapturedSourceOrigin,
+    pub text: Arc<str>,
+}
+
+/// Root manifest anchor for fileless diagnostics, never an arbitrary focus file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProjectAnchor {
+    Manifest { path: PathBuf, text: Arc<str> },
+    UnreadManifest { path: PathBuf },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeepReadSet {
+    pub project_anchor: Option<ProjectAnchor>,
+    pub sources: Vec<CapturedSource>,
+    /// Whether post-computation revalidation of the captured inputs succeeded.
+    pub revalidated: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct DeepPhaseOutcome {
+    pub phase: DeepPhase,
+    pub diagnostics: Vec<Diagnostic>,
+    pub coverage: SourceCoverage,
+}
+
+#[derive(Clone, Debug)]
+pub struct DeepValidation {
+    pub read_set: Option<DeepReadSet>,
+    pub phases: Vec<DeepPhaseOutcome>,
+    pub coverage: SourceCoverage,
+}
+
+impl DeepValidation {
+    pub fn incomplete(coverage: SourceCoverage) -> Self {
+        Self {
+            read_set: None,
+            phases: Vec::new(),
+            coverage,
+        }
+    }
+}
+
 /// The worker owns its frozen inputs and exposes only diagnostic output.
 /// Implementations must cooperate with the one job control. Do not reload
 /// project inputs, invoke commands, emit artifacts or start unchecked stages.
@@ -69,7 +132,7 @@ pub trait DeepValidator: Send + Sync {
         &self,
         snapshot: &DeepSnapshot,
         work: &WorkControl<'_>,
-    ) -> Result<ValidationOutcome, WorkStopped>;
+    ) -> Result<DeepValidation, WorkStopped>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,8 +141,16 @@ pub(crate) struct Intent {
     pub generation: u64,
 }
 
+#[derive(Default)]
+pub(crate) struct DeepPhaseDiagnostics {
+    pub coverage: Option<SourceCoverage>,
+    pub by_uri: BTreeMap<Url, Vec<PublishedDiagnostic>>,
+}
+
 pub(crate) struct DeepResult {
-    pub diagnostics: HashMap<Url, Vec<PublishedDiagnostic>>,
+    pub phases: BTreeMap<DeepPhase, DeepPhaseDiagnostics>,
+    pub open_primary_uris: BTreeSet<Url>,
+    pub closed_targets: BTreeMap<Url, PathBuf>,
     pub coverage: SourceCoverage,
     pub captured_overlays: Vec<(Url, u64)>,
     deadline: Option<Instant>,
@@ -88,7 +159,9 @@ pub(crate) struct DeepResult {
 impl DeepResult {
     pub fn incomplete(coverage: SourceCoverage) -> Self {
         Self {
-            diagnostics: HashMap::new(),
+            phases: BTreeMap::new(),
+            open_primary_uris: BTreeSet::new(),
+            closed_targets: BTreeMap::new(),
             coverage,
             captured_overlays: Vec::new(),
             deadline: None,
@@ -97,24 +170,24 @@ impl DeepResult {
 
     /// The publication lock can be contended after the worker sends a result.
     /// Never publish findings after the admitted job's absolute deadline.
-    pub fn before_publication(self) -> Self {
+    pub fn before_publication(mut self) -> Self {
         if self
             .deadline
             .is_some_and(|deadline| Instant::now() >= deadline)
-            && !matches!(
+        {
+            self.phases.clear();
+            self.open_primary_uris.clear();
+            self.closed_targets.clear();
+            if !matches!(
                 self.coverage,
                 SourceCoverage::Cancelled
                     | SourceCoverage::DeadlineExpired(_)
                     | SourceCoverage::BudgetExceeded(_)
-            )
-        {
-            Self {
-                captured_overlays: self.captured_overlays,
-                ..Self::stopped(WorkStopped::Deadline)
+            ) {
+                self.coverage = Self::stopped(WorkStopped::Deadline).coverage;
             }
-        } else {
-            self
         }
+        self
     }
 
     fn stopped(reason: WorkStopped) -> Self {
@@ -299,16 +372,165 @@ fn worker_loop(
     }
 }
 
-/// Admit primary findings and edits only in exact open root overlays.
-/// Related labels may refer to exact captured dependency overlays. Other
-/// findings and ambiguous aliases remain explicitly incomplete.
+fn nearest_package<'a>(snapshot: &'a DeepSnapshot, path: &Path) -> Option<&'a Path> {
+    std::iter::once(snapshot.root.as_path())
+        .chain(snapshot.dependency_roots.iter().map(PathBuf::as_path))
+        .filter(|root| path != *root && path.starts_with(root))
+        .max_by_key(|root| root.components().count())
+}
+
+const DEP_PRIMARY: &str =
+    "Deep diagnostics incomplete: dependency-primary findings are not yet admitted for cross-project publication.";
+const DIRTY_OPEN: &str =
+    "Deep diagnostics incomplete: open buffer differs from captured saved input.";
+const EXACT_SOURCE: &str = "Deep diagnostics incomplete: findings require exact captured sources.";
+const CLOSED_SOURCE: &str =
+    "Deep diagnostics incomplete: closed sources require a revalidated read set.";
+const EDIT_SOURCE: &str = "Deep diagnostics incomplete: edits must target exact open root sources.";
+const ANCHOR: &str =
+    "Deep diagnostics incomplete: fileless findings require a captured root manifest anchor.";
+const SPAN: &str = "Deep diagnostics incomplete: findings require valid source spans.";
+
+struct ReadView<'a> {
+    open: HashMap<&'a Path, &'a OpenSource>,
+    sources: HashMap<&'a Path, (&'a OverlayScope, &'a str)>,
+    anchor: Option<&'a ProjectAnchor>,
+    revalidated: bool,
+}
+
+#[derive(Default)]
+struct PhaseTargets {
+    open_primaries: BTreeSet<Url>,
+    closed: BTreeMap<Url, PathBuf>,
+}
+
+impl ReadView<'_> {
+    fn target(
+        &self,
+        path: &Path,
+        text: Option<&str>,
+        targets: &mut PhaseTargets,
+        primary: bool,
+    ) -> Result<(), &'static str> {
+        if let Some(open) = self.open.get(path) {
+            if text != Some(open.text.as_ref()) {
+                return Err(DIRTY_OPEN);
+            }
+            if primary {
+                targets.open_primaries.insert(open.uri.clone());
+            }
+            Ok(())
+        } else {
+            if !self.revalidated {
+                return Err(CLOSED_SOURCE);
+            }
+            let uri = Url::from_file_path(path).map_err(|_| EXACT_SOURCE)?;
+            targets.closed.insert(uri, path.to_path_buf());
+            Ok(())
+        }
+    }
+
+    fn source(
+        &self,
+        file: &SourceFile,
+        targets: &mut PhaseTargets,
+        primary: bool,
+        edit: bool,
+    ) -> Result<(), &'static str> {
+        let (scope, text) = self.sources.get(file.path()).ok_or(EXACT_SOURCE)?;
+        if primary && **scope != OverlayScope::Root {
+            return Err(DEP_PRIMARY);
+        }
+        if edit && (**scope != OverlayScope::Root || !self.open.contains_key(file.path())) {
+            return Err(EDIT_SOURCE);
+        }
+        if file.text() != Some(*text)
+            || self
+                .open
+                .get(file.path())
+                .is_some_and(|open| &open.scope != *scope)
+        {
+            return Err(EXACT_SOURCE);
+        }
+        self.target(file.path(), Some(text), targets, primary)?;
+        Ok(())
+    }
+
+    fn map(
+        &self,
+        diagnostic: &Diagnostic,
+        targets: &mut PhaseTargets,
+    ) -> Result<HashMap<Url, Vec<PublishedDiagnostic>>, &'static str> {
+        let valid_span = |file: &SourceFile, span: Span| {
+            span.start <= span.end
+                && file
+                    .text()
+                    .is_some_and(|text| span.end as usize <= text.len())
+        };
+        if diagnostic.span().is_none() && diagnostic.line().is_some() {
+            return Err(SPAN);
+        }
+        let anchor = if let Some(file) = diagnostic.file() {
+            self.source(file, targets, true, false)?;
+            if diagnostic
+                .span()
+                .is_some_and(|span| !valid_span(file, span))
+            {
+                return Err(SPAN);
+            }
+            file.clone()
+        } else {
+            if !self.revalidated || diagnostic.span().is_some() {
+                return Err(ANCHOR);
+            }
+            let file = match self.anchor.ok_or(ANCHOR)? {
+                ProjectAnchor::Manifest { path, text } => SourceFile::new(path, text.clone()),
+                ProjectAnchor::UnreadManifest { path } => SourceFile::unread(path),
+            };
+            self.target(file.path(), file.text(), targets, true)?;
+            file
+        };
+        for label in diagnostic.labels() {
+            let file = label.file().or_else(|| diagnostic.file()).ok_or(ANCHOR)?;
+            self.source(file, targets, false, false)?;
+            if !valid_span(file, label.span()) {
+                return Err(SPAN);
+            }
+        }
+        for edit in diagnostic.edits() {
+            let file = edit.file().or_else(|| diagnostic.file()).ok_or(ANCHOR)?;
+            self.source(file, targets, false, true)?;
+            let span = edit.span();
+            if file
+                .text()
+                .and_then(|text| text.get(span.start as usize..span.end as usize))
+                .is_none()
+            {
+                return Err(SPAN);
+            }
+        }
+        // All referenced paths have already been checked against the read view.
+        let uri_for = |path: &Path| {
+            self.open
+                .get(path)
+                .map(|source| source.uri.clone())
+                .or_else(|| Url::from_file_path(path).ok())
+        };
+        Ok(crate::diagnostics::by_uri(
+            std::slice::from_ref(diagnostic),
+            &anchor,
+            &uri_for,
+        ))
+    }
+}
+
+/// Validate the owned read view once, then admit each phase independently.
+/// No capture or filesystem reads occur while mapping diagnostic locations.
 pub(crate) fn validate_snapshot(
     snapshot: &DeepSnapshot,
     validator: &dyn DeepValidator,
     work: &WorkControl<'_>,
 ) -> Result<DeepResult, WorkStopped> {
-    use mesh_diagnostics::SourceFile;
-
     let captured_overlays: Vec<_> = snapshot
         .overlays
         .iter()
@@ -318,66 +540,167 @@ pub(crate) fn validate_snapshot(
         captured_overlays: captured_overlays.clone(),
         ..DeepResult::incomplete(coverage)
     };
-    let mut paths = HashMap::new();
+    let invalid = |message| incomplete(SourceCoverage::Partial(message));
+    let mut open = HashMap::new();
     for source in &snapshot.overlays {
         work.charge(1)?;
-        if paths.insert(source.path.as_path(), source).is_some() {
-            return Ok(incomplete(SourceCoverage::Partial(
+        if open.insert(source.path.as_path(), source).is_some() {
+            return Ok(invalid(
                 "Deep diagnostics incomplete: open source aliases need a frozen project read view.",
-            )));
+            ));
         }
     }
-    let outcome = validator.validate(snapshot, work)?;
-    // Never map stopped findings to the current editor text.
+    let deps: BTreeSet<_> = snapshot.dependency_roots.iter().collect();
+    if deps.len() != snapshot.dependency_roots.len() || deps.contains(&snapshot.root) {
+        return Ok(invalid(
+            "Deep diagnostics incomplete: inconsistent dependency roots.",
+        ));
+    }
+
+    let validation = validator.validate(snapshot, work)?;
     work.checkpoint()?;
-    if matches!(
-        outcome.coverage,
-        SourceCoverage::Cancelled
-            | SourceCoverage::DeadlineExpired(_)
-            | SourceCoverage::BudgetExceeded(_)
-    ) {
-        return Ok(incomplete(outcome.coverage));
-    }
-    let mut diagnostics = HashMap::<Url, Vec<PublishedDiagnostic>>::new();
-    let exact = |file: &SourceFile, root_only: bool| {
-        paths.get(file.path()).is_some_and(|source| {
-            (!root_only || source.scope == OverlayScope::Root)
-                && file.text() == Some(source.text.as_ref())
-        })
-    };
-    let uri_for = |path: &std::path::Path| paths.get(path).map(|source| source.uri.clone());
-    for diagnostic in outcome.diagnostics {
-        work.charge(1)?;
-        let Some(file) = diagnostic.file().filter(|file| exact(file, true)) else {
-            return Ok(incomplete(SourceCoverage::Partial(
-                "Deep diagnostics incomplete: findings require an exact open root source.",
-            )));
-        };
-        if diagnostic
-            .labels()
+    if validation.coverage == SourceCoverage::Cancelled
+        || validation
+            .phases
             .iter()
-            .filter_map(|label| label.file())
-            .any(|file| !exact(file, false))
-            || diagnostic
-                .edits()
-                .iter()
-                .filter_map(|edit| edit.file())
-                .any(|file| !exact(file, true))
-        {
-            return Ok(incomplete(SourceCoverage::Partial(
-                "Deep diagnostics incomplete: related sources must be exact open overlays and edits must target open root sources.",
-            )));
+            .any(|phase| phase.coverage == SourceCoverage::Cancelled)
+    {
+        return Ok(incomplete(SourceCoverage::Cancelled));
+    }
+    if matches!(
+        validation.coverage,
+        SourceCoverage::DeadlineExpired(_) | SourceCoverage::BudgetExceeded(_)
+    ) {
+        return Ok(incomplete(validation.coverage));
+    }
+    let mut view = ReadView {
+        open,
+        sources: HashMap::new(),
+        anchor: None,
+        revalidated: false,
+    };
+    if let Some(rs) = &validation.read_set {
+        view.revalidated = rs.revalidated;
+        view.anchor = rs.project_anchor.as_ref();
+        for source in &rs.sources {
+            work.charge(1)?;
+            let package = nearest_package(snapshot, &source.path);
+            let owned = match &source.scope {
+                OverlayScope::Root => package == Some(snapshot.root.as_path()),
+                OverlayScope::PathDependency { package_root } => {
+                    snapshot.dependency_roots_complete
+                        && deps.contains(package_root)
+                        && package == Some(package_root.as_path())
+                }
+            };
+            let origin_matches = source.origin == CapturedSourceOrigin::SavedDisk
+                || view
+                    .open
+                    .get(source.path.as_path())
+                    .is_some_and(|open| open.scope == source.scope && open.text == source.text);
+            if !source.path.is_absolute()
+                || Url::from_file_path(&source.path).is_err()
+                || !owned
+                || !origin_matches
+                || view
+                    .sources
+                    .insert(&source.path, (&source.scope, &source.text))
+                    .is_some()
+            {
+                return Ok(invalid(
+                    "Deep diagnostics incomplete: inconsistent captured read set.",
+                ));
+            }
         }
-        for (uri, ds) in crate::diagnostics::by_uri(&[diagnostic.clone()], file, &uri_for) {
-            diagnostics.entry(uri).or_default().extend(ds);
+        if let Some(anchor) = view.anchor {
+            let (path, consistent) = match anchor {
+                ProjectAnchor::Manifest { path, text } => (
+                    path,
+                    view.sources
+                        .get(path.as_path())
+                        .is_none_or(|(scope, saved)| {
+                            **scope == OverlayScope::Root && *saved == text.as_ref()
+                        }),
+                ),
+                ProjectAnchor::UnreadManifest { path } => {
+                    (path, !view.sources.contains_key(path.as_path()))
+                }
+            };
+            if *path != snapshot.root.join("mesh.toml")
+                || Url::from_file_path(path).is_err()
+                || !consistent
+            {
+                return Ok(invalid(ANCHOR));
+            }
+        }
+    } else {
+        view.sources.extend(
+            view.open
+                .iter()
+                .map(|(&path, source)| (path, (&source.scope, source.text.as_ref()))),
+        );
+    }
+    let mut phases = BTreeMap::new();
+    for phase in &validation.phases {
+        if matches!(&phase.phase, DeepPhase::PrepareTest(path) if nearest_package(snapshot, path) != Some(snapshot.root.as_path()))
+            || phases.insert(phase.phase.clone(), phase).is_some()
+        {
+            return Ok(invalid(
+                "Deep diagnostics incomplete: inconsistent diagnostic phases.",
+            ));
         }
     }
-    Ok(DeepResult {
-        diagnostics,
-        coverage: outcome.coverage,
-        captured_overlays,
-        deadline: None,
-    })
+
+    let mut result = incomplete(validation.coverage);
+    let mut first_incomplete = None;
+    for (key, phase) in phases {
+        let mut mapped = DeepPhaseDiagnostics {
+            coverage: Some(phase.coverage),
+            ..Default::default()
+        };
+        let mut targets = PhaseTargets::default();
+        if matches!(
+            phase.coverage,
+            SourceCoverage::DeadlineExpired(_) | SourceCoverage::BudgetExceeded(_)
+        ) {
+            first_incomplete.get_or_insert(phase.coverage);
+        } else {
+            let mut failed = None;
+            for diagnostic in &phase.diagnostics {
+                work.charge(1)?;
+                match view.map(diagnostic, &mut targets) {
+                    Ok(grouped) => {
+                        for (uri, diagnostics) in grouped {
+                            let existing = mapped.by_uri.entry(uri).or_default();
+                            for diagnostic in diagnostics {
+                                if !existing.iter().any(|prior| prior.lsp == diagnostic.lsp) {
+                                    existing.push(diagnostic);
+                                }
+                            }
+                        }
+                    }
+                    Err(message) => {
+                        failed = Some(SourceCoverage::Partial(message));
+                        break;
+                    }
+                }
+            }
+            if let Some(coverage) = failed {
+                mapped.by_uri.clear();
+                mapped.coverage = Some(coverage);
+                first_incomplete.get_or_insert(coverage);
+            } else {
+                result.open_primary_uris.extend(targets.open_primaries);
+                result.closed_targets.extend(targets.closed);
+            }
+        }
+        result.phases.insert(key, mapped);
+    }
+    if let Some(coverage) = first_incomplete {
+        result.coverage = coverage;
+    }
+    work.checkpoint()?;
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -409,9 +732,14 @@ mod tests {
                 &self,
                 _: &DeepSnapshot,
                 _: &WorkControl<'_>,
-            ) -> Result<ValidationOutcome, WorkStopped> {
-                Ok(ValidationOutcome {
-                    diagnostics: self.0.clone(),
+            ) -> Result<DeepValidation, WorkStopped> {
+                Ok(DeepValidation {
+                    read_set: None,
+                    phases: vec![DeepPhaseOutcome {
+                        phase: DeepPhase::PrepareProject,
+                        diagnostics: self.0.clone(),
+                        coverage: SourceCoverage::Partial("fake diagnostic-only phase"),
+                    }],
                     coverage: SourceCoverage::Partial("fake diagnostic-only phase"),
                 })
             }
@@ -477,8 +805,9 @@ mod tests {
                 .map(|source| (source.uri.clone(), source.text_generation))
                 .collect::<Vec<_>>()
         );
-        assert_eq!(accepted.diagnostics.len(), 1);
-        let diagnostic = &accepted.diagnostics[&snapshot.overlays[0].uri][0].lsp;
+        assert_eq!(accepted.phases[&DeepPhase::PrepareProject].by_uri.len(), 1);
+        let diagnostic =
+            &accepted.phases[&DeepPhase::PrepareProject].by_uri[&snapshot.overlays[0].uri][0].lsp;
         let range = Range::new(Position::new(0, 14), Position::new(0, 16));
         assert_eq!(diagnostic.range, range);
         let related = &diagnostic.related_information.as_ref().unwrap()[0];
@@ -502,7 +831,7 @@ mod tests {
             assert!(
                 matches!(result.coverage, SourceCoverage::Partial(message) if message != "fake diagnostic-only phase")
             );
-            assert!(result.diagnostics.is_empty());
+            assert!(result.phases.values().all(|phase| phase.by_uri.is_empty()));
             assert_eq!(result.captured_overlays, accepted.captured_overlays);
         }
 
@@ -524,7 +853,292 @@ mod tests {
         assert!(
             matches!(alias.coverage, SourceCoverage::Partial(message) if message.contains("aliases"))
         );
-        assert!(alias.diagnostics.is_empty());
+        assert!(alias.phases.is_empty());
+    }
+
+    #[test]
+    fn validate_snapshot_admits_phase_scoped_root_closed_related_and_manifest_anchor_and_fails_closed_dep_primary(
+    ) {
+        use mesh_diagnostics::{Applicability, Code};
+        use tower_lsp::lsp_types::{Position, Range};
+
+        struct Findings(DeepValidation);
+        impl DeepValidator for Findings {
+            fn validate(
+                &self,
+                _: &DeepSnapshot,
+                _: &WorkControl<'_>,
+            ) -> Result<DeepValidation, WorkStopped> {
+                Ok(self.0.clone())
+            }
+        }
+        const NOTICE: SourceCoverage = SourceCoverage::Partial("fake ordinary phase");
+        let base = std::env::temp_dir().join("deep-read-view");
+        let app = base.join("app");
+        let dep = base.join("dep");
+        let sub = app.join("libs/sub");
+        let law_text = "# note 😃\nlaw identity(n :: Int) -> Int do n end\n";
+        let module_text = "# note 😃\npub fn identity(n :: Int) -> Int do n end\n";
+        let manifest_text = "# proj 😀\n[package]\nname = \"app\"\nversion = \"0.1.0\"\n";
+        let law = SourceFile::new(app.join("keep.law"), law_text);
+        let flags = SourceFile::new(app.join("flags.mpl"), module_text);
+        let helper = SourceFile::new(dep.join("helper.mpl"), module_text);
+        let closed = SourceFile::new(dep.join("closed.mpl"), module_text);
+        let nested = SourceFile::new(sub.join("util.mpl"), module_text);
+        let manifest = SourceFile::new(app.join("mesh.toml"), manifest_text);
+        let parent_module = SourceFile::new(base.join("shared.mpl"), module_text);
+        let uri = |f: &SourceFile| Url::from_file_path(f.path()).unwrap();
+        let scope = |root: &Path| OverlayScope::PathDependency {
+            package_root: root.to_path_buf(),
+        };
+        let source = |file: &SourceFile, scope, origin| CapturedSource {
+            path: file.path().to_path_buf(),
+            scope,
+            origin,
+            text: file.text().unwrap().into(),
+        };
+        let overlay = |file: &SourceFile, scope, kind| OpenSource {
+            uri: uri(file),
+            path: file.path().to_path_buf(),
+            scope,
+            kind,
+            version: 1,
+            text_generation: 1,
+            text: file.text().unwrap().into(),
+        };
+        let mut snapshot = DeepSnapshot {
+            root: app.clone(),
+            generation: 1,
+            dependency_roots: vec![base.clone(), dep.clone(), sub.clone()],
+            dependency_roots_complete: true,
+            overlays: vec![
+                overlay(&law, OverlayScope::Root, DocumentKind::Law),
+                overlay(&helper, scope(&dep), DocumentKind::Mesh),
+            ],
+        };
+        let read_set = DeepReadSet {
+            project_anchor: Some(ProjectAnchor::Manifest {
+                path: manifest.path().to_path_buf(),
+                text: manifest_text.into(),
+            }),
+            sources: vec![
+                source(&law, OverlayScope::Root, CapturedSourceOrigin::Overlay),
+                source(&flags, OverlayScope::Root, CapturedSourceOrigin::SavedDisk),
+                source(
+                    &manifest,
+                    OverlayScope::Root,
+                    CapturedSourceOrigin::SavedDisk,
+                ),
+                source(&helper, scope(&dep), CapturedSourceOrigin::Overlay),
+                source(&closed, scope(&dep), CapturedSourceOrigin::SavedDisk),
+                source(&nested, scope(&sub), CapturedSourceOrigin::SavedDisk),
+                source(
+                    &parent_module,
+                    scope(&base),
+                    CapturedSourceOrigin::SavedDisk,
+                ),
+            ],
+            revalidated: true,
+        };
+        let span = Span::new(7, 11);
+        let range = Range::new(Position::new(0, 7), Position::new(0, 9));
+        let fileless = Diagnostic::new(Code::ArtifactEntryMissing, "fake artifact finding");
+        let flags_finding =
+            Diagnostic::in_file(Code::LawFalsified, &flags, "fake flags finding").at(span, "");
+        let law_finding = Diagnostic::in_file(Code::LawFalsified, &law, "fake law finding")
+            .at(span, "")
+            .with_label_in(&flags, span, "root")
+            .with_label_in(&closed, span, "dependency")
+            .with_label_in(&helper, span, "open dependency")
+            .with_label_in(&parent_module, span, "parent package")
+            .with_edit(span, "🙂", Applicability::MachineApplicable);
+        let prepare = DeepPhase::PrepareProject;
+        let verify = DeepPhase::StandaloneNativeVerify;
+        let phase = |phase, diagnostics| DeepPhaseOutcome {
+            phase,
+            diagnostics,
+            coverage: NOTICE,
+        };
+        let validation = DeepValidation {
+            read_set: Some(read_set.clone()),
+            phases: vec![
+                phase(verify.clone(), vec![law_finding.clone()]),
+                phase(
+                    prepare.clone(),
+                    vec![fileless.clone(), flags_finding.clone(), fileless.clone()],
+                ),
+            ],
+            coverage: NOTICE,
+        };
+        let run = |snapshot: &DeepSnapshot, validation: DeepValidation| {
+            let cancel = AtomicBool::new(false);
+            let work = WorkControl::editor(&cancel, Instant::now() + Duration::from_secs(3), 4096);
+            validate_snapshot(snapshot, &Findings(validation), &work).unwrap()
+        };
+        let result = run(&snapshot, validation.clone());
+        assert_eq!(result.coverage, NOTICE);
+        assert_eq!(
+            result.phases.keys().cloned().collect::<Vec<_>>(),
+            [prepare.clone(), verify.clone()]
+        );
+        let primary = &result.phases[&prepare].by_uri;
+        assert_eq!(primary[&uri(&manifest)].len(), 1);
+        assert_eq!(
+            primary[&uri(&manifest)][0].lsp.range,
+            Range::new(Position::new(0, 0), Position::new(0, 9))
+        );
+        assert_eq!(primary[&uri(&flags)][0].lsp.range, range);
+        let law_published = &result.phases[&verify].by_uri[&uri(&law)][0];
+        assert_eq!(law_published.lsp.range, range);
+        assert!(law_published.quick_fix().is_some());
+        let labels = law_published.lsp.related_information.as_ref().unwrap();
+        assert_eq!(
+            labels
+                .iter()
+                .map(|l| (l.location.uri.clone(), l.location.range))
+                .collect::<Vec<_>>(),
+            [&flags, &closed, &helper, &parent_module].map(|f| (uri(f), range))
+        );
+        assert_eq!(result.open_primary_uris, BTreeSet::from([uri(&law)]));
+        assert_eq!(
+            result.closed_targets,
+            [&manifest, &flags, &closed, &parent_module]
+                .into_iter()
+                .map(|f| (uri(f), f.path().to_path_buf()))
+                .collect::<BTreeMap<_, _>>()
+        );
+
+        for dependency in [&helper, &closed, &nested] {
+            let mut v = validation.clone();
+            v.phases[0].diagnostics.push(Diagnostic::in_file(
+                Code::LawFalsified,
+                dependency,
+                "fake dependency finding",
+            ));
+            let result = run(&snapshot, v);
+            assert_eq!(result.coverage, SourceCoverage::Partial(DEP_PRIMARY));
+            assert_eq!(
+                result.phases[&verify].coverage,
+                Some(SourceCoverage::Partial(DEP_PRIMARY))
+            );
+            assert!(result.phases[&verify].by_uri.is_empty());
+            assert_eq!(result.phases[&prepare].by_uri.len(), 2);
+            assert!(result.open_primary_uris.is_empty());
+            assert_eq!(result.closed_targets.len(), 2);
+        }
+        for coverage in [
+            SourceCoverage::DeadlineExpired("fake deadline"),
+            SourceCoverage::BudgetExceeded("fake allowance"),
+        ] {
+            let mut v = validation.clone();
+            v.phases[0].coverage = coverage;
+            let result = run(&snapshot, v);
+            assert_eq!(result.coverage, coverage);
+            assert_eq!(result.phases[&verify].coverage, Some(coverage));
+            assert!(result.phases[&verify].by_uri.is_empty());
+            assert_eq!(result.phases[&prepare].by_uri.len(), 2);
+            let mut late = result;
+            late.deadline = Some(Instant::now());
+            let late = late.before_publication();
+            assert_eq!(late.coverage, coverage);
+            assert!(
+                late.phases.is_empty()
+                    && late.open_primary_uris.is_empty()
+                    && late.closed_targets.is_empty()
+            );
+        }
+        let mut selected = validation.clone();
+        let test = DeepPhase::PrepareTest(app.join("tests/one.test.mpl"));
+        selected.phases.push(phase(test.clone(), vec![]));
+        let selected = run(&snapshot, selected);
+        assert_eq!(
+            selected.phases.keys().cloned().collect::<Vec<_>>(),
+            [prepare.clone(), test, verify.clone()]
+        );
+        let mut cancelled = validation.clone();
+        cancelled.phases[0].coverage = SourceCoverage::Cancelled;
+        let result = run(&snapshot, cancelled);
+        assert_eq!(result.coverage, SourceCoverage::Cancelled);
+        assert!(result.phases.is_empty());
+
+        // Each ordinary incomplete view rejects the corresponding phase, not its sibling.
+        let one = |read_set, diagnostic| DeepValidation {
+            read_set: Some(read_set),
+            phases: vec![phase(prepare.clone(), vec![diagnostic])],
+            coverage: NOTICE,
+        };
+        let rejected = |snapshot: &DeepSnapshot, validation| {
+            let result = run(snapshot, validation);
+            assert!(
+                matches!(result.coverage, SourceCoverage::Partial(message) if message != NOTICE.notice().unwrap())
+            );
+            assert!(result.phases.values().all(|p| p.by_uri.is_empty()));
+        };
+        let mut rs = read_set.clone();
+        rs.revalidated = false;
+        rejected(&snapshot, one(rs.clone(), flags_finding.clone()));
+        rejected(&snapshot, one(rs, fileless.clone()));
+        let mut rs = read_set.clone();
+        rs.project_anchor = None;
+        rejected(&snapshot, one(rs, fileless.clone()));
+        for file in [&flags, &helper] {
+            rejected(
+                &snapshot,
+                one(
+                    read_set.clone(),
+                    law_finding.clone().with_edit_in(
+                        file,
+                        span,
+                        "🙂",
+                        Applicability::MachineApplicable,
+                    ),
+                ),
+            );
+        }
+        rejected(
+            &snapshot,
+            one(
+                read_set.clone(),
+                Diagnostic::at_line(Code::LawFalsified, law.clone(), 1, "line finding"),
+            ),
+        );
+        let mut rs = read_set.clone();
+        rs.sources[5].scope = OverlayScope::Root;
+        rejected(&snapshot, one(rs, flags_finding.clone()));
+        let mut rs = read_set.clone();
+        rs.sources.push(rs.sources[0].clone());
+        rejected(&snapshot, one(rs, flags_finding.clone()));
+        let mut rs = read_set.clone();
+        rs.sources[0].text = "# changed 😃\nlaw identity(n :: Int) -> Int do n end\n".into();
+        rejected(&snapshot, one(rs, flags_finding.clone()));
+        let mut v = validation.clone();
+        v.phases.push(v.phases[0].clone());
+        rejected(&snapshot, v);
+
+        let mut rs = read_set.clone();
+        rs.sources.retain(|s| s.path != manifest.path());
+        rs.project_anchor = Some(ProjectAnchor::UnreadManifest {
+            path: manifest.path().to_path_buf(),
+        });
+        let unread = run(&snapshot, one(rs.clone(), fileless.clone()));
+        assert_eq!(
+            unread.phases[&prepare].by_uri[&uri(&manifest)][0].lsp.range,
+            Range::default()
+        );
+        snapshot
+            .overlays
+            .push(overlay(&manifest, OverlayScope::Root, DocumentKind::Mesh));
+        let identical = run(&snapshot, one(read_set.clone(), fileless.clone()));
+        assert_eq!(
+            identical.open_primary_uris,
+            BTreeSet::from([uri(&manifest)])
+        );
+        assert!(identical.closed_targets.is_empty());
+        rejected(&snapshot, one(rs, fileless.clone()));
+        snapshot.overlays.last_mut().unwrap().text = format!("# unsaved\n{manifest_text}").into();
+        let dirty = run(&snapshot, one(read_set, fileless));
+        assert_eq!(dirty.coverage, SourceCoverage::Partial(DIRTY_OPEN));
+        assert!(dirty.phases[&prepare].by_uri.is_empty());
     }
 
     #[test]
@@ -533,7 +1147,7 @@ mod tests {
         result.deadline = Some(Instant::now());
         let late = result.before_publication();
         assert!(matches!(late.coverage, SourceCoverage::DeadlineExpired(_)));
-        assert!(late.diagnostics.is_empty());
+        assert!(late.phases.is_empty());
     }
 
     #[test]

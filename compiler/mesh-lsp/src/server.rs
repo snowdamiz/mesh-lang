@@ -32,7 +32,8 @@ use mesh_pkg::project::snapshot::{discover_saved_path_dependencies, PathDependen
 
 use crate::analysis::{self, AnalysisResult, DocumentKind};
 use crate::deep::{
-    DeepResult, DeepScheduler, DeepSnapshot, DeepValidator, Intent, OpenSource, OverlayScope,
+    DeepPhase, DeepPhaseDiagnostics, DeepResult, DeepScheduler, DeepSnapshot, DeepValidator,
+    Intent, OpenSource, OverlayScope,
 };
 use crate::diagnostics::{self, PublishedDiagnostic};
 use crate::syntax::name_child_text;
@@ -65,6 +66,8 @@ struct Documents {
     last_generation: u64,
     last_deep_generation: u64,
     deep_index: DeepProjectIndex,
+    sent: HashMap<Url, Publication>,
+    force: HashSet<Url>,
     stopped: bool,
 }
 
@@ -74,6 +77,7 @@ struct DeepProjectOwner {
     dependency_roots: BTreeSet<PathBuf>,
     dependencies_complete: bool,
     published_overlays: Vec<(Url, u64)>,
+    phases: BTreeMap<DeepPhase, DeepPhaseDiagnostics>,
 }
 
 #[derive(Default)]
@@ -243,14 +247,6 @@ struct OwnerDiagnostics {
 struct ScopeDiagnostics {
     entry: Option<Url>,
     owners: HashMap<AnalysisOwner, OwnerDiagnostics>,
-    deep: Option<DeepDiagnostics>,
-    sent: HashMap<Url, Publication>,
-    force: HashSet<Url>,
-    by_uri: HashMap<Url, Vec<PublishedDiagnostic>>,
-}
-
-struct DeepDiagnostics {
-    root: PathBuf,
     by_uri: HashMap<Url, Vec<PublishedDiagnostic>>,
 }
 
@@ -324,9 +320,6 @@ impl ScopeDiagnostics {
                 uris.extend(owner.preparation.keys().cloned());
             }
         }
-        if let Some(deep) = &self.deep {
-            uris.extend(deep.by_uri.keys().cloned());
-        }
         let mut next = HashMap::with_capacity(uris.len());
         let mut owners: Vec<_> = self.owners.iter().collect();
         owners.sort_unstable_by(|(a, _), (b, _)| owner_sort_key(a).cmp(&owner_sort_key(b)));
@@ -350,16 +343,6 @@ impl ScopeDiagnostics {
                         {
                             combined.push(diagnostic.clone());
                         }
-                    }
-                }
-            }
-            if let Some(deep) = self.deep.as_ref().and_then(|deep| deep.by_uri.get(&uri)) {
-                for diagnostic in deep {
-                    if !combined
-                        .iter()
-                        .any(|existing| existing.lsp == diagnostic.lsp)
-                    {
-                        combined.push(diagnostic.clone());
                     }
                 }
             }
@@ -819,23 +802,15 @@ impl Documents {
         roots.into_iter().collect()
     }
 
-    fn invalidate_deep(&mut self, roots: &[PathBuf]) -> Vec<DiagnosticScope> {
-        let mut changed = Vec::new();
-        for (key, scope) in &mut self.diagnostics {
-            if scope
-                .deep
-                .as_ref()
-                .is_some_and(|deep| roots.contains(&deep.root))
-            {
-                scope.deep = None;
-                scope.recompute_effective(key);
-                changed.push(key.clone());
-            }
-        }
+    fn invalidate_deep(&mut self, roots: &[PathBuf]) -> BTreeSet<Url> {
+        let mut changed = BTreeSet::new();
         for root in roots {
             if let Some(owner) = self.deep_index.projects.get_mut(root) {
                 owner.generation = None;
                 owner.published_overlays.clear();
+                for phase in std::mem::take(&mut owner.phases).into_values() {
+                    changed.extend(phase.by_uri.into_keys());
+                }
             }
         }
         changed
@@ -925,21 +900,31 @@ impl Documents {
     fn finish_deep(&mut self, intent: &Intent, result: DeepResult) -> Option<Vec<Publication>> {
         if !self.current_deep(intent)
             || result.coverage == SourceCoverage::Cancelled
+            || result
+                .phases
+                .values()
+                .any(|phase| phase.coverage == Some(SourceCoverage::Cancelled))
             || !result.captured_overlays.iter().all(|(uri, generation)| {
                 self.open
                     .get(uri)
                     .is_some_and(|state| state.text_generation == *generation)
             })
-            || !result.diagnostics.keys().all(|uri| {
+            || !result.open_primary_uris.iter().all(|uri| {
                 self.open
                     .get(uri)
                     .is_some_and(|state| state.deep_root.as_ref() == Some(&intent.root))
+            })
+            || result.closed_targets.iter().any(|(uri, path)| {
+                self.open.contains_key(uri)
+                    || self
+                        .open
+                        .values()
+                        .any(|state| state.path.as_deref() == Some(path.as_path()))
             })
         {
             return None;
         }
         let mut changed = self.invalidate_deep(std::slice::from_ref(&intent.root));
-        // Keep this generation current until the next editor invalidation.
         let owner = self
             .deep_index
             .projects
@@ -947,46 +932,11 @@ impl Documents {
             .expect("current owner");
         owner.generation = Some(intent.generation);
         owner.published_overlays = result.captured_overlays;
-        for (uri, diagnostics) in result.diagnostics {
-            let state = &self.open[&uri];
-            let key = &state.scope;
-            let scope = self
-                .diagnostics
-                .get_mut(key)
-                .expect("open diagnostic scope");
-            scope
-                .deep
-                .get_or_insert_with(|| DeepDiagnostics {
-                    root: intent.root.clone(),
-                    by_uri: HashMap::new(),
-                })
-                .by_uri
-                .insert(uri, diagnostics);
-            if !changed.contains(key) {
-                changed.push(key.clone());
-            }
+        for phase in result.phases.values() {
+            changed.extend(phase.by_uri.keys().cloned());
         }
-        let mut updates = Vec::new();
-        changed.sort();
-        for key in changed {
-            self.diagnostics
-                .get_mut(&key)
-                .unwrap()
-                .recompute_effective(&key);
-            updates.extend(self.flush_publications(&key));
-        }
-        Some(updates)
-    }
-
-    fn flush_deep_clears(&mut self, mut changed: Vec<DiagnosticScope>) -> Vec<Publication> {
-        changed.sort();
-        changed
-            .into_iter()
-            .filter(|key| self.diagnostics.contains_key(key))
-            .collect::<Vec<_>>()
-            .iter()
-            .flat_map(|key| self.flush_publications(key))
-            .collect()
+        owner.phases = result.phases;
+        Some(self.flush_uris(changed, None))
     }
 
     fn cancel_all(&mut self) {
@@ -994,6 +944,7 @@ impl Documents {
         for owner in self.deep_index.projects.values_mut() {
             owner.generation = None;
             owner.published_overlays.clear();
+            owner.phases.clear();
         }
         for scope in self.diagnostics.values() {
             for owner in scope.owners.values() {
@@ -1002,16 +953,27 @@ impl Documents {
         }
     }
 
+    #[cfg(test)]
     fn close(&mut self, uri: &Url) -> (Vec<Pending>, Vec<Publication>) {
+        self.close_with_deep_uris(uri, BTreeSet::new())
+    }
+
+    fn close_with_deep_uris(
+        &mut self,
+        uri: &Url,
+        mut changed: BTreeSet<Url>,
+    ) -> (Vec<Pending>, Vec<Publication>) {
         let Some(state) = self.open.remove(uri) else {
             return (vec![], vec![]);
         };
+        self.force.remove(uri);
         if let Some(root) = &state.deep_root {
             if !self
                 .open
                 .values()
                 .any(|other| other.deep_root.as_ref() == Some(root))
             {
+                changed.extend(self.invalidate_deep(std::slice::from_ref(root)));
                 self.deep_index.remove_project(root);
             }
         }
@@ -1022,45 +984,36 @@ impl Documents {
         {
             owner.cancelled.store(true, Ordering::Relaxed);
         }
-        if let Some(scope) = self.diagnostics.get_mut(&state.scope) {
-            scope.force.remove(uri);
-        }
         let has_remaining_in_scope = self.open.values().any(|other| other.scope == state.scope);
         if !has_remaining_in_scope {
-            let mut sent = self.diagnostics.remove(&state.scope).unwrap().sent;
-            sent.retain(|_, publication| !publication.diagnostics.is_empty());
-            let mut uris: HashSet<_> = sent.into_keys().collect();
-            uris.insert(uri.clone());
-            let clears = uris
-                .into_iter()
-                .filter(|uri| !self.open.contains_key(uri))
-                .map(|uri| Publication {
-                    uri,
-                    version: None,
-                    diagnostics: vec![],
-                })
-                .collect();
-            return (vec![], clears);
+            let removed = self.diagnostics.remove(&state.scope).unwrap();
+            changed.extend(removed.by_uri.into_keys());
+            changed.insert(uri.clone());
+            return (vec![], self.flush_uris(changed, Some(uri)));
         }
 
         self.last_generation += 1;
         let generation = self.last_generation;
         let same_owner = self.owner_document(&state.scope, &state.owner);
         let mut pending = Vec::new();
-        let should_flush = same_owner.is_none();
         if let Some(remaining) = same_owner {
             pending.push(self.start_analysis(&remaining, generation, true));
+            // Wait for the disk analysis rather than re-publishing the
+            // just-closed buffer's unsaved foundation diagnostics.
+            if self.diagnostics[&state.scope].by_uri.contains_key(uri) {
+                changed.remove(uri);
+            } else {
+                changed.insert(uri.clone());
+            }
         } else if let Some(scope) = self.diagnostics.get_mut(&state.scope) {
+            changed.extend(scope.by_uri.keys().cloned());
             scope.owners.remove(&state.owner);
             scope.recompute_effective(&state.scope);
+            changed.extend(scope.by_uri.keys().cloned());
+            changed.insert(uri.clone());
         }
         pending.extend(self.dependent_pending(&state.scope, &state.owner, generation));
-        let updates = if should_flush {
-            self.flush_publications(&state.scope)
-        } else {
-            vec![]
-        };
-        (pending, updates)
+        (pending, self.flush_uris(changed, None))
     }
 
     /// Keeps the active document's analysis for queries. Each analysis owns
@@ -1131,6 +1084,7 @@ impl Documents {
         }
         let dependency_roots = analysis.dependency_roots.clone();
         let mut disagreed_owners = Vec::new();
+        let mut changed = self.scope_uris(&scope);
         {
             let scope_diagnostics = self.diagnostics.get_mut(&scope)?;
             if entry_uri.is_some() {
@@ -1173,13 +1127,13 @@ impl Documents {
             if loaded {
                 owner_diagnostics.dependency_roots = dependency_roots.into_iter().collect();
             }
-            if pending.force_publish {
-                scope_diagnostics.force.insert(pending.uri.clone());
-            }
             scope_diagnostics.recompute_effective(&scope);
         }
-
-        let updates = self.flush_publications(&scope);
+        if pending.force_publish {
+            self.force.insert(pending.uri.clone());
+        }
+        changed.extend(self.scope_uris(&scope));
+        let updates = self.flush_uris(changed, None);
         disagreed_owners.sort_by(|a, b| owner_sort_key(a).cmp(&owner_sort_key(b)));
         let followup_uris: Vec<Url> = disagreed_owners
             .into_iter()
@@ -1195,14 +1149,11 @@ impl Documents {
     // A pending owner retains its entire previous result, but a publication
     // for an open URI must be backed by the current text of that URI. Keep
     // the last actually sent result separately so a deferred clear is not lost.
-    fn ready_for_uri(&self, scope: &DiagnosticScope, uri: &Url) -> bool {
+    fn ready_for_uri(&self, uri: &Url) -> bool {
         let Some(open) = self.open.get(uri) else {
             return true;
         };
-        if &open.scope != scope {
-            return false;
-        }
-        let scope = &self.diagnostics[scope];
+        let scope = &self.diagnostics[&open.scope];
         let current = |owner: &OwnerDiagnostics| {
             owner.published_revision == owner.revision
                 && owner.text_generations.get(uri) == Some(&open.text_generation)
@@ -1215,89 +1166,126 @@ impl Documents {
                 .all(current)
     }
 
-    fn flush_publications(&mut self, key: &DiagnosticScope) -> Vec<Publication> {
-        let scope = &self.diagnostics[key];
-        let mut uris: HashSet<_> = scope
+    fn scope_uris(&self, key: &DiagnosticScope) -> BTreeSet<Url> {
+        self.diagnostics[key]
             .by_uri
             .keys()
-            .chain(scope.sent.keys())
-            .chain(scope.force.iter())
             .cloned()
-            .collect();
-        uris.extend(
-            self.open
-                .iter()
-                .filter(|(_, state)| &state.scope == key)
-                .map(|(uri, _)| uri.clone()),
-        );
+            .chain(
+                self.open
+                    .iter()
+                    .filter(|(_, state)| &state.scope == key)
+                    .map(|(uri, _)| uri.clone()),
+            )
+            .collect()
+    }
+
+    fn effective_diagnostics(&self, uri: &Url) -> Vec<PublishedDiagnostic> {
+        let mut combined = Vec::<PublishedDiagnostic>::new();
+        let mut merge = |diagnostics: &[PublishedDiagnostic]| {
+            for diagnostic in diagnostics {
+                if !combined.iter().any(|prior| prior.lsp == diagnostic.lsp) {
+                    combined.push(diagnostic.clone());
+                }
+            }
+        };
+        if let Some(open) = self.open.get(uri) {
+            if let Some(diagnostics) = self.diagnostics[&open.scope].by_uri.get(uri) {
+                merge(diagnostics);
+            }
+            if let Some(owner) = open
+                .deep_root
+                .as_ref()
+                .and_then(|root| self.deep_index.projects.get(root))
+            {
+                for phase in owner.phases.values() {
+                    if let Some(diagnostics) = phase.by_uri.get(uri) {
+                        merge(diagnostics);
+                    }
+                }
+            }
+        } else {
+            let mut scopes: Vec<_> = self.diagnostics.iter().collect();
+            scopes.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            for (_, scope) in scopes {
+                if let Some(diagnostics) = scope.by_uri.get(uri) {
+                    merge(diagnostics);
+                }
+            }
+            for owner in self.deep_index.projects.values() {
+                for phase in owner.phases.values() {
+                    if let Some(diagnostics) = phase.by_uri.get(uri) {
+                        merge(diagnostics);
+                    }
+                }
+            }
+        }
+        combined
+    }
+
+    fn flush_uris(
+        &mut self,
+        uris: BTreeSet<Url>,
+        force_clear_if_empty: Option<&Url>,
+    ) -> Vec<Publication> {
+        let mut uris: Vec<_> = uris.into_iter().collect();
+        uris.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         let mut updates = Vec::new();
         for uri in uris {
-            if !self.ready_for_uri(key, &uri) {
+            if !self.ready_for_uri(&uri) {
                 continue;
             }
             let version = self.open.get(&uri).map(|state| state.version);
-            let diagnostics = scope
-                .by_uri
-                .get(&uri)
-                .map(|ds| ds.iter().map(|d| d.lsp.clone()).collect())
-                .unwrap_or_default();
             let publication = Publication {
                 uri: uri.clone(),
                 version,
-                diagnostics,
+                diagnostics: self
+                    .effective_diagnostics(&uri)
+                    .into_iter()
+                    .map(|d| d.lsp)
+                    .collect(),
             };
-            let changed = match scope.sent.get(&uri) {
+            let changed = match self.sent.get(&uri) {
                 Some(old) if version.is_none() && publication.diagnostics.is_empty() => {
                     !old.diagnostics.is_empty()
                 }
                 Some(old) => *old != publication,
                 None => version.is_some() || !publication.diagnostics.is_empty(),
             };
-            if changed || scope.force.contains(&uri) {
+            if changed
+                || self.force.contains(&uri)
+                || (version.is_none()
+                    && publication.diagnostics.is_empty()
+                    && force_clear_if_empty == Some(&uri))
+            {
+                self.force.remove(&uri);
+                self.sent.insert(uri, publication.clone());
                 updates.push(publication);
             }
         }
-        let scope = self.diagnostics.get_mut(key).unwrap();
-        for publication in &updates {
-            scope.force.remove(&publication.uri);
-            scope
-                .sent
-                .insert(publication.uri.clone(), publication.clone());
-        }
-        scope.sent.retain(|uri, publication| {
+        self.sent.retain(|uri, publication| {
             self.open.contains_key(uri) || !publication.diagnostics.is_empty()
         });
-        updates.sort_by(|a, b| a.uri.as_str().cmp(b.uri.as_str()));
         updates
     }
 
-    fn published_diagnostics(&self, uri: &Url) -> Option<&[PublishedDiagnostic]> {
-        if let Some(open) = self.open.get(uri) {
-            if !self.ready_for_uri(&open.scope, uri) {
-                return None;
-            }
-            return self
-                .diagnostics
-                .get(&open.scope)?
-                .by_uri
-                .get(uri)
-                .map(Vec::as_slice);
+    fn published_diagnostics(&self, uri: &Url) -> Option<Vec<PublishedDiagnostic>> {
+        if !self.ready_for_uri(uri) {
+            return None;
         }
-        self.diagnostics
-            .values()
-            .filter_map(|scope| {
-                let diagnostics = scope.by_uri.get(uri)?;
-                let mut contributors = scope.owners.values().filter(|owner| {
-                    owner.by_uri.contains_key(uri) || owner.preparation.contains_key(uri)
-                });
-                let revision = contributors.try_fold(0, |revision, owner| {
-                    (owner.published_revision == owner.revision)
-                        .then_some(revision.max(owner.published_revision))
-                })?;
-                Some((revision, diagnostics.as_slice()))
+        if !self.open.contains_key(uri)
+            && self.diagnostics.values().any(|scope| {
+                scope.by_uri.contains_key(uri)
+                    && scope.owners.values().any(|owner| {
+                        (owner.by_uri.contains_key(uri) || owner.preparation.contains_key(uri))
+                            && owner.published_revision != owner.revision
+                    })
             })
-            .max_by_key(|(revision, _)| *revision)
-            .map(|(_, diagnostics)| diagnostics)
+        {
+            return None;
+        }
+        let diagnostics = self.effective_diagnostics(uri);
+        (!diagnostics.is_empty()).then_some(diagnostics)
     }
 
     /// The latest analysis of the document at `uri`.
@@ -1416,13 +1404,9 @@ impl MeshBackend {
 
     /// Invalidate before publishing any frontend update, and admit only a
     /// generation token. The single worker captures overlays after debounce.
-    fn invalidate_deep(
-        &self,
-        documents: &mut Documents,
-        roots: &[PathBuf],
-    ) -> Vec<DiagnosticScope> {
+    fn invalidate_deep(&self, documents: &mut Documents, roots: &[PathBuf]) -> BTreeSet<Url> {
         let Some(deep) = &self.deep else {
-            return vec![];
+            return BTreeSet::new();
         };
         for root in roots {
             deep.invalidate(root);
@@ -1496,7 +1480,7 @@ impl MeshBackend {
                     let roots = documents.affected_open_deep_roots(&uri);
                     let changed = self.invalidate_deep(&mut documents, &roots);
                     self.schedule_deep(&mut documents, roots);
-                    clears = documents.flush_deep_clears(changed);
+                    clears = documents.flush_uris(changed, None);
                 }
                 (pending, clears)
             };
@@ -1536,7 +1520,7 @@ impl MeshBackend {
                     let roots = documents.affected_deep_roots(&events);
                     let changed = self.invalidate_deep(&mut documents, &roots);
                     self.schedule_deep(&mut documents, roots);
-                    documents.flush_deep_clears(changed)
+                    documents.flush_uris(changed, None)
                 } else {
                     vec![]
                 };
@@ -1712,9 +1696,8 @@ impl LanguageServer for MeshBackend {
                     vec![]
                 };
                 let changed = self.invalidate_deep(&mut documents, &roots);
-                let (pending, mut clears) = documents.close(uri);
+                let (pending, clears) = documents.close_with_deep_uris(uri, changed);
                 self.schedule_deep(&mut documents, roots);
-                clears.extend(documents.flush_deep_clears(changed));
                 (pending, clears)
             };
             self.publish(clears).await;
@@ -2218,6 +2201,284 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn deep_phase_merge_dedup_closed_file_clear_and_project_root_close_preserve_foundation_owners()
+    {
+        use mesh_common::span::Span;
+        use mesh_diagnostics::{Applicability, Code, Diagnostic as Finding};
+        const LAW: &str = "law identity(n :: Int) -> Int do n end\n";
+        const OTHER: &str = "law other(n :: Int) -> Int do n end\n";
+        const FLAGS: &str = "pub fn flags() -> Int do 1 end\n";
+        let (temp, uris) = test_project(&[
+            ("keep.law", LAW),
+            ("other.law", OTHER),
+            ("main.mpl", MAIN),
+            ("flags.mpl", FLAGS),
+        ]);
+        let [keep, other, main, flags] = &uris[..] else {
+            unreachable!()
+        };
+        let root = temp.path().canonicalize().unwrap();
+        let manifest = Url::from_file_path(root.join("mesh.toml")).unwrap();
+        let file = |uri: &Url, text: &str| SourceFile::new(uri.to_file_path().unwrap(), text);
+        let keep_file = file(keep, LAW);
+        let other_file = file(other, OTHER);
+        let flags_file = file(flags, FLAGS);
+        let manifest_file = file(
+            &manifest,
+            &std::fs::read_to_string(root.join("mesh.toml")).unwrap(),
+        );
+        let finding = |code, file: &SourceFile, message| Finding::in_file(code, file, message);
+        let b = Finding::new(Code::ArtifactEntryMissing, "fake entry finding");
+        let v = finding(Code::LawFalsified, &keep_file, "fake law finding").with_edit(
+            Span::new(0, 3),
+            "law",
+            Applicability::MachineApplicable,
+        );
+        let o = finding(
+            Code::LawBindingUnresolved,
+            &other_file,
+            "fake closed law finding",
+        );
+        let f = finding(Code::LawFalsified, &flags_file, "fake flags finding");
+        let phase = |ds: &[Finding]| DeepPhaseDiagnostics {
+            coverage: Some(SourceCoverage::Partial("fake phase")),
+            by_uri: diagnostics::by_uri(ds, &manifest_file, &|path| Url::from_file_path(path).ok())
+                .into_iter()
+                .collect(),
+        };
+        let result = |docs: &Documents, prepare: &[Finding], verify: &[Finding]| {
+            let mut r = DeepResult::incomplete(SourceCoverage::Partial("fake generation"));
+            r.phases.insert(DeepPhase::PrepareProject, phase(prepare));
+            r.phases
+                .insert(DeepPhase::StandaloneNativeVerify, phase(verify));
+            r.captured_overlays = docs
+                .open
+                .iter()
+                .map(|(uri, state)| (uri.clone(), state.text_generation))
+                .collect();
+            for p in r.phases.values() {
+                for uri in p.by_uri.keys() {
+                    if docs.open.contains_key(uri) {
+                        r.open_primary_uris.insert(uri.clone());
+                    } else {
+                        r.closed_targets
+                            .insert(uri.clone(), uri.to_file_path().unwrap());
+                    }
+                }
+            }
+            r
+        };
+        let mut docs = Documents::default();
+        open(&mut docs, keep, LAW);
+        assert!(!docs
+            .diagnostics
+            .contains_key(&DiagnosticScope::Project(root.clone())));
+        let intent = docs.next_deep_intent(root.clone()).unwrap();
+        let publish = result(&docs, &[b.clone()], &[b.clone(), v.clone(), o.clone()]);
+        let updates = docs.finish_deep(&intent, publish).unwrap();
+        assert_eq!(
+            updates
+                .iter()
+                .map(|p| (&p.uri, p.version, codes(p)))
+                .collect::<Vec<_>>(),
+            [
+                (keep, Some(1), vec!["V0001".to_string()]),
+                (&manifest, None, vec!["B0302".to_string()]),
+                (other, None, vec!["V0101".to_string()])
+            ]
+        );
+        assert_eq!(published_codes(&docs, &manifest), ["B0302"]);
+        assert!(docs.published_diagnostics(keep).unwrap()[0]
+            .quick_fix()
+            .is_some());
+        let publish = result(&docs, &[], &[b.clone(), v.clone(), o.clone()]);
+        assert!(docs.finish_deep(&intent, publish).unwrap().is_empty());
+        let publish = result(&docs, &[], &[v.clone(), o.clone()]);
+        let updates = docs.finish_deep(&intent, publish).unwrap();
+        assert_eq!(
+            updates,
+            [Publication {
+                uri: manifest.clone(),
+                version: None,
+                diagnostics: vec![]
+            }]
+        );
+        assert!(docs.published_diagnostics(&manifest).is_none());
+
+        // Ordinary project foundation findings are independent of the phase table.
+        let pending = docs.edit(main, 1, MAIN.into()).remove(0);
+        let changed = docs.invalidate_deep(std::slice::from_ref(&root));
+        docs.flush_uris(changed, None);
+        assert!(docs.published_diagnostics(keep).is_none());
+        let mut analysis = analyzed(&pending);
+        analysis.diagnostics.push(finding(
+            Code::UnboundVariable,
+            &flags_file,
+            "fake foundation finding",
+        ));
+        let (_, followups) = docs.finish(&pending, analysis).unwrap();
+        assert!(followups.is_empty());
+        let intent = docs.next_deep_intent(root.clone()).unwrap();
+        let publish = result(&docs, &[b.clone(), f.clone()], &[v.clone(), o.clone()]);
+        docs.finish_deep(&intent, publish).unwrap();
+        assert_eq!(published_codes(&docs, flags), ["E0004", "V0001"]);
+
+        // A closed target reopening under the same URI or another client
+        // spelling must not admit a result captured while it was closed.
+        let stale = result(&docs, &[f.clone()], &[]);
+        let stale_alias = result(&docs, &[f.clone()], &[]);
+        docs.edit(flags, 1, FLAGS.into());
+        assert!(docs.current_deep(&intent));
+        assert!(docs.finish_deep(&intent, stale).is_none());
+        let (pending, _) = docs.close(flags);
+        for job in pending {
+            if docs.is_current(&job) {
+                docs.finish(&job, analyzed(&job)).unwrap();
+            }
+        }
+        let mut alias = flags.clone();
+        alias.set_query(Some("editor=2"));
+        docs.edit(&alias, 1, FLAGS.into());
+        assert!(docs.current_deep(&intent));
+        assert!(docs.finish_deep(&intent, stale_alias).is_none());
+        let (pending, _) = docs.close(&alias);
+        for job in pending {
+            if docs.is_current(&job) {
+                docs.finish(&job, analyzed(&job)).unwrap();
+            }
+        }
+        // Resume the normal invalidation/publication transaction, then model
+        // an unsaved foundation finding before closing an open sibling.
+        let pending = docs.edit(flags, 1, FLAGS.into()).remove(0);
+        let changed = docs.invalidate_deep(std::slice::from_ref(&root));
+        docs.flush_uris(changed, None);
+        let mut analysis = analyzed(&pending);
+        analysis.diagnostics.push(finding(
+            Code::UnboundVariable,
+            &flags_file,
+            "fake overlay finding",
+        ));
+        let (_, followups) = docs.finish(&pending, analysis).unwrap();
+        assert!(followups.is_empty());
+        let intent = docs.next_deep_intent(root.clone()).unwrap();
+        let publish = result(&docs, &[f.clone()], &[]);
+        docs.finish_deep(&intent, publish).unwrap();
+        assert_eq!(published_codes(&docs, flags), ["E0004", "V0001"]);
+        let changed = docs.invalidate_deep(std::slice::from_ref(&root));
+        let (pending, clears) = docs.close_with_deep_uris(flags, changed);
+        assert!(!clears
+            .iter()
+            .any(|p| p.uri == *flags && p.version.is_none()));
+        for job in pending {
+            if docs.is_current(&job) {
+                docs.finish(&job, analyzed(&job)).unwrap();
+            }
+        }
+        assert!(published_codes(&docs, flags).is_empty());
+
+        let changed = docs.invalidate_deep(std::slice::from_ref(&root));
+        let (pending, _) = docs.close_with_deep_uris(main, changed);
+        assert!(pending.is_empty());
+        assert!(!docs
+            .diagnostics
+            .contains_key(&DiagnosticScope::Project(root.clone())));
+        assert!(docs.deep_index.projects.contains_key(&root));
+        let intent = docs.next_deep_intent(root.clone()).unwrap();
+        let publish = result(&docs, &[b, f], &[v, o]);
+        docs.finish_deep(&intent, publish).unwrap();
+        assert_eq!(published_codes(&docs, flags), ["V0001"]);
+        let changed = docs.invalidate_deep(std::slice::from_ref(&root));
+        let (pending, clears) = docs.close_with_deep_uris(keep, changed);
+        assert!(pending.is_empty());
+        assert_eq!(
+            clears.iter().map(|p| &p.uri).collect::<Vec<_>>(),
+            [flags, keep, &manifest, other]
+        );
+        assert!(clears
+            .iter()
+            .all(|p| p.version.is_none() && p.diagnostics.is_empty()));
+        assert!(docs.next_deep_intent(root).is_none());
+        assert!(docs.sent.is_empty());
+        assert!(docs.published_diagnostics(flags).is_none());
+    }
+
+    #[test]
+    fn closing_one_project_preserves_other_active_projects_shared_closed_uri_diagnostics() {
+        use mesh_diagnostics::{Code, Diagnostic as Finding};
+        use mesh_pkg::lockfile::{LockedPackage, Lockfile};
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let a = base.join("app_a");
+        let b = base.join("app_b");
+        let dep = base.join("dep");
+        for (root, name) in [(&a, "app_a"), (&b, "app_b"), (&dep, "dep")] {
+            std::fs::create_dir(root).unwrap();
+            let mut manifest = format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+            if root != &dep {
+                manifest.push_str("[dependencies]\ndep = { path = \"../dep\" }\n");
+                std::fs::write(root.join("main.mpl"), MAIN).unwrap();
+                Lockfile::new(vec![LockedPackage {
+                    name: "dep".into(),
+                    version: String::new(),
+                    source: "../dep".into(),
+                    revision: "local".into(),
+                    sha256: None,
+                }])
+                .write(&root.join("mesh.lock"))
+                .unwrap();
+            }
+            std::fs::write(root.join("mesh.toml"), manifest).unwrap();
+        }
+        let a_uri = Url::from_file_path(a.join("main.mpl")).unwrap();
+        let b_uri = Url::from_file_path(b.join("main.mpl")).unwrap();
+        let helper_path = dep.join("helper.mpl");
+        let helper_text = "pub fn helper() -> Int do 1 end\n";
+        std::fs::write(&helper_path, helper_text).unwrap();
+        let helper = Url::from_file_path(&helper_path).unwrap();
+        let file = SourceFile::new(&helper_path, helper_text);
+        let mut docs = Documents::default();
+        for (i, uri) in [&a_uri, &b_uri].into_iter().enumerate() {
+            let job = docs.edit(uri, 1, MAIN.into()).remove(0);
+            let mut analysis = analyzed(&job);
+            analysis.diagnostics.push(Finding::in_file(
+                Code::UnboundVariable,
+                &file,
+                "fake shared finding",
+            ));
+            analysis.diagnostics.push(Finding::in_file(
+                Code::UnboundVariable,
+                &file,
+                format!("fake reader {i}"),
+            ));
+            docs.finish(&job, analysis).unwrap();
+        }
+        assert_eq!(published_codes(&docs, &helper), ["E0004", "E0004", "E0004"]);
+        let (_, updates) = docs.close(&a_uri);
+        let remaining = updates.iter().find(|p| p.uri == helper).unwrap();
+        assert_eq!(remaining.version, None);
+        assert_eq!(codes(remaining), ["E0004", "E0004"]);
+        assert!(remaining.diagnostics[0]
+            .message
+            .contains("fake shared finding"));
+        assert!(remaining.diagnostics[1].message.contains("fake reader 1"));
+        assert_eq!(published_codes(&docs, &helper), ["E0004", "E0004"]);
+        let (_, updates) = docs.close(&b_uri);
+        assert_eq!(
+            updates
+                .iter()
+                .filter(|p| p.uri == helper)
+                .collect::<Vec<_>>(),
+            [&Publication {
+                uri: helper.clone(),
+                version: None,
+                diagnostics: vec![]
+            }]
+        );
+        assert!(docs.sent.is_empty());
     }
 
     #[test]
@@ -2771,7 +3032,7 @@ mod tests {
                 &self,
                 _: &DeepSnapshot,
                 _: &WorkControl<'_>,
-            ) -> std::result::Result<crate::ValidationOutcome, WorkStopped> {
+            ) -> std::result::Result<crate::DeepValidation, WorkStopped> {
                 panic!("stopped server must never schedule validation")
             }
         }
@@ -2898,17 +3159,20 @@ mod tests {
             assert!(event.owner_root.is_none());
             assert_eq!(docs.affected_deep_roots(&[event]), vec![app.clone()]);
 
-            // Leave a completed scope installed, then stop. A watch/save
-            // after shutdown must not even clear it or bump any generation.
+            // Leave a completed phase installed, then stop. Shutdown
+            // clears it; subsequent watch/save cannot bump any generation.
             let intent = docs.next_deep_intent(app.clone()).unwrap();
             assert!(docs.current_deep(&intent));
-            docs.diagnostics
-                .get_mut(&DiagnosticScope::Loose(law.clone()))
+            docs.deep_index
+                .projects
+                .get_mut(&app)
                 .unwrap()
-                .deep = Some(DeepDiagnostics {
-                root: app.clone(),
-                by_uri: HashMap::new(),
-            });
+                .phases
+                .insert(
+                    DeepPhase::StandaloneNativeVerify,
+                    DeepPhaseDiagnostics::default(),
+                );
+
             docs.cancel_all();
             *backend.documents.lock().unwrap() = docs;
         }
@@ -2944,9 +3208,7 @@ mod tests {
                 ),
                 before
             );
-            assert!(docs.diagnostics[&DiagnosticScope::Loose(law)]
-                .deep
-                .is_some());
+            assert!(docs.deep_index.projects[&app].phases.is_empty());
         }
         backend.shutdown().await.unwrap();
     }
