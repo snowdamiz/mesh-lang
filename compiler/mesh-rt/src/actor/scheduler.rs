@@ -77,6 +77,7 @@ enum SpawnMode {
         parent: ProcessId,
         child: LinkedChild,
         message_worker: bool,
+        terminate: Option<TerminateCallback>,
     },
     Grouped(Option<TerminateCallback>),
     Step(u32),
@@ -746,6 +747,7 @@ impl Scheduler {
                 parent,
                 child: LinkedChild::Ordinary,
                 message_worker: spec.message_worker,
+                terminate: spec.terminate_callback,
             },
         )
     }
@@ -832,6 +834,7 @@ impl Scheduler {
                     LinkedChild::Ordinary
                 },
                 message_worker: false,
+                terminate: None,
             },
         )
     }
@@ -872,6 +875,7 @@ impl Scheduler {
                 parent: caller,
                 child: LinkedChild::Job(retention),
                 message_worker: false,
+                terminate: None,
             },
         )
     }
@@ -935,8 +939,15 @@ impl Scheduler {
 
         let mut process = Process::with_placement(pid, priority, placement);
         process.library_heap_owner = library_heap_owner;
-        if let SpawnMode::Grouped(callback) = mode {
-            process.terminate_callback = callback;
+        match mode {
+            SpawnMode::Grouped(callback)
+            | SpawnMode::Linked {
+                terminate: callback,
+                ..
+            } => {
+                process.terminate_callback = callback;
+            }
+            _ => {}
         }
         if let SpawnMode::Linked { parent, .. } = mode {
             process.links.insert(parent);

@@ -3823,7 +3823,8 @@ impl<'ctx> CodeGen<'ctx> {
         //           id_len(u32 LE) + id_bytes + fn_ptr_placeholder(u64) +
         //           start_args_ptr(u64 LE=0) + start_args_size(u64 LE=0) +
         //           restart_type(u8) + shutdown_type(u8) +
-        //           shutdown_timeout_ms(u64 LE) + child_type(u8)
+        //           shutdown_timeout_ms(u64 LE) + child_type(u8) +
+        //           terminate_callback_ptr(u64 LE, 0 if absent)
         let mut config_bytes: Vec<u8> = Vec::new();
 
         // Strategy (1 byte)
@@ -3841,8 +3842,15 @@ impl<'ctx> CodeGen<'ctx> {
         // For each child, we need to embed an offset/placeholder for the function pointer.
         // The fn_ptr will be patched at runtime or we can store a function index.
         // For now, store the child spec metadata; the start function is referenced by name.
-        let mut fn_ptr_offsets: Vec<(usize, String)> = Vec::new();
+        let mut fn_ptr_offsets = Vec::new();
         let mut worker_tags = Vec::new();
+        let terminate_type = super::types::llvm_fn_type(
+            self.context,
+            &[MirType::Ptr, MirType::Ptr],
+            &MirType::Unit,
+            &self.struct_types,
+            &self.sum_type_layouts,
+        );
 
         for child in children {
             // id_len (4 bytes LE)
@@ -3853,7 +3861,7 @@ impl<'ctx> CodeGen<'ctx> {
 
             // fn_ptr placeholder (8 bytes) -- we'll patch this with a relocation.
             let fn_ptr_offset = config_bytes.len();
-            fn_ptr_offsets.push((fn_ptr_offset, child.start_fn.clone()));
+            fn_ptr_offsets.push((fn_ptr_offset, self.functions[&child.start_fn], true));
             config_bytes.extend_from_slice(&0u64.to_le_bytes()); // placeholder
 
             // start_args_ptr (8 bytes LE) -- a child's entry evaluates its actor's
@@ -3880,6 +3888,19 @@ impl<'ctx> CodeGen<'ctx> {
                 worker_tags.push((config_bytes.len(), self.functions[&child.start_fn]));
             }
             config_bytes.push(child.child_type);
+
+            if let Some(name) = &child.terminate_callback {
+                let callback = self.module.get_function(name).ok_or_else(|| {
+                    Diagnostic::internal(format!("unresolved terminate callback `{name}`"))
+                })?;
+                if callback.get_type() != terminate_type {
+                    return Err(Diagnostic::internal(format!(
+                        "invalid terminate callback signature for `{name}`"
+                    )));
+                }
+                fn_ptr_offsets.push((config_bytes.len(), callback, false));
+            }
+            config_bytes.extend_from_slice(&0u64.to_le_bytes());
         }
 
         // Create a global constant for the config buffer.
@@ -3919,9 +3940,8 @@ impl<'ctx> CodeGen<'ctx> {
             .map_err(Diagnostic::internal)?;
 
         // Patch function pointers into the stack copy.
-        for (offset, fn_name) in &fn_ptr_offsets {
-            let entry = self.functions[fn_name];
-            let fn_ptr_val = entry.as_global_value().as_pointer_value();
+        for (offset, function, is_entry) in fn_ptr_offsets {
+            let fn_ptr_val = function.as_global_value().as_pointer_value();
 
             // Convert fn_ptr to i64.
             let fn_ptr_int = self
@@ -3930,7 +3950,7 @@ impl<'ctx> CodeGen<'ctx> {
                 .map_err(Diagnostic::internal)?;
 
             // GEP to the offset in the config buffer.
-            let offset_val = self.context.i32_type().const_int(*offset as u64, false);
+            let offset_val = self.context.i32_type().const_int(offset as u64, false);
             let zero = self.context.i32_type().const_int(0, false);
             let elem_ptr = unsafe {
                 self.builder
@@ -3948,7 +3968,10 @@ impl<'ctx> CodeGen<'ctx> {
                 .builder
                 .build_store(elem_ptr, fn_ptr_int)
                 .map_err(Diagnostic::internal)?;
-            self.supervisor_entries.push((entry, store));
+            store.set_alignment(1).map_err(Diagnostic::internal)?;
+            if is_entry {
+                self.supervisor_entries.push((function, store));
+            }
         }
 
         self.supervisor_configs

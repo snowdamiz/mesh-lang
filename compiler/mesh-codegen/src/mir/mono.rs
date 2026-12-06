@@ -185,7 +185,12 @@ fn collect_function_refs(expr: &MirExpr, refs: &mut Vec<String>) {
             MirExpr::Var(name, _) => refs.push(name.clone()),
             MirExpr::MakeClosure { fn_name, .. } => refs.push(fn_name.clone()),
             MirExpr::SupervisorStart { children, .. } => {
-                refs.extend(children.iter().map(|child| child.start_fn.clone()))
+                refs.extend(children.iter().map(|child| child.start_fn.clone()));
+                refs.extend(
+                    children
+                        .iter()
+                        .filter_map(|child| child.terminate_callback.clone()),
+                );
             }
             MirExpr::ForInIterator {
                 next_fn, iter_fn, ..

@@ -384,6 +384,7 @@ mod tests {
         ChildSpec {
             id: id.to_string(),
             start_fn: noop_entry as *const u8,
+            terminate_callback: None,
             start_args_ptr: std::ptr::null(),
             start_args_size: 0,
             restart_type: restart,
