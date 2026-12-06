@@ -1457,6 +1457,90 @@ fn sorted_lines(output: &str) -> Vec<&str> {
 }
 
 #[test]
+fn timer_send_after_round_trips_typed_messages_in_evaluation_order() {
+    let source = r#"
+struct Packet do
+  label :: String
+  count :: Int
+end
+
+fn target(pid :: Pid<Bool>) -> Pid<Bool> do
+  println("target")
+  pid
+end
+
+fn delay() -> Int do
+  println("delay")
+  5
+end
+
+fn message() -> Bool do
+  println("message")
+  true
+end
+
+actor boolean(done :: Pid<String>) do
+  Timer.send_after(target(self()), delay(), message())
+  receive do
+    b -> println("${b}")
+  end
+  Timer.send_after(self(), 5, false)
+  receive do
+    b -> println("${b}")
+  end
+  send(done, "boolean")
+end
+
+fn describe(packet :: Packet) -> String do
+  "${packet.label}:${packet.count}"
+end
+
+actor packet(done :: Pid<String>) do
+  Timer.send_after(self(), 5, Packet { label: "item", count: 3 })
+  receive do
+    p -> send(done, describe(p))
+  end
+end
+
+actor optional(done :: Pid<String>) do
+  Timer.send_after(self(), 5, String.to_int("42"))
+  receive do
+    Some(n) -> send(done, "option:${n}")
+    None -> send(done, "none")
+  end
+end
+
+actor coordinate() do
+  spawn(boolean, self())
+  receive do
+    text -> println(text)
+  end
+  spawn(packet, self())
+  receive do
+    text -> println(text)
+  end
+  spawn(optional, self())
+  receive do
+    text -> println(text)
+  end
+end
+
+fn main() do
+  spawn(coordinate)
+  Timer.sleep(500)
+end
+"#;
+    for level in ["0", "2"] {
+        let built = build_with_args(source, &["--opt-level", level]);
+        let output = run_built(&built);
+        assert_eq!(
+            output, "target\ndelay\nmessage\ntrue\nfalse\nboolean\nitem:3\noption:42\n",
+            "O{level}"
+        );
+    }
+}
+
+#[test]
 fn receive_matches_arms_by_pattern_and_guard() {
     let source = r##"
 struct Job do
