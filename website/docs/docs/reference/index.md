@@ -233,8 +233,9 @@ Supported patterns are:
 - alias patterns such as `pattern as whole`.
 
 Both sides of an or-pattern must bind the same names. `let` and `for` require
-patterns that match every value: names, `_`, and tuples or structs of those
-patterns.
+patterns that match every value: names that do not start with an uppercase
+code point, `_`, and tuples or structs of those patterns. A name starting with
+an uppercase code point denotes a constructor in a pattern.
 
 An arm body is an expression, a `-> do ... end` block, or indented statements
 on the following lines. `return` is an expression, so

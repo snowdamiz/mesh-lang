@@ -141,7 +141,7 @@ fn an_invalid_let_pattern_is_its_only_error() {
     assert!(
         matches!(
             &result.errors[0],
-            TypeError::InvalidLetPattern { reason, .. } if reason.contains("lowercase")
+            TypeError::InvalidLetPattern { reason, .. } if reason.contains("must not start with an uppercase letter")
         ),
         "{:?}",
         result.errors
@@ -252,6 +252,40 @@ fn let_destructuring_retains_its_cons_pattern_grammar() {
             pattern,
             "{source}"
         );
+    }
+}
+
+#[test]
+fn non_uppercase_identifiers_bind_in_nested_let_and_for_patterns() {
+    for source in [
+        "let (四季, _) = (4, 1)\n四季",
+        "let (a, (κόσμος, _私), _Upper, __) = (1, (2, 3), 4, 5)\na + κόσμος + _私 + _Upper + __",
+        "struct Pair do\n  四季 :: Int\n  b :: Int\nend\nlet Pair { 四季, b: 季節 } = Pair { 四季: 4, b: 5 }\n四季 + 季節",
+        "fn main() do\n  for (四季, (κόσμος, _)) in [(4, (5, 0))] do\n    println(\"#{四季 + κόσμος}\")\n  end\nend",
+        "struct Pair do\n  a :: Int\nend\nfn main() do\n  for Pair { a: 四季 } in [Pair { a: 4 }] do\n    println(\"#{四季}\")\n  end\nend",
+        "let 四季 = 4\ncase Some(四季) do\n  Some(季節) -> 季節\n  None -> 0\nend",
+    ] {
+        let result = check_source(source);
+        assert!(result.errors.is_empty(), "{source}: {:?}", result.errors);
+    }
+}
+
+#[test]
+fn nested_uppercase_identifiers_are_rejected_at_the_binder() {
+    for (source, binder) in [
+        ("fn main() do\n  let (None, x) = (Some(1), 2)\n  x\nend", "None"),
+        ("fn main() do\n  for (Ω, _) in [(1, 2)] do\n    0\n  end\nend", "Ω"),
+        ("struct Point do\n  x :: Int\nend\nfn main() do\n  let Point { x: Ω } = Point { x: 2 }\n  0\nend", "Ω"),
+    ] {
+        let result = check_source(source);
+        assert_eq!(result.errors.len(), 1, "{source}: {:?}", result.errors);
+        let TypeError::InvalidLetPattern { span, .. } = &result.errors[0] else {
+            panic!("{source}: {:?}", result.errors);
+        };
+        let start = usize::from(span.start());
+        let end = usize::from(span.end());
+        assert_eq!(&source[start..end], binder);
+        assert_eq!(start, source.find(binder).unwrap());
     }
 }
 

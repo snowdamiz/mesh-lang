@@ -1269,6 +1269,69 @@ end
 }
 
 #[test]
+fn non_uppercase_identifiers_bind_at_every_pattern_depth() {
+    let source = r##"
+struct Pair do
+  四季 :: Int
+  b :: (Int, Int)
+end
+
+fn main() do
+  let 四季 = 4
+  let κόσμος = "world"
+  println("#{四季} #{κόσμος}")
+  case Some(四季) do
+    Some(季節) -> println("#{季節}")
+    None -> println("unexpected")
+  end
+  let (四季, x) = (4, 1)
+  println("#{四季} #{x}")
+  let (四, (κόσμος, _私), _, _Upper, __, _private) = (1, (2, 3), 0, 4, 5, 6)
+  println("#{四} #{κόσμος} #{_私} #{_Upper} #{__} #{_private}")
+  let Pair { 四季, b: (季節, x) } = Pair { 四季: 7, b: (8, 9) }
+  println("#{四季} #{季節} #{x}")
+  for (四季, (κόσμος, _)) in [(4, (5, 0)), (6, (7, 0))] do
+    println("#{四季 + κόσμος}")
+  end
+  for Pair { 四季, b: (_私, _) } in [Pair { 四季: 4, b: (5, 0) }] do
+    println("#{四季} #{_私}")
+  end
+end
+"##;
+    let expected = "4 world\n4\n4 1\n1 2 3 4 5 6\n7 8 9\n9\n13\n4 5\n";
+    for opt in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(source, &["--opt-level", opt])),
+            expected
+        );
+    }
+}
+
+#[test]
+fn nested_uppercase_patterns_keep_e0054_and_the_binder_span() {
+    for (source, binder) in [
+        ("fn main() do\n  let (None, x) = (Some(1), 2)\n  println(\"#{x}\")\nend", "None"),
+        ("fn main() do\n  for (Ω, _) in [(1, 2)] do\n    println(\"unreachable\")\n  end\nend", "Ω"),
+        ("struct Point do\n  x :: Int\nend\nfn main() do\n  let Point { x: Ω } = Point { x: 2 }\n  println(\"unreachable\")\nend", "Ω"),
+        ("fn main() do\n  let (Some(a), _) = (Some(4), 0)\n  println(\"unreachable\")\nend", "Some(a)"),
+    ] {
+        for opt in ["0", "2"] {
+            let built = build_with_args(source, &["--opt-level", opt, "--json"]);
+            assert!(!built.ok, "unexpected success at O{opt}: {source}");
+            let diagnostics = parse_json_diagnostics(&built.stderr);
+            assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
+            let diagnostic = &diagnostics[0];
+            assert_eq!(diagnostic["code"], "E0054");
+            assert_eq!(diagnostic["severity"], "error");
+            let span = &diagnostic["spans"][0];
+            let start = source.find(binder).unwrap();
+            assert_eq!(span["start"], start);
+            assert_eq!(span["end"], start + binder.len());
+        }
+    }
+}
+
+#[test]
 fn for_pattern_bindings_shadow_outer_and_builtin_names() {
     let source = r##"
 fn main() do

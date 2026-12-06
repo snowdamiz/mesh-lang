@@ -1751,7 +1751,7 @@ Docs: https://meshlang.dev/docs/errors/#e0053
 
 A `let` pattern could fail to match, or uses a form `let` cannot bind.
 
-**Repair:** Bind only lowercase names, `_`, tuples, and struct patterns in `let`; match a value that may not fit with `case`.
+**Repair:** Bind names that do not start with an uppercase letter, `_`, tuples, and struct patterns in `let`; match a value that may not fit with `case`.
 
 **Example**
 ```mesh
