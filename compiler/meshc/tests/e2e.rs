@@ -8644,21 +8644,23 @@ pub fn use_helpers() -> Int = helper(1) + helper(2, 3)
 fn helper(x :: Int, y :: Int) -> Int = x * y
 
 pub fn other_helpers() -> Int = helper(1) + helper(2, 3)
+pub fn area__7(n :: Int) -> Int = n + 7
 "##;
     let main = r##"import Geo
 from Geo import area, wrap, pair, use_helpers
-from Other import other_helpers
+from Other import other_helpers, area__7
 
 fn main() do
   println("#{area(2)} #{area(3, 4)} #{Geo.area(1)} #{Geo.area(2, 5)}")
   println("#{List.length(wrap(1))} #{List.length(wrap("s"))} #{List.length(pair(1, 2))}")
   println("#{use_helpers()} #{other_helpers()}")
   println("#{2 |> area} #{2 |> area(3)} #{2 |> Geo.area(3)}")
+  println("#{area__7(3)}")
 end
 "##;
     let output =
         compile_multifile_and_run(&[("geo.mpl", geo), ("other.mpl", other), ("main.mpl", main)]);
-    assert_eq!(output, "12 12 3 10\n1 1 2\n7 106\n12 6 6\n");
+    assert_eq!(output, "12 12 3 10\n1 1 2\n7 106\n12 6 6\n10\n");
 }
 
 #[test]

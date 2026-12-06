@@ -1187,7 +1187,7 @@ from Geometry import (
 
 Glob imports are not supported. Private names cannot be imported.
 
-Public function names, plus all struct, sum type, interface, actor, service, and supervisor names (even private), are project-wide. Conflicts report both definitions. Identical structs or sum types in different modules are allowed.
+Public function base names, plus all struct, sum type, interface, actor, service, and supervisor names (even private), are project-wide. A public function can be overloaded by arity in its own module, but another module cannot declare a public function with the same base name, even at a different arity. Conflicts report both definitions. Identical structs or sum types in different modules are allowed.
 
 Declare an explicit module with `module...do...end` and export names with `pub`:
 

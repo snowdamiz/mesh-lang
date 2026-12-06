@@ -3254,7 +3254,7 @@ Docs: https://meshlang.dev/docs/errors/#e0102
 
 **duplicate-pub-fn-across-modules** · error · semantic · guide: `meshc guide projects`
 
-Two modules export a public function with the same compiler symbol. Calls could run only one of the definitions even when the import names the other module.
+Two modules export public functions with the same base name, even at different arities, or with the same compiler symbol. Overloads within one module are allowed.
 
 **Repair:** Rename all but one public function and update its callers, or make the other functions private if their callers are in the same module.
 
