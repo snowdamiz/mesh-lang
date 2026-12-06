@@ -1,0 +1,116 @@
+name: Ordinary hosted qualification carrier
+
+on:
+  push:
+    branches: [audit/ci-ordinary-qualification-bff5-r3]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ordinary-hosted-qualification-bff5
+  cancel-in-progress: false
+
+env:
+  CARGO_BUILD_JOBS: '4'
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  CARGO_TERM_COLOR: never
+  INSTA_UPDATE: 'no'
+  RUST_TEST_THREADS: '1'
+
+jobs:
+  ordinary:
+    name: "Ordinary #${{ matrix.pr }}"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - pr: 94
+            source: 471d9d6d9215e78cae1f3d842df1de4d65b57b58
+          - pr: 95
+            source: cc07b586b42f42bb3ccf02a362b88d76e0891c30
+          - pr: 97
+            source: dd961de2c2d281799866a4d5377ced6474f15b98
+          - pr: 99
+            source: 8283d83b54c21301d327775bb2417a616828c669
+          - pr: 102
+            source: d3b596ab77a16959df1a2caaa0f1fa140305463e
+          - pr: 103
+            source: e8e8cdd28050c98fb91fbd1345330f72a9ea82b0
+          - pr: 104
+            source: 0a6f16aa18b11141bc12e0783e7c47f670d1839c
+          - pr: 105
+            source: a8d72c96c2a9f786f9931b7c3779ccd48e33d43b
+          - pr: 106
+            source: 46aa606b45089cbf3369d7ea44da83b456fe5b48
+          - pr: 107
+            source: d2d369f8f50c7bca7eae2f09a154384c701e5ba1
+          - pr: 110
+            source: 3c28a4b6f3ccdd9e15d5cb6628c82df4969eb501
+          - pr: 112
+            source: fdd784de26532a8a337d1dbd88e8f4a1190fed88
+          - pr: 113
+            source: daa069edc05f690cd12cc5232a9aa302661067cc
+          - pr: 115
+            source: bf6683d2adb05624c8a41a26f1919895cf7b16ec
+    steps:
+      - name: Checkout carrier
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: carrier
+          persist-credentials: false
+      - name: Checkout reviewed candidate
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.source }}
+          path: source
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Checkout exact comparator
+        uses: actions/checkout@v7
+        with:
+          ref: bff5fc60ada7400c46da8dc996a519f8d8e90e94
+          path: base
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Direct install of Rust 1.99.0
+        shell: bash
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.99.0 --no-self-update --profile minimal --component rustfmt --target x86_64-unknown-linux-gnu
+          echo "RUSTUP_TOOLCHAIN=1.99.0" >> "$GITHUB_ENV"
+      - name: Direct checksum-verified LLVM 21.1.8 install
+        shell: bash
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/LLVM-21.1.8-Linux-X64.tar.xz"
+          curl --fail --silent --show-error --location --retry 3 --retry-all-errors \
+            https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/LLVM-21.1.8-Linux-X64.tar.xz \
+            --output "$archive"
+          printf '%s  %s\n' b3b7f2801d15d50736acea3c73982994d025b01c2f035b91ae3b49d1b575732b "$archive" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/ordinary-llvm" "$RUNNER_TEMP/ordinary-evidence"
+          sha256sum "$archive" > "$RUNNER_TEMP/ordinary-evidence/llvm-archive.sha256"
+          tar -xJf "$archive" --strip-components=1 -C "$RUNNER_TEMP/ordinary-llvm"
+          rm "$archive"
+          echo "LLVM_SYS_211_PREFIX=$RUNNER_TEMP/ordinary-llvm" >> "$GITHUB_ENV"
+      - name: Execute fixed qualification manifest
+        env:
+          ORDINARY_PR: ${{ matrix.pr }}
+        shell: bash
+        run: python3 "$GITHUB_WORKSPACE/carrier/.github/audit-ordinary-qualification/run.py"
+      - name: Retain qualification receipts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ordinary-pr-${{ matrix.pr }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ordinary-evidence/
+          if-no-files-found: warn
+          retention-days: 14

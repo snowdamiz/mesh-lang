@@ -1,0 +1,1383 @@
+{
+  "94": {
+    "owners": [
+      [
+        "meshc",
+        "e2e_language_fixes",
+        "named_function_return_mismatches_locate_the_body_expression"
+      ]
+    ],
+    "affected": [
+      {
+        "label": "distinct-binder-negative",
+        "files": {
+          "main.mpl": "fn add(a, a) -> Int = a\n"
+        },
+        "mode": "check",
+        "stdout": null,
+        "diagnostics": [
+          {
+            "code": "E0068",
+            "message": "parameter `a` is defined twice",
+            "file": "main.mpl",
+            "span": [
+              10,
+              11
+            ]
+          }
+        ]
+      },
+      {
+        "label": "return-signatures",
+        "files": {
+          "main.mpl": "fn combine(a :: Int, b :: Int) -> Int = a * 2 + b\nfn choose(0) -> Int = 4\nfn choose(n) = n + 1\nfn main() do\n  let f = fn (x, y) -> combine(x, y) end\n  println(\"#{combine(5, 3)} #{choose(0)} #{choose(6)} #{f(4, 1)}\")\nend\n"
+        },
+        "mode": "run",
+        "stdout": "13 4 7 9\n",
+        "diagnostics": []
+      },
+      {
+        "label": "return-type",
+        "files": {
+          "main.mpl": "fn calculate() -> Int = \"word\"\n"
+        },
+        "mode": "check",
+        "stdout": null,
+        "diagnostics": [
+          {
+            "code": "E0001",
+            "message": "type mismatch: expected `Int`, found `String`",
+            "file": "main.mpl",
+            "span": [
+              24,
+              30
+            ]
+          }
+        ]
+      },
+      {
+        "label": "healthy-binder-and-return",
+        "files": {
+          "main.mpl": "fn add(a :: Int, b :: Int) -> Int = a + b\nfn report(n :: Int) -> Bool do\n  println(\"seen #{n}\")\n  n > 0\nend\nfn main() do\n  let combine = fn Some(a), b -> add(a, b) | None, b -> b end\n  println(\"#{combine(Some(5), 4)} #{combine(None, 3)}\")\n  println(\"#{false and report(1)}\")\n  println(\"#{true and report(2)}\")\nend\n"
+        },
+        "mode": "run",
+        "stdout": "9 3\nfalse\nseen 2\ntrue\n",
+        "diagnostics": []
+      }
+    ],
+    "matched": {
+      "label": "matched-control",
+      "files": {
+        "main.mpl": "fn combine(a :: Int, b :: Int) -> Int = a * 2 + b\nfn main() do\n  println(\"#{combine(7, 2)} #{combine(1, 5)}\")\nend\n"
+      },
+      "mode": "run",
+      "stdout": "16 7\n",
+      "diagnostics": []
+    },
+    "holds": [
+      "Incoming #92 mixed E2E builds rejected programs; not replayed here. Fresh check-only duplicate parameter and positive distinct-binder controls are separate.",
+      "Do not execute diverging-RHS, stress, GC, incident, vulnerability, or crafted-artifact selections.",
+      "Historical 10/30 evidence is not current execution; this lane schedules one affected Boot3 refresh. Full required authoritative job and post-merge evidence remains pending."
+    ]
+  },
+  "95": {
+    "owners": [
+      [
+        "mesh-typeck",
+        "lib",
+        "env::tests::recursive_scheme_update_respects_the_resolved_definition"
+      ],
+      [
+        "mesh-typeck",
+        "lib",
+        "infer::tests::signature_locations_distinguish_tuple_suffixes_and_application_arguments"
+      ],
+      [
+        "mesh-typeck",
+        "lib",
+        "infer::tests::signature_locations_survive_tuple_row_specialization_and_export"
+      ],
+      [
+        "mesh-typeck",
+        "lib",
+        "exported_function_tests::replacement_by_a_value_clears_both_function_sidecars"
+      ],
+      [
+        "mesh-typeck",
+        "traits",
+        "declared_bounds_follow_compound_signature_types"
+      ],
+      [
+        "mesh-typeck",
+        "traits",
+        "exported_metadata_replacement_preserves_duplicate_diagnostics_and_current_bounds"
+      ],
+      [
+        "mesh-typeck",
+        "traits",
+        "exported_overload_metadata_follows_the_current_declaration"
+      ],
+      [
+        "mesh-typeck",
+        "traits",
+        "final_signature_bounds_preserve_polymorphic_function_values_and_other_roles"
+      ],
+      [
+        "mesh-typeck",
+        "traits",
+        "inferred_callers_keep_declared_bounds_inside_parameter_types"
+      ],
+      [
+        "mesh-typeck",
+        "traits",
+        "inferred_result_and_returned_callable_bounds_survive"
+      ],
+      [
+        "mesh-typeck",
+        "traits",
+        "inferred_tuple_bounds_follow_element_roles"
+      ],
+      [
+        "mesh-typeck",
+        "traits",
+        "later_clause_annotations_publish_declared_bounds"
+      ],
+      [
+        "mesh-typeck",
+        "traits",
+        "signature_annotation_generics_stay_in_their_inline_module"
+      ],
+      [
+        "mesh-typeck",
+        "traits",
+        "signature_bounds_follow_the_resolved_import_binding"
+      ],
+      [
+        "mesh-typeck",
+        "traits",
+        "signature_bounds_follow_the_resolved_lexical_binding"
+      ],
+      [
+        "meshc",
+        "e2e_language_fixes",
+        "final_signature_bounds_cross_module_instantiation"
+      ],
+      [
+        "meshc",
+        "e2e_language_fixes",
+        "inline_module_later_clause_uses_its_own_generic_scope"
+      ],
+      [
+        "meshc",
+        "e2e_language_fixes",
+        "named_signature_bounds_do_not_follow_shadowed_bindings"
+      ],
+      [
+        "meshc",
+        "e2e_language_fixes",
+        "overwritten_function_exports_check_with_the_replacement_signature"
+      ]
+    ],
+    "affected": [
+      {
+        "label": "distinct-binder-negative",
+        "files": {
+          "main.mpl": "fn add(a, a) -> Int = a\n"
+        },
+        "mode": "check",
+        "stdout": null,
+        "diagnostics": [
+          {
+            "code": "E0068",
+            "message": "parameter `a` is defined twice",
+            "file": "main.mpl",
+            "span": [
+              10,
+              11
+            ]
+          }
+        ]
+      },
+      {
+        "label": "generic-signatures",
+        "files": {
+          "main.mpl": "interface Label do\n  fn label(self) -> String\nend\nimpl Label for String do\n  fn label(self) -> String = self\nend\nfn label_first<T>(x :: (T, Int)) -> String where T: Label do\n  let (v, _) = x\n  v.label()\nend\nfn pair<A, B>(a :: A, b :: B) -> (A, B) do\n  (a, b)\nend\nfn main() do\n  let p = pair(\"hello\", 7)\n  println(\"#{label_first(p)} #{Tuple.second(p)}\")\nend\n"
+        },
+        "mode": "run",
+        "stdout": "hello 7\n",
+        "diagnostics": []
+      },
+      {
+        "label": "healthy-binder-and-return",
+        "files": {
+          "main.mpl": "fn add(a :: Int, b :: Int) -> Int = a + b\nfn report(n :: Int) -> Bool do\n  println(\"seen #{n}\")\n  n > 0\nend\nfn main() do\n  let combine = fn Some(a), b -> add(a, b) | None, b -> b end\n  println(\"#{combine(Some(5), 4)} #{combine(None, 3)}\")\n  println(\"#{false and report(1)}\")\n  println(\"#{true and report(2)}\")\nend\n"
+        },
+        "mode": "run",
+        "stdout": "9 3\nfalse\nseen 2\ntrue\n",
+        "diagnostics": []
+      }
+    ],
+    "matched": {
+      "label": "matched-control",
+      "files": {
+        "main.mpl": "fn identity<T>(x :: T) -> T = x\nfn main() do\n  println(\"#{identity(8)} #{identity(\"ok\")}\")\nend\n"
+      },
+      "mode": "run",
+      "stdout": "8 ok\n",
+      "diagnostics": []
+    },
+    "holds": [
+      "Incoming #92 mixed E2E builds rejected programs; not replayed here. Fresh check-only duplicate parameter and positive distinct-binder controls are separate.",
+      "Do not execute diverging-RHS, stress, GC, incident, vulnerability, or crafted-artifact selections.",
+      "Historical 10/30 evidence is not current execution; this lane schedules one affected Boot3 refresh. Full required authoritative job and post-merge evidence remains pending.",
+      "Excluded named selections: declared_bounds_on_compound_types_reject_the_wrong_call, proof_value_exports_have_only_their_own_metadata."
+    ]
+  },
+  "97": {
+    "owners": [
+      [
+        "mesh-pkg",
+        "lib",
+        "frontend::tests::public_function_base_names_allow_local_overloads_and_distinct_names"
+      ],
+      [
+        "mesh-pkg",
+        "lib",
+        "frontend::tests::public_function_base_names_are_unique_across_modules"
+      ],
+      [
+        "mesh-pkg",
+        "lib",
+        "frontend::tests::public_function_names_still_require_distinct_export_symbols"
+      ],
+      [
+        "meshc",
+        "e2e",
+        "e2e_arity_overloads_across_modules"
+      ]
+    ],
+    "affected": [
+      {
+        "label": "distinct-binder-negative",
+        "files": {
+          "main.mpl": "fn add(a, a) -> Int = a\n"
+        },
+        "mode": "check",
+        "stdout": null,
+        "diagnostics": [
+          {
+            "code": "E0068",
+            "message": "parameter `a` is defined twice",
+            "file": "main.mpl",
+            "span": [
+              10,
+              11
+            ]
+          }
+        ]
+      },
+      {
+        "label": "overloaded-module",
+        "files": {
+          "main.mpl": "import Calc\nfrom Calc import value\nfrom Other import scale\nfn main() do\n  println(\"#{value(3)} #{Calc.value(3, 4)} #{scale(5)}\")\nend\n",
+          "calc.mpl": "pub fn value(n :: Int) -> Int = n + 2\npub fn value(n :: Int, m :: Int) -> Int = n * m\n",
+          "other.mpl": "pub fn scale(n :: Int) -> Int = n * 2\n"
+        },
+        "mode": "run",
+        "stdout": "5 12 10\n",
+        "diagnostics": []
+      },
+      {
+        "label": "public-name-collision",
+        "files": {
+          "main.mpl": "fn main() do nil end\n",
+          "alpha.mpl": "pub fn measure(n :: Int) -> Int = n\n",
+          "beta.mpl": "pub fn measure(n :: Int, m :: Int) -> Int = n + m\n"
+        },
+        "mode": "check",
+        "stdout": null,
+        "diagnostics": [
+          {
+            "code": "E0103",
+            "message": "public function `measure` is defined in more than one module",
+            "file": null,
+            "span": null
+          }
+        ]
+      },
+      {
+        "label": "healthy-binder-and-return",
+        "files": {
+          "main.mpl": "fn add(a :: Int, b :: Int) -> Int = a + b\nfn report(n :: Int) -> Bool do\n  println(\"seen #{n}\")\n  n > 0\nend\nfn main() do\n  let combine = fn Some(a), b -> add(a, b) | None, b -> b end\n  println(\"#{combine(Some(5), 4)} #{combine(None, 3)}\")\n  println(\"#{false and report(1)}\")\n  println(\"#{true and report(2)}\")\nend\n"
+        },
+        "mode": "run",
+        "stdout": "9 3\nfalse\nseen 2\ntrue\n",
+        "diagnostics": []
+      }
+    ],
+    "matched": {
+      "label": "matched-control",
+      "files": {
+        "main.mpl": "import Calc\nfn main() do\n  println(\"#{Calc.value(4)} #{Calc.value(3, 5)}\")\nend\n",
+        "calc.mpl": "pub fn value(n :: Int) -> Int = n + 1\npub fn value(n :: Int, m :: Int) -> Int = n * m\n"
+      },
+      "mode": "run",
+      "stdout": "5 15\n",
+      "diagnostics": []
+    },
+    "holds": [
+      "Incoming #92 mixed E2E builds rejected programs; not replayed here. Fresh check-only duplicate parameter and positive distinct-binder controls are separate.",
+      "Do not execute diverging-RHS, stress, GC, incident, vulnerability, or crafted-artifact selections.",
+      "Historical 10/30 evidence is not current execution; this lane schedules one affected Boot3 refresh. Full required authoritative job and post-merge evidence remains pending."
+    ]
+  },
+  "99": {
+    "owners": [
+      [
+        "mesh-parser",
+        "parser_tests",
+        "qualified_constructor_closure_parameters"
+      ],
+      [
+        "mesh-typeck",
+        "edge_cases",
+        "qualified_constructor_closure_parameters_are_typechecked"
+      ],
+      [
+        "meshc",
+        "e2e_language_fixes",
+        "qualified_constructor_closure_parameters_execute"
+      ]
+    ],
+    "affected": [
+      {
+        "label": "distinct-binder-negative",
+        "files": {
+          "main.mpl": "fn add(a, a) -> Int = a\n"
+        },
+        "mode": "check",
+        "stdout": null,
+        "diagnostics": [
+          {
+            "code": "E0068",
+            "message": "parameter `a` is defined twice",
+            "file": "main.mpl",
+            "span": [
+              10,
+              11
+            ]
+          }
+        ]
+      },
+      {
+        "label": "qualified-closure",
+        "files": {
+          "main.mpl": "fn main() do\n  let f = fn Option.Some(n), extra -> n + extra | Option.None, extra -> extra end\n  println(\"#{f(Some(8), 3)} #{f(None, 4)}\")\nend\n"
+        },
+        "mode": "run",
+        "stdout": "11 4\n",
+        "diagnostics": []
+      },
+      {
+        "label": "qualified-binder",
+        "files": {
+          "main.mpl": "fn main() do\n  let f = fn Option.Some(a), a -> a | Option.None, a -> a end\n  println(\"#{f(Some(2), 3)}\")\nend\n"
+        },
+        "mode": "check",
+        "stdout": null,
+        "diagnostics": [
+          {
+            "code": "E0057",
+            "message": "`a` is bound twice in one pattern",
+            "file": "main.mpl",
+            "span": null
+          }
+        ]
+      },
+      {
+        "label": "healthy-binder-and-return",
+        "files": {
+          "main.mpl": "fn add(a :: Int, b :: Int) -> Int = a + b\nfn report(n :: Int) -> Bool do\n  println(\"seen #{n}\")\n  n > 0\nend\nfn main() do\n  let combine = fn Some(a), b -> add(a, b) | None, b -> b end\n  println(\"#{combine(Some(5), 4)} #{combine(None, 3)}\")\n  println(\"#{false and report(1)}\")\n  println(\"#{true and report(2)}\")\nend\n"
+        },
+        "mode": "run",
+        "stdout": "9 3\nfalse\nseen 2\ntrue\n",
+        "diagnostics": []
+      }
+    ],
+    "matched": {
+      "label": "matched-control",
+      "files": {
+        "main.mpl": "fn main() do\n  let f = fn Some(n), extra -> n + extra | None, extra -> extra end\n  println(\"#{f(Some(6), 2)} #{f(None, 3)}\")\nend\n"
+      },
+      "mode": "run",
+      "stdout": "8 3\n",
+      "diagnostics": []
+    },
+    "holds": [
+      "Incoming #92 mixed E2E builds rejected programs; not replayed here. Fresh check-only duplicate parameter and positive distinct-binder controls are separate.",
+      "Do not execute diverging-RHS, stress, GC, incident, vulnerability, or crafted-artifact selections.",
+      "Historical 10/30 evidence is not current execution; this lane schedules one affected Boot3 refresh. Full required authoritative job and post-merge evidence remains pending."
+    ]
+  },
+  "102": {
+    "owners": [
+      [
+        "mesh-codegen",
+        "lib",
+        "mir::lower::tests::never_callee_computed_call_keeps_evaluation_order"
+      ],
+      [
+        "mesh-codegen",
+        "lib",
+        "mir::lower::tests::never_callee_named_call_keeps_only_evaluated_arguments"
+      ],
+      [
+        "mesh-codegen",
+        "lib",
+        "mir::lower::tests::never_callee_variable_terminates_before_arguments"
+      ]
+    ],
+    "affected": [
+      {
+        "label": "distinct-binder-negative",
+        "files": {
+          "main.mpl": "fn add(a, a) -> Int = a\n"
+        },
+        "mode": "check",
+        "stdout": null,
+        "diagnostics": [
+          {
+            "code": "E0068",
+            "message": "parameter `a` is defined twice",
+            "file": "main.mpl",
+            "span": [
+              10,
+              11
+            ]
+          }
+        ]
+      },
+      {
+        "label": "finite-callbacks",
+        "files": {
+          "main.mpl": "fn mark(n :: Int) -> Int do\n  println(\"seen #{n}\")\n  n + 1\nend\nfn add(a :: Int, b :: Int) -> Int = a + b\nfn main() do\n  let empty :: List<Int> = []\n  println(\"#{List.map(empty, mark)}\")\n  println(\"#{Range.map(4..4, mark)}\")\n  println(\"#{Iter.sum(Iter.from(empty) |> Iter.map(mark))}\")\n  println(\"#{List.map([2, 4], mark)}\")\n  println(\"#{Range.map(1..4, fn n -> n + 2 end)}\")\n  println(\"#{Iter.sum(Iter.from(empty))}\")\n  println(\"#{Iter.sum(Iter.from([3, 5]) |> Iter.map(fn n -> n * 2 end))}\")\n  println(\"#{add(mark(6), mark(8))}\")\nend\n"
+        },
+        "mode": "run",
+        "stdout": "[]\n[]\n0\nseen 2\nseen 4\n[3, 5]\n[3, 4, 5]\n0\n16\nseen 6\nseen 8\n16\n",
+        "diagnostics": []
+      },
+      {
+        "label": "job-healthy",
+        "files": {
+          "main.mpl": "fn main() do let _job = Job.async(fn () -> 14 end) end\n"
+        },
+        "mode": "compile",
+        "stdout": null,
+        "diagnostics": []
+      },
+      {
+        "label": "timer-healthy",
+        "files": {
+          "main.mpl": "fn main() do Timer.apply_after(100, fn () -> println(\"normal\") end) end\n"
+        },
+        "mode": "compile",
+        "stdout": null,
+        "diagnostics": []
+      },
+      {
+        "label": "healthy-binder-and-return",
+        "files": {
+          "main.mpl": "fn add(a :: Int, b :: Int) -> Int = a + b\nfn report(n :: Int) -> Bool do\n  println(\"seen #{n}\")\n  n > 0\nend\nfn main() do\n  let combine = fn Some(a), b -> add(a, b) | None, b -> b end\n  println(\"#{combine(Some(5), 4)} #{combine(None, 3)}\")\n  println(\"#{false and report(1)}\")\n  println(\"#{true and report(2)}\")\nend\n"
+        },
+        "mode": "run",
+        "stdout": "9 3\nfalse\nseen 2\ntrue\n",
+        "diagnostics": []
+      }
+    ],
+    "matched": {
+      "label": "matched-control",
+      "files": {
+        "main.mpl": "fn main() do\n  let xs :: List<Int> = [2, 5, 8]\n  println(\"#{List.map(xs, fn n -> n + 3 end)} #{Iter.sum(Iter.from(xs))}\")\nend\n"
+      },
+      "mode": "run",
+      "stdout": "[5, 8, 11] 15\n",
+      "diagnostics": []
+    },
+    "holds": [
+      "Incoming #92 mixed E2E builds rejected programs; not replayed here. Fresh check-only duplicate parameter and positive distinct-binder controls are separate.",
+      "Do not execute diverging-RHS, stress, GC, incident, vulnerability, or crafted-artifact selections.",
+      "Historical 10/30 evidence is not current execution; this lane schedules one affected Boot3 refresh. Full required authoritative job and post-merge evidence remains pending.",
+      "Excluded named selections: never_returning_iter_callbacks_are_not_called_on_empty_iterators, never_returning_job_and_timer_callbacks_compile, never_returning_list_callbacks_are_not_called_on_empty_lists, never_returning_range_callbacks_are_not_called_on_empty_ranges.",
+      "Never callback native or compile fixtures not replayed; pure MIR model selectors only, and fresh returning Job/Timer compile-only."
+    ]
+  },
+  "103": {
+    "owners": [
+      [
+        "mesh-codegen",
+        "lib",
+        "mir::lower::tests::atom_map_builders_use_text_keys"
+      ],
+      [
+        "mesh-codegen",
+        "lib",
+        "mir::lower::tests::atom_map_literals_use_text_keys"
+      ],
+      [
+        "meshc",
+        "e2e_language_fixes",
+        "atom_map_collect_compares_keys_by_content"
+      ],
+      [
+        "meshc",
+        "e2e_language_fixes",
+        "atom_map_from_list_compares_keys_by_content"
+      ],
+      [
+        "meshc",
+        "e2e_language_fixes",
+        "atom_map_literals_compare_keys_by_content"
+      ],
+      [
+        "meshc",
+        "e2e_language_fixes",
+        "atom_map_text_and_word_key_controls"
+      ]
+    ],
+    "affected": [
+      {
+        "label": "distinct-binder-negative",
+        "files": {
+          "main.mpl": "fn add(a, a) -> Int = a\n"
+        },
+        "mode": "check",
+        "stdout": null,
+        "diagnostics": [
+          {
+            "code": "E0068",
+            "message": "parameter `a` is defined twice",
+            "file": "main.mpl",
+            "span": [
+              10,
+              11
+            ]
+          }
+        ]
+      },
+      {
+        "label": "atom-construction",
+        "files": {
+          "main.mpl": "fn key() -> Atom = :green\nfn main() do\n  let literal = %{:green => 7, :blue => 2}\n  let made = Map.from_list([(:green, 4), (key(), 9)])\n  let collected = Map.collect(Iter.from([(:green, 5), (key(), 10)]))\n  println(\"#{Map.get(literal, key())} #{Map.size(made)} #{Map.get(made, :green)} #{Map.size(collected)} #{Map.get(collected, :green)}\")\n  let lookup = %{\"green\" => 3}\n  let words = %{1 => 8}\n  println(\"#{Map.get(lookup, \"green\")} #{Map.get(words, 1)}\")\nend\n"
+        },
+        "mode": "run",
+        "stdout": "7 1 9 1 10\n3 8\n",
+        "diagnostics": []
+      },
+      {
+        "label": "healthy-binder-and-return",
+        "files": {
+          "main.mpl": "fn add(a :: Int, b :: Int) -> Int = a + b\nfn report(n :: Int) -> Bool do\n  println(\"seen #{n}\")\n  n > 0\nend\nfn main() do\n  let combine = fn Some(a), b -> add(a, b) | None, b -> b end\n  println(\"#{combine(Some(5), 4)} #{combine(None, 3)}\")\n  println(\"#{false and report(1)}\")\n  println(\"#{true and report(2)}\")\nend\n"
+        },
+        "mode": "run",
+        "stdout": "9 3\nfalse\nseen 2\ntrue\n",
+        "diagnostics": []
+      }
+    ],
+    "matched": {
+      "label": "matched-control",
+      "files": {
+        "main.mpl": "fn main() do\n  let m = Map.put(Map.new(), :green, 8)\n  let updated = Map.put(m, :blue, 3)\n  println(\"#{Map.size(m)} #{Map.size(updated)} #{Map.get(updated, :green)}\")\nend\n"
+      },
+      "mode": "run",
+      "stdout": "1 2 8\n",
+      "diagnostics": []
+    },
+    "holds": [
+      "Incoming #92 mixed E2E builds rejected programs; not replayed here. Fresh check-only duplicate parameter and positive distinct-binder controls are separate.",
+      "Do not execute diverging-RHS, stress, GC, incident, vulnerability, or crafted-artifact selections.",
+      "Historical 10/30 evidence is not current execution; this lane schedules one affected Boot3 refresh. Full required authoritative job and post-merge evidence remains pending."
+    ]
+  },
+  "104": {
+    "owners": [
+      [
+        "mesh-codegen",
+        "lib",
+        "mir::lower::tests::map_and_set_keys_need_callbacks_except_runtime_compared_types"
+      ],
+      [
+        "meshc",
+        "e2e",
+        "e2e_collection_key_neighbors"
+      ],
+      [
+        "meshc",
+        "e2e",
+        "e2e_float_collection_keys"
+      ],
+      [
+        "meshc",
+        "e2e",
+        "e2e_float_map_fetch_signed_zero"
+      ]
+    ],
+    "affected": [
+      {
+        "label": "distinct-binder-negative",
+        "files": {
+          "main.mpl": "fn add(a, a) -> Int = a\n"
+        },
+        "mode": "check",
+        "stdout": null,
+        "diagnostics": [
+          {
+            "code": "E0068",
+            "message": "parameter `a` is defined twice",
+            "file": "main.mpl",
+            "span": [
+              10,
+              11
+            ]
+          }
+        ]
+      },
+      {
+        "label": "finite-key-semantics",
+        "files": {
+          "main.mpl": "fn main() do\n  let z = 0.0\n  let neg = -z\n  let m = %{z => 8, 2.5 => 4}\n  let u = Map.put(m, neg, 11)\n  let s = Set.from_list([z, neg, 3.5])\n  println(\"#{Map.size(u)} #{Map.get(u, z)} #{Map.get(m, neg)} #{Set.size(s)} #{Set.contains(s, neg)}\")\n  let tuple = (Map.size(u), Set.size(s))\n  let (a, b) = tuple\n  println(\"#{a + b}\")\nend\n"
+        },
+        "mode": "run",
+        "stdout": "2 11 8 2 true\n4\n",
+        "diagnostics": []
+      },
+      {
+        "label": "healthy-binder-and-return",
+        "files": {
+          "main.mpl": "fn add(a :: Int, b :: Int) -> Int = a + b\nfn report(n :: Int) -> Bool do\n  println(\"seen #{n}\")\n  n > 0\nend\nfn main() do\n  let combine = fn Some(a), b -> add(a, b) | None, b -> b end\n  println(\"#{combine(Some(5), 4)} #{combine(None, 3)}\")\n  println(\"#{false and report(1)}\")\n  println(\"#{true and report(2)}\")\nend\n"
+        },
+        "mode": "run",
+        "stdout": "9 3\nfalse\nseen 2\ntrue\n",
+        "diagnostics": []
+      }
+    ],
+    "matched": {
+      "label": "matched-control",
+      "files": {
+        "main.mpl": "fn main() do\n  let m = %{1.5 => 4, 2.5 => 5}\n  let u = Map.put(m, 1.5, 6)\n  let s = Set.from_list([1.5, 2.5])\n  println(\"#{Map.get(m, 1.5)} #{Map.get(u, 1.5)} #{Set.contains(s, 2.5)}\")\nend\n"
+      },
+      "mode": "run",
+      "stdout": "4 6 true\n",
+      "diagnostics": []
+    },
+    "holds": [
+      "Incoming #92 mixed E2E builds rejected programs; not replayed here. Fresh check-only duplicate parameter and positive distinct-binder controls are separate.",
+      "Do not execute diverging-RHS, stress, GC, incident, vulnerability, or crafted-artifact selections.",
+      "Historical 10/30 evidence is not current execution; this lane schedules one affected Boot3 refresh. Full required authoritative job and post-merge evidence remains pending."
+    ]
+  },
+  "105": {
+    "owners": [
+      [
+        "meshc",
+        "e2e_language_fixes",
+        "list_map_preserves_tuple_callback_results"
+      ],
+      [
+        "mesh-codegen",
+        "lib",
+        "mir::lower::tests::nested_list_callback_generates_wrapper"
+      ]
+    ],
+    "affected": [
+      {
+        "label": "distinct-binder-negative",
+        "files": {
+          "main.mpl": "fn add(a, a) -> Int = a\n"
+        },
+        "mode": "check",
+        "stdout": null,
+        "diagnostics": [
+          {
+            "code": "E0068",
+            "message": "parameter `a` is defined twice",
+            "file": "main.mpl",
+            "span": [
+              10,
+              11
+            ]
+          }
+        ]
+      },
+      {
+        "label": "tuple-callback",
+        "files": {
+          "main.mpl": "fn pair(n :: Int) -> (Int, String) = (n * 2, \"v#{n}\")\nfn main() do\n  let pairs = List.map([3, 5], pair)\n  for (v, name) in pairs do\n    println(\"#{v}:#{name}\")\n  end\n  let scalars = List.map([3, 5], fn n -> n + 1 end)\n  println(\"#{scalars}\")\nend\n"
+        },
+        "mode": "run",
+        "stdout": "6:v3\n10:v5\n[4, 6]\n",
+        "diagnostics": []
+      },
+      {
+        "label": "tuple-job",
+        "files": {
+          "main.mpl": "fn ready() -> (Int, String) do (1, \"ready\") end\nfn label(n :: Int) -> (Int, String) do (n, \"item#{n}\") end\nfn main() do\n  let _ = Job.async(ready)\n  let _ = Job.map([1, 2], label)\nend\n"
+        },
+        "mode": "compile",
+        "stdout": null,
+        "diagnostics": []
+      },
+      {
+        "label": "tuple-timer",
+        "files": {
+          "main.mpl": "fn ready() -> (Int, String) do (1, \"ready\") end\nfn main() do\n  Timer.apply_after(10, ready)\nend\n"
+        },
+        "mode": "compile",
+        "stdout": null,
+        "diagnostics": []
+      },
+      {
+        "label": "healthy-binder-and-return",
+        "files": {
+          "main.mpl": "fn add(a :: Int, b :: Int) -> Int = a + b\nfn report(n :: Int) -> Bool do\n  println(\"seen #{n}\")\n  n > 0\nend\nfn main() do\n  let combine = fn Some(a), b -> add(a, b) | None, b -> b end\n  println(\"#{combine(Some(5), 4)} #{combine(None, 3)}\")\n  println(\"#{false and report(1)}\")\n  println(\"#{true and report(2)}\")\nend\n"
+        },
+        "mode": "run",
+        "stdout": "9 3\nfalse\nseen 2\ntrue\n",
+        "diagnostics": []
+      }
+    ],
+    "matched": {
+      "label": "matched-control",
+      "files": {
+        "main.mpl": "fn pair(n :: Int) -> (Int, String) = (n * 2, \"v#{n}\")\nfn main() do\n  let (a, b) = pair(4)\n  println(\"#{a}:#{b} #{List.map([2, 4], fn n -> n + 1 end)}\")\nend\n"
+      },
+      "mode": "run",
+      "stdout": "8:v4 [3, 5]\n",
+      "diagnostics": []
+    },
+    "holds": [
+      "Incoming #92 mixed E2E builds rejected programs; not replayed here. Fresh check-only duplicate parameter and positive distinct-binder controls are separate.",
+      "Do not execute diverging-RHS, stress, GC, incident, vulnerability, or crafted-artifact selections.",
+      "Historical 10/30 evidence is not current execution; this lane schedules one affected Boot3 refresh. Full required authoritative job and post-merge evidence remains pending."
+    ]
+  },
+  "106": {
+    "owners": [
+      [
+        "meshc",
+        "e2e_language_fixes",
+        "float_compare_matches_ieee_total_order"
+      ],
+      [
+        "meshc",
+        "e2e_language_fixes",
+        "float_ord_propagates_to_derived_ordering_and_sort"
+      ]
+    ],
+    "affected": [
+      {
+        "label": "distinct-binder-negative",
+        "files": {
+          "main.mpl": "fn add(a, a) -> Int = a\n"
+        },
+        "mode": "check",
+        "stdout": null,
+        "diagnostics": [
+          {
+            "code": "E0068",
+            "message": "parameter `a` is defined twice",
+            "file": "main.mpl",
+            "span": [
+              10,
+              11
+            ]
+          }
+        ]
+      },
+      {
+        "label": "float-order",
+        "files": {
+          "main.mpl": "fn by_float(a :: Float, b :: Float) -> Int do\n  case compare(a, b) do\n    Less -> -1\n    Equal -> 0\n    Greater -> 1\n  end\nend\nfn main() do\n  let a = -0.0\n  let b = 0.0\n  let x = 2.5\n  println(\"#{compare(a, b)} #{a.compare(b)} #{Ord.compare(b, a)} #{a == b}\")\n  println(\"#{compare(x, b)} #{x > b} #{b < x}\")\n  println(\"#{List.sort([3.5, 1.5, 2.5], by_float)}\")\nend\n"
+        },
+        "mode": "run",
+        "stdout": "Less Less Greater true\nGreater true true\n[1.5, 2.5, 3.5]\n",
+        "diagnostics": []
+      },
+      {
+        "label": "healthy-binder-and-return",
+        "files": {
+          "main.mpl": "fn add(a :: Int, b :: Int) -> Int = a + b\nfn report(n :: Int) -> Bool do\n  println(\"seen #{n}\")\n  n > 0\nend\nfn main() do\n  let combine = fn Some(a), b -> add(a, b) | None, b -> b end\n  println(\"#{combine(Some(5), 4)} #{combine(None, 3)}\")\n  println(\"#{false and report(1)}\")\n  println(\"#{true and report(2)}\")\nend\n"
+        },
+        "mode": "run",
+        "stdout": "9 3\nfalse\nseen 2\ntrue\n",
+        "diagnostics": []
+      }
+    ],
+    "matched": {
+      "label": "matched-control",
+      "files": {
+        "main.mpl": "fn main() do\n  let a = 3.0\n  let b = 5.0\n  println(\"#{compare(a, b)} #{a < b} #{a == b}\")\nend\n"
+      },
+      "mode": "run",
+      "stdout": "Less true false\n",
+      "diagnostics": []
+    },
+    "holds": [
+      "Incoming #92 mixed E2E builds rejected programs; not replayed here. Fresh check-only duplicate parameter and positive distinct-binder controls are separate.",
+      "Do not execute diverging-RHS, stress, GC, incident, vulnerability, or crafted-artifact selections.",
+      "Historical 10/30 evidence is not current execution; this lane schedules one affected Boot3 refresh. Full required authoritative job and post-merge evidence remains pending."
+    ]
+  },
+  "107": {
+    "owners": [
+      [
+        "meshc",
+        "e2e_language_fixes",
+        "map_merge_empty_atom_map_from_put_preserves_keys"
+      ],
+      [
+        "meshc",
+        "e2e_language_fixes",
+        "map_merge_empty_string_maps_preserve_content_and_versions"
+      ],
+      [
+        "meshc",
+        "e2e_language_fixes",
+        "map_merge_retains_existing_typed_key_semantics"
+      ]
+    ],
+    "affected": [
+      {
+        "label": "distinct-binder-negative",
+        "files": {
+          "main.mpl": "fn add(a, a) -> Int = a\n"
+        },
+        "mode": "check",
+        "stdout": null,
+        "diagnostics": [
+          {
+            "code": "E0068",
+            "message": "parameter `a` is defined twice",
+            "file": "main.mpl",
+            "span": [
+              10,
+              11
+            ]
+          }
+        ]
+      },
+      {
+        "label": "merge-persistence",
+        "files": {
+          "main.mpl": "fn word() -> Atom = :yellow\nfn main() do\n  let empty :: Map<String, Int> = Map.new()\n  let original = %{\"leaf\" => 7, \"stem\" => 3}\n  let merged = Map.merge(empty, original)\n  let next = Map.put(merged, \"leaf\", 9)\n  println(\"#{Map.get(merged, \"leaf\")} #{Map.get(original, \"leaf\")} #{Map.get(next, \"leaf\")} #{Map.size(empty)}\")\n  let atom_empty :: Map<Atom, Int> = Map.new()\n  let atoms = Map.put(atom_empty, word(), 6)\n  let joined = Map.merge(atom_empty, atoms)\n  println(\"#{Map.get(joined, :yellow)} #{Map.size(joined)} #{Map.size(atom_empty)}\")\nend\n"
+        },
+        "mode": "run",
+        "stdout": "7 7 9 0\n6 1 0\n",
+        "diagnostics": []
+      },
+      {
+        "label": "healthy-binder-and-return",
+        "files": {
+          "main.mpl": "fn add(a :: Int, b :: Int) -> Int = a + b\nfn report(n :: Int) -> Bool do\n  println(\"seen #{n}\")\n  n > 0\nend\nfn main() do\n  let combine = fn Some(a), b -> add(a, b) | None, b -> b end\n  println(\"#{combine(Some(5), 4)} #{combine(None, 3)}\")\n  println(\"#{false and report(1)}\")\n  println(\"#{true and report(2)}\")\nend\n"
+        },
+        "mode": "run",
+        "stdout": "9 3\nfalse\nseen 2\ntrue\n",
+        "diagnostics": []
+      }
+    ],
+    "matched": {
+      "label": "matched-control",
+      "files": {
+        "main.mpl": "fn main() do\n  let left = %{1 => 4, 2 => 5}\n  let right = %{2 => 9, 3 => 8}\n  let result = Map.merge(left, right)\n  println(\"#{Map.size(result)} #{Map.get(left, 2)} #{Map.get(result, 2)}\")\nend\n"
+      },
+      "mode": "run",
+      "stdout": "3 5 9\n",
+      "diagnostics": []
+    },
+    "holds": [
+      "Incoming #92 mixed E2E builds rejected programs; not replayed here. Fresh check-only duplicate parameter and positive distinct-binder controls are separate.",
+      "Do not execute diverging-RHS, stress, GC, incident, vulnerability, or crafted-artifact selections.",
+      "Historical 10/30 evidence is not current execution; this lane schedules one affected Boot3 refresh. Full required authoritative job and post-merge evidence remains pending.",
+      "Excluded named selections: map_merge_empty_preserves_indexed_string_versions.",
+      "Historical indexed-version regression excluded; small ordinary map values only."
+    ]
+  },
+  "110": {
+    "owners": [
+      [
+        "mesh-pkg",
+        "lib",
+        "frontend::tests::root_main_import_diagnostics_follow_parse_errors"
+      ],
+      [
+        "mesh-pkg",
+        "lib",
+        "frontend::tests::root_main_import_errors_do_not_hide_independent_diagnostics"
+      ],
+      [
+        "mesh-pkg",
+        "lib",
+        "frontend::tests::root_main_import_in_a_test_file_points_to_the_written_source"
+      ],
+      [
+        "mesh-pkg",
+        "lib",
+        "project::tests::main_in_an_ordinary_module_path_is_importable"
+      ],
+      [
+        "mesh-pkg",
+        "lib",
+        "project::tests::named_custom_entry_remains_importable"
+      ],
+      [
+        "mesh-pkg",
+        "lib",
+        "project::tests::root_main_is_not_an_import_target"
+      ],
+      [
+        "meshc",
+        "e2e",
+        "e2e_root_main_back_import_rejected"
+      ],
+      [
+        "meshc",
+        "e2e",
+        "e2e_root_main_path_segments_are_importable"
+      ],
+      [
+        "meshc",
+        "e2e",
+        "e2e_root_main_selective_import_rejected"
+      ],
+      [
+        "meshc",
+        "e2e",
+        "e2e_root_main_whole_import_rejected"
+      ]
+    ],
+    "affected": [
+      {
+        "label": "distinct-binder-negative",
+        "files": {
+          "main.mpl": "fn add(a, a) -> Int = a\n"
+        },
+        "mode": "check",
+        "stdout": null,
+        "diagnostics": [
+          {
+            "code": "E0068",
+            "message": "parameter `a` is defined twice",
+            "file": "main.mpl",
+            "span": [
+              10,
+              11
+            ]
+          }
+        ]
+      },
+      {
+        "label": "named-main-segments",
+        "files": {
+          "main.mpl": "import Garden.Main\nfrom Main.Tools import multiply\nfn main() do\n  println(\"#{Main.count() + multiply(4)}\")\nend\n",
+          "garden/main.mpl": "pub fn count() -> Int = 7\n",
+          "main/tools.mpl": "pub fn multiply(n :: Int) -> Int = n * 2\n"
+        },
+        "mode": "run",
+        "stdout": "15\n",
+        "diagnostics": []
+      },
+      {
+        "label": "root-main-import",
+        "files": {
+          "main.mpl": "fn main() do nil end\n",
+          "tools.mpl": "import Main\npub fn count() -> Int = 7\n"
+        },
+        "mode": "check",
+        "stdout": null,
+        "diagnostics": [
+          {
+            "code": "E0031",
+            "message": "`Main` is the unnamed entry module and cannot be imported",
+            "file": "tools.mpl",
+            "span": null
+          }
+        ]
+      },
+      {
+        "label": "healthy-binder-and-return",
+        "files": {
+          "main.mpl": "fn add(a :: Int, b :: Int) -> Int = a + b\nfn report(n :: Int) -> Bool do\n  println(\"seen #{n}\")\n  n > 0\nend\nfn main() do\n  let combine = fn Some(a), b -> add(a, b) | None, b -> b end\n  println(\"#{combine(Some(5), 4)} #{combine(None, 3)}\")\n  println(\"#{false and report(1)}\")\n  println(\"#{true and report(2)}\")\nend\n"
+        },
+        "mode": "run",
+        "stdout": "9 3\nfalse\nseen 2\ntrue\n",
+        "diagnostics": []
+      }
+    ],
+    "matched": {
+      "label": "matched-control",
+      "files": {
+        "main.mpl": "import Garden\nfn main() do\n  println(\"#{Garden.count()}\")\nend\n",
+        "garden.mpl": "pub fn count() -> Int = 7\n"
+      },
+      "mode": "run",
+      "stdout": "7\n",
+      "diagnostics": []
+    },
+    "holds": [
+      "Incoming #92 mixed E2E builds rejected programs; not replayed here. Fresh check-only duplicate parameter and positive distinct-binder controls are separate.",
+      "Do not execute diverging-RHS, stress, GC, incident, vulnerability, or crafted-artifact selections.",
+      "Historical 10/30 evidence is not current execution; this lane schedules one affected Boot3 refresh. Full required authoritative job and post-merge evidence remains pending."
+    ]
+  },
+  "112": {
+    "owners": [
+      [
+        "mesh-parser",
+        "parser_tests",
+        "adjacent_case_arms_require_a_newline_or_semicolon"
+      ],
+      [
+        "mesh-parser",
+        "parser_tests",
+        "case_arm_separators_preserve_documented_body_forms"
+      ],
+      [
+        "meshc",
+        "e2e_language_fixes",
+        "separated_case_arms_preserve_values_at_both_optimization_levels"
+      ],
+      [
+        "mesh-fmt",
+        "lib",
+        "walker::tests::arms_separated_by_semicolons_go_on_lines_of_their_own"
+      ]
+    ],
+    "affected": [
+      {
+        "label": "distinct-binder-negative",
+        "files": {
+          "main.mpl": "fn add(a, a) -> Int = a\n"
+        },
+        "mode": "check",
+        "stdout": null,
+        "diagnostics": [
+          {
+            "code": "E0068",
+            "message": "parameter `a` is defined twice",
+            "file": "main.mpl",
+            "span": [
+              10,
+              11
+            ]
+          }
+        ]
+      },
+      {
+        "label": "separated-arms",
+        "files": {
+          "main.mpl": "fn main() do\n  let pick = fn Some(n), m -> case m do 0 -> n; _ -> n + m end | None, m -> m end\n  let flag = case true do true -> 7; false -> 3 end\n  println(\"#{pick(Some(4), 2)} #{pick(Some(4), 0)} #{pick(None, 9)} #{flag}\")\nend\n"
+        },
+        "mode": "run",
+        "stdout": "6 4 9 7\n",
+        "diagnostics": []
+      },
+      {
+        "label": "separator-diagnostic",
+        "files": {
+          "main.mpl": "fn main() do\n  let _ = case true do true -> 8 false -> 2 end\nend\n"
+        },
+        "mode": "check",
+        "stdout": null,
+        "diagnostics": [
+          {
+            "code": "P0001",
+            "message": "expected a newline or `;` between case arms",
+            "file": "main.mpl",
+            "span": [
+              46,
+              51
+            ]
+          }
+        ]
+      },
+      {
+        "label": "healthy-binder-and-return",
+        "files": {
+          "main.mpl": "fn add(a :: Int, b :: Int) -> Int = a + b\nfn report(n :: Int) -> Bool do\n  println(\"seen #{n}\")\n  n > 0\nend\nfn main() do\n  let combine = fn Some(a), b -> add(a, b) | None, b -> b end\n  println(\"#{combine(Some(5), 4)} #{combine(None, 3)}\")\n  println(\"#{false and report(1)}\")\n  println(\"#{true and report(2)}\")\nend\n"
+        },
+        "mode": "run",
+        "stdout": "9 3\nfalse\nseen 2\ntrue\n",
+        "diagnostics": []
+      }
+    ],
+    "matched": {
+      "label": "matched-control",
+      "files": {
+        "main.mpl": "fn classify(n :: Int) -> Int do\n  case n do\n    0 -> 4\n    _ -> n + 1\n  end\nend\nfn main() do\n  println(\"#{classify(0)} #{classify(8)}\")\nend\n"
+      },
+      "mode": "run",
+      "stdout": "4 9\n",
+      "diagnostics": []
+    },
+    "holds": [
+      "Incoming #92 mixed E2E builds rejected programs; not replayed here. Fresh check-only duplicate parameter and positive distinct-binder controls are separate.",
+      "Do not execute diverging-RHS, stress, GC, incident, vulnerability, or crafted-artifact selections.",
+      "Historical 10/30 evidence is not current execution; this lane schedules one affected Boot3 refresh. Full required authoritative job and post-merge evidence remains pending.",
+      "Excluded named selections: separatorless_case_arms_are_rejected_at_the_next_arm."
+    ]
+  },
+  "113": {
+    "owners": [
+      [
+        "mesh-typeck",
+        "supervisors",
+        "private_supervisor_remains_private_to_its_module"
+      ],
+      [
+        "mesh-typeck",
+        "supervisors",
+        "public_supervisor_can_be_imported_and_started"
+      ],
+      [
+        "meshc",
+        "e2e_supervisors",
+        "imported_public_supervisor_starts_its_child_and_returns_supervisor_pid"
+      ],
+      [
+        "meshc",
+        "e2e_supervisors",
+        "nested_supervisor_child_start_resolves_qualified_selective_and_local_names"
+      ],
+      [
+        "meshc",
+        "e2e_supervisors",
+        "private_supervisor_import_is_rejected_by_checker"
+      ]
+    ],
+    "affected": [
+      {
+        "label": "distinct-binder-negative",
+        "files": {
+          "main.mpl": "fn add(a, a) -> Int = a\n"
+        },
+        "mode": "check",
+        "stdout": null,
+        "diagnostics": [
+          {
+            "code": "E0068",
+            "message": "parameter `a` is defined twice",
+            "file": "main.mpl",
+            "span": [
+              10,
+              11
+            ]
+          }
+        ]
+      },
+      {
+        "label": "selective-startup",
+        "files": {
+          "main.mpl": "from Sup import AppSup\n\nactor observer() do\n  receive do\n    \"start\" -> ()\n    _ -> panic(\"unexpected start message\")\n  end\n  let supervisor_pid = spawn(AppSup)\n  Process.monitor(supervisor_pid, \"supervisor exited\")\n  receive do\n    \"child ready\" -> ()\n    _ -> panic(\"supervisor did not start its child\")\n    after 3000 -> panic(\"child did not report ready\")\n  end\n  receive do\n    \"supervisor exited\" -> panic(\"returned PID was not the running supervisor\")\n    _ -> panic(\"unexpected second message\")\n    after 200 -> println(\"child ready; supervisor running\")\n  end\nend\n\nfn main() do\n  let observer_pid = spawn(observer)\n  Process.register(\"observer\", observer_pid)\n  send(observer_pid, \"start\")\n  while Process.whereis(\"observer\") == observer_pid do\n    Timer.sleep(1)\n  end\nend\n",
+          "sup.mpl": "actor worker() do\n  send(Process.whereis(\"observer\"), \"child ready\")\nend\n\npub supervisor AppSup do\n  strategy: one_for_one\n  child worker do\n    start: fn -> spawn(worker) end\n    restart: temporary\n    shutdown: 100\n  end\nend\n"
+        },
+        "mode": "run",
+        "stdout": "child ready; supervisor running\n",
+        "diagnostics": []
+      },
+      {
+        "label": "qualified-startup",
+        "files": {
+          "main.mpl": "import Sup\n\nactor observer() do\n  receive do\n    \"start\" -> ()\n    _ -> panic(\"unexpected start message\")\n  end\n  let supervisor_pid = spawn(Sup.AppSup)\n  Process.monitor(supervisor_pid, \"supervisor exited\")\n  receive do\n    \"child ready\" -> ()\n    _ -> panic(\"supervisor did not start its child\")\n    after 3000 -> panic(\"child did not report ready\")\n  end\n  receive do\n    \"supervisor exited\" -> panic(\"returned PID was not the running supervisor\")\n    _ -> panic(\"unexpected second message\")\n    after 200 -> println(\"child ready; supervisor running\")\n  end\nend\n\nfn main() do\n  let observer_pid = spawn(observer)\n  Process.register(\"observer\", observer_pid)\n  send(observer_pid, \"start\")\n  while Process.whereis(\"observer\") == observer_pid do\n    Timer.sleep(1)\n  end\nend\n",
+          "sup.mpl": "actor worker() do\n  send(Process.whereis(\"observer\"), \"child ready\")\nend\n\npub supervisor AppSup do\n  strategy: one_for_one\n  child worker do\n    start: fn -> spawn(worker) end\n    restart: temporary\n    shutdown: 100\n  end\nend\n"
+        },
+        "mode": "run",
+        "stdout": "child ready; supervisor running\n",
+        "diagnostics": []
+      },
+      {
+        "label": "private-supervisor",
+        "files": {
+          "main.mpl": "from Sup import PrivateSup\nfn main() do nil end\n",
+          "sup.mpl": "supervisor PrivateSup do\n  strategy: one_for_one\nend\n"
+        },
+        "mode": "check",
+        "stdout": null,
+        "diagnostics": [
+          {
+            "code": "E0035",
+            "message": "`PrivateSup` is private in module `Sup`; add `pub` to make it accessible",
+            "file": "main.mpl",
+            "span": null
+          }
+        ]
+      },
+      {
+        "label": "healthy-binder-and-return",
+        "files": {
+          "main.mpl": "fn add(a :: Int, b :: Int) -> Int = a + b\nfn report(n :: Int) -> Bool do\n  println(\"seen #{n}\")\n  n > 0\nend\nfn main() do\n  let combine = fn Some(a), b -> add(a, b) | None, b -> b end\n  println(\"#{combine(Some(5), 4)} #{combine(None, 3)}\")\n  println(\"#{false and report(1)}\")\n  println(\"#{true and report(2)}\")\nend\n"
+        },
+        "mode": "run",
+        "stdout": "9 3\nfalse\nseen 2\ntrue\n",
+        "diagnostics": []
+      }
+    ],
+    "matched": {
+      "label": "matched-control",
+      "files": {
+        "main.mpl": "actor worker() do\n  send(Process.whereis(\"observer\"), \"child ready\")\nend\n\npub supervisor AppSup do\n  strategy: one_for_one\n  child worker do\n    start: fn -> spawn(worker) end\n    restart: temporary\n    shutdown: 100\n  end\nend\n\n\n\nactor observer() do\n  receive do\n    \"start\" -> ()\n    _ -> panic(\"unexpected start message\")\n  end\n  let supervisor_pid = spawn(AppSup)\n  Process.monitor(supervisor_pid, \"supervisor exited\")\n  receive do\n    \"child ready\" -> ()\n    _ -> panic(\"supervisor did not start its child\")\n    after 3000 -> panic(\"child did not report ready\")\n  end\n  receive do\n    \"supervisor exited\" -> panic(\"returned PID was not the running supervisor\")\n    _ -> panic(\"unexpected second message\")\n    after 200 -> println(\"child ready; supervisor running\")\n  end\nend\n\nfn main() do\n  let observer_pid = spawn(observer)\n  Process.register(\"observer\", observer_pid)\n  send(observer_pid, \"start\")\n  while Process.whereis(\"observer\") == observer_pid do\n    Timer.sleep(1)\n  end\nend\n"
+      },
+      "mode": "run",
+      "stdout": "child ready; supervisor running\n",
+      "diagnostics": []
+    },
+    "holds": [
+      "Incoming #92 mixed E2E builds rejected programs; not replayed here. Fresh check-only duplicate parameter and positive distinct-binder controls are separate.",
+      "Do not execute diverging-RHS, stress, GC, incident, vulnerability, or crafted-artifact selections.",
+      "Historical 10/30 evidence is not current execution; this lane schedules one affected Boot3 refresh. Full required authoritative job and post-merge evidence remains pending.",
+      "Only successful normal local/imported supervisor startup; no shutdown/failure or incident fixture."
+    ]
+  },
+  "115": {
+    "owners": [
+      [
+        "mesh-pkg",
+        "lib",
+        "project::tests::interfaces_from_one_home_explain_the_transitive_reverse_dependency"
+      ],
+      [
+        "mesh-pkg",
+        "lib",
+        "project::tests::mutually_used_interfaces_diagnose_only_the_unavailable_interface"
+      ],
+      [
+        "mesh-diagnostics",
+        "artifacts",
+        "generated_artifacts_match_catalog"
+      ],
+      [
+        "mesh-pkg",
+        "lib",
+        "project::tests::using_an_interface_adds_no_edge_that_would_close_a_cycle"
+      ],
+      [
+        "mesh-pkg",
+        "lib",
+        "project::tests::using_an_interface_orders_its_module_first"
+      ]
+    ],
+    "affected": [
+      {
+        "label": "distinct-binder-negative",
+        "files": {
+          "main.mpl": "fn add(a, a) -> Int = a\n"
+        },
+        "mode": "check",
+        "stdout": null,
+        "diagnostics": [
+          {
+            "code": "E0068",
+            "message": "parameter `a` is defined twice",
+            "file": "main.mpl",
+            "span": [
+              10,
+              11
+            ]
+          }
+        ]
+      },
+      {
+        "label": "acyclic-interface",
+        "files": {
+          "shape.mpl": "pub interface Area do\n  fn area(self) -> Int\nend\n",
+          "main.mpl": "import Shape\nstruct Square do\n  width :: Int\nend\nimpl Shape.Area for Square do\n  fn area(self) -> Int = self.width * self.width\nend\nfn size<T>(x :: T) -> Int where T: Area do\n  x.area()\nend\nfn main() do\n  let s = Square { width: 4 }\n  println(\"#{size(s)} #{s.area()}\")\nend\n"
+        },
+        "mode": "run",
+        "stdout": "16 16\n",
+        "diagnostics": []
+      },
+      {
+        "label": "interface-typo",
+        "files": {
+          "main.mpl": "fn main() do nil end\n",
+          "numbers.mpl": "impl Missing for Int do\n  fn area(self) -> Int = self\nend\n"
+        },
+        "mode": "check",
+        "stdout": null,
+        "diagnostics": [
+          {
+            "code": "E0071",
+            "message": "unknown interface `Missing`",
+            "file": "numbers.mpl",
+            "span": [
+              5,
+              12
+            ]
+          }
+        ]
+      },
+      {
+        "label": "interface-cycle",
+        "files": {
+          "main.mpl": "fn main() do nil end\n",
+          "greeting.mpl": "import Numbers\npub interface Greet do\n  fn greet(self) -> String\nend\n",
+          "numbers.mpl": "impl Greet for Int do\n  fn greet(self) -> String = \"number\"\nend\n"
+        },
+        "mode": "check",
+        "stdout": null,
+        "diagnostics": [
+          {
+            "code": "E0071",
+            "message": "interface `Greet` in module `Greeting` is unavailable to `Numbers`: the implicit interface dependency would create a cycle",
+            "file": "numbers.mpl",
+            "span": [
+              5,
+              10
+            ]
+          }
+        ]
+      },
+      {
+        "label": "healthy-binder-and-return",
+        "files": {
+          "main.mpl": "fn add(a :: Int, b :: Int) -> Int = a + b\nfn report(n :: Int) -> Bool do\n  println(\"seen #{n}\")\n  n > 0\nend\nfn main() do\n  let combine = fn Some(a), b -> add(a, b) | None, b -> b end\n  println(\"#{combine(Some(5), 4)} #{combine(None, 3)}\")\n  println(\"#{false and report(1)}\")\n  println(\"#{true and report(2)}\")\nend\n"
+        },
+        "mode": "run",
+        "stdout": "9 3\nfalse\nseen 2\ntrue\n",
+        "diagnostics": []
+      },
+      {
+        "label": "explicit-import-cycle",
+        "files": {
+          "main.mpl": "fn main() do nil end\n",
+          "alpha.mpl": "import Alpha\npub fn answer() -> Int = 4\n"
+        },
+        "mode": "check",
+        "stdout": null,
+        "diagnostics": [
+          {
+            "code": "M0201",
+            "message": "Module 'Alpha' cannot import itself (Alpha -> Alpha)",
+            "file": "alpha.mpl",
+            "span": null
+          }
+        ]
+      }
+    ],
+    "matched": {
+      "label": "matched-control",
+      "files": {
+        "shapes.mpl": "pub interface Shape do\n  fn area(self) -> Int\nend\n",
+        "main.mpl": "struct Sq do\n  s :: Int\nend\nimpl Shape for Sq do\n  fn area(self) -> Int do\n    self.s * self.s\n  end\nend\nfn total<T>(x :: T) -> Int where T: Shape do\n  x.area()\nend\nfn main() do\n  println(\"#{total(Sq { s: 3 })}\")\nend\n"
+      },
+      "mode": "run",
+      "stdout": "9\n",
+      "diagnostics": []
+    },
+    "holds": [
+      "Incoming #92 mixed E2E builds rejected programs; not replayed here. Fresh check-only duplicate parameter and positive distinct-binder controls are separate.",
+      "Do not execute diverging-RHS, stress, GC, incident, vulnerability, or crafted-artifact selections.",
+      "Historical 10/30 evidence is not current execution; this lane schedules one affected Boot3 refresh. Full required authoritative job and post-merge evidence remains pending.",
+      "Excluded named selections: e2e_implicit_interface_dependency_cycle_diagnostic.",
+      "Mixed checker/build-rejection E2E held. E0071 and explicit M0201 ordinary check-only controls are separate; no rejected build."
+    ]
+  }
+}
