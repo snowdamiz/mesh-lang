@@ -143,15 +143,22 @@ fn walk(
         if !test_only && is_punct(token, '#') {
             if tail.get(1).is_some_and(is_cfg_test) {
                 let rest: TokenStream = tail[2..].iter().cloned().collect();
-                let split_item = |input: ParseStream<'_>| {
-                    if input.fork().parse::<syn::Item>().is_ok() {
+                let split_cfg_target = |input: ParseStream<'_>| {
+                    if input.fork().parse::<syn::Arm>().is_ok() {
+                        input.parse::<syn::Arm>()?;
+                    } else if input.fork().parse::<syn::Item>().is_ok() {
                         input.parse::<syn::Item>()?;
-                    } else {
+                    } else if input.fork().parse::<syn::Stmt>().is_ok() {
                         input.parse::<syn::Stmt>()?;
+                    } else {
+                        input.parse::<syn::Variant>()?;
+                        if !input.is_empty() {
+                            input.parse::<Token![,]>()?;
+                        }
                     }
                     input.parse::<TokenStream>()
                 };
-                let rest: Vec<_> = split_item.parse2(rest)?.into_iter().collect();
+                let rest: Vec<_> = split_cfg_target.parse2(rest)?.into_iter().collect();
                 let end = tail.len() - rest.len();
                 walk(tail[2..end].iter().cloned().collect(), true, visit)?;
                 tokens = rest;
@@ -324,6 +331,53 @@ fn every_active_code_has_a_witness() {
     assert_eq!(
         missing, UNWITNESSED,
         "UNWITNESSED must match the active codes without examples or test references"
+    );
+}
+
+#[test]
+fn cfg_test_variants_and_match_arms_are_test_code() {
+    let tokens = r#"
+        enum Mode {
+            #[cfg(test)]
+            Unit,
+            #[cfg(test)]
+            Test = Code::TestVariant as isize,
+            Live = Code::LiveVariant as isize,
+            #[cfg(test)]
+            Last = Code::LastVariant as isize
+        }
+        fn f(mode: Mode) {
+            match mode {
+                #[cfg(test)]
+                Mode::Unit => Code::TestArm,
+                #[cfg(test)]
+                Mode::Test => { Code::TestBlockArm }
+                Mode::Live => Code::LiveArm,
+                #[cfg(test)]
+                Mode::Last => Code::LastArm
+            }
+        }
+    "#
+    .parse()
+    .unwrap();
+    let mut seen = Vec::new();
+    walk(tokens, false, &mut |tokens, test_only| {
+        if let Some(code) = code_variant(tokens) {
+            seen.push((code, test_only));
+        }
+    })
+    .unwrap();
+    assert_eq!(
+        seen,
+        [
+            ("TestVariant".to_string(), true),
+            ("LiveVariant".to_string(), false),
+            ("LastVariant".to_string(), true),
+            ("TestArm".to_string(), true),
+            ("TestBlockArm".to_string(), true),
+            ("LiveArm".to_string(), false),
+            ("LastArm".to_string(), true),
+        ]
     );
 }
 
