@@ -9448,20 +9448,7 @@ fn infer_fn_def(
     let mut param_type_param_names: Vec<Option<String>> = Vec::new();
 
     if let Some(param_list) = fn_.param_list() {
-        let mut names: Vec<String> = Vec::new();
-        for param in param_list.params() {
-            if let Some(name) = param.name().map(|t| t.text().to_string()) {
-                if names.contains(&name) {
-                    ctx.errors.push(TypeError::DuplicateDefinition {
-                        kind: "parameter",
-                        name,
-                        span: param.syntax().text_range(),
-                    });
-                } else {
-                    names.push(name);
-                }
-            }
-        }
+        check_unique_param_binders(ctx, Some(&param_list));
         for param in param_list.params() {
             let (param_ty, tp_name) = if let Some(ann) = param.type_annotation() {
                 if let Some(name) = annotation_type_param(&ann, &type_params) {
@@ -12911,6 +12898,7 @@ fn infer_closure(
     let mut param_types = Vec::new();
 
     if let Some(param_list) = closure.param_list() {
+        check_unique_param_binders(ctx, Some(&param_list));
         for (param_idx, param) in param_list.params().enumerate() {
             let expected_param_ty = expected_param_types
                 .as_ref()
@@ -12983,9 +12971,8 @@ fn bind_clause_params(
     types: &mut FxHashMap<TextRange, Ty>,
     type_registry: &TypeRegistry,
 ) -> Result<AbsPat, TypeError> {
+    check_unique_param_binders(ctx, param_list.as_ref());
     let params: Vec<_> = param_list.iter().flat_map(|list| list.params()).collect();
-    let patterns: Vec<Pattern> = params.iter().filter_map(|param| param.pattern()).collect();
-    check_unique_binders(ctx, &patterns);
 
     let mut clause_pats = Vec::new();
     for (param, param_ty) in params.iter().zip(param_types) {
@@ -13764,7 +13751,7 @@ fn infer_case(
         }
         let branch = (|| {
             if let Some(pat) = arm.pattern() {
-                check_unique_binders(ctx, std::slice::from_ref(&pat));
+                check_unique_binders(ctx, &pat);
                 let pat_ty = infer_pattern_with_scrutinee(
                     ctx,
                     env,
@@ -15606,19 +15593,76 @@ fn infer_or_pattern(
     Ok(first_ty)
 }
 
-/// Report a name that `patterns` (one arm's, or one clause's parameters)
-/// bind twice: `(a, a)` bound the second value and dropped the first.
-fn check_unique_binders(ctx: &mut InferCtx, patterns: &[Pattern]) {
-    let mut seen = FxHashSet::default();
-    for pattern in patterns {
+/// Tracks binder names within one logical scope (a `case`/`receive` arm
+/// pattern, or a function/clause/closure parameter list) and reports duplicates.
+///
+/// Wildcards (`_`) are ignored, and alternatives of an or-pattern share one
+/// logical binding (`Pattern::binders` yields the first alternative's names,
+/// while `infer_or_pattern` requires every alternative to bind the same set).
+/// Two plain parameters of the same name report `E0068` (`DuplicateDefinition`);
+/// any collision involving a pattern binder reports `E0057` (`DuplicateBinding`).
+#[derive(Default)]
+struct UniqueBinders {
+    /// Name -> whether an earlier occurrence in this scope came from a pattern.
+    seen: FxHashMap<String, bool>,
+}
+
+impl UniqueBinders {
+    fn record_pattern(&mut self, ctx: &mut InferCtx, pattern: &Pattern) {
+        let span = pattern.syntax().text_range();
         for name in collect_pattern_binding_names(pattern) {
-            if name != "_" && !seen.insert(name.clone()) {
-                ctx.errors.push(TypeError::DuplicateBinding {
-                    name,
-                    span: pattern.syntax().text_range(),
-                });
+            if name == "_" {
+                continue;
+            }
+            if self.seen.insert(name.clone(), true).is_some() {
+                ctx.errors.push(TypeError::DuplicateBinding { name, span });
             }
         }
+    }
+
+    fn record_param(&mut self, ctx: &mut InferCtx, param: &mesh_parser::ast::item::Param) {
+        if let Some(pattern) = param.pattern() {
+            self.record_pattern(ctx, &pattern);
+        } else if let Some(name_tok) = param.name() {
+            let name = name_tok.text().to_string();
+            if name == "_" {
+                return;
+            }
+            let span = param.syntax().text_range();
+            match self.seen.get(&name).copied() {
+                Some(true) => ctx.errors.push(TypeError::DuplicateBinding { name, span }),
+                Some(false) => ctx.errors.push(TypeError::DuplicateDefinition {
+                    kind: "parameter",
+                    name,
+                    span,
+                }),
+                None => {
+                    self.seen.insert(name, false);
+                }
+            }
+        }
+    }
+}
+
+/// Report a name that `pattern` (a `case` or `receive` arm) binds twice:
+/// `(a, a)` bound the second value and dropped the first.
+fn check_unique_binders(ctx: &mut InferCtx, pattern: &Pattern) {
+    let mut binders = UniqueBinders::default();
+    binders.record_pattern(ctx, pattern);
+}
+
+/// Report any parameter or pattern binder name repeated in one parameter list
+/// (a regular function, a function/closure clause, or a plain closure).
+fn check_unique_param_binders(
+    ctx: &mut InferCtx,
+    param_list: Option<&mesh_parser::ast::item::ParamList>,
+) {
+    let Some(param_list) = param_list else {
+        return;
+    };
+    let mut binders = UniqueBinders::default();
+    for param in param_list.params() {
+        binders.record_param(ctx, &param);
     }
 }
 
@@ -16580,7 +16624,7 @@ fn infer_receive(
         env.push_scope();
 
         if let Some(pat) = arm.pattern() {
-            check_unique_binders(ctx, std::slice::from_ref(&pat));
+            check_unique_binders(ctx, &pat);
             let pat_ty = infer_pattern(ctx, env, &pat, types, type_registry)?;
             // Unify pattern type with actor message type.
             ctx.unify(
