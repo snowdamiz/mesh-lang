@@ -163,7 +163,13 @@ pub(crate) fn entry() -> Result<(), AttemptError> {
         .ok_or(AttemptError::InvalidGrant)?;
     write_frame(&mut output, &Payload::encode(&identity, HELLO_LIMIT)?)?;
     let request = read_frame::<WorkerRequest>(&mut input, MAX_GRANT)?;
-    let reply = run_once(request, identity, &AtomicBool::new(false), deadline)?;
+    let reply = run_once(
+        request,
+        identity,
+        &AtomicBool::new(false),
+        deadline,
+        WorkerLocation::IsolatedChild,
+    )?;
     write_frame(&mut output, &reply)
 }
 

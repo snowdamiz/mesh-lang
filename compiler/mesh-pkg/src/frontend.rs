@@ -21,7 +21,7 @@ use crate::manifest::{
     ClusteredExecutionMetadata, Manifest, DEFAULT_ENTRYPOINT,
 };
 use crate::native::ResolvedNativeBinding;
-use crate::project::snapshot::FrozenProject;
+use crate::project::snapshot::{FrozenProject, FrozenTest};
 use crate::project::{self, CheckedProject, DiscoveryError, ProjectData, RegisteredModules};
 
 /// What to check.
@@ -340,6 +340,50 @@ pub fn analyze_frozen_worker_original(
     }
 }
 
+/// Terminal diagnostics of the captured selected-test frontend only. Neither
+/// success nor a source block completes test preparation.
+#[derive(Debug, PartialEq)]
+pub enum WorkerSelectedTestFrontend {
+    Finished(Vec<Diagnostic>),
+    BlockedBySource(Vec<Diagnostic>),
+    DeferredUncontrolledWork,
+    DeferredTestNotCaptured,
+    Stopped(WorkStopped),
+}
+
+/// Selected-test diagnostic entry for an approved isolated worker. Only the
+/// selected membership already captured in `frozen` is used. The caller must
+/// own the process lifetime and enforce its deadline and cancellation;
+/// preprocessing, parsing, graph linking and type checking are not cooperative.
+/// The input ledger accounts for written test bytes and registered module
+/// inputs (including the generated test entry), not compiler internals.
+/// This does not stage tests, merge support fragments or prepare a build.
+pub fn check_frozen_worker_selected_test(
+    frozen: &FrozenProject,
+    work: &WorkControl<'_>,
+) -> WorkerSelectedTestFrontend {
+    use WorkerSelectedTestFrontend::*;
+
+    if work.remaining_allowance().is_none() {
+        return DeferredUncontrolledWork;
+    }
+    if let Err(reason) = work.checkpoint() {
+        return Stopped(reason);
+    }
+    let outcome = match frozen.test() {
+        Some(test) => match check_frozen_selected_test(frozen, test, work) {
+            Ok(frontend) if frontend.has_errors() => BlockedBySource(frontend.diagnostics),
+            Ok(frontend) => Finished(frontend.diagnostics),
+            Err(reason) => Stopped(reason),
+        },
+        None => DeferredTestNotCaptured,
+    };
+    match work.checkpoint() {
+        Ok(()) => outcome,
+        Err(reason) => Stopped(reason),
+    }
+}
+
 /// Check the ordinary frontend against only the immutable captured inputs.
 /// The disk frontend and this path share file registration, parsing, linking,
 /// contextual owner selection, test transformation and semantic analysis.
@@ -355,41 +399,20 @@ pub fn check_frozen(
 ) -> Result<Frontend, FrozenCheckError> {
     work.checkpoint()?;
     let root = frozen.root();
-    let test = match target {
-        FrozenTarget::Original => None,
-        FrozenTarget::SelectedTest => {
-            let test = frozen
-                .test()
-                .ok_or(FrozenCheckError::Deferred(FrozenStage::TestNotCaptured))?;
-            if work.remaining_allowance().is_some() {
-                return Err(FrozenCheckError::Deferred(FrozenStage::TestPreprocessing));
-            }
-            Some(test)
+    if target == FrozenTarget::SelectedTest {
+        let test = frozen
+            .test()
+            .ok_or(FrozenCheckError::Deferred(FrozenStage::TestNotCaptured))?;
+        if work.remaining_allowance().is_some() {
+            return Err(FrozenCheckError::Deferred(FrozenStage::TestPreprocessing));
         }
-    };
-    let prepared_test = if let Some(test) = test {
-        let path = root.join(test.path());
-        let written = frozen
-            .input(&path)
-            .expect("captured selected test")
-            .source_file();
-        match PreparedTest::new(test.path().to_path_buf(), written) {
-            Ok(prepared) => Some(prepared),
-            Err(diagnostic) => return Ok(load_failure(diagnostic)),
-        }
-    } else {
-        None
-    };
-    let entry_file = frozen.entry().map(|entry| root.join(entry));
-    let entry_override = prepared_test
-        .as_ref()
-        .zip(entry_file.as_deref())
-        .map(|(test, entry)| (entry, test.program.text.as_str()));
-    let root_files = test.map_or_else(|| frozen.modules()[root].as_slice(), |test| test.modules());
+        return check_frozen_selected_test(frozen, test, work).map_err(FrozenCheckError::Stopped);
+    }
+    let root_files = &frozen.modules()[root];
     let registration = if work.remaining_allowance().is_none() {
-        register_frozen_modules_with_lock(frozen, root_files, entry_override, work)
+        register_frozen_modules_with_lock(frozen, root_files, None, work)
     } else {
-        register_frozen_modules(frozen, root_files, entry_override, work)
+        register_frozen_modules(frozen, root_files, None, work)
     };
     let registered = match registration {
         Ok(registered) => registered,
@@ -399,8 +422,42 @@ pub fn check_frozen(
     if work.remaining_allowance().is_some() {
         return Err(FrozenCheckError::Deferred(FrozenStage::ParseAndLink));
     }
-    finish_frozen_frontend(frozen, registered, prepared_test, work)
-        .map_err(FrozenCheckError::Stopped)
+    finish_frozen_frontend(frozen, registered, None, work).map_err(FrozenCheckError::Stopped)
+}
+
+fn check_frozen_selected_test(
+    frozen: &FrozenProject,
+    test: &FrozenTest,
+    work: &WorkControl<'_>,
+) -> Result<Frontend, WorkStopped> {
+    work.charge(1)?;
+    let source = frozen
+        .input(&frozen.root().join(test.path()))
+        .expect("captured selected test");
+    work.charge(source.text().len())?;
+    let prepared = PreparedTest::new(test.path().to_path_buf(), source.source_file());
+    work.checkpoint()?;
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(diagnostic) => return Ok(load_failure(diagnostic)),
+    };
+    let entry_file = frozen.entry().map(|entry| frozen.root().join(entry));
+    let entry_override = entry_file
+        .as_deref()
+        .map(|entry| (entry, prepared.program.text.as_str()));
+    let registered =
+        match register_frozen_modules_with_lock(frozen, test.modules(), entry_override, work) {
+            Ok(registered) => registered,
+            Err(DiscoveryError::Stopped(reason)) => return Err(reason),
+            Err(DiscoveryError::Rule(diagnostic)) => return Ok(load_failure(diagnostic)),
+        };
+    // The substituted entry is charged by registration. An entryless
+    // library's generated module is appended by finish_test instead.
+    if entry_file.is_none() {
+        work.charge(1)?;
+        work.charge(prepared.program.text.len())?;
+    }
+    finish_frozen_frontend(frozen, registered, Some(prepared), work)
 }
 
 fn finish_frozen_frontend(
@@ -1444,6 +1501,88 @@ mod tests {
     }
 
     #[test]
+    fn worker_selected_test_uses_captured_membership_independently_of_original() {
+        use std::sync::{atomic::AtomicBool, Arc};
+        use std::time::{Duration, Instant};
+
+        let dir = project(&[
+            ("run.mpl", "fn main() do\n  let n :: Int = \"one\"\nend\n"),
+            ("tests/helpers.mpl", "pub fn count() -> Int do 1 end\n"),
+            (
+                "tests/count.test.mpl",
+                "test(\"saved\") do\n  assert_eq(1, \"one\")\nend\n",
+            ),
+            (
+                "tests/other.test.mpl",
+                "test(\"other\") do\n  assert_eq(1, \"one\")\nend\n",
+            ),
+        ]);
+        let root = dir.path().canonicalize().unwrap();
+        write(
+            &root,
+            "mesh.toml",
+            &format!("{MANIFEST}entrypoint = \"run.mpl\"\n"),
+        );
+        let relative = Path::new("tests/count.test.mpl");
+        let absolute = root.join(relative);
+        let written =
+            "from Tests.Helpers import count\n\ntest(\"count\") do\n  assert_eq(count(), 1)\nend\n";
+        let overlays = BTreeMap::from([(absolute.clone(), Arc::from(written))]);
+        let open = HashMap::from([(absolute.clone(), written.to_owned())]);
+        let original = check(Target::Project { root: &root }, &CheckOptions::cli());
+        assert!(original.has_errors(), "{:?}", original.diagnostics);
+        let selected = check(
+            Target::TestFile {
+                root: &root,
+                test: &absolute,
+            },
+            &CheckOptions::editor(&open),
+        );
+        assert!(!selected.has_errors(), "{:?}", selected.diagnostics);
+        let cancelled = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let work = WorkControl::editor(&cancelled, deadline, 512 * 1024);
+        let without_test = FrozenProject::capture(&root, &overlays, &work).unwrap();
+        assert_eq!(
+            check_frozen_worker_selected_test(&without_test, &work),
+            WorkerSelectedTestFrontend::DeferredTestNotCaptured
+        );
+        let frozen = FrozenProject::capture_test(&root, relative, &overlays, &work).unwrap();
+        assert_eq!(
+            check_frozen_worker_selected_test(&frozen, &WorkControl::cli()),
+            WorkerSelectedTestFrontend::DeferredUncontrolledWork
+        );
+        assert!(matches!(
+            check_frozen(&frozen, FrozenTarget::SelectedTest, &work),
+            Err(FrozenCheckError::Deferred(FrozenStage::TestPreprocessing))
+        ));
+
+        // The current disk would now give different original and selected
+        // results. The worker must retain both captured views independently.
+        write(&root, "run.mpl", "fn main() do nil end\n");
+        write(
+            &root,
+            "tests/helpers.mpl",
+            "pub fn count() -> String do \"one\" end\n",
+        );
+        let before = work.remaining_allowance().unwrap();
+        assert_eq!(
+            check_frozen_worker_selected_test(&frozen, &work),
+            WorkerSelectedTestFrontend::Finished(selected.diagnostics)
+        );
+        assert!(before - work.remaining_allowance().unwrap() > written.len());
+        assert_eq!(
+            check_frozen_worker_original(&frozen, &work),
+            WorkerOriginalFrontend::BlockedBySource(original.diagnostics)
+        );
+        let limited = WorkControl::editor(&cancelled, deadline, written.len());
+        assert_eq!(
+            check_frozen_worker_selected_test(&frozen, &limited),
+            WorkerSelectedTestFrontend::Stopped(WorkStopped::Allowance)
+        );
+    }
+
+    #[test]
     fn frozen_test_and_original_are_independent_with_written_spans_and_entry_identity() {
         use std::sync::Arc;
         for entry in [Some("run.mpl"), None] {
@@ -1519,6 +1658,28 @@ mod tests {
             same_frontend(&expected, &actual);
             let [finding] = actual.diagnostics.as_slice() else {
                 panic!("{:?}", actual.diagnostics)
+            };
+            assert_eq!(finding.file().unwrap().path(), absolute);
+            assert_eq!(finding.file().unwrap().text(), Some(written));
+            assert_eq!(finding.line(), Some(4));
+            let cancelled = std::sync::atomic::AtomicBool::new(false);
+            let worker = WorkControl::editor(
+                &cancelled,
+                std::time::Instant::now() + std::time::Duration::from_secs(30),
+                512 * 1024,
+            );
+            assert_eq!(
+                check_frozen_worker_original(&frozen, &worker),
+                WorkerOriginalFrontend::Finished(original.diagnostics)
+            );
+            let WorkerSelectedTestFrontend::BlockedBySource(diagnostics) =
+                check_frozen_worker_selected_test(&frozen, &worker)
+            else {
+                panic!("expected selected-test source diagnostic");
+            };
+            assert_eq!(diagnostics, actual.diagnostics);
+            let [finding] = diagnostics.as_slice() else {
+                panic!("{diagnostics:?}");
             };
             assert_eq!(finding.file().unwrap().path(), absolute);
             assert_eq!(finding.file().unwrap().text(), Some(written));

@@ -1,6 +1,7 @@
 //! Private one-shot original-project diagnostics. The parent owns
-//! revalidation and publication; only ordinary proof-free preparation may
-//! continue a successful original frontend.
+//! revalidation and publication; ordinary proof-free preparation and the
+//! independently captured selected-test frontend and ordinary standalone native
+//! laws are diagnostic-only continuations.
 
 mod process;
 use process::Executable;
@@ -9,11 +10,12 @@ pub(crate) use process::{entry, is_worker_invocation};
 use mesh_common::work_control::{WorkControl, WorkStopped};
 use mesh_diagnostics::{
     wire::{SourceId, WireDiagnostic},
-    Diagnostic, Severity, SourceFile,
+    Code, Diagnostic, Severity, SourceFile,
 };
 use mesh_pkg::frontend::{
-    check_frozen_worker_original, register_frozen_worker_original, WorkerOriginalFrontend,
-    WorkerOriginalRegistration,
+    check_frozen_worker_original, check_frozen_worker_selected_test,
+    register_frozen_worker_original, WorkerOriginalFrontend, WorkerOriginalRegistration,
+    WorkerSelectedTestFrontend,
 };
 use mesh_pkg::project::snapshot::{CaptureError, FrozenBundle, FrozenBundleError, FrozenProject};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -28,8 +30,9 @@ use std::{
 };
 
 use crate::proof_free_preparation::{self, OriginalObservation, Status};
+use crate::verify::{diagnose_frozen_worker_original_laws, FrozenLawCollectError, FrozenLawStage};
 
-const PROTOCOL: u32 = 3;
+const PROTOCOL: u32 = 5;
 // The existing scheduler's whole-job allowance, not a new admission budget.
 const MAX_GRANT: usize = 512 * 1024;
 
@@ -47,6 +50,7 @@ pub(crate) enum Stage {
     RegisterOriginal,
     CheckOriginalFrontend,
     CheckOriginalAndPrepareOrdinary,
+    CheckOriginalAndSelectedFrontend,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +74,9 @@ struct WorkerReply {
     identity: Identity,
     charged: u32,
     status: WorkerStatus,
+    selected: Option<SelectedFrontendOutcome<WireDiagnostic>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_laws: Option<NativeLawOutcome<WireDiagnostic>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -85,6 +92,25 @@ enum WorkerStatus {
     },
     Deferred(DeferredReason),
     Stopped(StopReason),
+}
+
+/// Independent diagnostic-only result for the test membership in the request.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SelectedFrontendOutcome<D> {
+    Finished(Vec<D>),
+    Blocked(Vec<D>),
+    Deferred(DeferredReason),
+}
+
+/// Independent diagnostic-only observation, not a verification verdict or
+/// an assurance. Reported findings may include binding or unsupported laws.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum NativeLawOutcome<D> {
+    Finished(Vec<D>),
+    Reported(Vec<D>),
+    Deferred(DeferredReason),
 }
 
 /// Stage terminal only, never overall PrepareProject completion. A deferred
@@ -104,6 +130,7 @@ pub(crate) enum DeferredReason {
     FrozenInput,
     UncontrolledWork,
     DiagnosticUnavailable,
+    NativeLawNotAdmitted,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -114,16 +141,39 @@ enum StopReason {
     Allowance,
 }
 
+impl Stage {
+    fn admits_native_laws(self, frozen: &FrozenProject) -> bool {
+        matches!(
+            self,
+            Self::CheckOriginalAndPrepareOrdinary | Self::CheckOriginalAndSelectedFrontend
+        ) && !frozen.laws().paths.is_empty()
+            && frozen.pending().is_empty()
+    }
+}
+
 impl WorkerStatus {
+    fn permits_native_laws(&self) -> bool {
+        matches!(
+            self,
+            Self::OriginalPreparation { .. }
+                | Self::Deferred(DeferredReason::DiagnosticUnavailable)
+        )
+    }
+
     fn matches_stage(&self, stage: Stage) -> bool {
         match self {
             Self::Registered | Self::RegistrationBlocked(_) => stage == Stage::RegisterOriginal,
             Self::FrontendFinished(_) => stage == Stage::CheckOriginalFrontend,
             Self::FrontendBlocked(_) => matches!(
                 stage,
-                Stage::CheckOriginalFrontend | Stage::CheckOriginalAndPrepareOrdinary
+                Stage::CheckOriginalFrontend
+                    | Stage::CheckOriginalAndPrepareOrdinary
+                    | Stage::CheckOriginalAndSelectedFrontend
             ),
-            Self::OriginalPreparation { .. } => stage == Stage::CheckOriginalAndPrepareOrdinary,
+            Self::OriginalPreparation { .. } => matches!(
+                stage,
+                Stage::CheckOriginalAndPrepareOrdinary | Stage::CheckOriginalAndSelectedFrontend
+            ),
             Self::Deferred(_) | Self::Stopped(_) => true,
         }
     }
@@ -155,6 +205,7 @@ pub(crate) enum AttemptError {
     IdentityMismatch,
     InvalidGrant,
     PayloadUnavailable,
+    RequestUnavailable,
     ProcessUnavailable,
     Stopped(WorkStopped),
     FrozenInput,
@@ -303,6 +354,13 @@ pub(crate) enum WorkerObservation {
     Deferred(DeferredReason),
 }
 
+#[derive(Debug, PartialEq)]
+pub(crate) struct WorkerResult {
+    pub(crate) original: WorkerObservation,
+    pub(crate) selected: Option<SelectedFrontendOutcome<Diagnostic>>,
+    pub(crate) native_laws: Option<NativeLawOutcome<Diagnostic>>,
+}
+
 // Revalidation reserves the original measured capture cost for unchanged
 // inputs plus bounded membership comparison/projection. Changed membership
 // can cost more; the parent ledger then stops rather than accepting a result.
@@ -366,6 +424,9 @@ impl<'p, 'w, 'c> WorkerAttempt<'p, 'w, 'c> {
         if work.remaining_allowance().is_none() {
             return Err(AttemptError::UncontrolledWork);
         }
+        if (stage == Stage::CheckOriginalAndSelectedFrontend) != frozen.test().is_some() {
+            return Err(AttemptError::FrozenInput);
+        }
         let bundle = frozen.to_bundle(work)?;
         let sources = SourceTable::new(&bundle, work)?;
         // Charge the bounded hello/ack and frame headers up front, including
@@ -399,9 +460,9 @@ impl<'p, 'w, 'c> WorkerAttempt<'p, 'w, 'c> {
         // An unsuccessful bounded serialization also consumed parent work.
         let request = match request {
             Ok(request) => request,
-            Err(error) => {
+            Err(_) => {
                 work.charge(parent_reserve.request_bytes.get() as usize)?;
-                return Err(error);
+                return Err(AttemptError::RequestUnavailable);
             }
         };
         work.charge(request.len())?;
@@ -422,7 +483,7 @@ impl<'p, 'w, 'c> WorkerAttempt<'p, 'w, 'c> {
         self,
         reply: Payload<WorkerReply>,
         overlays: &BTreeMap<PathBuf, Arc<str>>,
-    ) -> Result<WorkerObservation, AttemptError> {
+    ) -> Result<WorkerResult, AttemptError> {
         self.work.checkpoint()?;
         if reply.len() > self.reply_limit.get() as usize {
             self.work
@@ -432,6 +493,24 @@ impl<'p, 'w, 'c> WorkerAttempt<'p, 'w, 'c> {
         self.work.charge(reply.len())?;
         let decoded = reply.decode().and_then(|reply| {
             if self.identity != reply.identity || !reply.status.matches_stage(self.identity.stage) {
+                return Err(AttemptError::IdentityMismatch);
+            }
+            let expects_selected = self.identity.stage == Stage::CheckOriginalAndSelectedFrontend;
+            if reply.selected.is_some() && !expects_selected
+                || expects_selected
+                    && reply.selected.is_none()
+                    && !matches!(
+                        &reply.status,
+                        WorkerStatus::Deferred(DeferredReason::FrozenInput)
+                            | WorkerStatus::Stopped(_)
+                    )
+            {
+                return Err(AttemptError::IdentityMismatch);
+            }
+            if reply.native_laws.is_some()
+                && (!self.identity.stage.admits_native_laws(self.frozen)
+                    || !reply.status.permits_native_laws())
+            {
                 return Err(AttemptError::IdentityMismatch);
             }
             if reply.charged > self.grant.get() {
@@ -451,6 +530,8 @@ impl<'p, 'w, 'c> WorkerAttempt<'p, 'w, 'c> {
             return Err(AttemptError::Stopped((*reason).into()));
         }
         self.frozen.revalidate(overlays, self.work)?;
+        let expects_native = self.identity.stage.admits_native_laws(self.frozen)
+            && reply.status.permits_native_laws();
         let observation = match reply.status {
             WorkerStatus::Registered => WorkerObservation::Registered,
             WorkerStatus::RegistrationBlocked(diagnostic) => {
@@ -477,8 +558,61 @@ impl<'p, 'w, 'c> WorkerAttempt<'p, 'w, 'c> {
             WorkerStatus::Deferred(reason) => WorkerObservation::Deferred(reason),
             WorkerStatus::Stopped(reason) => return Err(AttemptError::Stopped(reason.into())),
         };
+        let selected = reply
+            .selected
+            .map(|outcome| self.restore_selected(outcome))
+            .transpose()?;
+        let native_laws = reply
+            .native_laws
+            .map(|outcome| self.restore_native_laws(outcome))
+            .transpose()?
+            .or_else(|| {
+                expects_native.then_some(NativeLawOutcome::Deferred(
+                    DeferredReason::DiagnosticUnavailable,
+                ))
+            });
         self.work.checkpoint()?;
-        Ok(observation)
+        Ok(WorkerResult {
+            original: observation,
+            selected,
+            native_laws,
+        })
+    }
+
+    fn restore_native_laws(
+        &self,
+        outcome: NativeLawOutcome<WireDiagnostic>,
+    ) -> Result<NativeLawOutcome<Diagnostic>, AttemptError> {
+        use NativeLawOutcome::*;
+        Ok(match outcome {
+            Finished(values) => match self.restore_diagnostics(values, false)? {
+                Some(diagnostics) => Finished(diagnostics),
+                None => Deferred(DeferredReason::DiagnosticUnavailable),
+            },
+            Reported(values) => match self.restore_diagnostics(values, true)? {
+                Some(diagnostics) => Reported(diagnostics),
+                None => Deferred(DeferredReason::DiagnosticUnavailable),
+            },
+            Deferred(reason) => Deferred(reason),
+        })
+    }
+
+    fn restore_selected(
+        &self,
+        outcome: SelectedFrontendOutcome<WireDiagnostic>,
+    ) -> Result<SelectedFrontendOutcome<Diagnostic>, AttemptError> {
+        use SelectedFrontendOutcome::*;
+        Ok(match outcome {
+            Finished(values) => match self.restore_diagnostics(values, false)? {
+                Some(diagnostics) => Finished(diagnostics),
+                None => Deferred(DeferredReason::DiagnosticUnavailable),
+            },
+            Blocked(values) => match self.restore_diagnostics(values, true)? {
+                Some(diagnostics) => Blocked(diagnostics),
+                None => Deferred(DeferredReason::DiagnosticUnavailable),
+            },
+            Deferred(reason) => Deferred(reason),
+        })
     }
 
     fn restore_frontend(
@@ -632,13 +766,116 @@ fn project_original(
     })
 }
 
-// Consume exactly one typed original-only request. No project discovery,
-// external commands, selected-test transformation, emission or verification.
+fn project_selected(
+    observation: WorkerSelectedTestFrontend,
+    sources: &SourceTable,
+    work: &WorkControl<'_>,
+) -> Result<SelectedFrontendOutcome<WireDiagnostic>, WorkStopped> {
+    use SelectedFrontendOutcome::*;
+    Ok(match observation {
+        WorkerSelectedTestFrontend::Finished(diagnostics) => {
+            match project_diagnostics(diagnostics, sources, work)? {
+                Some(values) => Finished(values),
+                None => Deferred(DeferredReason::DiagnosticUnavailable),
+            }
+        }
+        WorkerSelectedTestFrontend::BlockedBySource(diagnostics) => {
+            match project_diagnostics(diagnostics, sources, work)? {
+                Some(values) => Blocked(values),
+                None => Deferred(DeferredReason::DiagnosticUnavailable),
+            }
+        }
+        WorkerSelectedTestFrontend::DeferredUncontrolledWork => {
+            Deferred(DeferredReason::UncontrolledWork)
+        }
+        WorkerSelectedTestFrontend::DeferredTestNotCaptured => {
+            Deferred(DeferredReason::FrozenInput)
+        }
+        WorkerSelectedTestFrontend::Stopped(reason) => return Err(reason),
+    })
+}
+
+// The owner's early binding error precedes its native scope checks. Publish
+// only ordinary written result-law binding/signature diagnostics here, not
+// named logic or contextual/helper binding errors. Syntax stays with its
+// existing foundation owner. This is syntax classification, not proof logic.
+fn ordinary_binding_diagnostic(
+    diagnostic: &Diagnostic,
+    work: &WorkControl<'_>,
+) -> Result<bool, WorkStopped> {
+    if !matches!(
+        diagnostic.code(),
+        Code::LawBindingUnresolved | Code::LawSignatureMismatch
+    ) {
+        return Ok(false);
+    }
+    let Some(file) = diagnostic.file() else {
+        return Ok(false);
+    };
+    let Some(text) = file.text() else {
+        return Ok(false);
+    };
+    if file.path().extension().is_none_or(|ext| ext != "law") {
+        return Ok(false);
+    }
+    work.charge(text.len())?;
+    let ordinary = mesh_parser::law::parse(text).is_ok_and(|law| {
+        law.context_imports.is_empty()
+            && law.premises.is_empty()
+            && law.imports.iter().all(|import| !import.private)
+    });
+    work.checkpoint()?;
+    Ok(ordinary)
+}
+
+fn project_native_laws(
+    frozen: &FrozenProject,
+    sources: &SourceTable,
+    work: &WorkControl<'_>,
+) -> Result<NativeLawOutcome<WireDiagnostic>, WorkStopped> {
+    use NativeLawOutcome::*;
+    let diagnostics = match diagnose_frozen_worker_original_laws(frozen, work) {
+        Ok(diagnostics) => diagnostics,
+        Err(FrozenLawCollectError::Diagnostic(diagnostic)) => {
+            if !ordinary_binding_diagnostic(&diagnostic, work)? {
+                return Ok(Deferred(DeferredReason::NativeLawNotAdmitted));
+            }
+            vec![diagnostic]
+        }
+        Err(FrozenLawCollectError::Stopped(reason)) => return Err(reason),
+        // Original frontend findings already have their own owner.
+        Err(FrozenLawCollectError::FrontendBlocked(_)) => {
+            return Ok(Deferred(DeferredReason::FrozenInput))
+        }
+        Err(FrozenLawCollectError::Deferred(stage)) => {
+            return Ok(Deferred(match stage {
+                FrozenLawStage::UncontrolledWork => DeferredReason::UncontrolledWork,
+                _ => DeferredReason::NativeLawNotAdmitted,
+            }))
+        }
+    };
+    let reported = diagnostics.iter().any(|d| d.severity() == Severity::Error);
+    Ok(match project_diagnostics(diagnostics, sources, work)? {
+        Some(values) if reported => Reported(values),
+        Some(values) => Finished(values),
+        None => Deferred(DeferredReason::DiagnosticUnavailable),
+    })
+}
+
+enum WorkerLocation {
+    IsolatedChild,
+    #[cfg(test)]
+    InProcess,
+}
+
+// Consume exactly one typed request. The selected view and ordinary native
+// law diagnostics remain independent, with no external commands or emission.
 fn run_once(
     request: Payload<WorkerRequest>,
     expected: Identity,
     cancelled: &AtomicBool,
     deadline: Instant,
+    location: WorkerLocation,
 ) -> Result<Payload<WorkerReply>, AttemptError> {
     let WorkerRequest {
         identity,
@@ -657,13 +894,26 @@ fn run_once(
         return Err(AttemptError::InvalidGrant);
     }
     let work = WorkControl::editor(cancelled, deadline, grant.get() as usize);
-    let compute = || -> Result<WorkerStatus, WorkStopped> {
+    let compute = || -> Result<_, WorkStopped> {
         let sources = SourceTable::new(&bundle, &work)?;
         let frozen = match FrozenProject::from_bundle(bundle, &work) {
             Ok(frozen) => frozen,
             Err(FrozenBundleError::Stopped(reason)) => return Err(reason),
-            Err(_) => return Ok(WorkerStatus::Deferred(DeferredReason::FrozenInput)),
+            Err(_) => {
+                return Ok((
+                    WorkerStatus::Deferred(DeferredReason::FrozenInput),
+                    None,
+                    None,
+                ))
+            }
         };
+        if (identity.stage == Stage::CheckOriginalAndSelectedFrontend) != frozen.test().is_some() {
+            return Ok((
+                WorkerStatus::Deferred(DeferredReason::FrozenInput),
+                None,
+                None,
+            ));
+        }
         let status = match identity.stage {
             Stage::RegisterOriginal => match register_frozen_worker_original(&frozen, &work) {
                 WorkerOriginalRegistration::Registered => WorkerStatus::Registered,
@@ -690,30 +940,91 @@ fn run_once(
                 }
                 WorkerOriginalFrontend::Stopped(reason) => return Err(reason),
             },
-            Stage::CheckOriginalAndPrepareOrdinary => project_original(
-                proof_free_preparation::prepare_original(&frozen, &work)?,
+            Stage::CheckOriginalAndPrepareOrdinary | Stage::CheckOriginalAndSelectedFrontend => {
+                project_original(
+                    proof_free_preparation::prepare_original(&frozen, &work)?,
+                    &sources,
+                    &work,
+                )?
+            }
+        };
+        let selected = if identity.stage == Stage::CheckOriginalAndSelectedFrontend {
+            Some(project_selected(
+                check_frozen_worker_selected_test(&frozen, &work),
                 &sources,
                 &work,
-            )?,
+            )?)
+        } else {
+            None
+        };
+        let native_laws = if matches!(location, WorkerLocation::IsolatedChild)
+            && identity.stage.admits_native_laws(&frozen)
+            && status.permits_native_laws()
+        {
+            Some(project_native_laws(&frozen, &sources, &work)?)
+        } else {
+            None
         };
         work.checkpoint()?;
-        Ok(status)
+        Ok((status, selected, native_laws))
     };
-    let status = compute()
+    let (status, selected, native_laws) = compute()
         .and_then(|status| {
             work.checkpoint()?;
             Ok(status)
         })
-        .unwrap_or_else(|reason| WorkerStatus::Stopped(reason.into()));
+        .unwrap_or_else(|reason| (WorkerStatus::Stopped(reason.into()), None, None));
     let mut reply = WorkerReply {
         identity,
         charged: grant.get() - work.remaining_allowance().unwrap() as u32,
+        selected,
+        native_laws,
         status,
     };
     let limit = reply_limit.get() as usize;
     match Payload::encode(&reply, limit) {
         Ok(payload) => Ok(payload),
         Err(error) => {
+            if reply.native_laws.is_some() {
+                // The optional law findings cannot crowd out either frontend.
+                match work.charge(limit) {
+                    // The parent recognizes the omitted optional observation
+                    // on an applicable stage as diagnostic unavailability.
+                    Ok(()) => reply.native_laws = None,
+                    Err(reason) => {
+                        reply.status = WorkerStatus::Stopped(reason.into());
+                        reply.selected = None;
+                        reply.native_laws = None;
+                    }
+                }
+                reply.charged = grant.get() - work.remaining_allowance().unwrap() as u32;
+                if let Ok(payload) = Payload::encode(&reply, limit) {
+                    return Ok(payload);
+                }
+            }
+            if matches!(
+                reply.selected,
+                Some(SelectedFrontendOutcome::Finished(_) | SelectedFrontendOutcome::Blocked(_))
+            ) {
+                // Selected projection must not crowd out the original result.
+                // A stopped job still has no publication eligibility.
+                match work.charge(limit) {
+                    Ok(()) => {
+                        reply.selected = Some(SelectedFrontendOutcome::Deferred(
+                            DeferredReason::DiagnosticUnavailable,
+                        ))
+                    }
+                    Err(reason) => {
+                        reply.status = WorkerStatus::Stopped(reason.into());
+                        reply.selected = None;
+                        reply.native_laws = None;
+                    }
+                }
+                reply.charged = grant.get() - work.remaining_allowance().unwrap() as u32;
+                if let Ok(payload) = Payload::encode(&reply, limit) {
+                    return Ok(payload);
+                }
+            }
             let WorkerStatus::OriginalPreparation { preparation, .. } = &mut reply.status else {
                 return Err(error);
             };
@@ -728,7 +1039,11 @@ fn run_once(
             // additional diagnostics. A stop still wins for the whole job.
             match work.charge(limit) {
                 Ok(()) => *preparation = PreparationOutcome::DiagnosticUnavailable,
-                Err(reason) => reply.status = WorkerStatus::Stopped(reason.into()),
+                Err(reason) => {
+                    reply.status = WorkerStatus::Stopped(reason.into());
+                    reply.selected = None;
+                    reply.native_laws = None;
+                }
             }
             reply.charged = grant.get() - work.remaining_allowance().unwrap() as u32;
             Payload::encode(&reply, limit)
@@ -775,7 +1090,7 @@ impl WorkerClient {
         generation: u64,
         stage: Stage,
         capture_units: usize,
-    ) -> Result<WorkerObservation, AttemptError> {
+    ) -> Result<WorkerResult, AttemptError> {
         let build = match &self.backend {
             WorkerBackend::Process(executable) => executable.identity(),
             #[cfg(test)]
@@ -801,6 +1116,7 @@ impl WorkerClient {
                 attempt.identity,
                 &AtomicBool::new(false),
                 Instant::now() + remaining,
+                WorkerLocation::InProcess,
             ),
             WorkerBackend::Unavailable => Err(AttemptError::ProcessUnavailable),
         };

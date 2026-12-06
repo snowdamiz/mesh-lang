@@ -3,7 +3,9 @@
 //! The existing declaration scans and written law grammar stay on the
 //! foundation path. Deep jobs admit the isolated frozen original frontend
 //! and its narrow ordinary proof-free source-preparation continuation.
-//! Selected-test preparation, emission and mathematical checking stay held.
+//! A single captured open selected-test frontend and ordinary standalone native
+//! law diagnostics may report independently. Selected-test preparation, other
+//! proof modes and emission stay held.
 
 use mesh_common::work_control::{WorkControl, WorkStopped};
 use mesh_diagnostics::SourceFile;
@@ -16,7 +18,8 @@ use mesh_pkg::frontend::Analysis;
 use mesh_pkg::project::snapshot::{CaptureError, FrozenPackage, FrozenProject, FrozenReadSetError};
 
 use crate::editor_worker::{
-    AttemptError, PreparationOutcome, Stage, WorkerClient, WorkerObservation,
+    AttemptError, NativeLawOutcome, PreparationOutcome, SelectedFrontendOutcome, Stage,
+    WorkerClient, WorkerObservation,
 };
 
 pub(crate) struct Validator {
@@ -77,7 +80,7 @@ impl SourceValidator for Validator {
         }
         ValidationOutcome {
             diagnostics,
-            coverage: SourceCoverage::Partial("Build declaration preparation checked. MIR, artifact entry and native proof diagnostics not run in editor."),
+            coverage: SourceCoverage::Partial("Build declaration preparation checked. MIR, artifact entry and native proof diagnostics not run in this declaration phase."),
         }
     }
 
@@ -103,7 +106,7 @@ impl SourceValidator for Validator {
         }
         ValidationOutcome {
             diagnostics,
-            coverage: SourceCoverage::Partial("Written law syntax checked. Standalone law discovery, binding and native verification not run in editor."),
+            coverage: SourceCoverage::Partial("Written law syntax checked. Standalone law discovery, binding and native verification not run in this syntax phase."),
         }
     }
 }
@@ -130,9 +133,38 @@ impl DeepValidator for Validator {
                 ));
             }
         }
-        let before_capture = work.remaining_allowance().ok_or(WorkStopped::Allowance)?;
-        let captured = (|| {
-            let frozen = FrozenProject::capture(&snapshot.root, &overlays, work)?;
+        // The combined capture retains independent original membership and
+        // the selected view in one bundle. Ambiguous or unavailable test
+        // membership does not prevent the original-only capture.
+        let selected = if self.stage == Stage::CheckOriginalAndPrepareOrdinary {
+            selected_open_test(snapshot, work)?
+        } else {
+            None
+        };
+        let capture = |selected: Option<&std::path::Path>| {
+            let mut before_capture = work.remaining_allowance().ok_or(WorkStopped::Allowance)?;
+            let mut frozen = None;
+            if let Some(relative) = selected {
+                match FrozenProject::capture_test(&snapshot.root, relative, &overlays, work) {
+                    Ok(project) => {
+                        let path = snapshot.root.join(relative);
+                        if project.input(&path).is_some_and(|input| {
+                            input.is_overlay() && input.canonical_path() == path
+                        }) {
+                            frozen = Some(project);
+                        }
+                    }
+                    Err(error @ CaptureError::Stopped(_)) => return Err(error),
+                    Err(_) => {}
+                }
+            }
+            let frozen = match frozen {
+                Some(project) => project,
+                None => {
+                    before_capture = work.remaining_allowance().ok_or(WorkStopped::Allowance)?;
+                    FrozenProject::capture(&snapshot.root, &overlays, work)?
+                }
+            };
             // The server's earlier saved manifest scan selected the overlays.
             // Only admit original work if that complete, sorted root set agrees
             // with the independently captured saved graph.
@@ -143,23 +175,51 @@ impl DeepValidator for Validator {
             {
                 return Err(CaptureError::Changed);
             }
-            Ok(frozen)
-        })();
-        let frozen = match captured {
-            Ok(frozen) => frozen,
+            let capture_units = before_capture - work.remaining_allowance().unwrap();
+            Ok((frozen, capture_units))
+        };
+        let (mut frozen, capture_units) = match capture(selected) {
+            Ok(captured) => captured,
             Err(error) => return capture_failure(error),
         };
-        let capture_units = before_capture - work.remaining_allowance().unwrap();
-        let observation = self.worker.run(
-            &frozen,
-            &overlays,
-            work,
-            snapshot.generation,
-            self.stage,
-            capture_units,
-        );
+        let run = |frozen: &FrozenProject, capture_units| {
+            let stage = if frozen.test().is_some() {
+                Stage::CheckOriginalAndSelectedFrontend
+            } else {
+                self.stage
+            };
+            self.worker.run(
+                frozen,
+                &overlays,
+                work,
+                snapshot.generation,
+                stage,
+                capture_units,
+            )
+        };
+        let mut observation = run(&frozen, capture_units);
+        // These two dispositions arise only during parent request preparation,
+        // before exchange starts. An unsupported combined bundle may fall
+        // back to original-only capture without ever launching another child.
+        if frozen.test().is_some()
+            && matches!(
+                &observation,
+                Err(AttemptError::FrozenInput | AttemptError::RequestUnavailable)
+            )
+        {
+            let (original, capture_units) = match capture(None) {
+                Ok(captured) => captured,
+                Err(error) => return capture_failure(error),
+            };
+            frozen = original;
+            observation = run(&frozen, capture_units);
+        }
+        let (original, selected, native_laws) = match observation {
+            Ok(result) => (Ok(result.original), result.selected, result.native_laws),
+            Err(error) => (Err(error), None, None),
+        };
         let mut phases = Vec::new();
-        let coverage = match observation {
+        let coverage = match original {
             Ok(WorkerObservation::Registered) => {
                 if frozen.modules().len() > 1 {
                     if frozen.pending().is_empty() {
@@ -225,6 +285,54 @@ impl DeepValidator for Validator {
             Err(AttemptError::FrozenInput) => return Ok(incomplete_capture("Deep diagnostics incomplete: frozen project inputs unavailable for isolated frontend.")),
             Err(_) => return Ok(incomplete_capture("Deep diagnostics incomplete: isolated diagnostic worker unavailable; no checked deep analysis or native proof checks.")),
         };
+        let coverage = match (frozen.test(), selected) {
+            (Some(test), Some(outcome)) => {
+                let (diagnostics, selected_coverage) = match outcome {
+                    SelectedFrontendOutcome::Finished(diagnostics) => (diagnostics,
+                        "Deep diagnostics incomplete: frozen selected-test frontend checked and inputs revalidated; original findings retained independently. Selected-test build preparation, MIR and native proof checks not run."),
+                    SelectedFrontendOutcome::Blocked(diagnostics) => (diagnostics,
+                        "Deep diagnostics incomplete: frozen selected-test frontend blocked by source diagnostics and inputs revalidated; original findings retained independently. Selected-test build preparation, MIR and native proof checks not run."),
+                    SelectedFrontendOutcome::Deferred(_) => (Vec::new(),
+                        "Deep diagnostics incomplete: frozen selected-test frontend diagnostics deferred or unavailable; original findings retained independently. Selected-test build preparation, MIR and native proof checks not run."),
+                };
+                phases.push(DeepPhaseOutcome {
+                    phase: DeepPhase::PrepareTest(frozen.root().join(test.path())),
+                    diagnostics,
+                    continuation: Vec::new(),
+                    coverage: SourceCoverage::Partial(selected_coverage),
+                });
+                selected_coverage
+            }
+            _ => coverage,
+        };
+        let coverage = match native_laws {
+            Some(outcome) => {
+                // Native-law inputs exclude ordinary executable preparation;
+                // keep the original phase truthful about its own work only.
+                if let Some(original) = phases
+                    .iter_mut()
+                    .find(|phase| phase.phase == DeepPhase::PrepareProject)
+                {
+                    original.coverage = SourceCoverage::Partial("Deep diagnostics incomplete: frozen original-entry frontend checked and inputs revalidated; ordinary executable source preparation not run.");
+                }
+                let (diagnostics, native_coverage) = match outcome {
+                    NativeLawOutcome::Finished(diagnostics) => (diagnostics,
+                        "Deep diagnostics incomplete: ordinary standalone native-law diagnostic pass completed and inputs revalidated; original and any selected-test findings retained independently. Build/test preparation, excluded proof modes and emission/link not run."),
+                    NativeLawOutcome::Reported(diagnostics) => (diagnostics,
+                        "Deep diagnostics incomplete: ordinary standalone native-law findings reported and inputs revalidated; verification incomplete. Original and any selected-test findings retained independently. Build/test preparation, excluded proof modes and emission/link not run."),
+                    NativeLawOutcome::Deferred(_) => (Vec::new(),
+                        "Deep diagnostics incomplete: ordinary standalone native-law diagnostics deferred or unavailable; inputs revalidated and original and any selected-test findings retained independently. Build/test preparation, excluded proof modes and emission/link not run."),
+                };
+                phases.push(DeepPhaseOutcome {
+                    phase: DeepPhase::StandaloneNativeVerify,
+                    diagnostics,
+                    continuation: Vec::new(),
+                    coverage: SourceCoverage::Partial(native_coverage),
+                });
+                native_coverage
+            }
+            None => coverage,
+        };
         let read_set = match frozen.read_set(work) {
             Ok(read_set) => read_set,
             Err(FrozenReadSetError::Stopped(reason)) => return Err(reason),
@@ -269,6 +377,34 @@ impl DeepValidator for Validator {
             coverage: SourceCoverage::Partial(coverage),
         })
     }
+}
+
+// Selection is per admitted snapshot, not per focus document or disk scan.
+// Do not guess one of multiple open root tests, or use a dependency test.
+fn selected_open_test<'a>(
+    snapshot: &'a DeepSnapshot,
+    work: &WorkControl<'_>,
+) -> Result<Option<&'a std::path::Path>, WorkStopped> {
+    let mut selected = None;
+    for source in &snapshot.overlays {
+        work.charge(1)?;
+        if source.scope != OverlayScope::Root
+            || !source.path.file_name().is_some_and(|name| {
+                name.to_str()
+                    .is_some_and(|name| name.ends_with(".test.mpl"))
+            })
+        {
+            continue;
+        }
+        if selected.is_some() || source.kind != mesh_lsp::analysis::DocumentKind::Mesh {
+            return Ok(None);
+        }
+        let Ok(relative) = source.path.strip_prefix(&snapshot.root) else {
+            return Ok(None);
+        };
+        selected = Some(relative);
+    }
+    Ok(selected)
 }
 
 // Stage completion only: neither an ordinary frontend success nor a source
@@ -325,6 +461,109 @@ fn source_budget(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_test_worker_keeps_original_and_written_test_diagnostics_independent() {
+        use mesh_lsp::{analysis::DocumentKind, OpenSource};
+        use mesh_pkg::frontend::{check, CheckOptions, Target};
+        use std::collections::HashMap;
+        use std::fs;
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let main = "fn main() do\n  let n :: Int = \"one\"\nend\n";
+        let saved =
+            "from Tests.Helpers import count\n\ntest(\"count\") do\n  assert_eq(count(), 1)\nend\n";
+        let written = "from Tests.Helpers import count\n\ntest(\"count\") do\n  assert_eq(count(), \"one\")\nend\n";
+        fs::create_dir(root.join("tests")).unwrap();
+        let files = [
+            (
+                "mesh.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nentrypoint = \"main.mpl\"\n",
+            ),
+            ("main.mpl", main),
+            ("tests/helpers.mpl", "pub fn count() -> Int do 1 end\n"),
+            ("tests/count.test.mpl", saved),
+        ];
+        for (path, text) in files {
+            fs::write(root.join(path), text).unwrap();
+        }
+        let absolute = root.join("tests/count.test.mpl");
+        let original = check(Target::Project { root: &root }, &CheckOptions::cli());
+        assert!(original.has_errors());
+        let validator = Validator {
+            worker: WorkerClient::in_process(),
+            stage: Stage::CheckOriginalAndPrepareOrdinary,
+        };
+        let cancelled = AtomicBool::new(false);
+        for (generation, text) in [(1, written), (2, saved)] {
+            let open = HashMap::from([(absolute.clone(), text.to_owned())]);
+            let expected = check(
+                Target::TestFile {
+                    root: &root,
+                    test: &absolute,
+                },
+                &CheckOptions::editor(&open),
+            );
+            let snapshot = DeepSnapshot {
+                root: root.clone(),
+                generation,
+                dependency_roots: vec![],
+                dependency_roots_complete: true,
+                overlays: vec![OpenSource {
+                    uri: format!("file://{}", absolute.display()).parse().unwrap(),
+                    path: absolute.clone(),
+                    version: generation as i32,
+                    text_generation: generation,
+                    kind: DocumentKind::Mesh,
+                    scope: OverlayScope::Root,
+                    text: text.into(),
+                }],
+            };
+            let work = WorkControl::editor(
+                &cancelled,
+                Instant::now() + Duration::from_secs(30),
+                512 * 1024,
+            );
+            let result = validator.validate(&snapshot, &work).unwrap();
+            let [project, test] = result.phases.as_slice() else {
+                panic!("expected independent original and selected phases");
+            };
+            assert_eq!(project.phase, DeepPhase::PrepareProject);
+            assert_eq!(project.diagnostics, original.diagnostics);
+            assert!(project.continuation.is_empty());
+            assert_eq!(test.phase, DeepPhase::PrepareTest(absolute.clone()));
+            assert_eq!(test.diagnostics, expected.diagnostics);
+            assert!(test.continuation.is_empty());
+            assert!(matches!(test.coverage, SourceCoverage::Partial(_)));
+            assert_eq!(expected.has_errors(), generation == 1);
+            if generation == 1 {
+                let [finding] = test.diagnostics.as_slice() else {
+                    panic!("expected one selected diagnostic");
+                };
+                assert_eq!(finding.file().unwrap().path(), absolute);
+                assert_eq!(finding.file().unwrap().text(), Some(written));
+                assert_eq!(finding.line(), Some(4));
+            }
+            let read_set = result.read_set.unwrap();
+            assert!(read_set.revalidated);
+            assert_eq!(read_set.sources.len(), files.len());
+            assert!(read_set.sources.iter().any(|source| {
+                source.path == absolute
+                    && source.origin == CapturedSourceOrigin::Overlay
+                    && source.text.as_ref() == text
+            }));
+            assert!(read_set.sources.iter().any(|source| {
+                source.path == root.join("tests/helpers.mpl")
+                    && source.origin == CapturedSourceOrigin::SavedDisk
+            }));
+        }
+        for (path, text) in files {
+            assert_eq!(fs::read_to_string(root.join(path)).unwrap(), text);
+        }
+    }
 
     #[test]
     fn validate_checks_dependency_root_completeness_and_reports_routed_partial_coverage() {

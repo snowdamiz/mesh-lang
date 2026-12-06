@@ -23,7 +23,8 @@ const DEBOUNCE: Duration = Duration::from_millis(300);
 const DEADLINE: Duration = Duration::from_millis(750);
 const READY_CAPACITY: usize = 8;
 // One allowance for overlay capture, ordinary saved inputs and read-set
-// revalidation. This is not a mathematical checker limit; none is admitted.
+// revalidation. This is not a mathematical checker limit; isolated native
+// diagnostics use the existing checker limits and this same job lifetime.
 const CAPTURE_ALLOWANCE: usize = 512 * 1024;
 
 /// Immutable editor inputs captured at admission, not at enqueue time.
