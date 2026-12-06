@@ -3634,6 +3634,55 @@ fn e2e_collect_map_string_keys_zip() {
     assert_eq!(output, "1\n2\n3\n");
 }
 
+/// Float keys use numeric equality, including signed zero and NaN, for
+/// lookup, updates, collection equality, conversions, and set algebra.
+#[test]
+fn e2e_float_collection_keys() {
+    let output = compile_and_run(&read_fixture("float_collection_keys.mpl"));
+    assert_eq!(
+        output,
+        "scalar: true true false\n\
+         map lookup: true 2 1\n\
+         map literal: 1 true\n\
+         map value: 20 10\n\
+         map nan: false false 2\n\
+         set lookup: true 1 0\n\
+         set nan: false false 2\n\
+         set equality: true true\n\
+         map build: 1 1 2\n\
+         map build values: 20 20 20\n\
+         set build: 1 1\n\
+         set algebra: 2 1 0\n\
+         iteration: true true\n"
+    );
+}
+
+#[test]
+fn e2e_float_map_fetch_signed_zero() {
+    assert_eq!(
+        compile_and_run(
+            r##"fn main() do
+  let m = Map.put(Map.new(), 0.0, 10)
+  println("#{Map.get(m, -0.0)}")
+end
+"##
+        ),
+        "10\n"
+    );
+}
+
+#[test]
+fn e2e_collection_key_neighbors() {
+    let output = compile_and_run(&read_fixture("collection_key_neighbors.mpl"));
+    assert_eq!(
+        output,
+        "map neighbors: 20 20 20 1\n\
+         set neighbors: 2 2 1 true\n\
+         tuple: 1 20 1\n\
+         record: 1 20 1 false false\n"
+    );
+}
+
 // ── Phase 87.1: Codegen Bug Fixes ──────────────────────────────────────
 
 /// Phase 87.1: Err(e) variable binding in pattern matching compiles and runs.

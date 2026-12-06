@@ -12881,16 +12881,17 @@ impl<'a> Lowerer<'a> {
         name
     }
 
-    /// Whether a map or set with keys of type `key` compares them by the key
-    /// type's Eq: keys that are not words, nor strings in a map (a map's tag
-    /// can say its keys are strings; a set's cannot).
+    /// Whether a map or set needs the key type's Eq and Hash callbacks.
+    /// Int and Bool compare by their raw words; maps also tag string keys.
+    /// Float needs callbacks because signed zeros compare equal and NaN
+    /// compares unequal to itself.
     fn key_needs_eq(collection: &str, key: &Ty) -> bool {
-        let by_word = |name: &str| match name {
-            "Int" | "Bool" | "Float" => true,
+        let runtime_compares = |name: &str| match name {
+            "Int" | "Bool" => true,
             "String" | "Atom" => collection == "map",
             _ => false,
         };
-        !matches!(key, Ty::Var(_)) && !matches!(key, Ty::Con(tc) if by_word(&tc.name))
+        !matches!(key, Ty::Var(_)) && !matches!(key, Ty::Con(tc) if runtime_compares(&tc.name))
     }
 
     /// A typed wrapper for operation `op` of a map (`put`, `get`, ...) or set
@@ -19622,14 +19623,14 @@ end
         assert_eq!(callees(&lower(&used)), ["__channel_try_send_String"]);
     }
 
-    /// Keys a map or set compares by their type's Eq: all but words (and a
-    /// map's strings, which its tag can say it holds), and not keys of a type
-    /// nothing fixed.
     #[test]
-    fn map_and_set_keys_need_their_types_eq_unless_words() {
+    fn map_and_set_keys_need_callbacks_except_runtime_compared_types() {
         let con = |name: &str| Ty::Con(TyCon::new(name));
-        for word in ["Int", "Bool", "Float"] {
-            assert!(!Lowerer::key_needs_eq("set", &con(word)), "{word}");
+        for collection in ["map", "set"] {
+            for word in ["Int", "Bool"] {
+                assert!(!Lowerer::key_needs_eq(collection, &con(word)), "{word}");
+            }
+            assert!(Lowerer::key_needs_eq(collection, &con("Float")));
         }
         for text in ["String", "Atom"] {
             assert!(!Lowerer::key_needs_eq("map", &con(text)), "{text}");
