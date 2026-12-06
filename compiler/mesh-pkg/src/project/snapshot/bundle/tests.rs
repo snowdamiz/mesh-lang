@@ -1,7 +1,7 @@
 use super::*;
 use crate::frontend::{
-    check_frozen, register_frozen_worker_original, FrozenCheckError, FrozenStage, FrozenTarget,
-    WorkerOriginalRegistration,
+    check_frozen, check_frozen_worker_original, register_frozen_worker_original, FrozenCheckError,
+    FrozenStage, FrozenTarget, WorkerOriginalFrontend, WorkerOriginalRegistration,
 };
 use crate::project::RegisteredModules;
 use mesh_diagnostics::Code;
@@ -76,7 +76,11 @@ fn registration(project: &FrozenProject, work: &WorkControl<'_>) -> Registration
         .collect()
 }
 
-fn worker_registration_fixture(dependency_file: &str) -> FrozenProject {
+fn worker_original_fixture(
+    dependency_file: &str,
+    main_text: &str,
+    dependency_text: &str,
+) -> FrozenProject {
     let workspace = PathBuf::from(if cfg!(windows) {
         r"C:\frozen-registration"
     } else {
@@ -93,14 +97,14 @@ fn worker_registration_fixture(dependency_file: &str) -> FrozenProject {
         (root.join("mesh.toml"), (manifest.as_str(), false)),
         (root.join("mesh.lock"), (LOCK, false)),
         (root.join("flags.mpl"), (MODULE, false)),
-        (root.join("main.mpl"), (MAIN, false)),
+        (root.join("main.mpl"), (main_text, false)),
         (root.join("tests/support.mpl"), (MODULE, false)),
         (root.join("tests/one.test.mpl"), (TEST, false)),
         (
             dep.join("mesh.toml"),
             ("[package]\nname = \"dep\"\nversion = \"0.1.0\"\n", false),
         ),
-        (dep.join(dependency_file), (EDITED, true)),
+        (dep.join(dependency_file), (dependency_text, true)),
     ]);
     let mut sources = Vec::new();
     let mut membership = Vec::new();
@@ -156,7 +160,7 @@ fn worker_registration_fixture(dependency_file: &str) -> FrozenProject {
 
 #[test]
 fn worker_original_registration_is_terminal_and_metered_without_admitting_parser() {
-    let frozen = worker_registration_fixture("helper.mpl");
+    let frozen = worker_original_fixture("helper.mpl", MAIN, EDITED);
     let cancelled = AtomicBool::new(false);
     // Three original module visits and exact source bytes, plus two package
     // visits. Neither the selected test/helper nor the saved lock is read.
@@ -204,7 +208,7 @@ fn worker_original_registration_is_terminal_and_metered_without_admitting_parser
 
 #[test]
 fn worker_original_registration_preserves_ordinary_ambiguous_module_diagnostic() {
-    let frozen = worker_registration_fixture("flags.mpl");
+    let frozen = worker_original_fixture("flags.mpl", MAIN, EDITED);
     let cancelled = AtomicBool::new(false);
     let units = 5 + MODULE.len() + MAIN.len() + EDITED.len();
     let work = bounded(&cancelled, units);
@@ -231,6 +235,82 @@ fn worker_original_registration_preserves_ordinary_ambiguous_module_diagnostic()
     assert!(frontend.analysis.is_none());
     assert_eq!(frontend.diagnostics, [diagnostic]);
     assert_eq!(editor.remaining_allowance(), Some(0));
+}
+
+#[test]
+fn worker_original_frontend_finishes_valid_frozen_source_with_no_diagnostics() {
+    let main = "import Helper\nfn main() do\n  let n :: Int = Helper.answer()\nend\n";
+    let dependency = "pub fn answer() -> Int do 42 end\n";
+    let frozen = worker_original_fixture("helper.mpl", main, dependency);
+    let expected = check_frozen(&frozen, FrozenTarget::Original, &WorkControl::cli()).unwrap();
+    assert!(expected.analysis.is_some());
+    assert!(
+        expected.diagnostics.is_empty(),
+        "{:?}",
+        expected.diagnostics
+    );
+
+    let cancelled = AtomicBool::new(false);
+    // Original registration (three file and two package visits), plus the
+    // saved lock visit and bytes. Selected-test inputs are not processed.
+    let units = 6 + MODULE.len() + main.len() + dependency.len() + LOCK.len();
+    let work = bounded(&cancelled, units);
+    assert_eq!(
+        check_frozen_worker_original(&frozen, &work),
+        WorkerOriginalFrontend::Finished(expected.diagnostics)
+    );
+    assert_eq!(work.remaining_allowance(), Some(0));
+}
+
+#[test]
+fn worker_original_frontend_preserves_ordinary_type_diagnostic_and_source() {
+    let dependency = "pub fn answer() -> Int do\n  \"one\"\nend\n";
+    let frozen = worker_original_fixture("helper.mpl", MAIN, dependency);
+    let expected = check_frozen(&frozen, FrozenTarget::Original, &WorkControl::cli()).unwrap();
+    assert!(expected.analysis.is_some());
+    assert!(expected.has_errors());
+
+    let cancelled = AtomicBool::new(false);
+    let units = 6 + MODULE.len() + MAIN.len() + dependency.len() + LOCK.len();
+    let work = bounded(&cancelled, units);
+    let WorkerOriginalFrontend::BlockedBySource(diagnostics) =
+        check_frozen_worker_original(&frozen, &work)
+    else {
+        panic!("an ordinary type error must block the original frontend");
+    };
+    assert_eq!(diagnostics, expected.diagnostics);
+    let [diagnostic] = diagnostics.as_slice() else {
+        panic!("expected one ordinary type diagnostic: {diagnostics:?}");
+    };
+    assert_eq!(diagnostic.code(), Code::TypeMismatch);
+    let file = diagnostic.file().unwrap();
+    assert_eq!(
+        file.path(),
+        frozen.dependency_roots().next().unwrap().join("helper.mpl")
+    );
+    assert_eq!(file.text(), Some(dependency));
+    assert_eq!(diagnostic.line(), Some(2));
+    for (actual, expected) in diagnostic
+        .labels()
+        .iter()
+        .zip(expected.diagnostics[0].labels())
+    {
+        assert_eq!(
+            actual.file().and_then(mesh_diagnostics::SourceFile::text),
+            expected.file().and_then(mesh_diagnostics::SourceFile::text)
+        );
+    }
+    for (actual, expected) in diagnostic
+        .edits()
+        .iter()
+        .zip(expected.diagnostics[0].edits())
+    {
+        assert_eq!(
+            actual.file().and_then(mesh_diagnostics::SourceFile::text),
+            expected.file().and_then(mesh_diagnostics::SourceFile::text)
+        );
+    }
+    assert_eq!(work.remaining_allowance(), Some(0));
 }
 
 #[test]
