@@ -363,25 +363,43 @@ pub fn check_frozen_worker_selected_test(
     work: &WorkControl<'_>,
 ) -> WorkerSelectedTestFrontend {
     use WorkerSelectedTestFrontend::*;
-
-    if work.remaining_allowance().is_none() {
-        return DeferredUncontrolledWork;
-    }
-    if let Err(reason) = work.checkpoint() {
-        return Stopped(reason);
-    }
-    let outcome = match frozen.test() {
-        Some(test) => match check_frozen_selected_test(frozen, test, work) {
-            Ok(frontend) if frontend.has_errors() => BlockedBySource(frontend.diagnostics),
-            Ok(frontend) => Finished(frontend.diagnostics),
-            Err(reason) => Stopped(reason),
-        },
-        None => DeferredTestNotCaptured,
+    let outcome = match analyze_frozen_worker_selected_test(frozen, work) {
+        Ok(frontend) if frontend.has_errors() => BlockedBySource(frontend.diagnostics),
+        Ok(frontend) => Finished(frontend.diagnostics),
+        Err(WorkerSelectedTestAnalysisError::DeferredUncontrolledWork) => DeferredUncontrolledWork,
+        Err(WorkerSelectedTestAnalysisError::DeferredTestNotCaptured) => DeferredTestNotCaptured,
+        Err(WorkerSelectedTestAnalysisError::Stopped(reason)) => Stopped(reason),
     };
     match work.checkpoint() {
         Ok(()) => outcome,
         Err(reason) => Stopped(reason),
     }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum WorkerSelectedTestAnalysisError {
+    DeferredUncontrolledWork,
+    DeferredTestNotCaptured,
+    Stopped(WorkStopped),
+}
+
+/// Same selected frontend, retaining the generated entry and written source
+/// map for a diagnostic-only continuation in the isolated child.
+pub fn analyze_frozen_worker_selected_test(
+    frozen: &FrozenProject,
+    work: &WorkControl<'_>,
+) -> Result<Frontend, WorkerSelectedTestAnalysisError> {
+    use WorkerSelectedTestAnalysisError::*;
+    if work.remaining_allowance().is_none() {
+        return Err(DeferredUncontrolledWork);
+    }
+    work.checkpoint().map_err(Stopped)?;
+    let outcome = match frozen.test() {
+        Some(test) => check_frozen_selected_test(frozen, test, work).map_err(Stopped),
+        None => Err(DeferredTestNotCaptured),
+    };
+    work.checkpoint().map_err(Stopped)?;
+    outcome
 }
 
 /// Check the ordinary frontend against only the immutable captured inputs.

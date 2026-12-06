@@ -3,9 +3,9 @@
 //! The existing declaration scans and written law grammar stay on the
 //! foundation path. Deep jobs admit the isolated frozen original frontend
 //! and its narrow ordinary proof-free source-preparation continuation.
-//! A single captured open selected-test frontend and ordinary standalone native
-//! law diagnostics may report independently. Selected-test preparation, other
-//! proof modes and emission stay held.
+//! A single captured open selected-test frontend and narrow ordinary source
+//! preparation may report independently, as may ordinary standalone native
+//! law diagnostics. Full test preparation, other proof modes and emission stay held.
 
 use mesh_common::work_control::{WorkControl, WorkStopped};
 use mesh_diagnostics::SourceFile;
@@ -18,8 +18,8 @@ use mesh_pkg::frontend::Analysis;
 use mesh_pkg::project::snapshot::{CaptureError, FrozenPackage, FrozenProject, FrozenReadSetError};
 
 use crate::editor_worker::{
-    AttemptError, NativeLawOutcome, PreparationOutcome, SelectedFrontendOutcome, Stage,
-    WorkerClient, WorkerObservation,
+    AttemptError, NativeLawOutcome, PreparationOutcome, SelectedTestOutcome, Stage, WorkerClient,
+    WorkerObservation,
 };
 
 pub(crate) struct Validator {
@@ -184,7 +184,7 @@ impl DeepValidator for Validator {
         };
         let run = |frozen: &FrozenProject, capture_units| {
             let stage = if frozen.test().is_some() {
-                Stage::CheckOriginalAndSelectedFrontend
+                Stage::CheckOriginalAndSelectedOrdinary
             } else {
                 self.stage
             };
@@ -287,18 +287,29 @@ impl DeepValidator for Validator {
         };
         let coverage = match (frozen.test(), selected) {
             (Some(test), Some(outcome)) => {
-                let (diagnostics, selected_coverage) = match outcome {
-                    SelectedFrontendOutcome::Finished(diagnostics) => (diagnostics,
-                        "Deep diagnostics incomplete: frozen selected-test frontend checked and inputs revalidated; original findings retained independently. Selected-test build preparation, MIR and native proof checks not run."),
-                    SelectedFrontendOutcome::Blocked(diagnostics) => (diagnostics,
+                let (diagnostics, continuation, selected_coverage) = match outcome {
+                    SelectedTestOutcome::Blocked(diagnostics) => (diagnostics, Vec::new(),
                         "Deep diagnostics incomplete: frozen selected-test frontend blocked by source diagnostics and inputs revalidated; original findings retained independently. Selected-test build preparation, MIR and native proof checks not run."),
-                    SelectedFrontendOutcome::Deferred(_) => (Vec::new(),
+                    SelectedTestOutcome::Deferred(_) => (Vec::new(), Vec::new(),
                         "Deep diagnostics incomplete: frozen selected-test frontend diagnostics deferred or unavailable; original findings retained independently. Selected-test build preparation, MIR and native proof checks not run."),
+                    SelectedTestOutcome::Preparation { frontend, preparation } => {
+                        let (continuation, coverage) = match preparation {
+                            PreparationOutcome::Prepared(diagnostics) => (diagnostics,
+                                "Deep diagnostics incomplete: frozen selected-test frontend and ordinary proof-free executable source preparation checked and inputs revalidated; original findings retained independently. Native proof checks, emission/link and test execution not run."),
+                            PreparationOutcome::Blocked(diagnostics) => (diagnostics,
+                                "Deep diagnostics incomplete: frozen selected-test frontend checked and ordinary proof-free executable source preparation blocked by source diagnostics; inputs revalidated and original findings retained independently. Native proof checks, emission/link and test execution not run."),
+                            PreparationOutcome::Deferred(_) => (Vec::new(),
+                                "Deep diagnostics incomplete: frozen selected-test frontend checked and inputs revalidated; original findings retained independently. Selected-test build preparation, MIR and native proof checks not run."),
+                            PreparationOutcome::DiagnosticUnavailable => (Vec::new(),
+                                "Deep diagnostics incomplete: frozen selected-test frontend checked and inputs revalidated; original findings retained independently. Ordinary selected-test source-preparation diagnostics unavailable. Native proof checks, emission/link and test execution not run."),
+                        };
+                        (frontend, continuation, coverage)
+                    }
                 };
                 phases.push(DeepPhaseOutcome {
                     phase: DeepPhase::PrepareTest(frozen.root().join(test.path())),
                     diagnostics,
-                    continuation: Vec::new(),
+                    continuation,
                     coverage: SourceCoverage::Partial(selected_coverage),
                 });
                 selected_coverage
@@ -477,6 +488,9 @@ mod tests {
         let saved =
             "from Tests.Helpers import count\n\ntest(\"count\") do\n  assert_eq(count(), 1)\nend\n";
         let written = "from Tests.Helpers import count\n\ntest(\"count\") do\n  assert_eq(count(), \"one\")\nend\n";
+        let collision = format!(
+            "{saved}\n@export(\"echo_bytes\")\npub fn first(request :: Bytes) -> Bytes ! String do\n  Ok(request)\nend\n@export(\"echo_bytes\")\npub fn second(request :: Bytes) -> Bytes ! String do\n  Ok(request)\nend\n"
+        );
         fs::create_dir(root.join("tests")).unwrap();
         let files = [
             (
@@ -498,7 +512,31 @@ mod tests {
             stage: Stage::CheckOriginalAndPrepareOrdinary,
         };
         let cancelled = AtomicBool::new(false);
-        for (generation, text) in [(1, written), (2, saved)] {
+        for (generation, text) in [
+            (1, written),
+            (2, saved),
+            (3, collision.as_str()),
+            (4, saved),
+        ] {
+            if generation == 4 {
+                // The selected frontend ignores these fragments; preparation
+                // must not claim parity with the CLI's merged sources.
+                let overlays = std::collections::BTreeMap::new();
+                let work = WorkControl::cli();
+                let before = FrozenProject::capture_test(
+                    &root,
+                    std::path::Path::new("tests/count.test.mpl"),
+                    &overlays,
+                    &work,
+                )
+                .unwrap();
+                assert!(!before.test().unwrap().has_support_fragments());
+                fs::write(root.join("tests/helpers.test-support.mpl"), "# support\n").unwrap();
+                assert!(matches!(
+                    before.revalidate(&overlays, &work),
+                    Err(CaptureError::Changed)
+                ));
+            }
             let open = HashMap::from([(absolute.clone(), text.to_owned())]);
             let expected = check(
                 Target::TestFile {
@@ -536,16 +574,53 @@ mod tests {
             assert!(project.continuation.is_empty());
             assert_eq!(test.phase, DeepPhase::PrepareTest(absolute.clone()));
             assert_eq!(test.diagnostics, expected.diagnostics);
-            assert!(test.continuation.is_empty());
-            assert!(matches!(test.coverage, SourceCoverage::Partial(_)));
+            let SourceCoverage::Partial(coverage) = test.coverage else {
+                panic!("selected test preparation must stay partial");
+            };
             assert_eq!(expected.has_errors(), generation == 1);
-            if generation == 1 {
-                let [finding] = test.diagnostics.as_slice() else {
-                    panic!("expected one selected diagnostic");
-                };
-                assert_eq!(finding.file().unwrap().path(), absolute);
-                assert_eq!(finding.file().unwrap().text(), Some(written));
-                assert_eq!(finding.line(), Some(4));
+            match generation {
+                1 => {
+                    assert!(test.continuation.is_empty());
+                    let [finding] = test.diagnostics.as_slice() else {
+                        panic!("expected one selected diagnostic");
+                    };
+                    assert_eq!(finding.file().unwrap().path(), absolute);
+                    assert_eq!(finding.file().unwrap().text(), Some(written));
+                    assert_eq!(finding.line(), Some(4));
+                }
+                2 => {
+                    assert!(test.continuation.is_empty());
+                    assert!(coverage
+                        .contains("ordinary proof-free executable source preparation checked"));
+                }
+                3 => {
+                    let analysis = expected.analysis.as_ref().unwrap();
+                    let raw = crate::prepare_build_declarations(
+                        &analysis.project,
+                        &analysis.checked,
+                        &analysis.files,
+                        crate::default_cluster_replicas(analysis.manifest.as_ref()),
+                    )
+                    .err()
+                    .unwrap();
+                    let finding = analysis.relocate_test_diagnostic(raw);
+                    assert_eq!(
+                        finding.code(),
+                        mesh_diagnostics::Code::ExportSymbolCollision
+                    );
+                    assert_eq!(finding.file().unwrap().path(), absolute);
+                    assert_eq!(finding.file().unwrap().text(), Some(text));
+                    assert_eq!(finding.line(), Some(11));
+                    assert_eq!(test.continuation, [finding]);
+                    assert!(coverage.contains("source preparation blocked by source diagnostics"));
+                }
+                4 => {
+                    assert!(test.continuation.is_empty());
+                    assert!(coverage.contains(
+                        "Selected-test build preparation, MIR and native proof checks not run"
+                    ));
+                }
+                _ => unreachable!(),
             }
             let read_set = result.read_set.unwrap();
             assert!(read_set.revalidated);
