@@ -2191,7 +2191,7 @@ end
 
 **invalid-concat** · error · semantic · guide: `meshc guide syntax`
 
-`<>` joins strings and `++` joins lists, and these operands are neither.
+Both `<>` and `++` join two strings or two lists of the same type; the reported operand type does not support concatenation.
 
 **Repair:** Convert the operands to strings first, as `"#{a}#{b}"`, or use the operator their type has, such as `+` for numbers.
 

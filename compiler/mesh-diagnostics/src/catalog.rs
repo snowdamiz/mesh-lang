@@ -725,7 +725,7 @@ catalog! {
     },
     InvalidConcat = E0073 "invalid-concat" Error {
         title: "concatenation of values that are not strings or lists",
-        summary: "`<>` joins strings and `++` joins lists, and these operands are neither.",
+        summary: "Both `<>` and `++` join two strings or two lists of the same type; the reported operand type does not support concatenation.",
         repair: "Convert the operands to strings first, as `\"#{a}#{b}\"`, or use the operator their type has, such as `+` for numbers.",
         topic: "syntax",
         example: (

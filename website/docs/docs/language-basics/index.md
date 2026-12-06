@@ -136,7 +136,7 @@ For full-width protocol fields, use `U64`, `U128`, or `I128`. Their modules cons
 
 ### Numeric Literals
 
-Integers use decimal, hexadecimal, binary, or octal notation. Underscores are ignored:
+Integers use decimal, hexadecimal, binary, or octal notation. Underscores within the digit run after the first digit or radix prefix are ignored, including in `1__2`, `1_`, and `0x_ff`. At least one valid digit is required (`0x_` is E0072):
 
 ```mesh
 let decimal = 1_000_000
@@ -148,7 +148,7 @@ let scientific = 1.25e3
 
 Uppercase prefixes `0X`, `0B`, and `0O` also work. An exponent (`1e3`) makes a literal a `Float`.
 
-The compiler rejects malformed literals (`0x`, `1e`), names invalid digits (`2` in `0b102`), and rejects overflow (`1e999`). Integers must fit `Int`. The largest is `9223372036854775807` in any radix, so `0xffffffffffffffff` is invalid. You can write the minimum directly as `-9223372036854775808`.
+The compiler rejects malformed literals (`0x`, `1e`), names invalid digits (`2` in `0b102`), and rejects non-finite float overflow (`1e999`). Float literals can underflow to `0.0` under IEEE 754 rounding, as in `1e-999`. Integers must fit `Int`. The largest is `9223372036854775807` in any radix, so `0xffffffffffffffff` is invalid. You can write the minimum by applying unary `-` directly to the magnitude of 2^63 in any radix, as in `-9223372036854775808` or `-0x8000000000000000`. A parenthesized positive magnitude such as `-(0x8000000000000000)` is out of range (E0072).
 
 ### Unit and `nil`
 
@@ -259,7 +259,7 @@ Mesh trims heredocs as follows:
 
 - The newline right after the opening `"""` is dropped.
 - Mesh drops a final line containing only the closing delimiter's indentation, including its newline.
-- The compiler removes the closing delimiter's indentation from each line and keeps deeper indentation. Above, the body is `{"id": 42, "name": "Alice"}`.
+- The compiler removes up to the closing delimiter's leading space/tab count from each content line, counting each space or tab as one character. Lines with less indentation lose all of their leading spaces and tabs; deeper indentation is kept. Above, the body is `{"id": 42, "name": "Alice"}`.
 - Escapes are processed and checked as in ordinary strings.
 - A Windows line ending (`\r\n`) in the source becomes `\n`.
 - In a run of more than three quotes, the last three close the heredoc, so it can end with a quote: `"""say "hi""""` is `say "hi"`.
@@ -295,7 +295,7 @@ end
 
 ### Operators and Precedence
 
-Operators, from lowest to highest precedence:
+Operators, from lowest to highest precedence (binary infix operators are left-associative):
 
 | Group | Operators |
 |-------|-----------|
@@ -311,7 +311,7 @@ Operators, from lowest to highest precedence:
 | Prefix | `-`, `not`, `!` |
 | Postfix | calls, field access, `?` |
 
-`<>` and `++` both join two strings or two lists of the same type. `a..b` builds a `Range`. Use parentheses to make grouping explicit.
+`<>` and `++` both join two strings or two lists of the same type. `a..b` builds a `Range`. Comparisons do not chain mathematically: `1 < 2 < 3` groups as `(1 < 2) < 3`, which is a type error. Write `1 < 2 and 2 < 3` instead. Use parentheses to make grouping explicit.
 
 ### Integer and Float Arithmetic
 

@@ -192,6 +192,17 @@ fn json_diagnostics(source: &str) -> Vec<serde_json::Value> {
     parse_json_diagnostics(&built.stderr)
 }
 
+fn check_source(source: &str, json: bool) -> std::process::Output {
+    let project = tempfile::tempdir().expect("temp project");
+    std::fs::write(project.path().join("main.mpl"), source).expect("main.mpl");
+    let mut command = Command::new(find_meshc());
+    command.arg("check").arg(project.path()).arg("--no-color");
+    if json {
+        command.arg("--json");
+    }
+    command.output().expect("meshc check")
+}
+
 fn parse_json_diagnostics(stderr: &str) -> Vec<serde_json::Value> {
     stderr
         .lines()
@@ -4624,6 +4635,57 @@ fn non_ascii_text_does_not_move_later_diagnostics() {
     let source = "# コメント コメント コメント\nfn main() do\n  let n = 1 + \"x\"\n  println(\"#{n}\")\nend\n";
     let err = build_error(source);
     assert!(err.contains("main.mpl:3:11"), "{err}");
+
+    let source = "\nfn main() do\n  println(\"é🎉\"); println(nope)\nend\n";
+    let start = source.find("nope").unwrap();
+    let end = start + "nope".len();
+    let line_col = |offset| {
+        let prefix = &source[..offset];
+        (
+            prefix.matches('\n').count() + 1,
+            prefix.rsplit('\n').next().unwrap().chars().count() + 1,
+        )
+    };
+    assert_eq!((start, end), (43, 47));
+    assert_eq!(line_col(start), (3, 26));
+    assert_eq!(line_col(end), (3, 30));
+
+    let output = check_source(source, true);
+    assert_eq!(output.status.code(), Some(1));
+    let diagnostics = parse_json_diagnostics(&String::from_utf8(output.stderr).unwrap());
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    let diagnostic = &diagnostics[0];
+    assert_eq!(diagnostic["code"], "E0004");
+    assert_eq!(diagnostic["severity"], "error");
+    assert_eq!(diagnostic["message"], "undefined variable `nope`");
+    let span = &diagnostic["spans"][0];
+    let actual_start = span["start"].as_u64().unwrap() as usize;
+    let actual_end = span["end"].as_u64().unwrap() as usize;
+    assert_eq!((actual_start, actual_end), (start, end));
+    assert_eq!(&source[actual_start..actual_end], "nope");
+    let (line, col) = line_col(start);
+    let (end_line, end_col) = line_col(end);
+    assert_eq!(span["line"], line);
+    assert_eq!(span["col"], col);
+    assert_eq!(span["end_line"], end_line);
+    assert_eq!(span["end_col"], end_col);
+    assert_eq!(diagnostic["line"], line);
+    assert_eq!(diagnostic["col"], col);
+    assert_eq!(span["file"], diagnostic["file"]);
+    let file = std::path::Path::new(span["file"].as_str().unwrap());
+    assert_eq!(file.file_name().unwrap(), "main.mpl");
+
+    let human = check_source(source, false);
+    assert_eq!(human.status.code(), Some(1));
+    let stderr = String::from_utf8(human.stderr).unwrap();
+    assert!(
+        stderr.contains(&format!("main.mpl:{line}:{col}")),
+        "{stderr}"
+    );
+
+    let valid = check_source(&source.replace("nope", "\"ok\""), true);
+    assert_eq!(valid.status.code(), Some(0), "{valid:?}");
+    assert!(valid.stderr.is_empty(), "{valid:?}");
 }
 
 fn mismatches(source: &str) -> Vec<(String, usize)> {
@@ -5536,6 +5598,43 @@ end
 }
 
 #[test]
+fn precedence_across_boolean_pipe_arithmetic_and_postfix() {
+    let source = r##"fn inv(b :: Bool) -> Bool = !b
+fn val() = 2
+
+fn main() do
+  println("#{true or false |> inv} #{true or (false |> inv)}")
+  println("#{true or false and false} #{(true or false) and false}")
+  println("#{false and true == false} #{(false and true)==false}")
+  println("#{false == 2<3}")
+  println("#{1+2*3} #{(1+2)*3}")
+  println("#{not (1==2)} #{-val()} #{-(val())}")
+end
+"##;
+    assert_eq!(
+        run(source),
+        "false true\ntrue false\nfalse true\nfalse\n7 9\ntrue -2 -2\n"
+    );
+
+    let ungrouped = "fn main() do\n  println(\"#{not 1 == 2}\")\nend\n";
+    let output = check_source(ungrouped, true);
+    assert_eq!(output.status.code(), Some(1));
+    let diagnostics = parse_json_diagnostics(&String::from_utf8(output.stderr).unwrap());
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    let diagnostic = &diagnostics[0];
+    assert_eq!(diagnostic["code"], "E0001");
+    assert_eq!(diagnostic["severity"], "error");
+    assert_eq!(
+        diagnostic["message"],
+        "type mismatch: expected `Bool`, found `Int`"
+    );
+    let start = ungrouped.find("not").unwrap();
+    let span = &diagnostic["spans"][0];
+    assert_eq!(span["start"], start);
+    assert_eq!(span["end"], start + "not".len());
+}
+
+#[test]
 fn numeric_literals_are_checked() {
     // Each of these compiled to 0; the smallest Int could not be written.
     let source = r##"
@@ -5546,15 +5645,55 @@ fn main() do
     _ -> "other"
   end
   println("#{r} #{0x7fffffffffffffff} #{1_000} #{0b101} #{0o17} #{1.5e3}")
+  println("#{0Xff} #{0B101} #{0O17} #{1e-3}")
+  println("#{0o777777777777777777777} #{0b111111111111111111111111111111111111111111111111111111111111111}")
 end
 "##;
     assert_eq!(
         run(source),
-        "-9223372036854775808\nINT_MIN 9223372036854775807 1000 5 15 1500.0\n"
+        "-9223372036854775808\nINT_MIN 9223372036854775807 1000 5 15 1500.0\n255 5 15 0.001\n9223372036854775807 9223372036854775807\n"
     );
-    let bad = "fn main() do\n  let a = 1e\n  let b = 2e+\n  let c = 0x\n  let d = 9223372036854775808\n  let e = 0xffffffffffffffff\n  let f = 1e999\n  let g = case 0 do\n    99999999999999999999 -> 1\n    _ -> 0\n  end\n  println(\"#{a} #{b} #{c} #{d} #{e} #{f} #{g}\")\nend\n";
-    let err = build_error(bad);
-    assert_eq!(err.matches("[E0072] Error").count(), 7, "{err}");
+    let bad = r##"fn main() do
+  let a = 1e
+  let b = 2e+
+  let c = 0x
+  let d = 9223372036854775808
+  let e = 0xffffffffffffffff
+  let f = 1e999
+  let g = case 0 do
+    99999999999999999999 -> 1
+    _ -> 0
+  end
+  let bin = 0b1000000000000000000000000000000000000000000000000000000000000000
+  let oct = 0o1000000000000000000000
+  println("#{a} #{b} #{c} #{d} #{e} #{f} #{g} #{bin} #{oct}")
+end
+"##;
+    let human = check_source(bad, false);
+    assert_eq!(human.status.code(), Some(1));
+    let err = String::from_utf8(human.stderr).unwrap();
+    assert_eq!(err.matches("[E0072] Error").count(), 9, "{err}");
+
+    let output = check_source(bad, true);
+    assert_eq!(output.status.code(), Some(1));
+    let diagnostics = parse_json_diagnostics(&String::from_utf8(output.stderr).unwrap());
+    assert_eq!(diagnostics.len(), 9, "{diagnostics:?}");
+    assert!(diagnostics
+        .iter()
+        .all(|d| d["code"] == "E0072" && d["severity"] == "error"));
+    for literal in [
+        "0b1000000000000000000000000000000000000000000000000000000000000000",
+        "0o1000000000000000000000",
+    ] {
+        let start = bad.find(literal).unwrap();
+        let end = start + literal.len();
+        let diagnostic = diagnostics
+            .iter()
+            .find(|d| d["code"] == "E0072" && d["spans"][0]["start"] == start)
+            .expect("out-of-range radix literal diagnostic");
+        assert_eq!(diagnostic["severity"], "error");
+        assert_eq!(diagnostic["spans"][0]["end"], end);
+    }
     assert!(err.contains("expected digits after the exponent"), "{err}");
     assert!(err.contains("expected digits after `0x`"), "{err}");
     assert!(
