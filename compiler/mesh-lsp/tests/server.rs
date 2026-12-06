@@ -559,6 +559,7 @@ async fn deep_project_worker_does_not_block_frontend_and_rejects_old_generation(
                         &SourceFile::new(&source.path, source.text.as_ref()),
                         "fake diagnostic-only finding",
                     )],
+                    continuation: Vec::new(),
                     coverage: SourceCoverage::Partial("fake deep coverage, no proof verdict"),
                 }],
                 coverage: SourceCoverage::Partial("fake deep coverage, no proof verdict"),
@@ -738,6 +739,7 @@ async fn dependency_overlay_edits_and_close_fan_out_to_all_reading_projects() {
                 phases: vec![DeepPhaseOutcome {
                     phase: DeepPhase::PrepareProject,
                     diagnostics,
+                    continuation: Vec::new(),
                     coverage: SourceCoverage::Partial("fake deep phase"),
                 }],
                 coverage: SourceCoverage::Partial("fake deep phase"),
@@ -1012,6 +1014,7 @@ async fn did_save_and_root_lock_watch_advance_deep_generation_without_did_change
                 phases: vec![DeepPhaseOutcome {
                     phase: DeepPhase::PrepareProject,
                     diagnostics,
+                    continuation: Vec::new(),
                     coverage: SourceCoverage::Partial("fake saved-input phase"),
                 }],
                 coverage: SourceCoverage::Partial("fake saved-input phase"),
@@ -1314,11 +1317,13 @@ async fn deep_phase_closed_file_and_manifest_anchor_publish_dedup_and_clear_on_c
                     DeepPhaseOutcome {
                         phase: DeepPhase::PrepareProject,
                         diagnostics: vec![anchor.clone(), root],
+                        continuation: Vec::new(),
                         coverage: COVERAGE,
                     },
                     DeepPhaseOutcome {
                         phase: DeepPhase::StandaloneNativeVerify,
                         diagnostics: vec![anchor, written],
+                        continuation: Vec::new(),
                         coverage: COVERAGE,
                     },
                 ],
@@ -1368,7 +1373,8 @@ async fn deep_phase_closed_file_and_manifest_anchor_publish_dedup_and_clear_on_c
         )
     });
     let range = json!({"start":{"line":0,"character":7},"end":{"line":0,"character":9}});
-    let anchor_range = json!({"start":{"line":0,"character":0},"end":{"line":0,"character":9}});
+    // Fileless project findings share the foundation diagnostic anchor.
+    let anchor_range = json!({"start":{"line":0,"character":0},"end":{"line":0,"character":0}});
     let check = |p: &Value, uri: &Url, version: Option<i32>, code: &str, range: &Value| {
         assert_eq!(p["uri"], uri.as_str());
         if let Some(version) = version {

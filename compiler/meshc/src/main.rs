@@ -47,6 +47,7 @@ mod migrate;
 mod mir_preparation;
 mod plaintext_report;
 mod proof;
+mod proof_free_preparation;
 mod proof_gates;
 mod skills;
 mod source_lowering;
@@ -1085,11 +1086,7 @@ pub(crate) fn prepare_project_build(
     // `@cluster` and `HTTP.clustered` without a count take the manifest's
     // `[cluster].default_replicas`.
     let default_replicas = default_cluster_replicas(manifest.as_ref());
-    for entry in &mut clustered_execution_plan {
-        if entry.replication_count.source == mesh_pkg::ClusteredReplicationCountSource::Default {
-            entry.replication_count.value = default_replicas;
-        }
-    }
+    apply_default_cluster_replicas(&mut clustered_execution_plan, default_replicas);
     let BuildDeclarations {
         clustered_route_handler_plan,
         library_exports,
@@ -1161,6 +1158,17 @@ fn default_cluster_replicas(manifest: Option<&mesh_pkg::Manifest>) -> u32 {
         .map_or(mesh_pkg::DEFAULT_CLUSTER_REPLICATION_COUNT, |cluster| {
             cluster.default_replicas
         })
+}
+
+fn apply_default_cluster_replicas(
+    entries: &mut [ClusteredExecutionMetadata],
+    default_replicas: u32,
+) {
+    for entry in entries {
+        if entry.replication_count.source == mesh_pkg::ClusteredReplicationCountSource::Default {
+            entry.replication_count.value = default_replicas;
+        }
+    }
 }
 
 struct BuildDeclarations {
