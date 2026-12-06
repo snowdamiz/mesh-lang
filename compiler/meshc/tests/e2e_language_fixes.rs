@@ -2052,6 +2052,12 @@ end
 // ── Function clauses ───────────────────────────────────────────────────
 
 #[test]
+fn identifier_headed_parameter_patterns_execute() {
+    let source = include_str!("../../../tests/e2e/identifier_pattern_parameters.mpl");
+    assert_eq!(run(source), "6 5 6 100 8\n6 8 5 7\n0 8 -8 3 5\n");
+}
+
+#[test]
 fn clause_parameters_match_constructors_tuples_and_or_patterns() {
     let source = r##"
 type Sh do

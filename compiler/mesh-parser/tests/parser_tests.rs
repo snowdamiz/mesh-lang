@@ -3435,6 +3435,57 @@ fn fn_pattern_params_take_a_type_annotation() {
     }
 }
 
+#[test]
+fn identifier_headed_parameter_patterns() {
+    for (parameter, expected_pattern, annotated) in [
+        ("x as y", Some(SyntaxKind::AS_PAT), false),
+        ("a | a", Some(SyntaxKind::OR_PAT), false),
+        ("x as y :: Int", Some(SyntaxKind::AS_PAT), true),
+        ("a | a :: Int", Some(SyntaxKind::OR_PAT), true),
+        ("h :: t", Some(SyntaxKind::CONS_PAT), false),
+        ("x", None, false),
+        ("x :: Int", None, true),
+        ("as", None, false),
+    ] {
+        for source in [
+            format!("fn f({parameter}) = 0"),
+            format!("fn f() do fn ({parameter}) -> 0 end end"),
+            format!("fn f() do fn {parameter} -> 0 end end"),
+        ] {
+            let parsed = parse(&source);
+            assert!(parsed.ok(), "{source}: {:?}", parsed.errors());
+            let param = parsed.syntax().descendants().find_map(Param::cast).unwrap();
+            assert_eq!(
+                param.pattern().map(|pattern| pattern.syntax().kind()),
+                expected_pattern,
+                "{source}"
+            );
+            assert_eq!(param.type_annotation().is_some(), annotated, "{source}");
+        }
+    }
+
+    let source = "fn 0 -> 0 |> f() | a | a when a > 0 -> a | x as y -> x + y end";
+    let parsed = parse_expr(source);
+    assert!(parsed.ok(), "{:?}", parsed.errors());
+    let closure = parsed
+        .syntax()
+        .descendants()
+        .find_map(ClosureExpr::cast)
+        .unwrap();
+    let clauses: Vec<_> = closure.clauses().collect();
+    assert_eq!(clauses.len(), 2);
+    assert!(closure
+        .body()
+        .unwrap()
+        .syntax()
+        .descendants()
+        .any(|node| node.kind() == SyntaxKind::PIPE_EXPR));
+    for (clause, kind) in clauses.iter().zip([SyntaxKind::OR_PAT, SyntaxKind::AS_PAT]) {
+        let param = clause.param_list().unwrap().params().next().unwrap();
+        assert_eq!(param.pattern().unwrap().syntax().kind(), kind);
+    }
+}
+
 // ── AST Accessor Tests for Multi-Clause Functions ────────────────────
 
 #[test]
