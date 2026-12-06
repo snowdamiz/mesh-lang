@@ -1435,52 +1435,50 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Whether `expr` refers directly to a lexical local binding (including
-    /// through grouping parens or a single-expression block), so call lowering
-    /// preserves its local identity rather than falling back to trait, builtin,
-    /// or top-level function dispatch.
-    fn is_local_callee_expr(&self, expr: &Expr) -> bool {
+    /// A bare name through grouping parens or a single-expression block,
+    /// never a qualified name or a computed callee.
+    fn bare_callee_name_ref(expr: &Expr) -> Option<NameRef> {
         let mut current = expr.clone();
         loop {
-            match current {
+            current = match current {
                 Expr::TupleExpr(tuple) => {
                     let mut elements = tuple.elements();
-                    let Some(first) = elements.next() else {
-                        return false;
-                    };
+                    let first = elements.next()?;
                     if elements.next().is_some() {
-                        return false;
+                        return None;
                     }
-                    current = first;
+                    first
                 }
                 Expr::Block(block) => {
                     let mut children = block.syntax().children();
-                    let Some(only) = children.next() else {
-                        return false;
-                    };
+                    let only = children.next()?;
                     if children.next().is_some() {
-                        return false;
+                        return None;
                     }
-                    let Some(inner) = Expr::cast(only) else {
-                        return false;
-                    };
-                    current = inner;
+                    Expr::cast(only)?
                 }
-                Expr::NameRef(name_ref) => {
-                    let range = name_ref.syntax().text_range();
-                    if matches!(
-                        self.function_references.get(&range),
-                        Some(mesh_typeck::FunctionReference::LawHelper(_))
-                    ) {
-                        return false;
-                    }
-                    return name_ref
-                        .text()
-                        .is_some_and(|name| self.lookup_non_global_var(&name).is_some());
-                }
-                _ => return false,
-            }
+                Expr::NameRef(name_ref) => return Some(name_ref),
+                _ => return None,
+            };
         }
+    }
+
+    /// Whether `expr` refers directly to a lexical local binding, so call
+    /// lowering preserves its identity rather than dispatching by name.
+    fn is_local_callee_expr(&self, expr: &Expr) -> bool {
+        let Some(name_ref) = Self::bare_callee_name_ref(expr) else {
+            return false;
+        };
+        if matches!(
+            self.function_references
+                .get(&name_ref.syntax().text_range()),
+            Some(mesh_typeck::FunctionReference::LawHelper(_))
+        ) {
+            return false;
+        }
+        name_ref
+            .text()
+            .is_some_and(|name| self.lookup_non_global_var(&name).is_some())
     }
 
     fn emit_callable_call(&self, callee: MirExpr, args: Vec<MirExpr>, ty: MirType) -> MirExpr {
@@ -9572,8 +9570,12 @@ impl<'a> Lowerer<'a> {
             args
         };
 
-        let is_bare_callee =
-            stdlib_method.is_none() && matches!(call.callee(), Some(Expr::NameRef(_)));
+        let is_bare_callee = stdlib_method.is_none()
+            && call
+                .callee()
+                .as_ref()
+                .and_then(Self::bare_callee_name_ref)
+                .is_some();
 
         // Static trait method dispatch: bare `default()` with zero arguments.
         // The type is the call's own, which the type checker fixes (E0064),
@@ -22225,6 +22227,51 @@ end
             has_int_zero(&main_fn.unwrap().body),
             "default() for Int should produce IntLit(0)"
         );
+    }
+
+    #[test]
+    fn grouped_default_dispatches_to_primitive_literal() {
+        let source = "fn main() -> Int do\n  (default)()\nend";
+        let parse = mesh_parser::parse(source);
+        assert!(parse.errors().is_empty(), "{:?}", parse.errors());
+        let typeck = mesh_typeck::check(&parse);
+        assert!(typeck.errors.is_empty(), "{:?}", typeck.errors);
+        let mir = lower(source);
+        let main = mir
+            .functions
+            .iter()
+            .find(|f| f.name == "mesh_main")
+            .unwrap();
+        assert!(
+            main.body
+                .descendants()
+                .iter()
+                .any(|expr| matches!(expr, MirExpr::IntLit(0, MirType::Int))),
+            "grouped default must use the Int literal: {:?}",
+            main.body
+        );
+        assert!(!has_call_to(&main.body, "default"), "{:?}", main.body);
+    }
+
+    #[test]
+    fn grouped_compare_dispatches_to_structural_ordering() {
+        let source = "fn main() -> Ordering do\n  (compare)([1, 2], [1, 3])\nend";
+        let parse = mesh_parser::parse(source);
+        assert!(parse.errors().is_empty(), "{:?}", parse.errors());
+        let typeck = mesh_typeck::check(&parse);
+        assert!(typeck.errors.is_empty(), "{:?}", typeck.errors);
+        let mir = lower(source);
+        let main = mir
+            .functions
+            .iter()
+            .find(|f| f.name == "mesh_main")
+            .unwrap();
+        assert!(
+            has_call_to(&main.body, "__cmp_List_of_Int_end"),
+            "grouped compare must call the structural comparator: {:?}",
+            main.body
+        );
+        assert!(!has_call_to(&main.body, "compare"), "{:?}", main.body);
     }
 
     #[test]

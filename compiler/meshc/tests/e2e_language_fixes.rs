@@ -7028,6 +7028,54 @@ end
 }
 
 #[test]
+fn grouped_default_calls_preserve_type_directed_dispatch() {
+    let source = r##"
+struct Cfg do
+  n :: Int
+end
+
+impl Default for Cfg do
+  fn default() -> Cfg = Cfg { n: 7 }
+end
+
+fn main() do
+  let direct :: Int = default()
+  let grouped :: Int = (default)()
+  let nested :: Int = ((default))()
+  let cfg :: Cfg = (default)()
+  println("#{direct} #{grouped} #{nested} #{cfg.n}")
+end
+"##;
+    for opt in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(source, &["--opt-level", opt])),
+            "0 0 0 7\n",
+            "-O{opt}"
+        );
+    }
+}
+
+#[test]
+fn grouped_compare_calls_preserve_structural_dispatch() {
+    let source = r##"
+fn main() do
+  let direct = compare([1, 2], [1, 3])
+  let grouped = (compare)([1, 2], [1, 3])
+  let nested = ((compare))((1, 3), (1, 2))
+  let equal = (compare)([1, 2], [1, 2])
+  println("#{direct} #{grouped} #{nested} #{equal}")
+end
+"##;
+    for opt in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(source, &["--opt-level", opt])),
+            "Less Less Greater Equal\n",
+            "-O{opt}"
+        );
+    }
+}
+
+#[test]
 fn local_callable_shadows_trait_methods_and_preserves_lexical_resolution() {
     let run_opt = |source: &str, opt: &str| -> String {
         run_built(&build_with_args(source, &["--opt-level", opt]))
@@ -7120,9 +7168,10 @@ fn main() do
   let to_string = fn (s :: String) -> "local:" <> s end
   let inspect = fn (xs :: List<Int>) -> "inspected=#{List.length(xs)}" end
   println("#{default()} #{compare(10, 20)} #{to_string("hi")} #{inspect([1, 2])}")
+  println("#{(default)()} #{((compare))(10, 20)} #{(to_string)("hi")} #{(inspect)([1, 2])}")
 end
 "##,
-            "42 30 local:hi inspected=2\n",
+            "42 30 local:hi inspected=2\n42 30 local:hi inspected=2\n",
         ),
         (
             "to-string-local-on-list",
@@ -7180,6 +7229,27 @@ fn main() do
 end
 "##,
             "6 105 105 55 11\n",
+        ),
+        (
+            "grouped-free-local-and-conditional-calls",
+            r##"
+fn inc(n :: Int) -> Int = n + 1
+
+fn main() do
+  let add = fn n :: Int -> n + 10 end
+  let free = (inc)(1)
+  let local = ((add))(1)
+  let branch = (if true do add else inc end)(1)
+  let block = (if true do
+    let n = 20
+    fn x :: Int -> x + n end
+  else
+    add
+  end)(1)
+  println("#{free} #{local} #{branch} #{block}")
+end
+"##,
+            "2 11 11 21\n",
         ),
         (
             "ordinary-trait-and-free-controls",
@@ -7252,6 +7322,10 @@ end
 pub fn make_adder(k :: Int) -> Fun(Int) -> Int do
   fn n -> n + k end
 end
+
+pub fn default() -> Int = 67
+pub fn compare(a :: Int, b :: Int) -> Int = a + b
+pub fn to_string(n :: Int) -> String = "module:#{n}"
 "##,
         ),
         (
@@ -7278,6 +7352,12 @@ fn main() do
   let closure_res = add(5)
   let qual_after = Ops.add(3, 4)
   println("#{local_res} #{qual_before} #{imp_res} #{param_res} #{closure_res} #{qual_after}")
+  println("#{Ops.default()} #{(Ops.default)()} #{Ops.compare(3, 4)} #{(Ops.compare)(3, 4)} #{Ops.to_string(5)} #{(Ops.to_string)(5)}")
+  let default = fn -> 18 end
+  let compare = fn (a :: Int, b :: Int) -> a * b end
+  let to_string = fn n :: Int -> "local:#{n}" end
+  println("#{(default)()} #{(compare)(3, 4)} #{(to_string)(5)}")
+  println("#{(Ops.default)()} #{(Ops.compare)(3, 4)} #{(Ops.to_string)(5)}")
 end
 "##,
         ),
@@ -7285,7 +7365,7 @@ end
     for opt in ["0", "2"] {
         assert_eq!(
             run_project_opt(&module_files, opt),
-            "11 3 3 12 25 7\n",
+            "11 3 3 12 25 7\n67 67 7 7 module:5 module:5\n18 12 local:5\n67 7 module:5\n",
             "module interaction disagreed at -O{opt}"
         );
     }
