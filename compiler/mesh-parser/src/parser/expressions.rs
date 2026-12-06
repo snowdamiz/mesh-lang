@@ -868,8 +868,10 @@ pub(crate) fn parse_let_binding(p: &mut Parser) {
 
     // Parse the pattern: identifier, tuple, wildcard, etc.
     if super::patterns::at_destructuring_pattern(p) {
-        // Tuple or struct pattern: let (a, b) = expr, let Point { x, y } = p
+        // After a destructuring pattern, `::` still introduces a cons pattern.
         super::patterns::parse_pattern(p);
+    } else if super::patterns::at_binding_pattern(p, false) {
+        super::patterns::parse_param_pattern(p);
     } else if p.at(SyntaxKind::IDENT) {
         let name = p.open();
         p.advance(); // identifier
@@ -1365,7 +1367,7 @@ fn parse_closure_body_block(p: &mut Parser) {
 /// Check whether the current position looks like bare closure parameters.
 ///
 /// After `fn`, bare params can be:
-/// - IDENT followed by `,`, `->`, `when`, `do`, `::` (regular param or typed param)
+/// - IDENT followed by `,`, `->`, `when`, `do`, `::`, `as`, or `|`
 /// - INT_LITERAL/FLOAT_LITERAL/TRUE_KW/FALSE_KW/NIL_KW (pattern params)
 /// - MINUS followed by INT_LITERAL/FLOAT_LITERAL (negative literal pattern)
 /// - IDENT `_` (wildcard)
@@ -1388,14 +1390,15 @@ fn looks_like_bare_closure_params(p: &Parser) -> bool {
             }
             // Lowercase ident -> bare param (check next token to be sure)
             let next = p.nth(1);
-            matches!(
-                next,
-                SyntaxKind::COMMA
-                    | SyntaxKind::ARROW
-                    | SyntaxKind::WHEN_KW
-                    | SyntaxKind::DO_KW
-                    | SyntaxKind::COLON_COLON
-            )
+            has_identifier_pattern_suffix(p)
+                || matches!(
+                    next,
+                    SyntaxKind::COMMA
+                        | SyntaxKind::ARROW
+                        | SyntaxKind::WHEN_KW
+                        | SyntaxKind::DO_KW
+                        | SyntaxKind::COLON_COLON
+                )
         }
         // Literal and list patterns
         SyntaxKind::INT_LITERAL
@@ -1515,7 +1518,8 @@ pub(crate) fn parse_fn_clause_param_list(p: &mut Parser) {
 ///
 /// A literal, `_`, a tuple, a list, a constructor (`Some(x)`, `Red`,
 /// `Shape.Circle(r)`) or a name followed by `::` and a list pattern
-/// (`h :: t`) is a pattern; any other name, or `self`, names the parameter.
+/// (`h :: t`), `as`, or `|` is a pattern; any other name, or `self`, names
+/// the parameter.
 pub(crate) fn parse_fn_clause_param(p: &mut Parser) {
     let m = p.open();
 
@@ -1524,6 +1528,7 @@ pub(crate) fn parse_fn_clause_param(p: &mut Parser) {
             let text = p.current_text();
             text == "_"
                 || text.starts_with(|c: char| c.is_uppercase())
+                || has_identifier_pattern_suffix(p)
                 || (p.nth(1) == SyntaxKind::COLON_COLON && at_cons_tail(p, 2))
         }
         SyntaxKind::MINUS => matches!(
@@ -1552,6 +1557,16 @@ pub(crate) fn parse_fn_clause_param(p: &mut Parser) {
     parse_param_annotation(p);
 
     p.close(m, SyntaxKind::PARAM);
+}
+
+/// An identifier followed by the contextual `as` keyword or a single
+/// `|` starts a compound pattern rather than a plain parameter.
+fn has_identifier_pattern_suffix(p: &Parser) -> bool {
+    match p.nth(1) {
+        SyntaxKind::BAR => true,
+        SyntaxKind::IDENT => p.nth_text(1) == "as",
+        _ => false,
+    }
 }
 
 /// Whether the token at `n` (just after `name ::`) starts a list pattern
@@ -1685,7 +1700,7 @@ fn parse_for_in_expr(p: &mut Parser) -> MarkClosed {
 
     // Parse binding: a single IDENT (NAME), {k, v} (DESTRUCTURE_BINDING), or
     // a tuple or struct pattern.
-    if super::patterns::at_destructuring_pattern(p) {
+    if super::patterns::at_binding_pattern(p, true) {
         super::patterns::parse_pattern(p);
     } else if p.at(SyntaxKind::L_BRACE) {
         // A map entry: `{key, value}`, exactly two names (the first is always
