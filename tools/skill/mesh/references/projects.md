@@ -27,7 +27,7 @@ flags include `--opt-level <level>` (`0` debug, `1` less, `2` release; default
 `0`), `--emit-llvm`, `--target <triple>`, and `--plaintext-report <path>`. Run
 `meshc plaintext-report [dir] [--output PATH] [--check PATH]` to list every
 `declassify` and `@display` export as JSON, and
-`meshc migrate [up|down|status|generate <name>] [dir]` for PostgreSQL
+`meshc migrate [dir] [up|down|status|generate <name>]` for PostgreSQL
 migrations. `meshc fmt` accepts `--line-width` and `--indent-size`.
 
 `mesh.toml` supports `[package]` (`entrypoint` selects a non-default entry file),
@@ -54,8 +54,17 @@ or the native runtime. [Getting started](https://meshlang.dev/docs/getting-start
 `import Policy.RetryRules` and call `RetryRules.retry(...)`. Whole-module
 imports collide when two modules share the last segment (such as `A.Utils` and
 `B.Utils`), so use selective `from ... import ...` there. Circular and
-self-imports are rejected. Declare a function `pub` to make it importable.
-Built-in modules such as `List` need no import.
+self-imports are rejected. Both import forms also expose a module's public
+structs, sum types and their variants, and type aliases unqualified, even
+when they are not named in a selective import. Declare a function `pub` to
+make it importable or callable from another module. A selective import of a
+private function reports E0035. A qualified call to a private function reports
+E0074. Built-in modules such as `List` need no import.
+
+The root `main.mpl` is unnamed for ordinary source imports. Both `import Main`
+and `from Main import name` are errors (`E0031`) when they target that entry
+file. Move shared declarations into a named module and import it instead.
+Named paths such as `lib/main.mpl` (`Lib.Main`) remain importable.
 
 Project discovery rejects visible symlinks, skips hidden directories and
 top-level `tests/`, and stops at nested `mesh.toml` directories. `module Name do ... end`

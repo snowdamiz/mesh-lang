@@ -256,6 +256,20 @@ pub fn lower_to_mir_module(
     })
 }
 
+/// Lower a REPL session to MIR without selecting an application entry point.
+///
+/// With no application entry, monomorphization keeps the session definitions
+/// and the generated evaluation function, as it does for any entryless module.
+pub fn lower_repl_to_mir_module(
+    parse: &mesh_parser::Parse,
+    typeck: &mesh_typeck::TypeckResult,
+) -> Result<mir::MirModule, Diagnostic> {
+    mir::lower::lower_repl_to_mir(parse, typeck).map(|mut module| {
+        monomorphize(&mut module);
+        module
+    })
+}
+
 /// Lower one module of a project to MIR without monomorphization, which
 /// needs the merged program's entry point; the project's other modules
 /// supply nominal layouts and default methods its impls may inherit.
@@ -596,6 +610,24 @@ mod tests {
     use crate::mir::{MirExpr, MirFunction, MirModule, MirType};
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn repl_and_application_lowering_select_different_entry_points() {
+        let parse = mesh_parser::parse("fn main() -> Int do 7 end\nfn evaluate() -> Int do 3 end");
+        let typeck = mesh_typeck::check(&parse);
+        assert!(typeck.errors.is_empty(), "{:?}", typeck.errors);
+
+        let repl = lower_repl_to_mir_module(&parse, &typeck).unwrap();
+        assert_eq!(repl.entry_function, None);
+        assert!(repl.functions.iter().any(|f| f.name == "main"));
+        assert!(repl.functions.iter().any(|f| f.name == "evaluate"));
+        assert!(!repl.functions.iter().any(|f| f.name == "mesh_main"));
+
+        let application = lower_to_mir_module(&parse, &typeck).unwrap();
+        assert_eq!(application.entry_function.as_deref(), Some("mesh_main"));
+        assert!(application.functions.iter().any(|f| f.name == "mesh_main"));
+        assert!(!application.functions.iter().any(|f| f.name == "evaluate"));
+    }
 
     /// The LLVM IR of `source`, a program that type-checks cleanly.
     fn llvm_of(source: &str) -> String {

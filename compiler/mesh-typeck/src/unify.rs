@@ -154,6 +154,8 @@ pub struct InferCtx {
     /// Constraint identity recorded at the same lookup that instantiated the
     /// callee or function value, independent of later name resolution.
     pub(crate) function_constraint_keys: FxHashMap<TextRange, FunctionConstraintKey>,
+    /// Which members of each qualified module are supervisor starters.
+    pub qualified_supervisors: FxHashMap<String, FxHashSet<String>>,
     /// Function names imported via `from Module import name1, name2`.
     /// Tracked so the MIR lowerer can skip trait dispatch for these.
     pub imported_functions: Vec<String>,
