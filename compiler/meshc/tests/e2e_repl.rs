@@ -105,6 +105,50 @@ fn end_of_input_ends_the_session() {
 }
 
 #[test]
+fn defining_main_does_not_end_expression_evaluation() {
+    let home = tempfile::tempdir().unwrap();
+    let (stdout, stderr) = repl(
+        "fn main() do\n  println(\"DIRECT_MAIN_BODY\")\nend\n1+2\nSome(6)\n:quit\n",
+        home.path(),
+    );
+    for expected in ["Defined: main", "3 :: Int", "Some(6) :: Option<Int>"] {
+        assert!(
+            stdout.contains(expected),
+            "{expected:?} in:\n{stdout}\n{stderr}"
+        );
+    }
+    assert!(!stdout.contains("DIRECT_MAIN_BODY"), "{stdout}");
+    assert!(stderr.is_empty(), "{stderr}");
+}
+
+#[test]
+fn loading_main_keeps_definitions_without_running_main() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("defs.mpl"),
+        "fn quad(n :: Int) -> Int do n * 4 end\nfn main() do println(\"LOAD_MAIN_BODY\") end\n",
+    )
+    .unwrap();
+    let (stdout, stderr) = repl(
+        ":load defs.mpl\nquad(3)\n1+2\nSome(6)\n:quit\n",
+        home.path(),
+    );
+    for expected in [
+        "Loaded 'defs.mpl'",
+        "12 :: Int",
+        "3 :: Int",
+        "Some(6) :: Option<Int>",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "{expected:?} in:\n{stdout}\n{stderr}"
+        );
+    }
+    assert!(!stdout.contains("LOAD_MAIN_BODY"), "{stdout}");
+    assert!(stderr.is_empty(), "{stderr}");
+}
+
+#[test]
 fn jit_resolves_jobs_event_reader() {
     let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp");
     std::fs::create_dir_all(&scratch).unwrap();

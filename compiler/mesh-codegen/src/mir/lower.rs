@@ -318,6 +318,8 @@ struct Lowerer<'a> {
     ownership_signatures: HashMap<String, Vec<ParamOwnership>>,
     /// Entry function name, if found.
     entry_function: Option<String>,
+    /// Whether a source function named `main` is an application entry point.
+    application_entry: bool,
     /// Service module names (for field access resolution).
     /// Maps service name -> list of (method_name, generated_fn_name) pairs.
     service_modules: HashMap<String, Vec<(String, String)>>,
@@ -812,6 +814,7 @@ impl<'a> Lowerer<'a> {
             known_functions: HashMap::new(),
             ownership_signatures,
             entry_function: None,
+            application_entry: true,
             service_modules: typeck
                 .imported_service_methods
                 .iter()
@@ -5357,14 +5360,13 @@ impl<'a> Lowerer<'a> {
             .cloned()
             .expect("the type checker types every function");
 
-        if original_name == "main" {
-            self.entry_function = Some("mesh_main".to_string());
-        }
-        let base_name = verification_function_symbol(
-            &self.module_name,
-            &original_name,
-            self.pub_functions.contains(&original_name),
-        );
+        let base_name = if self.application_entry && original_name == "main" {
+            let symbol = verification_function_symbol(&self.module_name, &original_name, false);
+            self.entry_function = Some(symbol.clone());
+            symbol
+        } else {
+            self.qualify_name(&original_name)
+        };
 
         if let Some(native) = fn_def.native_decl() {
             let (param_tys, return_ty) = fun_parts(&fn_ty_raw);
@@ -16891,6 +16893,28 @@ pub fn lower_to_mir(
     )
 }
 
+/// Lower a REPL session, where every function is an ordinary definition.
+pub(crate) fn lower_repl_to_mir(
+    parse: &Parse,
+    typeck: &TypeckResult,
+) -> Result<MirModule, Diagnostic> {
+    lower_module_with_layout_context(
+        parse,
+        typeck,
+        "",
+        &HashSet::new(),
+        &HashMap::new(),
+        &[],
+        |_| None,
+        &[],
+        false,
+        None,
+        false,
+    )
+    .and_then(LoweredModule::without_errors)
+    .map(|lowered| lowered.module)
+}
+
 /// The raw MIR symbol for a checked top-level declaration. For overloads,
 /// `name` is the checked name with its arity suffix.
 pub fn verification_function_symbol(module_name: &str, name: &str, public: bool) -> String {
@@ -17056,6 +17080,7 @@ pub fn lower_contextual_law_to_mir_with_signatures(
         &[],
         true,
         Some(selected),
+        true,
     )
     .and_then(LoweredModule::without_errors)
     .map(|lowered| (lowered.module, lowered.signatures))
@@ -17169,6 +17194,7 @@ pub fn lower_module_with_diagnostics<'a>(
         files,
         collect_signatures,
         None,
+        true,
     )
 }
 
@@ -17183,6 +17209,7 @@ fn lower_module_with_layout_context<'a>(
     files: &'a [mesh_diagnostics::SourceFile],
     collect_signatures: bool,
     selected: Option<&TypeRegistry>,
+    application_entry: bool,
 ) -> Result<LoweredModule, Diagnostic> {
     if !collect_signatures
         && (!typeck.proof_values.is_empty() || typeck.types.values().any(Ty::contains_proof))
@@ -17214,6 +17241,7 @@ fn lower_module_with_layout_context<'a>(
         &layout_registry,
     );
     lowerer.lowered_signatures = collect_signatures.then(Vec::new);
+    lowerer.application_entry = application_entry;
     lowerer.source_file = source_id(parse);
     lowerer.files = files;
     for &(other_parse, other) in other_modules {
