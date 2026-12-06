@@ -34,6 +34,37 @@ pub(crate) fn at_destructuring_pattern(p: &Parser) -> bool {
             && struct_start(1))
 }
 
+/// Whether a binding must be parsed as a pattern, so semantic checking can
+/// reject refutable forms instead of accepting a constructor as a name or
+/// reporting a missing `=` / `in`. Plain names keep their existing NAME node
+/// (including a let's optional type annotation).
+pub(crate) fn at_binding_pattern(p: &Parser, allow_cons: bool) -> bool {
+    match p.current() {
+        SyntaxKind::IDENT => {
+            p.current_text().starts_with(char::is_uppercase)
+                || p.nth(1) == SyntaxKind::BAR
+                || (p.nth(1) == SyntaxKind::IDENT && p.nth_text(1) == "as")
+                || (allow_cons && p.nth(1) == SyntaxKind::COLON_COLON)
+        }
+        SyntaxKind::MINUS => matches!(
+            p.nth(1),
+            SyntaxKind::INT_LITERAL | SyntaxKind::FLOAT_LITERAL
+        ),
+        kind => matches!(
+            kind,
+            SyntaxKind::L_PAREN
+                | SyntaxKind::L_BRACKET
+                | SyntaxKind::INT_LITERAL
+                | SyntaxKind::FLOAT_LITERAL
+                | SyntaxKind::TRUE_KW
+                | SyntaxKind::FALSE_KW
+                | SyntaxKind::NIL_KW
+                | SyntaxKind::ATOM_LITERAL
+                | SyntaxKind::STRING_START
+        ),
+    }
+}
+
 /// Parse a pattern (top-level entry point).
 ///
 /// Handles the full pattern grammar including or-patterns and as-patterns.
