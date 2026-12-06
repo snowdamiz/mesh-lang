@@ -100,6 +100,43 @@ fn precedence_chain() {
     assert_snapshot!(parse_and_debug("1 + 2 * 3 - 4 / 2"));
 }
 
+#[test]
+fn adjacent_precedence_groups_even_without_a_well_typed_expression() {
+    for (source, outer_op, left, inner_op, inner_left, inner_right) in [
+        ("1<2..3", "<", "1", "..", "2", "3"),
+        ("1..2<>3", "..", "1", "<>", "2", "3"),
+        (r#""a"<>2+3"#, "<>", r#""a""#, "+", "2", "3"),
+    ] {
+        let parsed = parse_expr(source);
+        assert!(parsed.ok(), "{source}: {:?}", parsed.errors());
+        let outer = parsed
+            .syntax()
+            .children()
+            .find_map(BinaryExpr::cast)
+            .expect("outer binary expression");
+        assert_eq!(outer.op().unwrap().text(), outer_op, "{source}");
+        assert_eq!(
+            outer.lhs().unwrap().syntax().text().to_string(),
+            left,
+            "{source}"
+        );
+        let Expr::BinaryExpr(inner) = outer.rhs().expect("right-hand expression") else {
+            panic!("{source}: expected nested binary expression on the right");
+        };
+        assert_eq!(inner.op().unwrap().text(), inner_op, "{source}");
+        assert_eq!(
+            inner.lhs().unwrap().syntax().text().to_string(),
+            inner_left,
+            "{source}"
+        );
+        assert_eq!(
+            inner.rhs().unwrap().syntax().text().to_string(),
+            inner_right,
+            "{source}"
+        );
+    }
+}
+
 // ── Unary Prefix ───────────────────────────────────────────────────────
 
 #[test]

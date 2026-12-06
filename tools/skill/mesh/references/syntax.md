@@ -63,7 +63,7 @@ fn main() do
 end
 ```
 
-From lowest to highest precedence, the groups are pipes, `or` or `||`, `and` or `&&`, equality (`==`, `!=`), ordering (`<`, `>`, `<=`, `>=`), range (`..`), concatenation (`<>`, `++`), addition and subtraction, multiplication and division (`*`, `/`, `%`), prefix (`-`, `not`, `!`), and postfix (calls, field access, `?`). Both concatenation operators work on strings and lists. Integer division truncates toward zero. Mesh has no bitwise operators. Unary `!` and `not` require `Bool` directly.
+From lowest to highest precedence, the groups are pipes, `or` or `||`, `and` or `&&`, equality (`==`, `!=`), ordering (`<`, `>`, `<=`, `>=`), range (`..`), concatenation (`<>`, `++`), addition and subtraction, multiplication and division (`*`, `/`, `%`), prefix (`-`, `not`, `!`), and postfix (calls, field access, `?`). Binary infix operators are left-associative. Comparisons do not chain mathematically; write `1 < 2 and 2 < 3`. Both concatenation operators work on strings and lists. Integer division truncates toward zero. Mesh has no bitwise operators. Unary `!` and `not` require `Bool` directly.
 
 See [error handling](error-handling.md) for postfix `?` and [traits](traits.md) for operator dispatch and conversions.
 

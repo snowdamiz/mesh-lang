@@ -49,7 +49,7 @@ unsupported. See [Modules](/docs/language-basics/#modules).
 | Nested block comment | `#= outer #= inner =# outer =#` |
 | Statements | A newline ends a statement, unless the line ends in `=` or an infix operator or the next line starts with one (other than `-` and `%`); two statements on one line need `;` between them |
 | Identifier | Starts with `_` or a Unicode alphabetic code point; later characters may be `_` or a Unicode alphanumeric code point |
-| Integer | Decimal, `0x` hexadecimal, `0b` binary, or `0o` octal (prefixes may be uppercase); `_` separators are accepted; at most `9223372036854775807` in any radix, and `-9223372036854775808` may be written |
+| Integer | Decimal, `0x` hexadecimal, `0b` binary, or `0o` octal (prefixes may be uppercase); `_` separators are ignored within the digit run after the first digit or radix prefix, with at least one valid digit; at most `9223372036854775807` in any radix; the minimum may be written with unary `-` directly before the magnitude of 2^63 in any radix (for example `-9223372036854775808` or `-0x8000000000000000`), without parentheses |
 | Float | Decimal and scientific notation; any literal with an exponent, such as `1e3`, is a `Float` |
 | Boolean | `true`, `false` |
 | Unit | `nil` or `()` |
@@ -66,11 +66,13 @@ unsupported. See [Modules](/docs/language-basics/#modules).
 
 Both `"#{expression}"` (preferred) and `"${expression}"` interpolate.
 
-Malformed or out-of-range numbers are compile errors: `0b102`,
-`0xffffffffffffffff`, and `1e999`.
+Malformed literals, out-of-range integers, and non-finite float overflow
+are compile errors: `0b102`, `0xffffffffffffffff`, and `1e999`. Float
+literals can underflow to `0.0` under IEEE 754 rounding, as in `1e-999`.
 
-A heredoc removes the opening newline and final indent-only line, dedents to
-the closing quotes, and normalizes source `\r\n` to `\n`. In a longer run of
+A heredoc removes the opening newline and final indent-only line, removes up
+to the closing delimiter's leading space/tab count from each content line
+(counting each space or tab as one character), and normalizes source `\r\n` to `\n`. In a longer run of
 quotes, the last three close it: `"""say "hi""""` is `say "hi"`.
 Heredocs also work as patterns. See [Heredoc Strings](/docs/language-basics/#heredoc-strings).
 
@@ -270,7 +272,7 @@ or `(key, value)`. See [Iterators](/docs/iterators/).
 
 ## Pipes and operators
 
-Operators are listed from lower to higher precedence:
+Operators are listed from lower to higher precedence; binary infix operators are left-associative:
 
 | Precedence group | Operators |
 | --- | --- |
@@ -289,7 +291,8 @@ Operators are listed from lower to higher precedence:
 `|>` supplies the first argument, `|N>` argument N (N >= 2). Multiline
 pipes may lead or end a line.
 
-Arithmetic and comparisons use built-in interfaces. Both `<>` and `++`
+Arithmetic and comparisons use built-in interfaces. Comparisons do not chain
+mathematically; write `1 < 2 and 2 < 3` rather than `1 < 2 < 3`. Both `<>` and `++`
 join strings or lists of the same type.
 
 `Int` division truncates toward zero and `%` takes the dividend's sign.
