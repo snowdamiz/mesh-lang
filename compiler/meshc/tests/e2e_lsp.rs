@@ -1337,3 +1337,197 @@ fn lsp_law_only_project_captures_frozen_inputs_and_reports_incomplete_coverage()
         assert_eq!(fs::read_to_string(root.join(path)).unwrap(), text);
     }
 }
+
+#[test]
+fn lsp_path_dependency_overlay_lock_watch_and_did_save_preserve_truthful_partial_status() {
+    use mesh_pkg::lockfile::{LockedPackage, Lockfile};
+    use std::collections::BTreeMap;
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let app = base.join("app");
+    let reader = base.join("reader");
+    let dep = base.join("dep");
+    let main = "fn main() do nil end\n";
+    let law = "from Helper import identity\nlaw identity(n :: Int) -> Int do n end\n";
+    let helper = "pub fn identity(n :: Int) -> Int do n end\n";
+    let open_helper = "pub fn identity(n :: Int) -> Int do n + 0 end\n";
+    let edited_helper = "pub fn identity(n :: Int) -> Int do n + 0 + 0 end\n";
+    let mut expected = BTreeMap::new();
+    let lock = Lockfile::new(vec![LockedPackage {
+        name: "dep".into(),
+        version: String::new(),
+        source: "../dep".into(),
+        revision: "local".into(),
+        sha256: None,
+    }])
+    .to_string()
+    .unwrap();
+    for (root, name) in [(&app, "app"), (&reader, "reader"), (&dep, "dep")] {
+        let mut manifest = package_manifest(name, "main.mpl");
+        if root != &dep {
+            manifest.push_str("[dependencies]\ndep = { path = \"../dep\" }\n");
+            expected.insert(root.join("identity.law"), law.to_string());
+            expected.insert(root.join("mesh.lock"), lock.clone());
+        }
+        expected.insert(root.join("mesh.toml"), manifest);
+        expected.insert(root.join("main.mpl"), main.to_string());
+    }
+    let helper_path = dep.join("helper.mpl");
+    expected.insert(helper_path.clone(), helper.to_string());
+    for (path, text) in &expected {
+        write_file(path, text).unwrap();
+    }
+
+    let app_uri = file_uri(&app.join("identity.law"));
+    let reader_uri = file_uri(&reader.join("identity.law"));
+    let helper_uri = file_uri(&helper_path);
+    let preview_path = app.join("preview.law");
+    let preview_uri = file_uri(&preview_path);
+    let mut session = LspSession::new(
+        &app,
+        artifact_dir("dependency-routing"),
+        "dependency-routing",
+    );
+    let init = session.request("initialize", json!({"capabilities": {}}));
+    assert_eq!(
+        init["result"]["capabilities"]["textDocumentSync"],
+        json!({"openClose": true, "change": 1, "save": true})
+    );
+    session.notify("initialized", json!({}));
+
+    let routed = "Deep diagnostics incomplete: frozen original-entry and path dependency file modules registered and source, dependency and law inputs revalidated; parsing, graph linking, type checking, MIR and native proof checks not run.";
+    let local = "Deep diagnostics incomplete: frozen original-entry file modules registered and source and law inputs revalidated; parsing, graph linking, type checking, MIR and native proof checks not run.";
+    let mut generations = BTreeMap::new();
+    let mut wait = |session: &mut LspSession, roots: &[&Path]| {
+        let mut remaining: std::collections::BTreeSet<_> = roots.iter().copied().collect();
+        while !remaining.is_empty() {
+            let notice = session.recv_matching("next deep generation", |message| {
+                message["method"] == "window/logMessage"
+                    && message["params"]["message"]
+                        .as_str()
+                        .is_some_and(|text| text.contains(" (deep generation "))
+            });
+            let message = notice["params"]["message"].as_str().unwrap();
+            let (root, rest) = message.split_once(" (deep generation ").unwrap();
+            let (generation, coverage) = rest.split_once("): ").unwrap();
+            let root = Path::new(root);
+            assert!(
+                remaining.remove(root),
+                "unexpected deep generation: {message}"
+            );
+            let generation: u64 = generation.parse().unwrap();
+            if let Some(previous) = generations.insert(root.to_path_buf(), generation) {
+                assert!(generation > previous, "stale deep generation: {message}");
+            } else {
+                assert!(generation > 0);
+            }
+            assert_eq!(coverage, if root == dep { local } else { routed });
+        }
+    };
+    for (root, uri) in [(&app, &app_uri), (&reader, &reader_uri)] {
+        session.notify(
+            "textDocument/didOpen",
+            json!({"textDocument": {"uri": uri, "languageId": "mesh-law", "version": 1, "text": law}}),
+        );
+        assert!(session
+            .diagnostics_at(uri, Some(1), "immediate law syntax")
+            .is_empty());
+        wait(&mut session, &[root]);
+    }
+
+    session.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": helper_uri, "languageId": "mesh", "version": 1, "text": open_helper}}),
+    );
+    assert!(session
+        .diagnostics_at(&helper_uri, Some(1), "dependency overlay open")
+        .is_empty());
+    wait(&mut session, &[&app, &reader, &dep]);
+    session.notify(
+        "textDocument/didChange",
+        json!({"textDocument": {"uri": helper_uri, "version": 2}, "contentChanges": [{"text": edited_helper}]}),
+    );
+    assert!(session
+        .diagnostics_at(&helper_uri, Some(2), "dependency overlay edit")
+        .is_empty());
+    wait(&mut session, &[&app, &reader, &dep]);
+    assert_eq!(fs::read_to_string(&helper_path).unwrap(), helper);
+
+    // Change only saved lockfile bytes, preserving the same valid lock.
+    let lock_path = app.join("mesh.lock");
+    let changed_lock = format!("{lock}\n");
+    write_file(&lock_path, &changed_lock).unwrap();
+    expected.insert(lock_path.clone(), changed_lock);
+    session.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes": [{"uri": file_uri(&lock_path), "type": 2}]}),
+    );
+    wait(&mut session, &[&app]);
+
+    session.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": preview_uri, "languageId": "mesh-law", "version": 1, "text": law}}),
+    );
+    assert!(session
+        .diagnostics_at(&preview_uri, Some(1), "virtual law syntax")
+        .is_empty());
+    wait(&mut session, &[&app]);
+    assert!(!preview_path.exists());
+    write_file(&preview_path, law).unwrap();
+    expected.insert(preview_path, law.to_string());
+    session.notify(
+        "textDocument/didSave",
+        json!({"textDocument": {"uri": preview_uri}}),
+    );
+    wait(&mut session, &[&app]);
+
+    // Last dependency document closes; both law-only readers rebuild from
+    // the saved helper, with no new membership or diagnostic publication.
+    session.notify(
+        "textDocument/didClose",
+        json!({"textDocument": {"uri": helper_uri}}),
+    );
+    assert!(session
+        .diagnostics_at(&helper_uri, None, "dependency close clear")
+        .is_empty());
+    wait(&mut session, &[&app, &reader]);
+    assert_eq!(fs::read_to_string(&helper_path).unwrap(), helper);
+
+    for (uri, roots) in [
+        (&preview_uri, &[app.as_path()][..]),
+        (&app_uri, &[][..]),
+        (&reader_uri, &[][..]),
+    ] {
+        session.notify(
+            "textDocument/didClose",
+            json!({"textDocument": {"uri": uri}}),
+        );
+        assert!(session
+            .diagnostics_at(uri, None, "law close clear")
+            .is_empty());
+        wait(&mut session, roots);
+    }
+    assert_eq!(
+        session.request_without_params("shutdown")["result"],
+        Value::Null
+    );
+    assert!(session.exits_within(Duration::from_secs(5)));
+    assert!(session.child.try_wait().unwrap().unwrap().success());
+    assert!(session.stderr_output().is_empty());
+
+    // Only the explicit fixture writes above, not editor-generated artifacts.
+    assert_eq!(fs::read_dir(&base).unwrap().count(), 3);
+    for root in [&app, &reader, &dep] {
+        assert_eq!(
+            fs::read_dir(root).unwrap().count(),
+            expected
+                .keys()
+                .filter(|path| path.parent() == Some(root.as_path()))
+                .count()
+        );
+    }
+    for (path, text) in expected {
+        assert_eq!(fs::read_to_string(path).unwrap(), text);
+    }
+}

@@ -107,6 +107,16 @@ impl DeepValidator for Validator {
         }
         let captured = (|| {
             let frozen = FrozenProject::capture(&snapshot.root, &overlays, work)?;
+            // The server's earlier saved manifest scan selected the overlays.
+            // Only register files if that complete, sorted root set agrees
+            // with the independently captured saved graph.
+            if !snapshot.dependency_roots_complete
+                || !frozen
+                    .dependency_roots()
+                    .eq(snapshot.dependency_roots.iter().map(|root| root.as_path()))
+            {
+                return Err(CaptureError::Changed);
+            }
             let frontend = frontend::check_frozen(&frozen, FrozenTarget::Original, work);
             if let Err(FrozenCheckError::Stopped(reason)) = &frontend {
                 return Err(CaptureError::Stopped(*reason));
@@ -126,10 +136,14 @@ impl DeepValidator for Validator {
         let coverage = match frontend {
             Err(FrozenCheckError::Stopped(reason)) => return Err(reason),
             Err(FrozenCheckError::Deferred(FrozenStage::ParseAndLink)) => {
-                if !frozen.pending().is_empty() {
+                if frozen.modules().len() > 1 {
+                    if frozen.pending().is_empty() {
+                        "Deep diagnostics incomplete: frozen original-entry and path dependency file modules registered and source, dependency and law inputs revalidated; parsing, graph linking, type checking, MIR and native proof checks not run."
+                    } else {
+                        "Deep diagnostics incomplete: frozen original-entry and path dependency file modules registered and source, dependency and law inputs revalidated; some open documents are outside captured membership. Parsing, graph linking, type checking, MIR and native proof checks not run."
+                    }
+                } else if !frozen.pending().is_empty() {
                     "Deep diagnostics incomplete: frozen original-entry file modules registered and inputs revalidated; some open documents are outside captured membership. Parsing, graph linking, type checking, MIR and native proof checks not run."
-                } else if frozen.modules().len() > 1 {
-                    "Deep diagnostics incomplete: frozen original-entry and path dependency file modules registered and inputs revalidated; dependency overlay routing, parsing, graph linking, type checking, MIR and native proof checks not run."
                 } else {
                     "Deep diagnostics incomplete: frozen original-entry file modules registered and source and law inputs revalidated; parsing, graph linking, type checking, MIR and native proof checks not run."
                 }
@@ -180,6 +194,125 @@ fn source_budget(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_checks_dependency_root_completeness_and_reports_routed_partial_coverage() {
+        use mesh_lsp::{analysis::DocumentKind, OpenSource, OverlayScope};
+        use mesh_pkg::lockfile::{LockedPackage, Lockfile};
+        use mesh_pkg::project::snapshot::{discover_saved_path_dependencies, PathDependencyScan};
+        use std::fs;
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let app = base.join("app");
+        let dep = base.join("dep");
+        let former = base.join("former");
+        for (root, name) in [(&app, "app"), (&dep, "dep"), (&former, "former")] {
+            fs::create_dir(root).unwrap();
+            fs::write(root.join("main.mpl"), "fn main() do nil end\n").unwrap();
+            let mut manifest = format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+            if root == &app {
+                manifest.push_str("[dependencies]\ndep = { path = \"../dep\" }\n");
+            }
+            fs::write(root.join("mesh.toml"), manifest).unwrap();
+        }
+        Lockfile::new(vec![LockedPackage {
+            name: "dep".into(),
+            version: String::new(),
+            source: "../dep".into(),
+            revision: "local".into(),
+            sha256: None,
+        }])
+        .write(&app.join("mesh.lock"))
+        .unwrap();
+        fs::write(
+            app.join("identity.law"),
+            "from Helper import identity\nlaw identity(n :: Int) -> Int do n end\n",
+        )
+        .unwrap();
+        let helper = dep.join("helper.mpl");
+        let saved = "pub fn identity(n :: Int) -> Int do n end\n";
+        fs::write(&helper, saved).unwrap();
+        let overlay = |path: std::path::PathBuf| OpenSource {
+            uri: format!("file://{}", path.display()).parse().unwrap(),
+            path,
+            version: 2,
+            text_generation: 2,
+            kind: DocumentKind::Mesh,
+            scope: OverlayScope::PathDependency {
+                package_root: dep.clone(),
+            },
+            text: "pub fn identity(n :: Int) -> Int do n + 0 end\n".into(),
+        };
+        let mut snapshot = DeepSnapshot {
+            root: app.clone(),
+            generation: 1,
+            dependency_roots: vec![],
+            dependency_roots_complete: true,
+            overlays: vec![overlay(helper.clone())],
+        };
+        let cancelled = AtomicBool::new(false);
+        let work = || {
+            WorkControl::editor(
+                &cancelled,
+                Instant::now() + Duration::from_secs(5),
+                512 * 1024,
+            )
+        };
+        let PathDependencyScan::Complete {
+            dependency_roots, ..
+        } = discover_saved_path_dependencies(&app, &work()).unwrap()
+        else {
+            panic!("ordinary graph must be complete");
+        };
+        snapshot.dependency_roots = dependency_roots.into_iter().collect();
+        assert_eq!(snapshot.dependency_roots, vec![dep.clone()]);
+        let check = |snapshot: &DeepSnapshot, expected| {
+            let outcome = Validator.validate(snapshot, &work()).unwrap();
+            assert!(outcome.diagnostics.is_empty());
+            assert_eq!(outcome.coverage, SourceCoverage::Partial(expected));
+        };
+        let registered = "Deep diagnostics incomplete: frozen original-entry and path dependency file modules registered and source, dependency and law inputs revalidated; parsing, graph linking, type checking, MIR and native proof checks not run.";
+        let changed = "Deep diagnostics incomplete: saved project inputs changed during capture or frontend registration.";
+        check(&snapshot, registered);
+        let frozen = FrozenProject::capture(
+            &snapshot.root,
+            &snapshot
+                .overlays
+                .iter()
+                .map(|source| (source.path.clone(), source.text.clone()))
+                .collect(),
+            &work(),
+        )
+        .unwrap();
+        let captured_helper = frozen.input(&helper).unwrap();
+        assert!(captured_helper.is_overlay());
+        assert_eq!(captured_helper.text(), snapshot.overlays[0].text.as_ref());
+        assert!(frozen.pending().is_empty());
+        snapshot.dependency_roots_complete = false;
+        check(&snapshot, changed);
+        snapshot.dependency_roots_complete = true;
+        snapshot.dependency_roots.clear();
+        check(&snapshot, changed);
+        snapshot.dependency_roots.push(dep.clone());
+        // A formerly reached dependency retained by an older scan also
+        // prevents admitting the registration notice.
+        snapshot.dependency_roots.push(former);
+        check(&snapshot, changed);
+        snapshot.dependency_roots.pop();
+        snapshot.overlays.push(overlay(dep.join("preview.mpl")));
+        check(&snapshot, "Deep diagnostics incomplete: frozen original-entry and path dependency file modules registered and source, dependency and law inputs revalidated; some open documents are outside captured membership. Parsing, graph linking, type checking, MIR and native proof checks not run.");
+        snapshot.overlays.clear();
+        check(&snapshot, registered);
+        let frozen = FrozenProject::capture(&snapshot.root, &Default::default(), &work()).unwrap();
+        let captured_helper = frozen.input(&helper).unwrap();
+        assert!(!captured_helper.is_overlay());
+        assert_eq!(captured_helper.text(), saved);
+        assert_eq!(fs::read_to_string(helper).unwrap(), saved);
+        assert!(!dep.join("preview.mpl").exists());
+    }
 
     #[test]
     fn source_budget_accounts_for_modules_and_bytes_without_running_more_stages() {
