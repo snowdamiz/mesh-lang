@@ -1646,7 +1646,7 @@ fn lsp_law_only_project_captures_frozen_inputs_and_reports_incomplete_coverage()
         });
         let message = notice["params"]["message"].as_str().unwrap();
         assert!(message.starts_with(root.to_str().unwrap()));
-        assert!(message.contains("Deep diagnostics incomplete: frozen original-entry file modules registered and source and law inputs revalidated; parsing, graph linking, type checking, MIR and native proof checks not run."));
+        assert!(message.contains("Deep diagnostics incomplete: frozen original-entry frontend checked and source and law inputs revalidated; build/test preparation, MIR and native proof checks not run."));
         message.to_string()
     };
     let first = deep_notice(&mut session);
@@ -1705,10 +1705,10 @@ fn lsp_law_only_project_captures_frozen_inputs_and_reports_incomplete_coverage()
 }
 
 #[test]
-fn lsp_registration_worker_completes_and_supersedes_ordinary_edits() {
+fn lsp_frontend_worker_completes_and_supersedes_ordinary_edits() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
-    let manifest = package_manifest("editor-worker-registration", "main.mpl");
+    let manifest = package_manifest("editor-worker-frontend", "main.mpl");
     let main = "fn main() do nil end\n";
     let helper = "pub fn identity(n :: Int) -> Int do n end\n";
     let law = "from Helper import identity\nlaw identity(n :: Int) -> Int do n end\n";
@@ -1722,11 +1722,7 @@ fn lsp_registration_worker_completes_and_supersedes_ordinary_edits() {
         write_file(&root.join(path), source).unwrap();
     }
     let uri = file_uri(&root.join("identity.law"));
-    let mut session = LspSession::new(
-        &root,
-        artifact_dir("registration-worker"),
-        "registration-worker",
-    );
+    let mut session = LspSession::new(&root, artifact_dir("frontend-worker"), "frontend-worker");
     session.request("initialize", json!({"capabilities": {}}));
     session.notify("initialized", json!({}));
     let is_deep = |message: &Value| {
@@ -1736,14 +1732,14 @@ fn lsp_registration_worker_completes_and_supersedes_ordinary_edits() {
                 .is_some_and(|text| text.contains(" (deep generation "))
     };
     let completed = |session: &mut LspSession| -> u64 {
-        let message = session.recv_matching("isolated registration completed", is_deep);
+        let message = session.recv_matching("isolated frontend completed", is_deep);
         let text = message["params"]["message"].as_str().unwrap();
         let (reported_root, rest) = text.split_once(" (deep generation ").unwrap();
         let (generation, coverage) = rest.split_once("): ").unwrap();
         assert_eq!(Path::new(reported_root), root.as_path());
-        // This notice is emitted only after a correlated registered reply,
+        // This notice is emitted only after a correlated frontend-finished reply,
         // clean child exit, joined pipes and parent revalidation.
-        assert_eq!(coverage, "Deep diagnostics incomplete: frozen original-entry file modules registered and source and law inputs revalidated; parsing, graph linking, type checking, MIR and native proof checks not run.");
+        assert_eq!(coverage, "Deep diagnostics incomplete: frozen original-entry frontend checked and source and law inputs revalidated; build/test preparation, MIR and native proof checks not run.");
         generation.parse().unwrap()
     };
     session.notify(
@@ -1788,6 +1784,185 @@ fn lsp_registration_worker_completes_and_supersedes_ordinary_edits() {
         .diagnostics_at(&uri, Some(4), "last law syntax")
         .is_empty());
     // Exit without a shutdown request, with another intent just admitted.
+    assert!(session.exits_within(Duration::from_secs(5)));
+    assert!(session.child.try_wait().unwrap().unwrap().success());
+    assert!(session.stderr_output().is_empty());
+    assert_eq!(fs::read_dir(&root).unwrap().count(), files.len());
+    for (path, source) in files {
+        assert_eq!(fs::read_to_string(root.join(path)).unwrap(), source);
+    }
+}
+
+#[test]
+fn lsp_frontend_worker_publishes_original_type_diagnostic_and_restores_saved_source() {
+    use mesh_pkg::frontend::{check, CheckOptions, Target};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let manifest = package_manifest("editor-worker-parity", "main.mpl");
+    let saved = "pub fn answer() -> Int do\n  \"one\"\nend\nfn main() do nil end\n";
+    let valid = "pub fn answer() -> Int do\n  1\nend\nfn main() do nil end\n";
+    let helper = "pub fn identity(n :: Int) -> Int do n end\n";
+    let law = "from Helper import identity\nlaw identity(n :: Int) -> Int do n end\n";
+    let files = [
+        ("mesh.toml", manifest.as_str()),
+        ("main.mpl", saved),
+        ("helper.mpl", helper),
+        ("identity.law", law),
+    ];
+    for (path, source) in files {
+        write_file(&root.join(path), source).unwrap();
+    }
+    let main_path = root.join("main.mpl");
+    let main_uri = file_uri(&main_path);
+    let law_uri = file_uri(&root.join("identity.law"));
+    let expected = check(Target::Project { root: &root }, &CheckOptions::cli());
+    let [diagnostic] = expected.diagnostics.as_slice() else {
+        panic!(
+            "expected an ordinary frontend type diagnostic: {:?}",
+            expected.diagnostics
+        );
+    };
+    assert_eq!(diagnostic.code(), mesh_diagnostics::Code::TypeMismatch);
+    assert_eq!(diagnostic.file().unwrap().path(), main_path);
+    assert_eq!(diagnostic.file().unwrap().text(), Some(saved));
+    let span = diagnostic.span().unwrap();
+    assert!(diagnostic.edits().is_empty());
+    let range = json!({
+        "start": a2_utf16_position(saved, span.start as usize),
+        "end": a2_utf16_position(saved, span.end as usize),
+    });
+    let mut message = format!("{}\nhelp: {}", diagnostic.message(), diagnostic.repair());
+    for note in diagnostic.notes() {
+        message.push_str("\nnote: ");
+        message.push_str(note);
+    }
+    let related: Vec<_> = diagnostic
+        .labels()
+        .iter()
+        .map(|label| {
+            let file = label.file().or_else(|| diagnostic.file()).unwrap();
+            let span = label.span();
+            let text = file.text().unwrap();
+            json!({
+                "location": {
+                    "uri": file_uri(file.path()),
+                    "range": {
+                        "start": a2_utf16_position(text, span.start as usize),
+                        "end": a2_utf16_position(text, span.end as usize),
+                    },
+                },
+                "message": label.message(),
+            })
+        })
+        .collect();
+    let trace = tempfile::tempdir().unwrap();
+    let mut session = LspSession::new(&root, trace.path().to_owned(), "frontend-worker-parity");
+    session.request("initialize", json!({"capabilities": {}}));
+    session.notify("initialized", json!({}));
+    let mut last_generation = 0;
+    let mut completed = |session: &mut LspSession, blocked: bool| {
+        let notice = session.recv_matching("original frontend terminal coverage", |message| {
+            message["method"] == "window/logMessage"
+                && message["params"]["message"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(" (deep generation "))
+        });
+        let text = notice["params"]["message"].as_str().unwrap();
+        let (reported_root, rest) = text.split_once(" (deep generation ").unwrap();
+        let (generation, coverage) = rest.split_once("): ").unwrap();
+        let generation: u64 = generation.parse().unwrap();
+        assert_eq!(Path::new(reported_root), root);
+        assert!(generation > last_generation);
+        last_generation = generation;
+        assert_eq!(
+            coverage,
+            if blocked {
+                "Deep diagnostics incomplete: frozen original-entry frontend blocked by source diagnostics and inputs revalidated; build/test preparation, MIR and native proof checks not run."
+            } else {
+                "Deep diagnostics incomplete: frozen original-entry frontend checked and source and law inputs revalidated; build/test preparation, MIR and native proof checks not run."
+            }
+        );
+    };
+    // Only a law is open. Its foundation syntax lane cannot produce the
+    // closed original Mesh file's type diagnostic.
+    session.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": law_uri, "languageId": "mesh-law", "version": 1, "text": law}}),
+    );
+    assert!(session
+        .diagnostics_at(&law_uri, Some(1), "law foundation")
+        .is_empty());
+    let closed_diagnostic = |session: &mut LspSession| {
+        let publication = session.recv_matching("closed original type diagnostic", |m| {
+            m["method"] == "textDocument/publishDiagnostics"
+                && m["params"]["uri"] == main_uri
+                && m["params"]["version"].is_null()
+                && m["params"]["diagnostics"]
+                    .as_array()
+                    .is_some_and(|ds| !ds.is_empty())
+        });
+        let diagnostics = publication["params"]["diagnostics"].as_array().unwrap();
+        assert_eq!(a2_codes(diagnostics), ["E0001"]);
+        assert_eq!(diagnostics[0]["range"], range);
+        assert_eq!(diagnostics[0]["severity"], 1);
+        assert_eq!(diagnostics[0]["message"], message);
+        assert_eq!(
+            diagnostics[0]["relatedInformation"],
+            if related.is_empty() {
+                Value::Null
+            } else {
+                json!(related)
+            }
+        );
+        diagnostics[0].clone()
+    };
+    let first = closed_diagnostic(&mut session);
+    completed(&mut session, true);
+
+    session.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": main_uri, "languageId": "mesh", "version": 1, "text": valid}}),
+    );
+    assert!(session
+        .diagnostics_at(&main_uri, Some(1), "valid dirty overlay")
+        .is_empty());
+    completed(&mut session, false);
+
+    let edited = format!("# ordinary source edit\n{saved}");
+    session.notify(
+        "textDocument/didChange",
+        json!({"textDocument": {"uri": main_uri, "version": 2}, "contentChanges": [{"text": edited}]}),
+    );
+    let diagnostics = session.diagnostics_at(&main_uri, Some(2), "dirty type diagnostic");
+    assert_eq!(a2_codes(&diagnostics), ["E0001"]);
+    assert_eq!(
+        diagnostics[0]["range"],
+        json!({
+            "start": a2_utf16_position(&edited, span.start as usize + "# ordinary source edit\n".len()),
+            "end": a2_utf16_position(&edited, span.end as usize + "# ordinary source edit\n".len()),
+        })
+    );
+    completed(&mut session, true);
+    session.notify(
+        "textDocument/didChange",
+        json!({"textDocument": {"uri": main_uri, "version": 3}, "contentChanges": [{"text": valid}]}),
+    );
+    assert!(session
+        .diagnostics_at(&main_uri, Some(3), "restored valid overlay")
+        .is_empty());
+    completed(&mut session, false);
+
+    session.notify(
+        "textDocument/didClose",
+        json!({"textDocument": {"uri": main_uri}}),
+    );
+    assert_eq!(closed_diagnostic(&mut session), first);
+    completed(&mut session, true);
+    assert_eq!(
+        session.request_without_params("shutdown")["result"],
+        Value::Null
+    );
     assert!(session.exits_within(Duration::from_secs(5)));
     assert!(session.child.try_wait().unwrap().unwrap().success());
     assert!(session.stderr_output().is_empty());
@@ -1855,8 +2030,8 @@ fn lsp_path_dependency_overlay_lock_watch_and_did_save_preserve_truthful_partial
     );
     session.notify("initialized", json!({}));
 
-    let routed = "Deep diagnostics incomplete: frozen original-entry and path dependency file modules registered and source, dependency and law inputs revalidated; parsing, graph linking, type checking, MIR and native proof checks not run.";
-    let local = "Deep diagnostics incomplete: frozen original-entry file modules registered and source and law inputs revalidated; parsing, graph linking, type checking, MIR and native proof checks not run.";
+    let routed = "Deep diagnostics incomplete: frozen original-entry and path dependency frontend checked and source, dependency and law inputs revalidated; build/test preparation, MIR and native proof checks not run.";
+    let local = "Deep diagnostics incomplete: frozen original-entry frontend checked and source and law inputs revalidated; build/test preparation, MIR and native proof checks not run.";
     let mut generations = BTreeMap::new();
     let mut wait = |session: &mut LspSession, roots: &[&Path]| {
         let mut remaining: std::collections::BTreeSet<_> = roots.iter().copied().collect();

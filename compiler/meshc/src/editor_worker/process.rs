@@ -94,10 +94,10 @@ impl Executable {
         &self,
         identity: Identity,
         remaining: Duration,
-        request: Payload<RegistrationRequest>,
+        request: Payload<WorkerRequest>,
         reply_limit: usize,
         work: &WorkControl<'_>,
-    ) -> Result<Payload<RegistrationReply>, AttemptError> {
+    ) -> Result<Payload<WorkerReply>, AttemptError> {
         self.verify()?;
         work.checkpoint()?;
         let hello = Payload::encode(
@@ -153,6 +153,7 @@ pub(crate) fn entry() -> Result<(), AttemptError> {
         protocol: PROTOCOL,
         build: executable.identity(),
         job: hello.identity.job,
+        stage: hello.identity.stage,
     };
     if hello.identity != identity {
         return Err(AttemptError::IdentityMismatch);
@@ -161,8 +162,8 @@ pub(crate) fn entry() -> Result<(), AttemptError> {
         .checked_add(hello.remaining)
         .ok_or(AttemptError::InvalidGrant)?;
     write_frame(&mut output, &Payload::encode(&identity, HELLO_LIMIT)?)?;
-    let request = read_frame::<RegistrationRequest>(&mut input, MAX_GRANT)?;
-    let reply = register_once(request, identity, &AtomicBool::new(false), deadline)?;
+    let request = read_frame::<WorkerRequest>(&mut input, MAX_GRANT)?;
+    let reply = run_once(request, identity, &AtomicBool::new(false), deadline)?;
     write_frame(&mut output, &reply)
 }
 
@@ -194,7 +195,7 @@ fn write_frame<T>(output: &mut impl Write, payload: &Payload<T>) -> Result<(), A
         .map_err(|_| AttemptError::ProcessUnavailable)
 }
 
-type PipeResult = Result<Payload<RegistrationReply>, AttemptError>;
+type PipeResult = Result<Payload<WorkerReply>, AttemptError>;
 
 struct OwnedExchange {
     child: Child,
@@ -207,7 +208,7 @@ impl OwnedExchange {
         &mut self,
         hello: Payload<Hello>,
         identity: Identity,
-        request: Payload<RegistrationRequest>,
+        request: Payload<WorkerRequest>,
         reply_limit: usize,
     ) -> Result<(), AttemptError> {
         let mut input = self
@@ -222,7 +223,7 @@ impl OwnedExchange {
             .ok_or(AttemptError::ProcessUnavailable)?;
         self.io = Some(
             thread::Builder::new()
-                .name("mesh-editor-registration-pipe".into())
+                .name("mesh-editor-diagnostic-pipe".into())
                 .spawn(move || {
                     write_frame(&mut input, &hello)?;
                     let ack = read_frame::<Identity>(&mut output, HELLO_LIMIT)?.decode()?;
