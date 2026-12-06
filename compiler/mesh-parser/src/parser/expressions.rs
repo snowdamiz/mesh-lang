@@ -1368,7 +1368,7 @@ fn parse_closure_body_block(p: &mut Parser) {
 ///
 /// After `fn`, bare params can be:
 /// - IDENT followed by `,`, `->`, `when`, `do`, `::`, `as`, or `|`
-/// - INT_LITERAL/FLOAT_LITERAL/TRUE_KW/FALSE_KW/NIL_KW (pattern params)
+/// - INT_LITERAL/FLOAT_LITERAL/TRUE_KW/FALSE_KW/NIL_KW/ATOM_LITERAL (pattern params)
 /// - MINUS followed by INT_LITERAL/FLOAT_LITERAL (negative literal pattern)
 /// - IDENT `_` (wildcard)
 /// - Uppercase IDENT followed by `(` (constructor pattern like `Some(x)`)
@@ -1406,6 +1406,7 @@ fn looks_like_bare_closure_params(p: &Parser) -> bool {
         | SyntaxKind::TRUE_KW
         | SyntaxKind::FALSE_KW
         | SyntaxKind::NIL_KW
+        | SyntaxKind::ATOM_LITERAL
         | SyntaxKind::STRING_START
         | SyntaxKind::L_BRACKET => true,
         // Negative literal pattern
@@ -1544,6 +1545,7 @@ pub(crate) fn parse_fn_clause_param(p: &mut Parser) {
                 | SyntaxKind::TRUE_KW
                 | SyntaxKind::FALSE_KW
                 | SyntaxKind::NIL_KW
+                | SyntaxKind::ATOM_LITERAL
                 | SyntaxKind::STRING_START
         ),
     };
