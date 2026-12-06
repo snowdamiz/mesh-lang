@@ -158,7 +158,9 @@ and `small(1 | 2)`. In a parameter, `:: Type`
 annotates a name or pattern (`0 :: Int`); a lowercase name, `_`, or a list
 pattern after `::` makes a cons pattern. Clauses use `= expression` or
 `do ... end`. The first clause of a same-name, same-arity group sets its
-visibility, generics, return type, and `where` bounds. Catch-all clauses go last.
+visibility, generics, return type, and `where` bounds. An unguarded catch-all
+before later clauses of a named function is an error (E0022). Shadowed
+specific clauses warn (W0001).
 
 The compiler lowers direct self-calls in tail position to a loop, including
 through blocks, `let` continuations, `if` branches, `case` or `match` arms,
@@ -180,6 +182,9 @@ fn value do
 end
 fn 0 -> "zero" | n when n > 0 -> "positive" | _ -> "negative" end
 ```
+
+A multi-clause closure with an unguarded catch-all before later clauses warns
+(W0001) about the unreachable clauses rather than reporting E0022.
 
 Closures capture lexical bindings. Calls support positional and keyword
 arguments (keywords form one final map), field and method chaining, and
@@ -232,15 +237,18 @@ Supported patterns are:
 - struct patterns such as `Point { x: 0, y }` and `Geo.Point { x }`: `field: pattern`
   matches a field, a field alone binds a variable of its name, and omitted
   fields match anything;
-- qualified or unqualified constructors and their payload patterns;
+- qualified or unqualified constructors and their payload patterns (in a
+  `case` or `match` arm with `->`, a bare payload-bearing constructor ignores
+  all payload fields);
 - cons patterns such as `head :: tail`;
 - list patterns such as `[]` and `[a, b]`, which match exactly that length;
 - or-patterns such as `one | two`;
 - alias patterns such as `pattern as whole`.
 
-Both sides of an or-pattern must bind the same names. `let` and `for` require
-patterns that match every value: names, `_`, and tuples or structs of those
-patterns.
+Both sides of an or-pattern must bind the same names. W0001 reports unreachable
+whole arms, not duplicate alternatives inside a single or-pattern. `let` and
+`for` require patterns that match every value: names, `_`, and tuples or structs
+of those patterns.
 
 An arm body is an expression, a `-> do ... end` block, or indented statements
 on the following lines. `return` is an expression, so
@@ -250,7 +258,9 @@ Separate adjacent `case` or `match` arms with a newline or `;`. Arms on the
 same line without a separator are a parse error (P0001).
 
 `when` guards on `case`, `match`, `receive`, function clauses, and multi-clause
-closures accept any `Bool` expression.
+closures accept any `Bool` expression. In a `case` or `match` arm with an
+or-pattern, alternatives are tried left to right. The guard runs for each
+matching alternative; a false guard allows later alternatives to be tried.
 
 A `case` or `match` arm without `->` rebuilds the matched value: `Ok(value)` means
 `Ok(value) -> Ok(value)`. The rebuilt value takes the type of the whole

@@ -1,5 +1,4 @@
-//! Regression tests for compiler and language fixes: each test is a program
-//! that once miscompiled, crashed, or was wrongly rejected.
+//! Regression and conformance tests for the compiler and language semantics.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -2530,6 +2529,74 @@ fn main() do
 end
 "##;
     assert_eq!(run(source), "zero-x\nbig C 5 2\nsmall S z 9\nother 1 q\n");
+}
+
+// Each row has independently determined answers for every dispatch form.
+// Checking complete stdout avoids treating agreement between forms or
+// optimization levels as evidence of correctness on its own.
+fn assert_finite_guard_table(source: &str, expected: &str) {
+    for opt in ["0", "2"] {
+        let built = build_with_args(source, &["--opt-level", opt, "--json"]);
+        assert!(
+            built.ok && built.stderr.is_empty(),
+            "--opt-level {opt}: {}",
+            built.stderr
+        );
+        assert_eq!(run_built(&built), expected, "--opt-level {opt}");
+    }
+}
+
+#[test]
+fn finite_nested_option_match_guard_table() {
+    // All four Option<Option<Bool>> values, both guard bits, seven forms.
+    let source = include_str!("../../../tests/e2e/a2_nested_option_guards.mpl");
+    let expected = r#"None|false|case=arm8-n|match=arm8-n|ren=arm8-n|clause=arm8-n|clos=arm8-n|fall=none|oras=n
+None|true|case=arm7-n-g|match=arm7-n-g|ren=arm7-n-g|clause=arm7-n-g|clos=arm7-n-g|fall=none|oras=or-empty-g-None
+Some(None)|false|case=arm6-sn|match=arm6-sn|ren=arm6-sn|clause=arm6-sn|clos=arm6-sn|fall=spec-sn|oras=sn
+Some(None)|true|case=arm5-sn-g|match=arm5-sn-g|ren=arm5-sn-g|clause=arm5-sn-g|clos=arm5-sn-g|fall=wide-some-g|oras=or-empty-g-Some(None)
+Some(Some(false))|false|case=arm4-ssb-false|match=arm4-ssb-false|ren=arm4-ssb-false|clause=arm4-ssb-false|clos=arm4-ssb-false|fall=spec-ssf|oras=val-false
+Some(Some(false))|true|case=arm3-ssb-g-false|match=arm3-ssb-g-false|ren=arm3-ssb-g-false|clause=arm3-ssb-g-false|clos=arm3-ssb-g-false|fall=wide-some-g|oras=val-false
+Some(Some(true))|false|case=arm2-sst-ng|match=arm2-sst-ng|ren=arm2-sst-ng|clause=arm2-sst-ng|clos=arm2-sst-ng|fall=spec-sst|oras=val-true
+Some(Some(true))|true|case=arm1-sst-g|match=arm1-sst-g|ren=arm1-sst-g|clause=arm1-sst-g|clos=arm1-sst-g|fall=wide-some-g|oras=as-inner-Some(true)
+"#;
+    assert_finite_guard_table(source, expected);
+}
+
+#[test]
+fn finite_nested_sum_match_guard_table() {
+    // Fourteen selected Envelope representatives (not all Int/String values),
+    // both guard bits, and three paths including a generic closure call.
+    let source = include_str!("../../../tests/e2e/a2_nested_sum_guards.mpl");
+    let expected = r#"Blank|false|case=blank|clause=blank|wrap=blank
+Blank|true|case=blank-g|clause=blank-g|wrap=blank-g
+Single(Zero)|false|case=s-zero|clause=s-zero|wrap=s-zero
+Single(Zero)|true|case=zero-or-fnone-g|clause=zero-or-fnone-g|wrap=zero-or-fnone-g
+Single(One(0))|false|case=s-one-zero|clause=s-one-zero|wrap=s-one-zero
+Single(One(0))|true|case=s-one-zero|clause=s-one-zero|wrap=s-one-zero
+Single(One(5))|false|case=s-one-other:5|clause=s-one-other:5|wrap=s-one-other:5
+Single(One(5))|true|case=s-one-pos-g:5|clause=s-one-pos-g:5|wrap=s-one-pos-g:5
+Single(Two(false, "a"))|false|case=s-two:false:a|clause=s-two:false:a|wrap=s-two:false:a
+Single(Two(false, "a"))|true|case=s-two:false:a|clause=s-two:false:a|wrap=s-two:false:a
+Single(Two(true, "b"))|false|case=s-two:true:b|clause=s-two:true:b|wrap=s-two:true:b
+Single(Two(true, "b"))|true|case=s-two-tg:b|clause=s-two-tg:b|wrap=s-two-tg:b
+Tagged(false, None)|false|case=t-none:false|clause=t-none:false|wrap=t-none:false
+Tagged(false, None)|true|case=zero-or-fnone-g|clause=zero-or-fnone-g|wrap=zero-or-fnone-g
+Tagged(true, None)|false|case=t-none:true|clause=t-none:true|wrap=t-none:true
+Tagged(true, None)|true|case=t-none:true|clause=t-none:true|wrap=t-none:true
+Tagged(false, Some(Zero))|false|case=t-some:false:Z|clause=t-some:false:Z|wrap=t-some:false:Z
+Tagged(false, Some(Zero))|true|case=t-some:false:Z|clause=t-some:false:Z|wrap=t-some:false:Z
+Tagged(true, Some(Zero))|false|case=t-some:true:Z|clause=t-some:true:Z|wrap=t-some:true:Z
+Tagged(true, Some(Zero))|true|case=t-some:true:Z|clause=t-some:true:Z|wrap=t-some:true:Z
+Tagged(false, Some(One(0)))|false|case=t-some:false:O(0)|clause=t-some:false:O(0)|wrap=t-some:false:O(0)
+Tagged(false, Some(One(0)))|true|case=t-one-ag:false:0|clause=t-one-ag:false:0|wrap=t-one-ag:false:0
+Tagged(true, Some(One(5)))|false|case=t-one-ag:true:5|clause=t-one-ag:true:5|wrap=t-one-ag:true:5
+Tagged(true, Some(One(5)))|true|case=t-one-ag:true:5|clause=t-one-ag:true:5|wrap=t-one-ag:true:5
+Tagged(false, Some(Two(false, "a")))|false|case=t-some:false:T(false,a)|clause=t-some:false:T(false,a)|wrap=t-some:false:T(false,a)
+Tagged(false, Some(Two(false, "a")))|true|case=t-some:false:T(false,a)|clause=t-some:false:T(false,a)|wrap=t-some:false:T(false,a)
+Tagged(true, Some(Two(true, "b")))|false|case=t-some:true:T(true,b)|clause=t-some:true:T(true,b)|wrap=t-some:true:T(true,b)
+Tagged(true, Some(Two(true, "b")))|true|case=t-two-bg:b:T(true,b)|clause=t-two-bg:b:T(true,b)|wrap=t-two-bg:b:T(true,b)
+"#;
+    assert_finite_guard_table(source, expected);
 }
 
 // ── Function clauses ───────────────────────────────────────────────────

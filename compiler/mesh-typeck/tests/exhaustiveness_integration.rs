@@ -300,3 +300,126 @@ fn test_bare_and_explicit_binder_mixed() {
     );
     assert_no_errors(&result);
 }
+
+// Nested coverage needs every payload constructor, and guarded alternatives do
+// not establish coverage even when their conditions are complementary.
+#[test]
+fn nested_sum_coverage_and_guard_redundancy() {
+    let missing_cases = [
+        (
+            r#"fn f(o :: Option<Option<Bool>>) -> Int do
+  case o do
+    Some(Some(true)) -> 1
+    Some(Some(false)) -> 2
+    None -> 0
+  end
+end
+"#,
+            "None -> 0",
+            "Some(None) -> 3\n    None -> 0",
+            "Some(None)",
+        ),
+        (
+            r#"type Inner do
+  Empty
+  Val(Int)
+  Pair(Bool, String)
+end
+
+type Outer do
+  NilOut
+  Wrap(Inner)
+end
+
+fn f(x :: Outer) -> Int do
+  case x do
+    NilOut -> 0
+    Wrap(Empty) -> 1
+    Wrap(Val(n)) -> n
+  end
+end
+"#,
+            "Wrap(Val(n)) -> n",
+            "Wrap(Val(n)) -> n\n    Wrap(Pair(_, _)) -> 2",
+            "Wrap(Pair(_, _))",
+        ),
+        (
+            r#"fn f(o :: Option<Bool>) -> Int do
+  case o do
+    Some(b) when b -> 1
+    Some(b) when not b -> 2
+    None -> 0
+  end
+end
+"#,
+            "None -> 0",
+            "Some(_) -> 3\n    None -> 0",
+            "Some(_)",
+        ),
+    ];
+
+    for (source, anchor, replacement, witness) in missing_cases {
+        assert!(mesh_parser::parse(source).errors().is_empty());
+        let result = check_source(source);
+        assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+        assert_has_error(
+            &result,
+            |e| {
+                matches!(
+                    e,
+                    TypeError::NonExhaustiveMatch { missing_patterns, span, .. }
+                        if missing_patterns.iter().any(|pattern| pattern == witness)
+                            && usize::from(span.start()) == source.find("case ").unwrap()
+                )
+            },
+            witness,
+        );
+        assert_no_warnings(&result);
+
+        let exhaustive = source.replacen(anchor, replacement, 1);
+        assert!(mesh_parser::parse(&exhaustive).errors().is_empty());
+        let result = check_source(&exhaustive);
+        assert_no_errors(&result);
+        assert_no_warnings(&result);
+    }
+
+    let redundant = r#"fn f(o :: Option<Option<Bool>>) -> Int do
+  case o do
+    Some(Some(true)) -> 1
+    Some(Some(false)) -> 2
+    Some(None) -> 3
+    Some(_) -> 4
+    None -> 5
+  end
+end
+"#;
+    assert!(mesh_parser::parse(redundant).errors().is_empty());
+    let result = check_source(redundant);
+    assert_no_errors(&result);
+    assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+    assert_has_warning(
+        &result,
+        |e| matches!(e, TypeError::RedundantArm { arm_index: 3, .. }),
+        "RedundantArm (nested coverage makes fourth arm unreachable)",
+    );
+
+    let clean = redundant.replace("    Some(_) -> 4\n", "");
+    assert!(mesh_parser::parse(&clean).errors().is_empty());
+    let result = check_source(&clean);
+    assert_no_errors(&result);
+    assert_no_warnings(&result);
+
+    let guarded_twins = r#"fn f(o :: Option<Int>, g :: Bool) -> Int do
+  case o do
+    Some(x) when g and x > 0 -> 1
+    Some(x) when x > 0 -> 2
+    Some(_) -> 3
+    None -> 4
+  end
+end
+"#;
+    assert!(mesh_parser::parse(guarded_twins).errors().is_empty());
+    let result = check_source(guarded_twins);
+    assert_no_errors(&result);
+    assert_no_warnings(&result);
+}
