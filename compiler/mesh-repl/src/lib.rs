@@ -68,7 +68,7 @@ pub fn is_command(input: &str) -> bool {
 /// - `:quit` or `:q` -- exit the REPL
 /// - `:clear` -- clear the screen
 /// - `:reset` -- reset session state (clear definitions and history)
-/// - `:load <file>` -- load and evaluate a file
+/// - `:load <file>` -- type-check a file and load its definitions without executing it
 pub fn process_command(cmd: &str, session: &mut ReplSession) -> CommandResult {
     let trimmed = cmd.trim();
 
@@ -184,7 +184,7 @@ Commands:
   :quit, :q          Exit the REPL
   :clear             Clear the screen
   :reset             Reset session (clear all definitions and history)
-  :load <file>       Load and evaluate a Mesh source file
+  :load <file>       Type-check and load definitions without executing the file
 
 Tips:
   - Expressions are evaluated and results shown as: value :: Type
