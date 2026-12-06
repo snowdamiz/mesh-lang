@@ -1,0 +1,114 @@
+name: Restricted hosted qualification carrier
+
+on:
+  push:
+    branches: [audit/ci-hosted-qualification-bff5]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: restricted-hosted-qualification-bff5
+  cancel-in-progress: false
+
+env:
+  CARGO_BUILD_JOBS: '4'
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  CARGO_TERM_COLOR: never
+  INSTA_UPDATE: 'no'
+  RUST_TEST_THREADS: '1'
+
+jobs:
+  qualification:
+    name: Qualification (${{ matrix.lane }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 115
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - lane: col-current
+            ref: refs/heads/audit/ci-source-f-col-3-14f5575e
+            llvm: true
+          - lane: col-matched
+            ref: refs/heads/audit/ci-source-f-col-3-14f5575e
+            llvm: true
+          - lane: step3-owners
+            ref: refs/heads/audit/ci-source-lsp-step3-cf86500e
+            llvm: false
+          - lane: step3-compiler
+            ref: refs/heads/audit/ci-source-lsp-step3-cf86500e
+            llvm: true
+          - lane: combined
+            ref: refs/heads/audit/ci-source-lsp-combined-e38d99ac
+            llvm: false
+    steps:
+      - name: Checkout carrier (harness only)
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: carrier
+          persist-credentials: false
+
+      - name: Checkout reviewed source (identity must match fixed SHA)
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.ref }}
+          path: source
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Checkout exact historical main comparator
+        if: matrix.lane == 'col-matched'
+        uses: actions/checkout@v7
+        with:
+          ref: bff5fc60ada7400c46da8dc996a519f8d8e90e94
+          path: base
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Install reviewed Rust 1.99.0
+        shell: bash
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.99.0 --no-self-update --profile minimal --component rustfmt --target x86_64-unknown-linux-gnu
+          echo "RUSTUP_TOOLCHAIN=1.99.0" >> "$GITHUB_ENV"
+
+      - name: Install reviewed LLVM 21.1.8
+        if: matrix.llvm
+        shell: bash
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/LLVM-21.1.8-Linux-X64.tar.xz"
+          curl --fail --silent --show-error --location --retry 3 --retry-all-errors \
+            https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/LLVM-21.1.8-Linux-X64.tar.xz \
+            --output "$archive"
+          # Pin from tools/performance/versions.env at carrier base bff5fc60.
+          printf '%s  %s\n' b3b7f2801d15d50736acea3c73982994d025b01c2f035b91ae3b49d1b575732b "$archive" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/audit-llvm"
+          tar -xJf "$archive" --strip-components=1 -C "$RUNNER_TEMP/audit-llvm"
+          rm "$archive"
+          echo "LLVM_SYS_211_PREFIX=$RUNNER_TEMP/audit-llvm" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/audit-llvm/bin/llvm-config" --version
+
+      - name: Run fixed source and gate manifest
+        shell: bash
+        env:
+          AUDIT_LANE: ${{ matrix.lane }}
+        run: |
+          set -euo pipefail
+          python3 "$GITHUB_WORKSPACE/carrier/.github/audit-hosted-qualification/run.py"
+
+      - name: Retain bounded qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: audit-${{ matrix.lane }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/audit-evidence/
+          if-no-files-found: warn
+          retention-days: 14

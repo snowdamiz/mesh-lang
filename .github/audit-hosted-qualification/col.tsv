@@ -1,0 +1,5 @@
+boot-fixed-scalar	cargo test --locked --offline -p mesh-verify-core --test scalar_reference fixed_scalar_examples -- --exact --test-threads=1
+boot-native-model	cargo test --locked --offline -p meshc --test e2e_native_verification native_scalar_model_matches_compiled_machine_arithmetic -- --exact --test-threads=1
+boot-scalar-audit	cargo test --locked --offline -p meshc --test e2e_scalar_audit native_scalar_laws_and_every_reported_witness_agree_with_compiled_results -- --exact --test-threads=1
+iter-from-collection	cargo test --locked --offline -p meshc --test e2e_language_fixes iter_from_takes_any_collection -- --exact --test-threads=1
+sc5	cargo test --locked --offline -p meshc --test e2e_performance e2e_performance -- --exact --test-threads=1

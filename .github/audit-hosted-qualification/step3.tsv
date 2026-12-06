@@ -1,0 +1,67 @@
+new-read-set-projection	cargo test --locked --offline -p meshc --bin meshc editor_diagnostics::tests::validate_projects_revalidated_read_set_without_admitting_deeper_phases -- --exact
+new-deep-phase-mapping	cargo test --locked --offline -p mesh-lsp --lib deep::tests::validate_snapshot_admits_phase_scoped_root_closed_related_and_manifest_anchor_and_fails_closed_dep_primary -- --exact
+new-deep-phase-publication	cargo test --locked --offline -p mesh-lsp --lib server::tests::deep_phase_merge_dedup_closed_file_clear_and_project_root_close_preserve_foundation_owners -- --exact
+new-shared-closed-uri	cargo test --locked --offline -p mesh-lsp --lib server::tests::closing_one_project_preserves_other_active_projects_shared_closed_uri_diagnostics -- --exact
+new-deep-phase-jsonrpc	cargo test --locked --offline -p mesh-lsp --test server deep_phase_closed_file_and_manifest_anchor_publish_dedup_and_clear_on_close -- --exact
+inherited-read-set-owner	cargo test --locked --offline -p mesh-pkg --lib project::snapshot::tests::frozen_read_set_projects_manifest_anchor_root_and_dependency_ownership_without_disk_reads -- --exact
+lsp-open-overlay-mapping	cargo test --locked --offline -p mesh-lsp --lib deep::tests::validate_snapshot_enforces_root_primary_allows_dep_related_and_defers_closed_or_dep_primary -- --exact
+lsp-publication-deadline	cargo test --locked --offline -p mesh-lsp --lib deep::tests::a_completed_job_past_its_publication_deadline_reports_incomplete -- --exact
+lsp-ready-debounce	cargo test --locked --offline -p mesh-lsp --lib deep::tests::quiet_ready_project_bypasses_debouncing_project -- --exact
+lsp-worker-coalescing	cargo test --locked --offline -p mesh-lsp --lib deep::tests::actual_worker_cancels_running_coalesces_latest_rotates_and_joins -- --exact
+lsp-dependency-index	cargo test --locked --offline -p mesh-lsp --lib server::tests::deep_project_index_maintains_transpose_retention_and_close_cleanup -- --exact
+lsp-dependency-overlay	cargo test --locked --offline -p mesh-lsp --lib server::tests::dependency_overlay_capture_filters_excluded_files_and_tracks_nested_subdir_deps -- --exact
+lsp-pending-preparation	cargo test --locked --offline -p mesh-lsp --lib server::tests::pending_project_preparation_is_never_published_as_a_new_document_version -- --exact
+lsp-cross-owner-preparation	cargo test --locked --offline -p mesh-lsp --lib server::tests::a_cross_owner_preparation_result_must_refresh_before_new_version_publication -- --exact
+lsp-close-test	cargo test --locked --offline -p mesh-lsp --lib server::tests::closing_a_test_file_clears_diagnostics_on_an_unopened_helper -- --exact
+lsp-close-project-tab	cargo test --locked --offline -p mesh-lsp --lib server::tests::closing_project_tab_publishes_changed_nonempty_diagnostics_from_open_test -- --exact
+lsp-fix-module-open-test	cargo test --locked --offline -p mesh-lsp --lib server::tests::fixing_a_module_with_an_open_test_clears_immediately_without_stale_republish -- --exact
+lsp-quick-fix-spelling	cargo test --locked --offline -p mesh-lsp --test server a_spelling_suggestion_is_a_nonpreferred_utf16_quick_fix -- --exact
+lsp-quick-fix-bool	cargo test --locked --offline -p mesh-lsp --test server a_bool_comparison_is_a_preferred_quick_fix_to_the_value -- --exact
+lsp-worker-generation	cargo test --locked --offline -p mesh-lsp --test server deep_project_worker_does_not_block_frontend_and_rejects_old_generation -- --exact
+lsp-reader-fanout	cargo test --locked --offline -p mesh-lsp --test server dependency_overlay_edits_and_close_fan_out_to_all_reading_projects -- --exact
+pkg-frozen-law-owner	cargo test --locked --offline -p mesh-pkg --lib project::snapshot::tests::frozen_law_inputs_match_cli_membership_origins_and_captured_package_names -- --exact
+frozen-law-owner-saved	cargo test --locked --offline -p meshc --bin meshc verify::frozen_law_source_tests::frozen_law_sources_match_cli_binding_inventory_and_need_no_disk_reread -- --exact
+frozen-law-owner-overlay	cargo test --locked --offline -p meshc --bin meshc verify::frozen_law_source_tests::frozen_law_sources_overlay_and_virtual_law_match_saved_equivalent_without_disk_writes -- --exact
+frozen-law-owner-diagnostic-empty	cargo test --locked --offline -p meshc --bin meshc verify::frozen_law_source_tests::frozen_law_sources_preserve_ordinary_parse_bind_diagnostics_and_neutral_empty_inventory -- --exact
+frozen-law-owner-deferred	cargo test --locked --offline -p meshc --bin meshc verify::frozen_law_source_tests::frozen_law_sources_defer_under_editor_work_control_and_reject_test_or_mismatched_analysis -- --exact
+exact-build	cargo build --locked --offline -p meshc -p mesh-rt -p mesh-test-rt
+identity	bash -ec 'git show -s --format="%H %P %s"; git status --short --branch; uname -sm; rustc --version; cargo --version; "$LLVM_SYS_211_PREFIX/bin/llvm-config" --version; "$CARGO_TARGET_DIR/debug/meshc" --version; sh scripts/verify-meshc-source-version.sh "$CARGO_TARGET_DIR/debug/meshc"'
+snapshot-membership	cargo test --locked --offline -p mesh-pkg --lib project::snapshot::tests::captures_cli_membership_and_eligible_law_overlays -- --exact
+snapshot-dependency	cargo test --locked --offline -p mesh-pkg --lib project::snapshot::tests::frozen_dependency_owner_and_closed_inputs_are_revalidated -- --exact
+snapshot-work-control	cargo test --locked --offline -p mesh-pkg --lib project::snapshot::tests::capture_and_revalidation_share_allowance_and_cancellation -- --exact
+snapshot-diamond	cargo test --locked --offline -p mesh-pkg --lib project::snapshot::tests::discover_saved_path_dependencies_handles_transitive_diamond_and_mutual_cycle -- --exact
+frontend-original	cargo test --locked --offline -p mesh-pkg --lib frontend::tests::frozen_frontend_uses_exact_original_and_path_dependency_inputs -- --exact
+frontend-dep-diagnostic	cargo test --locked --offline -p mesh-pkg --lib frontend::tests::frozen_closed_dependency_diagnostic_keeps_exact_source -- --exact
+frontend-selected-test	cargo test --locked --offline -p mesh-pkg --lib frontend::tests::frozen_test_and_original_are_independent_with_written_spans_and_entry_identity -- --exact
+frontend-registration	cargo test --locked --offline -p mesh-pkg --lib frontend::tests::frozen_frontend_editor_registration_uses_capture_allowance_and_defers_parser -- --exact
+pkg-discovery	cargo test --locked --offline -p mesh-pkg --lib project::tests::test_discover_mesh_files -- --exact
+pkg-path-deps	cargo test --locked --offline -p mesh-pkg --lib project::tests::test_build_project_discovers_path_dependency_modules -- --exact
+pkg-entry	cargo test --locked --offline -p mesh-pkg --lib project::tests::test_build_project_with_entrypoint_override_marks_non_root_entry_without_renaming -- --exact
+pkg-overlay	cargo test --locked --offline -p mesh-pkg --lib frontend::tests::an_editor_reads_its_open_documents_in_place_of_their_files -- --exact
+pkg-test-check	cargo test --locked --offline -p mesh-pkg --lib frontend::tests::a_test_file_is_checked_as_meshc_test_builds_it -- --exact
+pkg-test-map	cargo test --locked --offline -p mesh-pkg --lib frontend::tests::a_test_files_spans_index_it_as_written -- --exact
+pkg-lock	cargo test --locked --offline -p mesh-pkg --lib lockfile::tests::lockfile_round_trip -- --exact
+coverage-owner	cargo test --locked --offline -p meshc --bin meshc editor_diagnostics::tests::source_budget_accounts_for_modules_and_bytes_without_running_more_stages -- --exact
+dependency-coverage-owner	cargo test --locked --offline -p meshc --bin meshc editor_diagnostics::tests::validate_checks_dependency_root_completeness_and_reports_routed_partial_coverage -- --exact
+lsp-path-dep	cargo test --locked --offline -p mesh-lsp --lib analysis::tests::a_path_dependency_analyzes_cleanly -- --exact
+lsp-test-map	cargo test --locked --offline -p mesh-lsp --lib analysis::tests::a_test_file_is_analyzed_as_meshc_test_compiles_it -- --exact
+lsp-generation	cargo test --locked --offline -p mesh-lsp --lib server::tests::completed_deep_result_is_stale_after_law_edit_and_reopen -- --exact
+lsp-lock-ownership	cargo test --locked --offline -p mesh-lsp --lib server::tests::saved_root_lock_and_manifest_watchers_route_by_exact_ownership -- --exact
+lsp-did-save	cargo test --locked --offline -p mesh-lsp --test server did_save_and_root_lock_watch_advance_deep_generation_without_did_change -- --exact
+stdio-frozen-law	cargo test --locked --offline -p meshc --test e2e_lsp lsp_law_only_project_captures_frozen_inputs_and_reports_incomplete_coverage -- --exact --nocapture
+stdio-dependency-route	cargo test --locked --offline -p meshc --test e2e_lsp lsp_path_dependency_overlay_lock_watch_and_did_save_preserve_truthful_partial_status -- --exact --nocapture
+stdio-selected-test	cargo test --locked --offline -p meshc --test e2e_lsp lsp_test_declaration_diagnostics_use_written_source -- --exact --nocapture
+stdio-override-entry	cargo test --locked --offline -p meshc --test e2e_lsp lsp_json_rpc_override_entry_flow -- --exact --nocapture
+stdio-declaration-overlay	cargo test --locked --offline -p meshc --test e2e_lsp lsp_build_declaration_diagnostics_follow_overlay -- --exact --nocapture
+stdio-law-syntax	cargo test --locked --offline -p meshc --test e2e_lsp lsp_law_only_open_reports_incomplete_coverage_without_mesh_queries -- --exact --nocapture
+stdio-cluster-manifest	cargo test --locked --offline -p meshc --test e2e_lsp lsp_fileless_cluster_diagnostic_uses_manifest_and_clears -- --exact --nocapture
+harness-override-layout	cargo test --locked --offline -p meshc --test e2e_lsp override_entry_fixture_supports_override_precedence_layout -- --exact --nocapture
+boot-fixed-scalar	cargo test --locked --offline -p mesh-verify-core --test scalar_reference fixed_scalar_examples -- --exact
+boot-native-model	cargo test --locked --offline -p meshc --test e2e_native_verification native_scalar_model_matches_compiled_machine_arithmetic -- --exact --nocapture
+boot-scalar-audit	cargo test --locked --offline -p meshc --test e2e_scalar_audit native_scalar_laws_and_every_reported_witness_agree_with_compiled_results -- --exact --nocapture
+sc5	cargo test --locked --offline -p meshc --test e2e_performance e2e_performance -- --exact --nocapture
+fmt	cargo fmt --all -- --check
+tooling-dependency	bash -o pipefail -c 'cargo metadata --locked --offline --no-deps --format-version 1 | python3 scripts/tests/ci-tooling-dependencies.test.py'
+lsp-tree	cargo tree --locked --offline -p mesh-lsp -e normal,build --prefix none
+diagnostics-feature	cargo check --locked --offline -p mesh-diagnostics --no-default-features
+final-identity	bash -ec 'git show -s --format="%H %P %s"; sh scripts/verify-meshc-source-version.sh "$CARGO_TARGET_DIR/debug/meshc"; shasum -a 256 "$CARGO_TARGET_DIR/debug/meshc"'
