@@ -1856,8 +1856,11 @@ fn lsp_frontend_worker_publishes_original_type_diagnostic_and_restores_saved_sou
             })
         })
         .collect();
-    let trace = tempfile::tempdir().unwrap();
-    let mut session = LspSession::new(&root, trace.path().to_owned(), "frontend-worker-parity");
+    let mut session = LspSession::new(
+        &root,
+        artifact_dir("frontend-worker-parity"),
+        "frontend-worker-parity",
+    );
     session.request("initialize", json!({"capabilities": {}}));
     session.notify("initialized", json!({}));
     let mut last_generation = 0;
