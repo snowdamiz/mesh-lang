@@ -1,0 +1,155 @@
+name: Hosted ordinary REPL qualification carrier
+
+on:
+  push:
+    branches: [audit/ci-repl-qualification-bff5]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  CARGO_INCREMENTAL: '0'
+  CARGO_BUILD_JOBS: '2'
+  RUST_TEST_THREADS: '1'
+
+jobs:
+  pr116:
+    name: PR 116 current-base affected ordinary qualification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - &carrier-checkout
+        name: Checkout carrier
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          path: carrier
+      - &base-checkout
+        name: Checkout exact base
+        uses: actions/checkout@v7
+        with:
+          ref: bff5fc60ada7400c46da8dc996a519f8d8e90e94
+          persist-credentials: false
+          path: source/base
+      - name: Checkout exact PR 116 candidate
+        uses: actions/checkout@v7
+        with:
+          ref: e1c5e642bdb1c5a09cbd35d9c3107238afbc2bbd
+          persist-credentials: false
+          path: source/candidate
+      - &setup-receipt
+        name: Initialize execution receipt
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/repl-receipt"
+          {
+            printf 'carrier=%s\nrun=%s\nattempt=%s\njob=%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB"
+            df -h "$RUNNER_TEMP"
+            uname -a
+          } > "$RUNNER_TEMP/repl-receipt/setup.txt"
+      - &llvm-cache
+        name: Restore repository LLVM 21 cache (read only)
+        uses: actions/cache/restore@v6
+        id: cache-llvm
+        with:
+          path: ~/llvm
+          key: llvm-21.1.8-v4-x86_64-unknown-linux-gnu
+      - &llvm-install
+        name: Install repository LLVM 21.1.8 (Linux x86_64)
+        if: steps.cache-llvm.outputs.cache-hit != 'true'
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          LLVM_ARCHIVE=LLVM-21.1.8-Linux-X64.tar.xz
+          curl -sSfL --retry 3 --retry-all-errors "https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/$LLVM_ARCHIVE" -o "$LLVM_ARCHIVE"
+          sha256sum "$LLVM_ARCHIVE" >> "$RUNNER_TEMP/repl-receipt/setup.txt"
+          printf '%s  %s\n' b3b7f2801d15d50736acea3c73982994d025b01c2f035b91ae3b49d1b575732b "$LLVM_ARCHIVE" | sha256sum -c - >> "$RUNNER_TEMP/repl-receipt/setup.txt"
+          mkdir -p "$HOME/llvm"
+          tar xf "$LLVM_ARCHIVE" --strip-components=1 -C "$HOME/llvm"
+          rm "$LLVM_ARCHIVE"
+      - &rust-install
+        name: Install repository Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 10
+        with:
+          toolchain: '1.99.0'
+          targets: x86_64-unknown-linux-gnu
+          components: rustfmt
+      - &llvm-config
+        name: Record and configure LLVM
+        shell: bash
+        env:
+          LLVM_CACHE_HIT: ${{ steps.cache-llvm.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          {
+            printf 'LLVM cache hit: %s\n' "$LLVM_CACHE_HIT"
+            "$HOME/llvm/bin/llvm-config" --version
+            "$HOME/llvm/bin/clang" --version
+            "$HOME/llvm/bin/ld.lld" --version
+            sha256sum "$HOME/llvm/bin/llvm-config" "$HOME/llvm/bin/clang" "$HOME/llvm/bin/ld.lld"
+            df -h "$RUNNER_TEMP"
+          } >> "$RUNNER_TEMP/repl-receipt/setup.txt"
+          test "$("$HOME/llvm/bin/llvm-config" --version)" = 21.1.8
+          echo "LLVM_SYS_211_PREFIX=$HOME/llvm" >> "$GITHUB_ENV"
+      - name: Execute fixed ordinary gates for PR 116
+        shell: bash
+        run: python3 -B carrier/scripts/ci-repl-qualification/run.py 116
+      - &finalize
+        name: Hash retained receipts even on failure
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/repl-receipt"
+          cd "$RUNNER_TEMP/repl-receipt"
+          printf '%s\n' "$GITHUB_JOB" > job.txt
+          find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+      - name: Retain PR 116 execution receipts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: pr116-ordinary-e1c5e642-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/repl-receipt/
+          if-no-files-found: error
+          retention-days: 30
+
+  pr118:
+    name: PR 118 fresh serial ten lanes and thirty Boot tests
+    # Give #116 the first runner and a terminal result first. No #116 result is
+    # credited to #118, and #118 still runs after a #116 failure.
+    needs: pr116
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - *carrier-checkout
+      - *base-checkout
+      - name: Checkout exact PR 118 candidate
+        uses: actions/checkout@v7
+        with:
+          ref: 03a7c911665c1cbd0dff35fc314ee9bf189a8bf3
+          persist-credentials: false
+          path: source/candidate
+      - *setup-receipt
+      - *llvm-cache
+      - *llvm-install
+      - *rust-install
+      - *llvm-config
+      - name: Execute fresh fixed ordinary ten-lane qualification for PR 118
+        shell: bash
+        run: python3 -B carrier/scripts/ci-repl-qualification/run.py 118
+      - *finalize
+      - name: Retain PR 118 execution receipts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: pr118-ordinary-03a7c911-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/repl-receipt/
+          if-no-files-found: error
+          retention-days: 30
