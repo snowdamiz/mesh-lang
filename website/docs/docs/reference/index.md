@@ -38,7 +38,9 @@ Standard-library modules need no import. Module blocks cannot reuse file module
 names. Qualified names work in calls, annotations
 (`p :: Geo.Point`), struct literals (`Geo.Point { x: 1, y: 2 }`), constructors
 and constructor patterns (`Shapes.Circle(r)`), and `impl` headers
-(`impl Geo.Describe for Geo.Point`).
+(`impl Geo.Describe for Geo.Point`). Public interfaces do not require an import.
+Mesh skips implicit interface dependencies that would create a module cycle;
+an `impl` of an unavailable interface reports [E0071](/docs/errors/#e0071).
 
 Both import forms also bring the imported module's public structs, sum types
 and their variants, and type aliases into unqualified scope, even if a
@@ -67,7 +69,7 @@ unsupported. See [Modules](/docs/language-basics/#modules).
 | Regex | `~r/pattern/ims`; the pattern may span physical source lines until an unescaped `/`; supported flags are `i`, `m`, and `s` |
 | List | `[one, two]` |
 | Tuple | `(one, two)` |
-| Map | `%{key => value}` |
+| Map | `%{key => value}` (duplicate keys keep the last value) |
 | JSON object | `json { bare_key: expression }` |
 | Struct | `Point { x: 1, y: 2 }` |
 | Struct update | `%{point \| x: 3}` |
@@ -201,9 +203,10 @@ A trailing `do |x| ... end` closure becomes the
 last argument of a call, method call, or pipe step. In the heads of `if`,
 `while`, `case`, and `for`, `do` always opens the body.
 
-Methods on `String`, `Int`, `Float`, `Bytes`, `List`, `Map`, `Set`, or `Range`
-fall back to the matching module function: `xs.contains(x)` is
-`List.contains(xs, x)`. Interface methods take precedence. See [Method-Call Syntax](/docs/language-basics/#method-call-syntax).
+Methods on `String`, `Int`, `Float`, `Bytes`, `List`, `Map`, `Set`, `Range`,
+`Option`, or `Result` fall back to the matching
+module function: `xs.contains(x)` is `List.contains(xs, x)`. Interface methods
+take precedence. See [Method-Call Syntax](/docs/language-basics/#method-call-syntax).
 
 ## Built-in functions
 
@@ -327,6 +330,10 @@ operators. `compare` and `Ord` use IEEE 754 total ordering, including
 signed zeros and NaNs. Conversions to `Int` saturate and turn NaN into `0`.
 See [Integer and Float Arithmetic](/docs/language-basics/#integer-and-float-arithmetic).
 
+Float `%` is truncating remainder (`fmod`), taking the dividend's sign.
+Arithmetic and comparisons do not implicitly mix `Int` and `Float`; convert explicitly
+with `Float.from` or `Int.to_float`.
+
 ## Structs, sum types, and aliases
 
 ```mesh
@@ -417,8 +424,10 @@ fn load() -> Account!AppError do
 end
 ```
 
-`?` unwraps `Some` or `Ok` and returns `None` or `Err` early, converting
-errors through `From` if necessary. See [The Try Operator](/docs/language-basics/#the-try-operator)
+In functions and closures, `?` unwraps `Some` or `Ok` and returns
+`None` or `Err` early, converting errors through `From` if necessary.
+Inside an actor body, `?` unwraps `Some` or `Ok` and continues. On
+`None` or `Err`, it ends the actor normally. See [The Try Operator](/docs/language-basics/#the-try-operator)
 for propagation and explicit handling with `case` or `match`.
 
 `panic(message)` (`String -> Never`) reports the message as an `R0001`

@@ -59,7 +59,11 @@ structs, sum types and their variants, and type aliases unqualified, even
 when they are not named in a selective import. Declare a function `pub` to
 make it importable or callable from another module. A selective import of a
 private function reports E0035. A qualified call to a private function reports
-E0074. Built-in modules such as `List` need no import.
+E0074. Built-in modules such as `List` need no import. Neither do public interfaces
+in other project modules. If an implicit interface dependency would form a
+cycle, Mesh skips it; an `impl` whose interface is then unavailable reports
+[E0071](diagnostics.md#e0071). Move the interface to a module that does not
+depend on the implementing module, or remove the reverse dependency.
 
 The root `main.mpl` is unnamed for ordinary source imports. Both `import Main`
 and `from Main import name` are errors (`E0031`) when they target that entry

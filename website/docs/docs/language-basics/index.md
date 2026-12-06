@@ -172,7 +172,9 @@ let mixed = :notFound
 ```
 
 Atoms support `==`, `!=`, patterns, and map keys.
-They print as names (`"#{:ready}"` is `ready`):
+They print as names (`"#{:ready}"` is `ready`). Both `inspect(:ready)` and `:ready.inspect()` return the quoted name (`"ready"`); `inspect([:ready])` returns `[ready]` and `inspect(Some(:ready))` returns `Some(ready)`.
+
+Atoms work in patterns:
 
 ```mesh
 fn label(status) -> String do
@@ -327,6 +329,10 @@ Operators, from lowest to highest precedence (binary infix operators are left-as
   return overflow as an error instead.
 
 `Float` follows IEEE 754. `0.0 / 0.0` is NaN, `1.0 / 0.0` is infinity, and NaN is unequal to every value, including itself. `Float.to_int`, `Math.floor`, `Math.ceil`, and `Math.round` saturate to the nearest `Int` limit for out-of-range inputs and return `0` for NaN.
+
+Float `%` computes truncating remainder (`fmod`), taking the dividend's sign; a zero divisor or an infinite dividend yields NaN.
+
+Arithmetic and comparisons do not implicitly mix `Int` and `Float` (E0001). Convert explicitly with `Float.from` or `Int.to_float`.
 
 **Float comparison.** The operators `==`, `!=`, `<`, `<=`, `>`, and `>=`
 on two `Float` values retain IEEE semantics: signed zeros are equal, and
@@ -1097,7 +1103,9 @@ end
 
 After a pipe, `?` applies to the entire call. `x |> step1()?` is `(x |> step1())?`. Chain calls as `x |> step1()? |> step2()?`.
 
-The enclosing function must return the same kind of container (`Result` or `Option`). `main` returns Unit, so handle errors there with `case`. Using `?` on a `Result` in a function or closure without a declared return type infers `Result`, so other returns must also be `Ok(...)` or `Err(...)`.
+The enclosing function or closure must return the same kind of container (`Result` or `Option`). `main` returns Unit, so handle errors there with `case`. Using `?` on a `Result` in a function or closure without a declared return type infers `Result`, so other returns must also be `Ok(...)` or `Err(...)`.
+
+Inside an actor body, `?` unwraps `Some` or `Ok` and continues. On `None` or `Err`, it ends the actor normally without running later statements.
 
 For a different enclosing error type, Mesh converts the error through a matching `From<SourceError>` implementation. See [From/Into Conversion](/docs/type-system/#from-into-conversion).
 
@@ -1221,6 +1229,8 @@ Both `import Module` and `from Module import name` also make the module's public
 
 Glob imports are not supported. Private names cannot be imported. A selective import of a private function reports E0035. A qualified call to a private function reports E0074 because private functions are not exported.
 
+Public interfaces from other project modules can be used without an import. Mesh adds an implicit dependency on the interface's module so it can check that module first. If the dependency would create a cycle, Mesh skips the edge. An `impl` whose interface is then unavailable reports E0071 at the interface name. Move the interface to a module that does not depend on the implementing module, or remove the reverse dependency. Cycles made of explicit imports report M0201 instead.
+
 Public function base names, plus all struct, sum type, interface, actor, service, and supervisor names (even private), are project-wide. A public function can be overloaded by arity in its own module, but another module cannot declare a public function with the same base name, even at a different arity. Conflicts report both definitions. Identical structs or sum types in different modules are allowed.
 
 Declare an explicit module with `module...do...end` and export names with `pub`:
@@ -1318,7 +1328,7 @@ end
 
 ### Method-Call Syntax
 
-Call `String`, `Int`, `Float`, `Bytes`, `List`, `Map`, `Set`, and `Range` functions as methods. `value.fn(args)` means `Module.fn(value, args)`:
+Call `String`, `Int`, `Float`, `Bytes`, `List`, `Map`, `Set`, `Range`, `Option`, and `Result` functions as methods. `value.fn(args)` means `Module.fn(value, args)`:
 
 ```mesh
 fn main() do
@@ -1409,7 +1419,7 @@ Keys are bare identifiers, and values are Mesh expressions serialized by type:
 |-----------|-------------|
 | `String`  | `"quoted string"` |
 | `Int`     | `42` (unquoted number) |
-| `Float`   | `3.14` (unquoted) |
+| `Float`   | `3.14` (unquoted); NaN and positive or negative infinity encode as `null` |
 | `Bool`    | `true` / `false` |
 | `nil`     | `null` |
 | `Option<T>` | `null` (None) or the value (Some) |

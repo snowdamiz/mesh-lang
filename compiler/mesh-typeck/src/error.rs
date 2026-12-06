@@ -11,6 +11,13 @@ use rowan::TextRange;
 
 use crate::ty::{Ty, TyVar};
 
+/// The implicit dependency on an interface's module would close a cycle.
+#[derive(Clone, Debug)]
+pub struct InterfaceDependencyCycle {
+    pub module: String,
+    pub interface_module: String,
+}
+
 /// The origin of a type constraint -- where in the source code did we
 /// decide these two types should be equal?
 ///
@@ -491,8 +498,12 @@ pub enum TypeError {
         ty: Ty,
         span: TextRange,
     },
-    /// An `impl` names an interface that does not exist.
-    UnknownInterface { name: String, span: TextRange },
+    /// An `impl` names an interface that is not available.
+    UnknownInterface {
+        name: String,
+        span: TextRange,
+        cycle: Option<InterfaceDependencyCycle>,
+    },
     /// A numeric literal that is malformed or does not fit its type.
     InvalidLiteral { reason: String, span: TextRange },
     /// A malformed static Nat index or index parameter.
@@ -1280,7 +1291,13 @@ impl fmt::Display for TypeError {
                 write!(f, "{kind} `{name}` is defined twice")
             }
             TypeError::UnknownType { name, .. } => write!(f, "unknown type `{name}`"),
-            TypeError::UnknownInterface { name, .. } => write!(f, "unknown interface `{name}`"),
+            TypeError::UnknownInterface { name, cycle, .. } => match cycle {
+                None => write!(f, "unknown interface `{name}`"),
+                Some(InterfaceDependencyCycle { module, interface_module }) => write!(
+                    f,
+                    "interface `{name}` in module `{interface_module}` is unavailable to `{module}`: the implicit interface dependency would create a cycle"
+                ),
+            },
             TypeError::InvalidLiteral { reason, .. } => write!(f, "{reason}"),
             TypeError::InvalidIndex { reason, .. }
             | TypeError::InvalidIndexedType { reason, .. }
