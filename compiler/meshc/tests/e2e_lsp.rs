@@ -1280,7 +1280,7 @@ fn lsp_law_only_project_captures_frozen_inputs_and_reports_incomplete_coverage()
         });
         let message = notice["params"]["message"].as_str().unwrap();
         assert!(message.starts_with(root.to_str().unwrap()));
-        assert!(message.contains("Deep diagnostics incomplete: ordinary source and law inputs captured and revalidated; frontend, MIR and native proof checks not run."));
+        assert!(message.contains("Deep diagnostics incomplete: frozen original-entry file modules registered and source and law inputs revalidated; parsing, graph linking, type checking, MIR and native proof checks not run."));
         message.to_string()
     };
     let first = deep_notice(&mut session);

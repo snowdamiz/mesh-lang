@@ -148,12 +148,32 @@ pub(crate) fn discover_mesh_files_with_work(
     include_test_helpers: bool,
     work: &WorkControl<'_>,
 ) -> Result<Vec<PathBuf>, DiscoveryError<Diagnostic>> {
+    discover_frontend_files(project_root, include_test_helpers, None, work)
+}
+
+pub(crate) fn discover_test_view_with_work(
+    root: &Path,
+    selected: &Path,
+    work: &WorkControl<'_>,
+) -> Result<(Vec<PathBuf>, bool), DiscoveryError<Diagnostic>> {
+    let mut found = false;
+    let files = discover_frontend_files(root, true, Some((selected, &mut found)), work)?;
+    Ok((files, found))
+}
+
+fn discover_frontend_files(
+    root: &Path,
+    include_test_helpers: bool,
+    mut selected_test: Option<(&Path, &mut bool)>,
+    work: &WorkControl<'_>,
+) -> Result<Vec<PathBuf>, DiscoveryError<Diagnostic>> {
     let mut files = Vec::new();
     discover_recursive(
-        project_root,
-        project_root,
+        root,
+        root,
         &mut files,
         include_test_helpers,
+        &mut selected_test,
         work,
     )?;
     work.charge(files.len())?;
@@ -168,6 +188,7 @@ fn discover_recursive(
     dir: &Path,
     files: &mut Vec<PathBuf>,
     include_test_helpers: bool,
+    selected_test: &mut Option<(&Path, &mut bool)>,
     work: &WorkControl<'_>,
 ) -> Result<(), DiscoveryError<Diagnostic>> {
     work.charge(1)?;
@@ -212,12 +233,27 @@ fn discover_recursive(
             if is_package_boundary(&entry_path).map_err(walk_error)? {
                 continue;
             }
-            discover_recursive(root, &entry_path, files, include_test_helpers, work)?;
+            discover_recursive(
+                root,
+                &entry_path,
+                files,
+                include_test_helpers,
+                selected_test,
+                work,
+            )?;
         } else if file_type.is_file()
             && entry_path.extension().and_then(|e| e.to_str()) == Some("mpl")
         {
             // Test DSL files and support fragments belong only to `meshc test`.
-            if name_str.ends_with(".test.mpl") || name_str.ends_with(".test-support.mpl") {
+            if name_str.ends_with(".test.mpl") {
+                if let Some((selected, found)) = selected_test {
+                    if entry_path.strip_prefix(root).ok() == Some(*selected) {
+                        **found = true;
+                    }
+                }
+                continue;
+            }
+            if name_str.ends_with(".test-support.mpl") {
                 continue;
             }
             // Store path relative to root
@@ -489,28 +525,18 @@ pub(crate) fn load_modules_from_package(
             format!("Resolved entrypoint '{}' was not found under project '{}'", entry.display(), project_root.display()),
         ).with_repair("Set [package].entrypoint to an existing .mpl file outside hidden directories, test files, and nested packages."));
     }
-    let mut graph = ModuleGraph::new();
-    let mut module_sources = Vec::new();
-    let mut module_parses = Vec::new();
-
-    for relative_path in &files {
-        let source = read_source(&project_root.join(relative_path))?;
-        let is_entry = Some(relative_path.as_path()) == entry_relative_path;
-        let name = project_module_name(project_root, relative_path)?;
-
-        let parse = mesh_parser::parse(&source);
-        add_file_module(
+    let work = WorkControl::cli();
+    let mut registered = RegisteredModules::default();
+    registered
+        .register_package(
             project_root,
-            &mut graph,
-            name,
-            relative_path.clone(),
-            is_entry,
             None,
-        )?;
-
-        module_sources.push(source);
-        module_parses.push(parse);
-    }
+            &files,
+            entry_relative_path,
+            &work,
+            &|path| read_source(path).map_err(DiscoveryError::from),
+        )
+        .map_err(DiscoveryError::cli)?;
 
     // Phase 1b: Discover declared path and git dependencies and installed
     // package modules under .mesh/packages.
@@ -527,31 +553,26 @@ pub(crate) fn load_modules_from_package(
     package_roots.extend(installed_roots.iter().cloned());
     package_roots.sort();
     package_roots.dedup();
-    let mut dependency_files = Vec::new();
     for package_root in &package_roots {
-        let pkg_files = discover_mesh_files(package_root)?;
-        for relative_path in &pkg_files {
-            if relative_path == Path::new(DEFAULT_ENTRYPOINT) {
-                continue;
-            }
-            let name = project_module_name(package_root, relative_path)?;
-            let full_path = package_root.join(relative_path);
-            let source = read_source(&full_path)?;
-            let parse = mesh_parser::parse(&source);
-            let id = add_file_module(
+        let mut files = discover_mesh_files(package_root)?;
+        files.retain(|path| path != Path::new(DEFAULT_ENTRYPOINT));
+        registered
+            .register_package(
                 project_root,
-                &mut graph,
-                name,
-                full_path,
-                false,
-                Some(package_root.clone()),
-            )?;
-            dependency_files.push((id, package_root.clone(), relative_path.clone()));
-            module_sources.push(source);
-            module_parses.push(parse);
-        }
+                Some(package_root),
+                &files,
+                None,
+                &work,
+                &|path| read_source(path).map_err(DiscoveryError::from),
+            )
+            .map_err(DiscoveryError::cli)?;
     }
 
+    let RegisteredModules {
+        mut graph,
+        mut module_sources,
+        dependency_files,
+    } = registered;
     for extra in native_bindings {
         let name = path_to_module_name(&extra.relative_path).ok_or_else(|| {
             Diagnostic::in_file(
@@ -593,7 +614,6 @@ pub(crate) fn load_modules_from_package(
             ));
         }
         let source = read_source(&extra.path)?;
-        let parse = mesh_parser::parse(&source);
         let local = project_root.join(&extra.relative_path).canonicalize().ok();
         let path = if local.as_ref() == Some(&extra.path) {
             extra.relative_path.clone()
@@ -603,7 +623,6 @@ pub(crate) fn load_modules_from_package(
         let dependency_root = path.is_absolute().then(|| extra.package_root.clone());
         graph.add_package_module(name, path, false, dependency_root);
         module_sources.push(source);
-        module_parses.push(parse);
     }
 
     let direct_path_context_owners = direct_path_context_owners(
@@ -614,9 +633,101 @@ pub(crate) fn load_modules_from_package(
         &installed_roots,
         dependency_files,
     );
-    let mut project = link(project_root, graph, module_sources, module_parses)?;
+    let mut project = parse_and_link(project_root, graph, module_sources)?;
     project.direct_path_context_owners = direct_path_context_owners;
     Ok(project)
+}
+
+/// File registration before the parser and graph linker. Both disk and
+/// frozen callers use the same naming, ordering and dependency identities.
+#[derive(Default)]
+pub(crate) struct RegisteredModules {
+    graph: ModuleGraph,
+    module_sources: Vec<String>,
+    dependency_files: Vec<(ModuleId, PathBuf, PathBuf)>,
+}
+
+impl RegisteredModules {
+    pub(crate) fn register_package(
+        &mut self,
+        project_root: &Path,
+        dependency_root: Option<&Path>,
+        files: &[PathBuf],
+        entry: Option<&Path>,
+        work: &WorkControl<'_>,
+        read: &impl Fn(&Path) -> Result<String, DiscoveryError<Diagnostic>>,
+    ) -> Result<(), DiscoveryError<Diagnostic>> {
+        let package = dependency_root.unwrap_or(project_root);
+        for relative in files {
+            // Reserve the file visit before looking up/copying its input.
+            work.charge(1)?;
+            let absolute = package.join(relative);
+            // The frozen reader reserves the text bytes before copying.
+            let (name, source) = if dependency_root.is_some() {
+                (project_module_name(package, relative)?, read(&absolute)?)
+            } else {
+                let source = read(&absolute)?;
+                (project_module_name(package, relative)?, source)
+            };
+            let path = if dependency_root.is_some() {
+                absolute
+            } else {
+                relative.clone()
+            };
+            let id = add_file_module(
+                project_root,
+                &mut self.graph,
+                name,
+                path,
+                Some(relative.as_path()) == entry,
+                dependency_root.map(Path::to_path_buf),
+            )?;
+            if let Some(owner) = dependency_root {
+                self.dependency_files
+                    .push((id, owner.to_path_buf(), relative.clone()));
+            }
+            self.module_sources.push(source);
+        }
+        work.checkpoint()?;
+        Ok(())
+    }
+
+    /// Only the offline/CLI frontend may enter the currently non-cooperative
+    /// parser, graph linker and contextual-owner construction.
+    pub(crate) fn finish_frozen(
+        self,
+        frozen: &snapshot::FrozenProject,
+    ) -> Result<ProjectData, Diagnostic> {
+        let Self {
+            graph,
+            module_sources,
+            dependency_files,
+        } = self;
+        let discovered = frozen.dependencies();
+        let owners = contextual_owners(
+            frozen.root(),
+            &graph,
+            discovered,
+            &Default::default(),
+            &discovered.packages,
+            dependency_files,
+        );
+        let mut project = parse_and_link(frozen.root(), graph, module_sources)?;
+        project.direct_path_context_owners = owners;
+        Ok(project)
+    }
+}
+
+fn parse_and_link(
+    root: &Path,
+    graph: ModuleGraph,
+    sources: Vec<String>,
+) -> Result<ProjectData, Diagnostic> {
+    let parses = sources
+        .iter()
+        .map(|source| mesh_parser::parse(source))
+        .collect();
+    link(root, graph, sources, parses)
 }
 
 /// Retain authority only for uniquely owned packages reached by the actual
@@ -665,6 +776,24 @@ fn direct_path_context_owners(
             identities.insert(root.clone(), SourcePackageIdentity::from(&manifest));
         }
     }
+    contextual_owners(
+        &local_root,
+        graph,
+        discovered,
+        &installed_roots,
+        &identities,
+        files,
+    )
+}
+
+fn contextual_owners(
+    local_root: &Path,
+    graph: &ModuleGraph,
+    discovered: &crate::manifest::SourceDependencyDiscovery,
+    installed_roots: &std::collections::BTreeSet<PathBuf>,
+    identities: &BTreeMap<PathBuf, crate::manifest::SourcePackageIdentity>,
+    files: Vec<(ModuleId, PathBuf, PathBuf)>,
+) -> HashMap<ModuleId, DirectPathContextOwner> {
     let mut name_counts = BTreeMap::<_, usize>::new();
     for identity in identities.values() {
         *name_counts.entry(identity.name.as_str()).or_default() += 1;

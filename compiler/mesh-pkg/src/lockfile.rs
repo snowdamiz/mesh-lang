@@ -65,10 +65,14 @@ impl Lockfile {
             )
             .with_repair("Restore read access to mesh.lock and rerun the dependency command.")
         })?;
-        toml::from_str(&content).map_err(|error| {
+        Self::from_source(&SourceFile::new(path, content))
+    }
+
+    pub(crate) fn from_source(file: &SourceFile) -> Result<Self, Diagnostic> {
+        toml::from_str(file.text().expect("written lockfile source")).map_err(|error| {
             crate::toml_error(
                 Code::LockfileInvalid,
-                &SourceFile::new(path, content),
+                file,
                 "Failed to parse lockfile",
                 error,
             )

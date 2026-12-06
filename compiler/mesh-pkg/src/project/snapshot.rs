@@ -90,6 +90,24 @@ pub struct FrozenProject {
     entry: Option<PathBuf>,
     pending: BTreeSet<PathBuf>,
     dependencies: manifest::SourceDependencyDiscovery,
+    test: Option<FrozenTest>,
+}
+
+/// The selected saved test and the root's test-helper module membership.
+/// Original-entry membership remains independent in `FrozenProject`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FrozenTest {
+    path: PathBuf,
+    modules: Vec<PathBuf>,
+}
+
+impl FrozenTest {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    pub fn modules(&self) -> &[PathBuf] {
+        &self.modules
+    }
 }
 
 impl FrozenProject {
@@ -98,6 +116,28 @@ impl FrozenProject {
     /// do not infer their absence or use this as an analyzed project.
     pub fn capture(
         root: &Path,
+        overlays: &BTreeMap<PathBuf, Arc<str>>,
+        work: &WorkControl<'_>,
+    ) -> Result<Self, CaptureError> {
+        Self::capture_inner(root, None, overlays, work)
+    }
+
+    /// Capture a saved, selected TestFile as well as the independent original
+    /// project. `test` is relative to the package root; the shared discovery
+    /// walk must actually encounter it. This is the in-memory TestFile
+    /// frontend view, not CLI test staging or test-support fragment merging.
+    pub fn capture_test(
+        root: &Path,
+        test: &Path,
+        overlays: &BTreeMap<PathBuf, Arc<str>>,
+        work: &WorkControl<'_>,
+    ) -> Result<Self, CaptureError> {
+        Self::capture_inner(root, Some(test), overlays, work)
+    }
+
+    fn capture_inner(
+        root: &Path,
+        selected_test: Option<&Path>,
         overlays: &BTreeMap<PathBuf, Arc<str>>,
         work: &WorkControl<'_>,
     ) -> Result<Self, CaptureError> {
@@ -202,6 +242,28 @@ impl FrozenProject {
             }
         }
 
+        let test = if let Some(selected) = selected_test {
+            let (test_modules, found) = super::discover_test_view_with_work(&root, selected, work)?;
+            if !found {
+                return Err(CaptureError::Deferred("selected saved TestFile membership"));
+            }
+            for path in &test_modules {
+                work.charge(1)?;
+                let absolute = root.join(path);
+                if !inputs.contains_key(&absolute) {
+                    inputs.insert(absolute.clone(), read_source(&absolute, overlays, work)?);
+                }
+            }
+            let absolute = root.join(selected);
+            inputs.insert(absolute.clone(), read_source(&absolute, overlays, work)?);
+            Some(FrozenTest {
+                path: selected.to_path_buf(),
+                modules: test_modules,
+            })
+        } else {
+            None
+        };
+
         let mut open_laws = Vec::new();
         for path in overlays.keys() {
             work.charge(64)?;
@@ -251,6 +313,7 @@ impl FrozenProject {
             entry,
             pending,
             dependencies,
+            test,
         })
     }
 
@@ -262,7 +325,12 @@ impl FrozenProject {
         overlays: &BTreeMap<PathBuf, Arc<str>>,
         work: &WorkControl<'_>,
     ) -> Result<(), CaptureError> {
-        let current = Self::capture(&self.root, overlays, work)?;
+        let current = Self::capture_inner(
+            &self.root,
+            self.test.as_ref().map(FrozenTest::path),
+            overlays,
+            work,
+        )?;
         work.charge(self.inputs.len())?;
         // Bytes are charged by recapture; comparison is over the same bounded
         // input set, and revalidation does not replace the original inputs.
@@ -270,6 +338,7 @@ impl FrozenProject {
             && self.modules == current.modules
             && self.laws == current.laws
             && self.entry == current.entry
+            && self.test == current.test
             && self.pending == current.pending
             && self.dependencies.packages == current.dependencies.packages
             && self.dependencies.direct_edges == current.dependencies.direct_edges
@@ -300,7 +369,13 @@ impl FrozenProject {
     pub fn input(&self, absolute: &Path) -> Option<&FrozenSource> {
         self.inputs.get(absolute)
     }
-    /// Open inputs not admitted by the original-entry source/law view.
+    pub fn test(&self) -> Option<&FrozenTest> {
+        self.test.as_ref()
+    }
+    pub(crate) fn dependencies(&self) -> &manifest::SourceDependencyDiscovery {
+        &self.dependencies
+    }
+    /// Open inputs not admitted by the selected source/law/test view.
     pub fn pending(&self) -> &BTreeSet<PathBuf> {
         &self.pending
     }

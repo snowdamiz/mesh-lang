@@ -14,7 +14,7 @@ use std::sync::Arc;
 use crate::autonomous::AutonomousClusterConfig;
 
 /// Represents a parsed mesh.toml manifest file.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Manifest {
     pub package: Package,
     #[serde(default)]
@@ -29,14 +29,14 @@ pub struct Manifest {
 }
 
 /// Optional package-relative directories for law discovery.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VerifyConfig {
     pub law_roots: Option<Vec<String>>,
 }
 
 /// Package metadata from the [package] section of mesh.toml.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Package {
     pub name: String,
     pub version: String,

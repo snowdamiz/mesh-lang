@@ -1,8 +1,9 @@
 //! Read-only source preparation for the language server.
 //!
-//! Only bounded declaration scans and the written law grammar are admitted
-//! here. MIR lowering and mathematical checking do not yet have a cooperative
-//! editor work contract, so they must not be started through this interface.
+//! The existing declaration scans and written law grammar stay on the
+//! foundation path. Deep jobs admit frozen input capture and cooperative file
+//! module registration only. Parsing, linking, type checking, MIR lowering
+//! and mathematical checking must not start in the deep worker yet.
 
 use mesh_common::work_control::{WorkControl, WorkStopped};
 use mesh_diagnostics::SourceFile;
@@ -10,7 +11,7 @@ use mesh_lsp::{
     DeepSnapshot, DeepValidator, SourceCoverage, SourceStop, SourceValidator, SourceWork,
     ValidationOutcome,
 };
-use mesh_pkg::frontend::Analysis;
+use mesh_pkg::frontend::{self, Analysis, FrozenCheckError, FrozenStage, FrozenTarget};
 use mesh_pkg::project::snapshot::{CaptureError, FrozenProject};
 
 pub(crate) struct Validator;
@@ -106,22 +107,39 @@ impl DeepValidator for Validator {
         }
         let captured = (|| {
             let frozen = FrozenProject::capture(&snapshot.root, &overlays, work)?;
+            let frontend = frontend::check_frozen(&frozen, FrozenTarget::Original, work);
+            if let Err(FrozenCheckError::Stopped(reason)) = &frontend {
+                return Err(CaptureError::Stopped(*reason));
+            }
+            // Validate the original read set after the actual shared frontend
+            // work, including a deferred or failed registration.
             frozen.revalidate(&overlays, work)?;
-            Ok(frozen)
+            Ok((frozen, frontend))
         })();
-        let frozen = match captured {
-            Ok(frozen) => frozen,
+        let (frozen, frontend) = match captured {
+            Ok(captured) => captured,
             Err(CaptureError::Stopped(reason)) => return Err(reason),
-            Err(CaptureError::Changed) => return Ok(incomplete_capture("Deep diagnostics incomplete: saved project inputs changed during capture.")),
+            Err(CaptureError::Changed) => return Ok(incomplete_capture("Deep diagnostics incomplete: saved project inputs changed during capture or frontend registration.")),
             Err(CaptureError::Unavailable(_)) => return Ok(incomplete_capture("Deep diagnostics incomplete: saved project inputs unavailable.")),
             Err(CaptureError::Deferred(_)) => return Ok(incomplete_capture("Deep diagnostics incomplete: this project's input mode is not admitted for frozen capture.")),
         };
-        let coverage = if !frozen.pending().is_empty() {
-            "Deep diagnostics incomplete: some open documents are outside the captured original-entry source and law membership; frontend, MIR and native proof checks not run."
-        } else if frozen.modules().len() > 1 {
-            "Deep diagnostics incomplete: saved path dependency inputs captured and revalidated; dependency overlay routing, frontend, MIR and native proof checks not run."
-        } else {
-            "Deep diagnostics incomplete: ordinary source and law inputs captured and revalidated; frontend, MIR and native proof checks not run."
+        let coverage = match frontend {
+            Err(FrozenCheckError::Stopped(reason)) => return Err(reason),
+            Err(FrozenCheckError::Deferred(FrozenStage::ParseAndLink)) => {
+                if !frozen.pending().is_empty() {
+                    "Deep diagnostics incomplete: frozen original-entry file modules registered and inputs revalidated; some open documents are outside captured membership. Parsing, graph linking, type checking, MIR and native proof checks not run."
+                } else if frozen.modules().len() > 1 {
+                    "Deep diagnostics incomplete: frozen original-entry and path dependency file modules registered and inputs revalidated; dependency overlay routing, parsing, graph linking, type checking, MIR and native proof checks not run."
+                } else {
+                    "Deep diagnostics incomplete: frozen original-entry file modules registered and source and law inputs revalidated; parsing, graph linking, type checking, MIR and native proof checks not run."
+                }
+            }
+            Err(FrozenCheckError::Deferred(_)) => "Deep diagnostics incomplete: frozen frontend target not admitted.",
+            // A registration rule may already return a load diagnostic.
+            // Closed and fileless finding ownership is not yet qualified for
+            // deep publication. The foundation owns existing load diagnostics.
+            Ok(frontend) if frontend.analysis.is_none() => "Deep diagnostics incomplete: frozen frontend registration failed; no checked deep analysis or native proof checks.",
+            Ok(_) => "Deep diagnostics incomplete: checked frozen frontend findings are not admitted for deep publication; MIR and native proof checks not run.",
         };
         Ok(incomplete_capture(coverage))
     }
