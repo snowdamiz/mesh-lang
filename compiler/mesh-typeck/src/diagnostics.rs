@@ -1046,9 +1046,17 @@ fn place(error: &TypeError, d: Diagnostic, file: &SourceFile) -> Diagnostic {
             .at(span_of(*span), "invalid literal")
             .with_repair("check the digits and use a number within the range of its type"),
 
-        TypeError::UnknownInterface { span, .. } => d
-            .at(span_of(*span), "no interface has this name")
-            .with_repair("check the spelling, or declare the interface or import its module"),
+        TypeError::UnknownInterface { span, cycle, .. } => match cycle {
+            None => d
+                .at(span_of(*span), "no interface has this name")
+                .with_repair("check the spelling, or declare the interface or import its module"),
+            Some(cycle) => d
+                .at(span_of(*span), "interface's module cannot be checked before this use")
+                .with_repair(format!(
+                    "move the interface to a separate module, or remove the dependency from `{}` back to `{}`",
+                    cycle.interface_module, cycle.module
+                )),
+        },
 
         TypeError::UnknownFieldOwner { span, .. } => d
             .at(span_of(*span), "nothing here fixes the type of this value")

@@ -326,6 +326,9 @@ pub struct ProjectData {
     pub module_sources: Vec<String>,
     /// Parsed AST for each module (indexed by ModuleId.0).
     pub module_parses: Vec<mesh_parser::Parse>,
+    // Interface names whose implicit dependency was skipped to avoid a cycle,
+    // indexed by the using module, then by interface name.
+    skipped_interface_dependencies: HashMap<ModuleId, HashMap<String, ModuleId>>,
     direct_path_context_owners: HashMap<ModuleId, DirectPathContextOwner>,
 }
 
@@ -817,8 +820,8 @@ fn link(
     // Phase 2b: interfaces are visible in the modules checked after the
     // module declaring them, so one that implements another module's
     // `pub interface` (or bounds or calls through it) without importing
-    // that module depends on it too. An edge that would close a cycle is
-    // left out.
+    // that module depends on it too. Remember edges skipped to avoid cycles
+    // for diagnostics, without turning possible uses into errors.
     let mut interface_homes: std::collections::HashMap<String, Vec<ModuleId>> =
         std::collections::HashMap::new();
     for (index, parse) in module_parses.iter().enumerate() {
@@ -835,6 +838,7 @@ fn link(
             }
         }
     }
+    let mut skipped_interface_dependencies = HashMap::new();
     for (index, parse) in module_parses.iter().enumerate() {
         let id = ModuleId(index as u32);
         let root = parse.syntax();
@@ -848,17 +852,29 @@ fn link(
             });
             (token.kind() == SyntaxKind::IDENT && in_use).then(|| token.text().to_string())
         });
-        let mut homes: Vec<ModuleId> = Vec::new();
+        let mut homes: Vec<(ModuleId, Vec<String>)> = Vec::new();
         for name in used {
             if let Some([home]) = interface_homes.get(&name).map(|homes| homes.as_slice()) {
-                if *home != id && !homes.contains(home) {
-                    homes.push(*home);
+                if *home == id {
+                    continue;
+                }
+                if let Some((_, names)) = homes.iter_mut().find(|(id, _)| id == home) {
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                } else {
+                    homes.push((*home, vec![name]));
                 }
             }
         }
-        for home in homes {
+        for (home, names) in homes {
             if !module_reaches(&graph, home, id) {
                 graph.add_dependency(id, home);
+            } else {
+                skipped_interface_dependencies
+                    .entry(id)
+                    .or_insert_with(HashMap::new)
+                    .extend(names.into_iter().map(|name| (name, home)));
             }
         }
     }
@@ -873,6 +889,7 @@ fn link(
         compilation_order,
         module_sources,
         module_parses,
+        skipped_interface_dependencies,
         direct_path_context_owners: HashMap::new(),
     })
 }
@@ -948,6 +965,18 @@ pub fn check_project(project: &ProjectData, test_builtins: bool) -> CheckedProje
         import_ctx.current_module = Some(project.graph.get(id).name.clone());
         import_ctx.test_builtins = test_builtins;
         let mut result = mesh_typeck::check_with_imports(parse, &import_ctx);
+        if let Some(skipped) = project.skipped_interface_dependencies.get(&id) {
+            for error in &mut result.errors {
+                if let mesh_typeck::error::TypeError::UnknownInterface { name, cycle, .. } = error {
+                    if let Some(&home) = skipped.get(name) {
+                        *cycle = Some(mesh_typeck::error::InterfaceDependencyCycle {
+                            module: project.graph.get(id).name.clone(),
+                            interface_module: project.graph.get(home).name.clone(),
+                        });
+                    }
+                }
+            }
+        }
         result.errors.extend(top_level_lets(parse));
         result.errors.extend(top_level_statements(parse));
         exports[idx] = Some(mesh_typeck::collect_exports(parse, &result));
@@ -1972,7 +2001,7 @@ from Baz.Qux import { name1, name2 }
 
     /// Using an interface adds a dependency on the module defining it,
     /// unless that module already depends on the user: a cycle would
-    /// follow, and the order is right already.
+    /// follow. An impl whose interface is unavailable explains the skipped edge.
     #[test]
     fn using_an_interface_adds_no_edge_that_would_close_a_cycle() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1991,6 +2020,108 @@ from Baz.Qux import { name1, name2 }
         let (graph, order) = build_module_graph(root).unwrap();
         let position = |name: &str| order.iter().position(|id| graph.get(*id).name == name);
         assert!(position("Numbers") < position("Greeting"));
+
+        let project = build_project(root).unwrap();
+        let id = project.graph.resolve("Numbers").unwrap().0 as usize;
+        let checked = check_project(&project, false);
+        let file = SourceFile::new(
+            root.join("numbers.mpl"),
+            project.module_sources[id].as_str(),
+        );
+        let diagnostics: Vec<_> = checked.typeck[id].diagnostics(&file).collect();
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        let diagnostic = &diagnostics[0];
+        assert_eq!(diagnostic.code().id(), "E0071");
+        assert_eq!(diagnostic.span(), Some(Span::new(5, 10)));
+        assert!(
+            diagnostic
+                .message()
+                .contains("implicit interface dependency"),
+            "{diagnostic:?}"
+        );
+        assert!(diagnostic.message().contains("cycle"), "{diagnostic:?}");
+        assert!(diagnostic.message().contains("Greeting"), "{diagnostic:?}");
+        assert!(diagnostic.message().contains("Numbers"), "{diagnostic:?}");
+    }
+
+    #[test]
+    fn interfaces_from_one_home_explain_the_transitive_reverse_dependency() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("greeting.mpl"),
+            "import Intermediate\npub interface Greet do\n  fn greet(self) -> String\nend\npub interface Label do\n  fn label(self) -> String\nend\n",
+        )
+        .unwrap();
+        fs::write(root.join("intermediate.mpl"), "import Numbers\n").unwrap();
+        let numbers = "impl Greet for Int do\n  fn greet(self) -> String = \"hi\"\nend\nimpl Label for Int do\n  fn label(self) -> String = \"label\"\nend\n";
+        fs::write(root.join("numbers.mpl"), numbers).unwrap();
+        fs::write(root.join("main.mpl"), "fn main() do nil end\n").unwrap();
+        let project = build_project(root).unwrap();
+        let checked = check_project(&project, false);
+        let id = project.graph.resolve("Numbers").unwrap().0 as usize;
+        let file = SourceFile::new(root.join("numbers.mpl"), numbers);
+        let diagnostics: Vec<_> = checked.typeck[id].diagnostics(&file).collect();
+        assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+        for name in ["Greet", "Label"] {
+            let diagnostic = diagnostics
+                .iter()
+                .find(|diagnostic| diagnostic.message().contains(&format!("`{name}`")))
+                .unwrap();
+            assert_eq!(diagnostic.code().id(), "E0071");
+            let span = diagnostic.span().unwrap();
+            assert_eq!(&numbers[span.start as usize..span.end as usize], name);
+            assert!(
+                diagnostic
+                    .message()
+                    .contains("implicit interface dependency would create a cycle"),
+                "{diagnostic:?}"
+            );
+            assert!(diagnostic.message().contains("Greeting"), "{diagnostic:?}");
+            assert!(diagnostic.message().contains("Numbers"), "{diagnostic:?}");
+        }
+    }
+
+    #[test]
+    fn mutually_used_interfaces_diagnose_only_the_unavailable_interface() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("alpha.mpl"),
+            "pub interface First do\n  fn first(self) -> String\nend\nimpl Second for Int do\n  fn second(self) -> String = \"two\"\nend\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("beta.mpl"),
+            "pub interface Second do\n  fn second(self) -> String\nend\nimpl First for Int do\n  fn first(self) -> String = \"one\"\nend\n",
+        )
+        .unwrap();
+        fs::write(root.join("main.mpl"), "fn main() do nil end\n").unwrap();
+        let project = build_project(root).unwrap();
+        let checked = check_project(&project, false);
+        let errors: Vec<_> = checked
+            .typeck
+            .iter()
+            .flat_map(|result| &result.errors)
+            .collect();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let mesh_typeck::error::TypeError::UnknownInterface {
+            name,
+            cycle: Some(cycle),
+            ..
+        } = errors[0]
+        else {
+            panic!("expected an unavailable interface due to a cycle: {errors:?}");
+        };
+        // Either edge may be chosen by the existing ordering; only the
+        // skipped edge should be diagnosed, not an explicit import cycle.
+        assert!(
+            (name == "First" && cycle.module == "Beta" && cycle.interface_module == "Alpha")
+                || (name == "Second"
+                    && cycle.module == "Alpha"
+                    && cycle.interface_module == "Beta"),
+            "{errors:?}"
+        );
     }
 
     #[test]

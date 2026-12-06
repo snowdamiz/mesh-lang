@@ -1903,6 +1903,10 @@ fn e2e_multi_file_nested_modules() {
 /// Helper: compile a multi-file Mesh project (Vec of (relative_path, source)) and run
 /// the resulting binary, returning stdout.
 fn compile_multifile_and_run(files: &[(&str, &str)]) -> String {
+    compile_multifile_and_run_with_args(files, &[])
+}
+
+fn compile_multifile_and_run_with_args(files: &[(&str, &str)], args: &[&str]) -> String {
     let temp_dir = tempfile::tempdir().expect("failed to create temp dir");
     let project_dir = temp_dir.path().join("project");
 
@@ -1917,6 +1921,7 @@ fn compile_multifile_and_run(files: &[(&str, &str)]) -> String {
     let meshc = find_meshc();
     let output = Command::new(&meshc)
         .args(["build", project_dir.to_str().unwrap()])
+        .args(args)
         .output()
         .expect("failed to invoke meshc");
 
@@ -8774,11 +8779,104 @@ fn main() do
   println("#{total(Sq { s: 3 })}")
 end
 "##;
-    let output = compile_multifile_and_run(&[("shapes.mpl", shapes), ("main.mpl", main)]);
-    assert_eq!(output, "9\n");
-    let main = format!("from Shapes import Shape\n\n{main}");
-    let output = compile_multifile_and_run(&[("shapes.mpl", shapes), ("main.mpl", &main)]);
-    assert_eq!(output, "9\n");
+    let explicit = format!("from Shapes import Shape\n\n{main}");
+    for level in ["0", "2"] {
+        for source in [main, explicit.as_str()] {
+            let output = compile_multifile_and_run_with_args(
+                &[("shapes.mpl", shapes), ("main.mpl", source)],
+                &["--opt-level", level],
+            );
+            assert_eq!(output, "9\n", "opt level {level}: {source}");
+        }
+    }
+}
+
+#[test]
+fn e2e_implicit_interface_dependency_cycle_diagnostic() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path();
+    let numbers = "impl Greet for Int do\n  fn greet(self) -> String = \"number\"\nend\n";
+    std::fs::write(project.join("main.mpl"), "fn main() do nil end\n").unwrap();
+    std::fs::write(
+        project.join("greeting.mpl"),
+        "import Numbers\npub interface Greet do\n  fn greet(self) -> String\nend\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("numbers.mpl"), numbers).unwrap();
+
+    let check = |project: &Path| {
+        let output = Command::new(find_meshc())
+            .args(["check", "--json"])
+            .arg(project)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let diagnostics = check(project);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    let diagnostic = &diagnostics[0];
+    assert_eq!(diagnostic["code"], "E0071");
+    assert!(diagnostic["file"]
+        .as_str()
+        .unwrap()
+        .ends_with("numbers.mpl"));
+    assert_eq!(diagnostic["line"], 1);
+    assert_eq!(diagnostic["col"], 6);
+    assert_eq!(diagnostic["spans"][0]["start"], 5);
+    assert_eq!(diagnostic["spans"][0]["end"], 10);
+    let message = diagnostic["message"].as_str().unwrap();
+    for part in [
+        "Greet",
+        "Greeting",
+        "Numbers",
+        "implicit interface dependency",
+        "cycle",
+    ] {
+        assert!(message.contains(part), "{diagnostic}");
+    }
+    assert!(
+        diagnostic["fix"]
+            .as_str()
+            .unwrap()
+            .contains("move the interface"),
+        "{diagnostic}"
+    );
+
+    let build = Command::new(find_meshc())
+        .arg("build")
+        .arg(project)
+        .output()
+        .unwrap();
+    assert_eq!(build.status.code(), Some(1), "{build:?}");
+    let stderr = String::from_utf8(build.stderr).unwrap();
+    assert!(stderr.contains("[E0071] Error: interface `Greet` in module `Greeting` is unavailable to `Numbers`: the implicit interface dependency would create a cycle"), "{stderr}");
+
+    // A misspelling is still an ordinary unknown-interface error.
+    std::fs::write(
+        project.join("numbers.mpl"),
+        numbers.replace("Greet", "Gret"),
+    )
+    .unwrap();
+    let diagnostics = check(project);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0]["code"], "E0071");
+    assert_eq!(diagnostics[0]["message"], "unknown interface `Gret`");
+
+    // An explicit reverse import creates an actual import cycle, not E0071.
+    std::fs::write(
+        project.join("numbers.mpl"),
+        format!("import Greeting\n{numbers}"),
+    )
+    .unwrap();
+    let diagnostics = check(project);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0]["code"], "M0201");
 }
 
 #[test]
@@ -9111,5 +9209,63 @@ end
     assert!(
         err.contains("Module `Shapes` is private to 'geo.mpl'"),
         "{err}"
+    );
+}
+
+#[test]
+fn family7_cross_module_result_map_err_and_try() {
+    let output = compile_multifile_and_run(&[
+        (
+            "source.mpl",
+            include_str!("../../../tests/e2e/family7/import-map-tag/source.mpl"),
+        ),
+        (
+            "main.mpl",
+            include_str!("../../../tests/e2e/family7/import-map-tag/main.mpl"),
+        ),
+    ]);
+    assert_eq!(output, "explicit reached\nok:8\ncombinator reached\nok:8\nunavailable\nunavailable\nbad input\nbad input\n");
+}
+
+#[test]
+fn e2e_family6_cross_module_generic_tuple_and_computed_index() {
+    let output = compile_multifile_and_run(&[
+        (
+            "helpers.mpl",
+            r##"pub fn pair(s :: String, n :: Int) -> (String,Int) do
+  (s,n)
+end
+pub fn label(p :: (String,Int)) -> String do
+  "#{Tuple.first(p)}:#{Tuple.second(p)}"
+end
+pub fn head(p) do
+  Tuple.first(p)
+end
+"##,
+        ),
+        (
+            "main.mpl",
+            r##"from Helpers import label, pair, head
+fn main() do
+  let v = pair("é", 7)
+  println("VR-TUPLE-POSITION|#{Tuple.nth(v,0)}|#{Tuple.second(v)}")
+  println("VR-TUPLE-GENERIC|#{head(v)}|#{head((8,false))}")
+  println("VR-STR-DISPLAY|#{label(v)}")
+  let i = 1 + 0
+  let t = ("a","b")
+  let got :: String = Tuple.nth(t,i)
+  println("VR-TUPLE-COMPUTED|#{got}")
+end
+"##,
+        ),
+    ]);
+    assert_eq!(
+        output,
+        concat!(
+            "VR-TUPLE-POSITION|é|7\n",
+            "VR-TUPLE-GENERIC|é|8\n",
+            "VR-STR-DISPLAY|é:7\n",
+            "VR-TUPLE-COMPUTED|b\n",
+        )
     );
 }
