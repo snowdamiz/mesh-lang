@@ -604,9 +604,11 @@ fn dispatch(cli: Cli, reporter: &mut Reporter) -> Result<(), Failed> {
             let rt = tokio::runtime::Runtime::new()
                 .map_err(|e| Diagnostic::internal(format!("Failed to create tokio runtime: {e}")))
                 .reported(reporter)?;
-            rt.block_on(mesh_lsp::run_server_with_validator(std::sync::Arc::new(
-                editor_diagnostics::Validator,
-            )));
+            let validator = std::sync::Arc::new(editor_diagnostics::Validator);
+            rt.block_on(mesh_lsp::run_server_with_validators(
+                validator.clone(),
+                validator,
+            ));
             // Its stdin read cannot be cancelled: do not wait for it.
             rt.shutdown_background();
             Ok(())

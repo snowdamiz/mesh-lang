@@ -4,8 +4,12 @@
 //! here. MIR lowering and mathematical checking do not yet have a cooperative
 //! editor work contract, so they must not be started through this interface.
 
+use mesh_common::work_control::{WorkControl, WorkStopped};
 use mesh_diagnostics::SourceFile;
-use mesh_lsp::{SourceCoverage, SourceStop, SourceValidator, SourceWork, ValidationOutcome};
+use mesh_lsp::{
+    DeepSnapshot, DeepValidator, SourceCoverage, SourceStop, SourceValidator, SourceWork,
+    ValidationOutcome,
+};
 use mesh_pkg::frontend::Analysis;
 
 pub(crate) struct Validator;
@@ -74,6 +78,24 @@ impl SourceValidator for Validator {
             diagnostics,
             coverage: SourceCoverage::Partial("Written law syntax checked. Standalone law discovery, binding and native verification not run in editor."),
         }
+    }
+}
+
+// Admission and capture now use the project worker. Neither the existing
+// declaration scan nor the law parser is cooperatively controlled internally.
+// Keep those foundation diagnostics on their existing path; do not pretend
+// that a checkpoint around either scan makes it a cancellable deep stage.
+impl DeepValidator for Validator {
+    fn validate(
+        &self,
+        _: &DeepSnapshot,
+        work: &WorkControl<'_>,
+    ) -> Result<ValidationOutcome, WorkStopped> {
+        work.checkpoint()?;
+        Ok(ValidationOutcome {
+            diagnostics: vec![],
+            coverage: SourceCoverage::Partial("Deep diagnostics incomplete: open overlays captured; frozen saved inputs, MIR and native proof checks not run."),
+        })
     }
 }
 

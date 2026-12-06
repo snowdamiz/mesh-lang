@@ -22,6 +22,7 @@ use tower_lsp::jsonrpc::Result;
 use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer};
 
+use mesh_common::work_control::{WorkControl, WorkStopped};
 use mesh_diagnostics::SourceFile;
 use mesh_parser::ast::item::ImplDef;
 use mesh_parser::ast::AstNode;
@@ -29,6 +30,7 @@ use mesh_parser::SyntaxKind;
 use mesh_parser::SyntaxNode;
 
 use crate::analysis::{self, AnalysisResult, DocumentKind};
+use crate::deep::{DeepResult, DeepScheduler, DeepSnapshot, DeepValidator, Intent, OpenSource};
 use crate::diagnostics::{self, PublishedDiagnostic};
 use crate::syntax::name_child_text;
 use crate::{SourceCoverage, SourceValidator};
@@ -36,13 +38,14 @@ use crate::{SourceCoverage, SourceValidator};
 /// Per-document state stored in the server.
 struct DocumentState {
     /// The latest source text.
-    source: String,
+    source: Arc<str>,
     /// Which edit `source` is; see [`Documents::edit`].
     revision: u64,
     version: i32,
     text_generation: u64,
     kind: DocumentKind,
     path: Option<PathBuf>,
+    deep_root: Option<PathBuf>,
     scope: DiagnosticScope,
     owner: AnalysisOwner,
     /// The analysis of the latest text analyzed: of an older text while an
@@ -57,6 +60,9 @@ struct Documents {
     diagnostics: HashMap<DiagnosticScope, ScopeDiagnostics>,
     last_revision: u64,
     last_generation: u64,
+    last_deep_generation: u64,
+    deep_generations: HashMap<PathBuf, u64>,
+    stopped: bool,
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -94,8 +100,14 @@ struct OwnerDiagnostics {
 struct ScopeDiagnostics {
     entry: Option<Url>,
     owners: HashMap<AnalysisOwner, OwnerDiagnostics>,
+    deep: Option<DeepDiagnostics>,
     sent: HashMap<Url, Publication>,
     force: HashSet<Url>,
+    by_uri: HashMap<Url, Vec<PublishedDiagnostic>>,
+}
+
+struct DeepDiagnostics {
+    root: PathBuf,
     by_uri: HashMap<Url, Vec<PublishedDiagnostic>>,
 }
 
@@ -169,6 +181,9 @@ impl ScopeDiagnostics {
                 uris.extend(owner.preparation.keys().cloned());
             }
         }
+        if let Some(deep) = &self.deep {
+            uris.extend(deep.by_uri.keys().cloned());
+        }
         let mut next = HashMap::with_capacity(uris.len());
         let mut owners: Vec<_> = self.owners.iter().collect();
         owners.sort_unstable_by(|(a, _), (b, _)| owner_sort_key(a).cmp(&owner_sort_key(b)));
@@ -192,6 +207,16 @@ impl ScopeDiagnostics {
                         {
                             combined.push(diagnostic.clone());
                         }
+                    }
+                }
+            }
+            if let Some(deep) = self.deep.as_ref().and_then(|deep| deep.by_uri.get(&uri)) {
+                for diagnostic in deep {
+                    if !combined
+                        .iter()
+                        .any(|existing| existing.lsp == diagnostic.lsp)
+                    {
+                        combined.push(diagnostic.clone());
                     }
                 }
             }
@@ -297,10 +322,11 @@ impl Documents {
         source: String,
         language_id: &str,
     ) -> Vec<Pending> {
-        if self
-            .open
-            .get(uri)
-            .is_some_and(|state| version <= state.version)
+        if self.stopped
+            || self
+                .open
+                .get(uri)
+                .is_some_and(|state| version <= state.version)
         {
             return vec![];
         }
@@ -309,16 +335,14 @@ impl Documents {
         let state = self.open.entry(uri.clone()).or_insert_with(|| {
             let path = analysis::canonical_file_path(uri.as_str());
             let kind = DocumentKind::from_document(language_id, path.as_deref());
+            let deep_root = path.as_deref().and_then(analysis::find_project_root);
             let (scope, owner) = if kind == DocumentKind::Law {
                 (
                     DiagnosticScope::Loose(uri.clone()),
                     AnalysisOwner::Law(uri.clone()),
                 )
             } else {
-                match path
-                    .as_deref()
-                    .and_then(|path| analysis::find_project_root(path).map(|root| (root, path)))
-                {
+                match deep_root.clone().zip(path.as_deref()) {
                     Some((root, path)) => {
                         let owner = match analysis::project_role(&root, path) {
                             analysis::ProjectRole::Project => AnalysisOwner::Project,
@@ -335,18 +359,19 @@ impl Documents {
                 }
             };
             DocumentState {
-                source: String::new(),
+                source: Arc::from(""),
                 revision: 0,
                 version,
                 text_generation: generation,
                 kind,
                 path,
+                deep_root,
                 scope,
                 owner,
                 analysis: None,
             }
         });
-        state.source = source;
+        state.source = Arc::from(source);
         state.version = version;
         state.text_generation = generation;
         let scope = state.scope.clone();
@@ -373,7 +398,7 @@ impl Documents {
         let cancelled = owner_state.cancelled.clone();
         owner_state.revision = revision;
         owner_state.queued_generation = generation;
-        let source = state.source.clone();
+        let source = state.source.to_string();
         let kind = state.kind;
         let mut open: Vec<_> = self.open.iter().collect();
         open.sort_unstable_by_key(|(_, state)| state.revision);
@@ -392,7 +417,7 @@ impl Documents {
             open_documents: open
                 .into_iter()
                 .filter(|(_, state)| state.kind == DocumentKind::Mesh)
-                .map(|(uri, state)| (uri.to_string(), state.source.clone()))
+                .map(|(uri, state)| (uri.to_string(), state.source.to_string()))
                 .collect(),
         }
     }
@@ -405,7 +430,7 @@ impl Documents {
                     || path.file_name().is_some_and(|name| name == "mesh.toml")
             })
             .collect();
-        if paths.is_empty() {
+        if self.stopped || paths.is_empty() {
             return vec![];
         }
         let mut owners = HashSet::new();
@@ -460,7 +485,7 @@ impl Documents {
     }
 
     fn is_current(&self, pending: &Pending) -> bool {
-        if pending.cancelled.load(Ordering::Relaxed) {
+        if self.stopped || pending.cancelled.load(Ordering::Relaxed) {
             return false;
         }
         let Some(state) = self
@@ -522,7 +547,163 @@ impl Documents {
             .collect()
     }
 
+    /// Deep ownership is project-wide even when the only open document
+    /// has its own independent law syntax scope.
+    fn affected_deep_roots(&self, paths: &[PathBuf]) -> Vec<PathBuf> {
+        let mut roots = HashSet::new();
+        for state in self.open.values() {
+            let Some(root) = &state.deep_root else {
+                continue;
+            };
+            let known = self
+                .diagnostics
+                .get(&state.scope)
+                .and_then(|scope| scope.owners.get(&state.owner));
+            if paths.iter().any(|path| {
+                path.starts_with(root)
+                    || known.is_some_and(|owner| {
+                        owner
+                            .dependency_roots
+                            .iter()
+                            .any(|dep| path.starts_with(dep))
+                    })
+            }) {
+                roots.insert(root.clone());
+            }
+        }
+        let mut roots: Vec<_> = roots.into_iter().collect();
+        roots.sort();
+        roots
+    }
+
+    fn invalidate_deep(&mut self, roots: &[PathBuf]) -> Vec<DiagnosticScope> {
+        let mut changed = Vec::new();
+        for (key, scope) in &mut self.diagnostics {
+            if scope
+                .deep
+                .as_ref()
+                .is_some_and(|deep| roots.contains(&deep.root))
+            {
+                scope.deep = None;
+                scope.recompute_effective(key);
+                changed.push(key.clone());
+            }
+        }
+        for root in roots {
+            self.deep_generations.remove(root);
+        }
+        changed
+    }
+
+    fn next_deep_intent(&mut self, root: PathBuf) -> Option<Intent> {
+        if self.stopped
+            || !self
+                .open
+                .values()
+                .any(|state| state.deep_root.as_ref() == Some(&root))
+        {
+            return None;
+        }
+        self.last_deep_generation += 1;
+        let generation = self.last_deep_generation;
+        self.deep_generations.insert(root.clone(), generation);
+        Some(Intent { root, generation })
+    }
+
+    fn current_deep(&self, intent: &Intent) -> bool {
+        !self.stopped && self.deep_generations.get(&intent.root) == Some(&intent.generation)
+    }
+
+    fn capture_deep(
+        &self,
+        intent: &Intent,
+        work: &WorkControl<'_>,
+    ) -> std::result::Result<DeepSnapshot, WorkStopped> {
+        if !self.current_deep(intent) {
+            return Err(WorkStopped::Cancelled);
+        }
+        let mut overlays = Vec::new();
+        for (uri, state) in &self.open {
+            work.charge(1)?;
+            if state.deep_root.as_ref() != Some(&intent.root) {
+                continue;
+            }
+            let Some(path) = &state.path else { continue };
+            work.charge(state.source.len())?;
+            overlays.push(OpenSource {
+                uri: uri.clone(),
+                path: path.clone(),
+                version: state.version,
+                text_generation: state.text_generation,
+                kind: state.kind,
+                text: state.source.clone(),
+            });
+        }
+        // Capture only bounded immutable references under the documents lock.
+        work.checkpoint()?;
+        Ok(DeepSnapshot {
+            root: intent.root.clone(),
+            generation: intent.generation,
+            overlays,
+        })
+    }
+
+    fn finish_deep(&mut self, intent: &Intent, result: DeepResult) -> Option<Vec<Publication>> {
+        if !self.current_deep(intent) || result.coverage == SourceCoverage::Cancelled {
+            return None;
+        }
+        let mut changed = self.invalidate_deep(std::slice::from_ref(&intent.root));
+        // Keep this generation current until the next editor invalidation.
+        self.deep_generations
+            .insert(intent.root.clone(), intent.generation);
+        for (uri, diagnostics) in result.diagnostics {
+            let Some(state) = self.open.get(&uri) else {
+                continue;
+            };
+            if state.deep_root.as_ref() != Some(&intent.root) {
+                continue;
+            }
+            let key = &state.scope;
+            let scope = self
+                .diagnostics
+                .get_mut(key)
+                .expect("open diagnostic scope");
+            scope
+                .deep
+                .get_or_insert_with(|| DeepDiagnostics {
+                    root: intent.root.clone(),
+                    by_uri: HashMap::new(),
+                })
+                .by_uri
+                .insert(uri, diagnostics);
+            if !changed.contains(key) {
+                changed.push(key.clone());
+            }
+        }
+        let mut updates = Vec::new();
+        for key in changed {
+            self.diagnostics
+                .get_mut(&key)
+                .unwrap()
+                .recompute_effective(&key);
+            updates.extend(self.flush_publications(&key));
+        }
+        Some(updates)
+    }
+
+    fn flush_deep_clears(&mut self, changed: Vec<DiagnosticScope>) -> Vec<Publication> {
+        changed
+            .into_iter()
+            .filter(|key| self.diagnostics.contains_key(key))
+            .collect::<Vec<_>>()
+            .iter()
+            .flat_map(|key| self.flush_publications(key))
+            .collect()
+    }
+
     fn cancel_all(&mut self) {
+        self.stopped = true;
+        self.deep_generations.clear();
         for scope in self.diagnostics.values() {
             for owner in scope.owners.values() {
                 owner.cancelled.store(true, Ordering::Relaxed);
@@ -592,6 +773,9 @@ impl Documents {
         pending: &Pending,
         analysis: AnalysisResult,
     ) -> Option<(Vec<Publication>, Vec<Pending>)> {
+        if self.stopped {
+            return None;
+        }
         let state = self
             .open
             .get_mut(&pending.uri)
@@ -880,11 +1064,12 @@ async fn analyze(
 pub struct MeshBackend {
     /// The LSP client used to send notifications (e.g., publishDiagnostics).
     client: Client,
-    documents: Mutex<Documents>,
+    documents: Arc<Mutex<Documents>>,
     /// Held from finding an analysis current until its diagnostics are
     /// sent, so that an older text's cannot be sent after a newer one's.
-    publishing: tokio::sync::Mutex<()>,
+    publishing: Arc<tokio::sync::Mutex<()>>,
     validator: Option<Arc<dyn SourceValidator>>,
+    deep: Option<DeepScheduler>,
 }
 
 impl MeshBackend {
@@ -897,11 +1082,101 @@ impl MeshBackend {
         client: Client,
         validator: Option<Arc<dyn SourceValidator>>,
     ) -> Self {
+        Self::with_validators(client, validator, None)
+    }
+
+    pub fn with_validators(
+        client: Client,
+        validator: Option<Arc<dyn SourceValidator>>,
+        deep_validator: Option<Arc<dyn DeepValidator>>,
+    ) -> Self {
+        let documents = Arc::new(Mutex::new(Documents::default()));
+        let deep = deep_validator.map(|validator| {
+            let documents = documents.clone();
+            DeepScheduler::new(move |intent, work| {
+                let mut snapshot = documents.lock().unwrap().capture_deep(intent, work)?;
+                snapshot
+                    .overlays
+                    .sort_by(|a, b| a.uri.as_str().cmp(b.uri.as_str()));
+                work.checkpoint()?;
+                crate::deep::validate_snapshot(&snapshot, validator.as_ref(), work)
+            })
+        });
         Self {
             client,
-            documents: Mutex::new(Documents::default()),
-            publishing: tokio::sync::Mutex::new(()),
+            documents,
+            publishing: Arc::new(tokio::sync::Mutex::new(())),
             validator,
+            deep,
+        }
+    }
+
+    /// Invalidate before publishing any frontend update, and admit only a
+    /// generation token. The single worker captures overlays after debounce.
+    fn invalidate_deep(
+        &self,
+        documents: &mut Documents,
+        roots: &[PathBuf],
+    ) -> Vec<DiagnosticScope> {
+        let Some(deep) = &self.deep else {
+            return vec![];
+        };
+        for root in roots {
+            deep.invalidate(root);
+        }
+        documents.invalidate_deep(roots)
+    }
+
+    fn schedule_deep(&self, documents: &mut Documents, roots: Vec<PathBuf>) {
+        let Some(deep) = &self.deep else { return };
+        for root in roots {
+            let Some(intent) = documents.next_deep_intent(root) else {
+                continue;
+            };
+            let receiver = deep.submit(intent.clone());
+            let documents = self.documents.clone();
+            let publishing = self.publishing.clone();
+            let client = self.client.clone();
+            // A displaced pending sender closes immediately. Deep work and
+            // its publication never occupy the frontend notification handler.
+            tokio::spawn(async move {
+                let result = match receiver {
+                    Some(receiver) => match receiver.await {
+                        Ok(result) => result,
+                        Err(_) => return,
+                    },
+                    None => DeepResult::incomplete(SourceCoverage::Partial(
+                        "Deep diagnostics deferred: project ready queue is full.",
+                    )),
+                };
+                let _publishing = publishing.lock().await;
+                let (updates, coverage) = {
+                    let mut documents = documents.lock().unwrap();
+                    // Both publication and document-lock wait are included
+                    // in the admitted job's final deadline validation.
+                    let result = result.before_publication();
+                    let coverage = result.coverage;
+                    (documents.finish_deep(&intent, result), coverage)
+                };
+                let Some(updates) = updates else { return };
+                for update in updates {
+                    client
+                        .publish_diagnostics(update.uri, update.diagnostics, update.version)
+                        .await;
+                }
+                if let Some(notice) = coverage.notice() {
+                    client
+                        .log_message(
+                            MessageType::INFO,
+                            format!(
+                                "{} (deep generation {}): {notice}",
+                                intent.root.display(),
+                                intent.generation,
+                            ),
+                        )
+                        .await;
+                }
+            });
         }
     }
 
@@ -910,10 +1185,25 @@ impl MeshBackend {
     async fn analyze_and_publish(&self, uri: Url, version: i32, source: String, language_id: &str) {
         let pending = {
             let _publishing = self.publishing.lock().await;
-            self.documents
-                .lock()
-                .unwrap()
-                .edit_document(&uri, version, source, language_id)
+            let (pending, clears) = {
+                let mut documents = self.documents.lock().unwrap();
+                let pending = documents.edit_document(&uri, version, source, language_id);
+                let mut clears = vec![];
+                if !pending.is_empty() && self.deep.is_some() {
+                    let roots = documents
+                        .open
+                        .get(&uri)
+                        .and_then(|state| state.path.as_ref())
+                        .map(|path| documents.affected_deep_roots(std::slice::from_ref(path)))
+                        .unwrap_or_default();
+                    let changed = self.invalidate_deep(&mut documents, &roots);
+                    self.schedule_deep(&mut documents, roots);
+                    clears = documents.flush_deep_clears(changed);
+                }
+                (pending, clears)
+            };
+            self.publish(clears).await;
+            pending
         };
         self.publish_analyses(pending).await;
     }
@@ -963,6 +1253,15 @@ impl MeshBackend {
     }
 }
 
+impl Drop for MeshBackend {
+    fn drop(&mut self) {
+        self.documents.lock().unwrap().cancel_all();
+        if let Some(deep) = &self.deep {
+            deep.shutdown();
+        }
+    }
+}
+
 #[tower_lsp::async_trait]
 impl LanguageServer for MeshBackend {
     async fn initialize(&self, _: InitializeParams) -> Result<InitializeResult> {
@@ -1006,6 +1305,9 @@ impl LanguageServer for MeshBackend {
     async fn shutdown(&self) -> Result<()> {
         let _publishing = self.publishing.lock().await;
         self.documents.lock().unwrap().cancel_all();
+        if let Some(deep) = &self.deep {
+            deep.shutdown();
+        }
         Ok(())
     }
 
@@ -1038,7 +1340,28 @@ impl LanguageServer for MeshBackend {
             .collect::<Vec<_>>();
         let pending = {
             let _publishing = self.publishing.lock().await;
-            self.documents.lock().unwrap().watched(&paths)
+            let (pending, clears) = {
+                let mut documents = self.documents.lock().unwrap();
+                let pending = documents.watched(&paths);
+                let mut clears = vec![];
+                if self.deep.is_some() {
+                    let relevant: Vec<_> = paths
+                        .into_iter()
+                        .filter(|path| {
+                            path.extension()
+                                .is_some_and(|ext| ext == "mpl" || ext == "law")
+                                || path.file_name().is_some_and(|name| name == "mesh.toml")
+                        })
+                        .collect();
+                    let roots = documents.affected_deep_roots(&relevant);
+                    let changed = self.invalidate_deep(&mut documents, &roots);
+                    self.schedule_deep(&mut documents, roots);
+                    clears = documents.flush_deep_clears(changed);
+                }
+                (pending, clears)
+            };
+            self.publish(clears).await;
+            pending
         };
         self.publish_analyses(pending).await;
     }
@@ -1046,11 +1369,25 @@ impl LanguageServer for MeshBackend {
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
         let pending = {
             let _publishing = self.publishing.lock().await;
-            let (pending, clears) = self
-                .documents
-                .lock()
-                .unwrap()
-                .close(&params.text_document.uri);
+            let (pending, clears) = {
+                let mut documents = self.documents.lock().unwrap();
+                let uri = &params.text_document.uri;
+                let roots = if self.deep.is_some() {
+                    documents
+                        .open
+                        .get(uri)
+                        .and_then(|state| state.path.as_ref())
+                        .map(|path| documents.affected_deep_roots(std::slice::from_ref(path)))
+                        .unwrap_or_default()
+                } else {
+                    vec![]
+                };
+                let changed = self.invalidate_deep(&mut documents, &roots);
+                let (pending, mut clears) = documents.close(uri);
+                self.schedule_deep(&mut documents, roots);
+                clears.extend(documents.flush_deep_clears(changed));
+                (pending, clears)
+            };
             self.publish(clears).await;
             pending
         };
@@ -1208,13 +1545,13 @@ impl LanguageServer for MeshBackend {
         };
         let formatted = mesh_fmt::format_source(&doc.source, &config);
 
-        if formatted == doc.source {
+        if formatted == doc.source.as_ref() {
             return Ok(None);
         }
 
         // Full-document replacement: single TextEdit covering entire document.
         let end = analysis::offset_to_position(
-            &SourceFile::new("", doc.source.as_str()),
+            &SourceFile::new("", doc.source.as_ref()),
             doc.source.len(),
         );
         Ok(Some(vec![TextEdit {
@@ -1552,6 +1889,78 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn completed_deep_result_is_stale_after_law_edit_and_reopen() {
+        let law_text = "from Helper import identity\nlaw identity(n :: Int) -> Int do n end\n";
+        let (_temp, uris) = test_project(&[
+            ("main.mpl", "fn main() do nil end\n"),
+            ("helper.mpl", "pub fn identity(n :: Int) -> Int do n end\n"),
+            ("identity.law", law_text),
+        ]);
+        let [main, _, law] = &uris[..] else {
+            unreachable!()
+        };
+        let root = analysis::canonical_file_path(main.as_str())
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let mut docs = Documents::default();
+        docs.edit(main, 1, "fn main() do nil end\n".into());
+        docs.edit_document(law, 1, law_text.into(), "mesh-law");
+        let old = docs.next_deep_intent(root.clone()).unwrap();
+        let cancel = AtomicBool::new(false);
+        let work = WorkControl::editor(
+            &cancel,
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
+            4096,
+        );
+        let snapshot = docs.capture_deep(&old, &work).unwrap();
+        assert_eq!(snapshot.overlays.len(), 2);
+        assert!(snapshot
+            .overlays
+            .iter()
+            .any(|source| &source.uri == law && source.kind == DocumentKind::Law));
+        let changed_law =
+            "from Helper import identity\nlaw identity(n :: Int) -> Int do n + 0 end\n";
+        docs.edit_document(law, 2, changed_law.into(), "mesh-law");
+        docs.invalidate_deep(std::slice::from_ref(&root));
+        let new = docs.next_deep_intent(root.clone()).unwrap();
+        let outcome =
+            || DeepResult::incomplete(SourceCoverage::Partial("fake diagnostic-only phase"));
+        assert!(docs.finish_deep(&old, outcome()).is_none());
+        assert_eq!(
+            snapshot
+                .overlays
+                .iter()
+                .find(|source| &source.uri == law)
+                .unwrap()
+                .text
+                .as_ref(),
+            law_text
+        );
+        let next = docs.capture_deep(&new, &work).unwrap();
+        assert_eq!(
+            next.overlays
+                .iter()
+                .find(|source| &source.uri == law)
+                .unwrap()
+                .text
+                .as_ref(),
+            changed_law
+        );
+        // Simulate completion racing with close/reopen of an identical LSP version.
+        docs.invalidate_deep(std::slice::from_ref(&root));
+        docs.close(law);
+        docs.close(main);
+        assert!(docs.next_deep_intent(root.clone()).is_none());
+        docs.edit_document(law, 2, law_text.into(), "mesh-law");
+        let reopened = docs.next_deep_intent(root).unwrap();
+        assert!(reopened.generation > new.generation);
+        assert!(docs.finish_deep(&new, outcome()).is_none());
+        assert!(docs.finish_deep(&reopened, outcome()).is_some());
     }
 
     const MAIN: &str = "fn main() do\nend\n";

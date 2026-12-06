@@ -14,6 +14,7 @@
 
 pub mod analysis;
 pub mod completion;
+mod deep;
 pub mod definition;
 mod diagnostics;
 pub mod server;
@@ -33,6 +34,8 @@ use tower_lsp::{ExitedError, LspService, Server};
 use tower_service::Service;
 
 use server::MeshBackend;
+
+pub use deep::{DeepSnapshot, DeepValidator, OpenSource};
 
 /// Read-only, source diagnostic preparation provided by the compiler host.
 /// The editor cannot ask it to emit artifacts or run a command.
@@ -115,16 +118,24 @@ pub struct ValidationOutcome {
 /// client says `exit` or closes stdin. The caller should not wait for the
 /// runtime's stdin read, which cannot be cancelled.
 pub async fn run_server() {
-    run(None).await;
+    run(None, None).await;
 }
 
 pub async fn run_server_with_validator(validator: Arc<dyn SourceValidator>) {
-    run(Some(validator)).await;
+    run(Some(validator), None).await;
 }
 
-async fn run(validator: Option<Arc<dyn SourceValidator>>) {
-    let (service, socket) =
-        LspService::new(|client| MeshBackend::with_validator(client, validator.clone()));
+pub async fn run_server_with_validators(
+    source: Arc<dyn SourceValidator>,
+    deep: Arc<dyn DeepValidator>,
+) {
+    run(Some(source), Some(deep)).await;
+}
+
+async fn run(validator: Option<Arc<dyn SourceValidator>>, deep: Option<Arc<dyn DeepValidator>>) {
+    let (service, socket) = LspService::new(|client| {
+        MeshBackend::with_validators(client, validator.clone(), deep.clone())
+    });
     let exited = Arc::new(Notify::new());
     let service = ExitWatch {
         service,

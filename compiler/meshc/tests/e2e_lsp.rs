@@ -1243,3 +1243,78 @@ fn lsp_test_declaration_diagnostics_use_written_source() {
     }
     assert_eq!(fs::read_to_string(&test_path).unwrap(), test);
 }
+
+#[test]
+fn lsp_law_only_project_admits_frozen_overlay_job_and_reports_incomplete_coverage() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let manifest = package_manifest("editor-deep-overlay", "main.mpl");
+    let main = "fn main() do nil end\n";
+    let helper = "pub fn identity(n :: Int) -> Int do n end\n";
+    let law = "from Helper import identity\nlaw identity(n :: Int) -> Int do n end\n";
+    for (path, text) in [
+        ("mesh.toml", manifest.as_str()),
+        ("main.mpl", main),
+        ("helper.mpl", helper),
+        ("identity.law", law),
+    ] {
+        write_file(&root.join(path), text).unwrap();
+    }
+    let uri = file_uri(&root.join("identity.law"));
+    let mut session = LspSession::new(&root, artifact_dir("deep-overlay"), "deep-overlay");
+    session.request("initialize", json!({"capabilities": {}}));
+    session.notify("initialized", json!({}));
+    session.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": uri, "languageId": "mesh-law", "version": 1, "text": law}}),
+    );
+    assert!(session
+        .diagnostics_at(&uri, Some(1), "immediate law syntax")
+        .is_empty());
+    let deep_notice = |session: &mut LspSession| {
+        let notice = session.recv_matching("deep overlay coverage", |message| {
+            message["method"] == "window/logMessage"
+                && message["params"]["message"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("deep generation"))
+        });
+        let message = notice["params"]["message"].as_str().unwrap();
+        assert!(message.starts_with(root.to_str().unwrap()));
+        assert!(message.contains("Deep diagnostics incomplete: open overlays captured; frozen saved inputs, MIR and native proof checks not run."));
+        message.to_string()
+    };
+    let first = deep_notice(&mut session);
+    let changed_helper = "pub fn identity(n :: Int) -> Int do n + 0 end\n";
+    write_file(&root.join("helper.mpl"), changed_helper).unwrap();
+    session.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes": [{"uri": file_uri(&root.join("helper.mpl")), "type": 2}]}),
+    );
+    let next = deep_notice(&mut session);
+    assert_ne!(
+        first, next,
+        "saved source change must start a new project generation"
+    );
+    session.notify(
+        "textDocument/didClose",
+        json!({"textDocument": {"uri": uri}}),
+    );
+    assert!(session
+        .diagnostics_at(&uri, None, "last law close clear")
+        .is_empty());
+    assert!(session
+        .request_without_params("shutdown")
+        .get("result")
+        .is_some());
+    assert!(session.exits_within(Duration::from_secs(5)));
+    let expected = [
+        ("mesh.toml", manifest.as_str()),
+        ("main.mpl", main),
+        ("helper.mpl", changed_helper),
+        ("identity.law", law),
+    ];
+    assert_eq!(fs::read_dir(&root).unwrap().count(), expected.len());
+    for (path, text) in expected {
+        assert_eq!(fs::read_to_string(root.join(path)).unwrap(), text);
+    }
+}

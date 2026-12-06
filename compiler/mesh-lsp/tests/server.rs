@@ -508,3 +508,153 @@ async fn a_bool_comparison_is_a_preferred_quick_fix_to_the_value() {
         example.fixed
     );
 }
+
+#[tokio::test]
+async fn deep_project_worker_does_not_block_frontend_and_rejects_old_generation() {
+    use mesh_common::work_control::{WorkControl, WorkStopped};
+    use mesh_diagnostics::{Code, Diagnostic, SourceFile};
+    use mesh_lsp::{DeepSnapshot, DeepValidator, SourceCoverage, ValidationOutcome};
+    use std::sync::{mpsc, Arc};
+
+    struct Barrier {
+        starts: tokio::sync::mpsc::UnboundedSender<(u64, i32, String, mpsc::Sender<()>)>,
+        stops: tokio::sync::mpsc::UnboundedSender<(u64, Result<(), WorkStopped>)>,
+    }
+    impl DeepValidator for Barrier {
+        fn validate(
+            &self,
+            snapshot: &DeepSnapshot,
+            work: &WorkControl<'_>,
+        ) -> Result<ValidationOutcome, WorkStopped> {
+            let source = &snapshot.overlays[0];
+            let (release, gate) = mpsc::channel();
+            self.starts
+                .send((
+                    snapshot.generation,
+                    source.version,
+                    source.text.to_string(),
+                    release,
+                ))
+                .unwrap();
+            let stop = loop {
+                if let Err(reason) = work.checkpoint() {
+                    break Err(reason);
+                }
+                match gate.recv_timeout(Duration::from_millis(2)) {
+                    Ok(()) => break work.checkpoint(),
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break work.checkpoint(),
+                }
+            };
+            self.stops.send((snapshot.generation, stop)).unwrap();
+            stop?;
+            Ok(ValidationOutcome {
+                diagnostics: vec![Diagnostic::in_file(
+                    Code::ExportSymbolCollision,
+                    &SourceFile::new(&source.path, source.text.as_ref()),
+                    "fake diagnostic-only finding",
+                )],
+                coverage: SourceCoverage::Partial("fake deep coverage, no proof verdict"),
+            })
+        }
+    }
+
+    let (starts, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let (stops, mut stopped) = tokio::sync::mpsc::unbounded_channel();
+    let validator = Arc::new(Barrier { starts, stops });
+    let mut client = Client::start_with(move |client| {
+        mesh_lsp::server::MeshBackend::with_validators(client, None, Some(validator))
+    });
+    let initial = "fn main() do\n  let value = 1\n  value\nend\n";
+    let updated = "fn main() do\n  let value = 2\n  value\nend\n";
+    let project = Project::new(initial, "pub fn identity(n :: Int) -> Int do n end\n");
+    let uri = project.main.as_str();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        client
+            .request("initialize", json!({"capabilities": {}}))
+            .await;
+        client.notify("initialized", json!({})).await;
+        let submitted = std::time::Instant::now();
+        open(&mut client, uri, 1, initial).await;
+        assert!(client.diagnostics(uri, 1).await.is_empty());
+        let (first, version, captured, _first_gate) = started.recv().await.unwrap();
+        assert!(submitted.elapsed() >= Duration::from_millis(300));
+        assert_eq!((version, captured.as_str()), (1, initial));
+        let hover = client
+            .request(
+                "textDocument/hover",
+                json!({
+                    "textDocument": {"uri": uri}, "position": {"line": 2, "character": 3}
+                }),
+            )
+            .await;
+        assert!(hover["contents"]["value"].as_str().unwrap().contains("Int"));
+
+        change(&mut client, uri, 2, updated).await;
+        assert!(client.diagnostics(uri, 2).await.is_empty());
+        assert_eq!(
+            stopped.recv().await.unwrap(),
+            (first, Err(WorkStopped::Cancelled))
+        );
+        let (second, version, captured, gate) = started.recv().await.unwrap();
+        assert!(second > first);
+        assert_eq!((version, captured.as_str()), (2, updated));
+        gate.send(()).unwrap();
+        assert_eq!(stopped.recv().await.unwrap(), (second, Ok(())));
+        let diagnostics = client.diagnostics(uri, 2).await;
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0]["code"], "E0108");
+        assert!(diagnostics[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("fake diagnostic-only finding"));
+
+        // A save to a law in the same project invalidates project deep work
+        // without changing the ordinary frontend version.
+        let law_path = project._dir.path().join("identity.law");
+        fs::write(
+            &law_path,
+            "from Util import identity\nlaw identity(n :: Int) -> Int do n end\n",
+        )
+        .unwrap();
+        client
+            .notify(
+                "workspace/didChangeWatchedFiles",
+                json!({
+                    "changes": [{"uri": Url::from_file_path(law_path).unwrap(), "type": 1}]
+                }),
+            )
+            .await;
+        assert!(client.diagnostics(uri, 2).await.is_empty());
+        let (third, _, _, _gate) = started.recv().await.unwrap();
+        assert!(third > second);
+        client
+            .notify(
+                "textDocument/didClose",
+                json!({"textDocument": {"uri": uri}}),
+            )
+            .await;
+        let cleared = published(&mut client).await;
+        assert_eq!(cleared["uri"], uri);
+        assert!(cleared["version"].is_null());
+        assert_eq!(cleared["diagnostics"], json!([]));
+        assert_eq!(
+            stopped.recv().await.unwrap(),
+            (third, Err(WorkStopped::Cancelled))
+        );
+        // Reusing an LSP version after close must not revive the old result.
+        open(&mut client, uri, 1, updated).await;
+        assert!(client.diagnostics(uri, 1).await.is_empty());
+        let (fourth, version, captured, _gate) = started.recv().await.unwrap();
+        assert!(fourth > third);
+        assert_eq!((version, captured.as_str()), (1, updated));
+        assert!(client.request("shutdown", json!(null)).await.is_null());
+        assert_eq!(
+            stopped.recv().await.unwrap(),
+            (fourth, Err(WorkStopped::Cancelled))
+        );
+        client.notify("exit", json!(null)).await;
+    })
+    .await
+    .expect("ordinary project scheduling, publications and shutdown finish");
+}

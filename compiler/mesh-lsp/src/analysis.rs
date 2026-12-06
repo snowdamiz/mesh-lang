@@ -74,7 +74,7 @@ pub(crate) fn project_role(root: &Path, path: &Path) -> ProjectRole {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum DocumentKind {
+pub enum DocumentKind {
     Mesh,
     Law,
 }
