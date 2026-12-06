@@ -1856,8 +1856,11 @@ fn lsp_frontend_worker_publishes_original_type_diagnostic_and_restores_saved_sou
             })
         })
         .collect();
-    let trace = tempfile::tempdir().unwrap();
-    let mut session = LspSession::new(&root, trace.path().to_owned(), "frontend-worker-parity");
+    let mut session = LspSession::new(
+        &root,
+        artifact_dir("frontend-worker-parity"),
+        "frontend-worker-parity",
+    );
     session.request("initialize", json!({"capabilities": {}}));
     session.notify("initialized", json!({}));
     let mut last_generation = 0;
@@ -1893,17 +1896,27 @@ fn lsp_frontend_worker_publishes_original_type_diagnostic_and_restores_saved_sou
     assert!(session
         .diagnostics_at(&law_uri, Some(1), "law foundation")
         .is_empty());
-    let closed_diagnostic = |session: &mut LspSession| {
-        let publication = session.recv_matching("closed original type diagnostic", |m| {
-            m["method"] == "textDocument/publishDiagnostics"
+    // completed() has received the terminal notice after its publications.
+    // Check the last publication for this version, not an earlier foundation
+    // result that might have been superseded by the deep phase.
+    let last_main_diagnostics = |session: &mut LspSession, version: Option<i32>| {
+        let mut last = None;
+        session.pending.retain(|m| {
+            if m["method"] == "textDocument/publishDiagnostics"
                 && m["params"]["uri"] == main_uri
-                && m["params"]["version"].is_null()
-                && m["params"]["diagnostics"]
-                    .as_array()
-                    .is_some_and(|ds| !ds.is_empty())
+                && m["params"]["version"] == json!(version)
+            {
+                last = Some(m["params"]["diagnostics"].as_array().unwrap().clone());
+                false
+            } else {
+                true
+            }
         });
-        let diagnostics = publication["params"]["diagnostics"].as_array().unwrap();
-        assert_eq!(a2_codes(diagnostics), ["E0001"]);
+        last.expect("main diagnostics before terminal frontend coverage")
+    };
+    let closed_diagnostic = |session: &mut LspSession| {
+        let diagnostics = last_main_diagnostics(session, None);
+        assert_eq!(a2_codes(&diagnostics), ["E0001"]);
         assert_eq!(diagnostics[0]["range"], range);
         assert_eq!(diagnostics[0]["severity"], 1);
         assert_eq!(diagnostics[0]["message"], message);
@@ -1917,24 +1930,23 @@ fn lsp_frontend_worker_publishes_original_type_diagnostic_and_restores_saved_sou
         );
         diagnostics[0].clone()
     };
-    let first = closed_diagnostic(&mut session);
     completed(&mut session, true);
+    let first = closed_diagnostic(&mut session);
 
     session.notify(
         "textDocument/didOpen",
         json!({"textDocument": {"uri": main_uri, "languageId": "mesh", "version": 1, "text": valid}}),
     );
-    assert!(session
-        .diagnostics_at(&main_uri, Some(1), "valid dirty overlay")
-        .is_empty());
     completed(&mut session, false);
+    assert!(last_main_diagnostics(&mut session, Some(1)).is_empty());
 
     let edited = format!("# ordinary source edit\n{saved}");
     session.notify(
         "textDocument/didChange",
         json!({"textDocument": {"uri": main_uri, "version": 2}, "contentChanges": [{"text": edited}]}),
     );
-    let diagnostics = session.diagnostics_at(&main_uri, Some(2), "dirty type diagnostic");
+    completed(&mut session, true);
+    let diagnostics = last_main_diagnostics(&mut session, Some(2));
     assert_eq!(a2_codes(&diagnostics), ["E0001"]);
     assert_eq!(
         diagnostics[0]["range"],
@@ -1943,22 +1955,19 @@ fn lsp_frontend_worker_publishes_original_type_diagnostic_and_restores_saved_sou
             "end": a2_utf16_position(&edited, span.end as usize + "# ordinary source edit\n".len()),
         })
     );
-    completed(&mut session, true);
     session.notify(
         "textDocument/didChange",
         json!({"textDocument": {"uri": main_uri, "version": 3}, "contentChanges": [{"text": valid}]}),
     );
-    assert!(session
-        .diagnostics_at(&main_uri, Some(3), "restored valid overlay")
-        .is_empty());
     completed(&mut session, false);
+    assert!(last_main_diagnostics(&mut session, Some(3)).is_empty());
 
     session.notify(
         "textDocument/didClose",
         json!({"textDocument": {"uri": main_uri}}),
     );
-    assert_eq!(closed_diagnostic(&mut session), first);
     completed(&mut session, true);
+    assert_eq!(closed_diagnostic(&mut session), first);
     assert_eq!(
         session.request_without_params("shutdown")["result"],
         Value::Null

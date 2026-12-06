@@ -391,7 +391,8 @@ const ANCHOR: &str =
     "Deep diagnostics incomplete: fileless findings require a captured root manifest anchor.";
 const SPAN: &str = "Deep diagnostics incomplete: findings require valid source spans.";
 
-struct ReadView<'a> {
+struct ReadView<'a, 'w> {
+    work: &'a WorkControl<'w>,
     open: HashMap<&'a Path, &'a OpenSource>,
     sources: HashMap<&'a Path, (&'a OverlayScope, &'a str)>,
     anchor: Option<&'a ProjectAnchor>,
@@ -404,17 +405,62 @@ struct PhaseTargets {
     closed: BTreeMap<Url, PathBuf>,
 }
 
-impl ReadView<'_> {
+enum MappingError {
+    Unpublishable(&'static str),
+    Stopped(WorkStopped),
+}
+
+impl From<&'static str> for MappingError {
+    fn from(message: &'static str) -> Self {
+        Self::Unpublishable(message)
+    }
+}
+
+impl From<WorkStopped> for MappingError {
+    fn from(reason: WorkStopped) -> Self {
+        Self::Stopped(reason)
+    }
+}
+
+fn same_text(
+    work: &WorkControl<'_>,
+    left: Option<&str>,
+    right: Option<&str>,
+) -> Result<bool, WorkStopped> {
+    work.charge(1)?;
+    match (left, right) {
+        (None, None) => Ok(true),
+        (Some(left), Some(right)) if left.len() == right.len() => {
+            for (left, right) in left
+                .as_bytes()
+                .chunks(4096)
+                .zip(right.as_bytes().chunks(4096))
+            {
+                work.charge(left.len())?;
+                let equal = left == right;
+                work.checkpoint()?;
+                if !equal {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+impl ReadView<'_, '_> {
     fn target(
         &self,
         path: &Path,
         text: Option<&str>,
         targets: &mut PhaseTargets,
         primary: bool,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), MappingError> {
+        self.work.charge(1)?;
         if let Some(open) = self.open.get(path) {
-            if text != Some(open.text.as_ref()) {
-                return Err(DIRTY_OPEN);
+            if !same_text(self.work, text, Some(open.text.as_ref()))? {
+                return Err(DIRTY_OPEN.into());
             }
             if primary {
                 targets.open_primaries.insert(open.uri.clone());
@@ -422,7 +468,7 @@ impl ReadView<'_> {
             Ok(())
         } else {
             if !self.revalidated {
-                return Err(CLOSED_SOURCE);
+                return Err(CLOSED_SOURCE.into());
             }
             let uri = Url::from_file_path(path).map_err(|_| EXACT_SOURCE)?;
             targets.closed.insert(uri, path.to_path_buf());
@@ -436,21 +482,22 @@ impl ReadView<'_> {
         targets: &mut PhaseTargets,
         primary: bool,
         edit: bool,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), MappingError> {
+        self.work.charge(1)?;
         let (scope, text) = self.sources.get(file.path()).ok_or(EXACT_SOURCE)?;
         if primary && **scope != OverlayScope::Root {
-            return Err(DEP_PRIMARY);
+            return Err(DEP_PRIMARY.into());
         }
         if edit && (**scope != OverlayScope::Root || !self.open.contains_key(file.path())) {
-            return Err(EDIT_SOURCE);
+            return Err(EDIT_SOURCE.into());
         }
-        if file.text() != Some(*text)
+        if !same_text(self.work, file.text(), Some(*text))?
             || self
                 .open
                 .get(file.path())
                 .is_some_and(|open| &open.scope != *scope)
         {
-            return Err(EXACT_SOURCE);
+            return Err(EXACT_SOURCE.into());
         }
         self.target(file.path(), Some(text), targets, primary)?;
         Ok(())
@@ -460,7 +507,7 @@ impl ReadView<'_> {
         &self,
         diagnostic: &Diagnostic,
         targets: &mut PhaseTargets,
-    ) -> Result<HashMap<Url, Vec<PublishedDiagnostic>>, &'static str> {
+    ) -> Result<HashMap<Url, Vec<PublishedDiagnostic>>, MappingError> {
         let valid_span = |file: &SourceFile, span: Span| {
             span.start <= span.end
                 && file
@@ -468,7 +515,7 @@ impl ReadView<'_> {
                     .is_some_and(|text| span.end as usize <= text.len())
         };
         if diagnostic.span().is_none() && diagnostic.line().is_some() {
-            return Err(SPAN);
+            return Err(SPAN.into());
         }
         let anchor = if let Some(file) = diagnostic.file() {
             self.source(file, targets, true, false)?;
@@ -476,12 +523,12 @@ impl ReadView<'_> {
                 .span()
                 .is_some_and(|span| !valid_span(file, span))
             {
-                return Err(SPAN);
+                return Err(SPAN.into());
             }
             file.clone()
         } else {
             if !self.revalidated || diagnostic.span().is_some() {
-                return Err(ANCHOR);
+                return Err(ANCHOR.into());
             }
             let file = match self.anchor.ok_or(ANCHOR)? {
                 ProjectAnchor::Manifest { path, text } => SourceFile::new(path, text.clone()),
@@ -491,13 +538,15 @@ impl ReadView<'_> {
             file
         };
         for label in diagnostic.labels() {
+            self.work.charge(1)?;
             let file = label.file().or_else(|| diagnostic.file()).ok_or(ANCHOR)?;
             self.source(file, targets, false, false)?;
             if !valid_span(file, label.span()) {
-                return Err(SPAN);
+                return Err(SPAN.into());
             }
         }
         for edit in diagnostic.edits() {
+            self.work.charge(1)?;
             let file = edit.file().or_else(|| diagnostic.file()).ok_or(ANCHOR)?;
             self.source(file, targets, false, true)?;
             let span = edit.span();
@@ -506,7 +555,7 @@ impl ReadView<'_> {
                 .and_then(|text| text.get(span.start as usize..span.end as usize))
                 .is_none()
             {
-                return Err(SPAN);
+                return Err(SPAN.into());
             }
         }
         // All referenced paths have already been checked against the read view.
@@ -516,11 +565,12 @@ impl ReadView<'_> {
                 .map(|source| source.uri.clone())
                 .or_else(|| Url::from_file_path(path).ok())
         };
-        Ok(crate::diagnostics::by_uri(
+        Ok(crate::diagnostics::by_uri_with_work(
             std::slice::from_ref(diagnostic),
             &anchor,
             &uri_for,
-        ))
+            self.work,
+        )?)
     }
 }
 
@@ -574,6 +624,7 @@ pub(crate) fn validate_snapshot(
         return Ok(incomplete(validation.coverage));
     }
     let mut view = ReadView {
+        work,
         open,
         sources: HashMap::new(),
         anchor: None,
@@ -594,10 +645,12 @@ pub(crate) fn validate_snapshot(
                 }
             };
             let origin_matches = source.origin == CapturedSourceOrigin::SavedDisk
-                || view
-                    .open
-                    .get(source.path.as_path())
-                    .is_some_and(|open| open.scope == source.scope && open.text == source.text);
+                || match view.open.get(source.path.as_path()) {
+                    Some(open) if open.scope == source.scope => {
+                        same_text(work, Some(open.text.as_ref()), Some(source.text.as_ref()))?
+                    }
+                    _ => false,
+                };
             if !source.path.is_absolute()
                 || Url::from_file_path(&source.path).is_err()
                 || !owned
@@ -616,11 +669,13 @@ pub(crate) fn validate_snapshot(
             let (path, consistent) = match anchor {
                 ProjectAnchor::Manifest { path, text } => (
                     path,
-                    view.sources
-                        .get(path.as_path())
-                        .is_none_or(|(scope, saved)| {
-                            **scope == OverlayScope::Root && *saved == text.as_ref()
-                        }),
+                    match view.sources.get(path.as_path()) {
+                        Some((scope, saved)) => {
+                            **scope == OverlayScope::Root
+                                && same_text(work, Some(*saved), Some(text.as_ref()))?
+                        }
+                        None => true,
+                    },
                 ),
                 ProjectAnchor::UnreadManifest { path } => {
                     (path, !view.sources.contains_key(path.as_path()))
@@ -679,10 +734,11 @@ pub(crate) fn validate_snapshot(
                             }
                         }
                     }
-                    Err(message) => {
+                    Err(MappingError::Unpublishable(message)) => {
                         failed = Some(SourceCoverage::Partial(message));
                         break;
                     }
+                    Err(MappingError::Stopped(reason)) => return Err(reason),
                 }
             }
             if let Some(coverage) = failed {
@@ -717,6 +773,133 @@ mod tests {
 
     fn partial() -> DeepResult {
         DeepResult::incomplete(SourceCoverage::Partial("fake diagnostic phase"))
+    }
+
+    #[test]
+    fn validate_snapshot_charges_same_ledger_for_multi_diagnostic_mapping() {
+        use mesh_diagnostics::{Applicability, Code};
+        use tower_lsp::lsp_types::{Position, Range};
+
+        struct Findings(DeepValidation);
+        impl DeepValidator for Findings {
+            fn validate(
+                &self,
+                _: &DeepSnapshot,
+                work: &WorkControl<'_>,
+            ) -> Result<DeepValidation, WorkStopped> {
+                work.charge(32)?;
+                Ok(self.0.clone())
+            }
+        }
+
+        let root = std::env::temp_dir().join("mapping-ledger");
+        let path = root.join("main.mpl");
+        let uri = Url::from_file_path(&path).unwrap();
+        let text = "fn answer() -> Int do\n  \"one\"\nend\nfn main() do\n  answr()\nend\n";
+        let snapshot = DeepSnapshot {
+            root,
+            generation: 1,
+            dependency_roots: vec![],
+            dependency_roots_complete: true,
+            overlays: vec![OpenSource {
+                uri: uri.clone(),
+                path: path.clone(),
+                version: 1,
+                text_generation: 1,
+                kind: DocumentKind::Mesh,
+                scope: OverlayScope::Root,
+                text: Arc::from(text),
+            }],
+        };
+        // Independently held but equal source texts, as in parent restoration.
+        let file = SourceFile::new(&path, text);
+        let span = |needle: &str| {
+            let start = text.find(needle).unwrap() as u32;
+            Span::new(start, start + needle.len() as u32)
+        };
+        let findings = vec![
+            Diagnostic::in_file(Code::TypeMismatch, &file, "expected Int, found String")
+                .at(span("\"one\""), "returns String")
+                .with_label(span("Int"), "return type declared as Int"),
+            Diagnostic::in_file(Code::UnboundVariable, &file, "undefined answr")
+                .at(span("answr"), "not found")
+                .with_edit(span("answr"), "answer", Applicability::MachineApplicable),
+        ];
+        let coverage = SourceCoverage::Partial("ordinary frontend findings");
+        let validation = DeepValidation {
+            read_set: Some(DeepReadSet {
+                project_anchor: None,
+                sources: vec![CapturedSource {
+                    path,
+                    scope: OverlayScope::Root,
+                    origin: CapturedSourceOrigin::Overlay,
+                    text: Arc::from(text),
+                }],
+                revalidated: true,
+            }),
+            phases: vec![DeepPhaseOutcome {
+                phase: DeepPhase::PrepareProject,
+                diagnostics: findings,
+                coverage,
+            }],
+            coverage,
+        };
+        let range =
+            |line, start, end| Range::new(Position::new(line, start), Position::new(line, end));
+        let cancelled = AtomicBool::new(false);
+        let allowance = 4096;
+        let work = WorkControl::editor(
+            &cancelled,
+            Instant::now() + Duration::from_secs(3),
+            allowance,
+        );
+        let result = validate_snapshot(&snapshot, &Findings(validation.clone()), &work).unwrap();
+        let published = &result.phases[&DeepPhase::PrepareProject].by_uri[&uri];
+        assert_eq!(result.coverage, coverage);
+        assert_eq!(published.len(), 2);
+        assert_eq!(published[0].lsp.range, range(1, 2, 7));
+        let related = &published[0].lsp.related_information.as_ref().unwrap()[0];
+        assert_eq!(related.location.uri, uri);
+        assert_eq!(related.location.range, range(0, 15, 18));
+        assert_eq!(published[1].lsp.range, range(4, 2, 7));
+        let changes = published[1]
+            .quick_fix()
+            .unwrap()
+            .edit
+            .unwrap()
+            .changes
+            .unwrap();
+        assert_eq!(changes[&uri][0].range, range(4, 2, 7));
+        assert_eq!(changes[&uri][0].new_text, "answer");
+        let spent_all = allowance - work.remaining_allowance().unwrap();
+
+        let mut first_only = validation.clone();
+        first_only.phases[0].diagnostics.truncate(1);
+        let work = WorkControl::editor(
+            &cancelled,
+            Instant::now() + Duration::from_secs(3),
+            allowance,
+        );
+        let first = validate_snapshot(&snapshot, &Findings(first_only), &work).unwrap();
+        assert_eq!(
+            first.phases[&DeepPhase::PrepareProject].by_uri[&uri].len(),
+            1
+        );
+        let spent_first = allowance - work.remaining_allowance().unwrap();
+        // Both findings must pay for their equal source comparisons and projections.
+        assert!(spent_first >= 32 + 7 * text.len());
+        assert!(spent_all - spent_first >= 6 * text.len());
+        // Enough to enter the second finding, not enough to map its source.
+        let work = WorkControl::editor(
+            &cancelled,
+            Instant::now() + Duration::from_secs(3),
+            spent_first + 4,
+        );
+        assert!(matches!(
+            validate_snapshot(&snapshot, &Findings(validation), &work),
+            Err(WorkStopped::Allowance)
+        ));
+        assert_eq!(work.checkpoint(), Err(WorkStopped::Allowance));
     }
 
     #[test]
