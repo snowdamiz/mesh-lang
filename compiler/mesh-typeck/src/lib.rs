@@ -242,11 +242,21 @@ impl ModuleExports {
     }
 }
 
+/// The declared name and source range of an ordinary exported function,
+/// together with the exact key used in the module's function export table.
+#[derive(Debug, Clone)]
+pub struct ExportedFunctionDeclaration {
+    pub name: String,
+    pub name_range: TextRange,
+    pub symbol: String,
+}
+
 /// Symbols exported by a module after type checking.
 #[derive(Debug, Default, Clone)]
 pub struct ExportedSymbols {
     /// Function type schemes (name -> scheme).
     pub functions: FxHashMap<String, Scheme>,
+    pub public_function_declarations: Vec<ExportedFunctionDeclaration>,
     /// Struct definitions.
     pub struct_defs: FxHashMap<String, StructDefInfo>,
     /// Sum type definitions.
@@ -541,7 +551,7 @@ pub fn check_with_nominal_context_and_law_helpers(
 /// its actors and services, and the impls it declares or derives, with the
 /// names of the definitions it keeps private.
 pub fn collect_exports(parse: &mesh_parser::Parse, typeck: &TypeckResult) -> ExportedSymbols {
-    use mesh_parser::ast::item::Item;
+    use mesh_parser::ast::{item::Item, AstNode};
 
     let tree = parse.tree();
     let mut exports = ExportedSymbols {
@@ -570,7 +580,9 @@ pub fn collect_exports(parse: &mesh_parser::Parse, typeck: &TypeckResult) -> Exp
             Item::ActorDef(def) => (def.name(), true),
             _ => continue,
         };
-        let Some(name) = name.and_then(|n| n.text()) else {
+        let Some((name, name_range)) =
+            name.and_then(|node| node.text().map(|text| (text, node.syntax().text_range())))
+        else {
             continue;
         };
         if matches!(item, Item::SumTypeDef(_))
@@ -608,8 +620,15 @@ pub fn collect_exports(parse: &mesh_parser::Parse, typeck: &TypeckResult) -> Exp
                     let arity = params.iter().flat_map(|list| list.params()).count();
                     format!("{name}__{arity}")
                 } else {
-                    name
+                    name.clone()
                 };
+                exports
+                    .public_function_declarations
+                    .push(ExportedFunctionDeclaration {
+                        name,
+                        name_range,
+                        symbol: export_name.clone(),
+                    });
                 if let Some(constraints) = typeck.fn_constraints.get(&export_name) {
                     exports
                         .function_constraints

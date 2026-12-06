@@ -3152,6 +3152,47 @@ fn json_mode_is_pure_ndjson() {
     }
     verify(&["check", "--json"], &["E0103"]);
     verify(&["verify", "--list", "--json"], &["E0103"]);
+    write_file(
+        &root.join("a.mpl"),
+        "pub fn score(n :: Int) -> Int = n\npub fn score(n :: Int, m :: Int) -> Int = n+m\n",
+    );
+    write_file(
+        &root.join("b.mpl"),
+        "pub fn score(n :: Int) -> Int = n+100\n",
+    );
+    write_file(
+        &main,
+        "from B import score\nfn main() do println(\"#{score(1)}\") end\n",
+    );
+    let diagnostics = verify(&["check", "--json"], &["E0103"]);
+    let diagnostic = &diagnostics[0];
+    assert_eq!(
+        diagnostic["message"],
+        "public function `score` is defined in more than one module"
+    );
+    let mut spans: Vec<_> = diagnostic["spans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|span| {
+            let path = Path::new(span["file"].as_str().unwrap());
+            (
+                path.strip_prefix(".").unwrap_or(path),
+                span["start"].as_u64().unwrap(),
+                span["end"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    spans.sort_unstable();
+    assert_eq!(
+        spans,
+        [
+            (Path::new("a.mpl"), 7, 12),
+            (Path::new("a.mpl"), 41, 46),
+            (Path::new("b.mpl"), 7, 12),
+        ]
+    );
+    write_file(&main, clean);
     write_file(&root.join("a.mpl"), "");
     write_file(&root.join("b.mpl"), "@cluster(3)\nfn hidden() do\nend\n");
     verify(&["check", "--json"], &["CFG0001"]);

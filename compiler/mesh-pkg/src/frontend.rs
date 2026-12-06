@@ -624,89 +624,106 @@ fn duplicate_type_names(project: &ProjectData, files: &[SourceFile]) -> Vec<Diag
         .collect()
 }
 
-/// Two modules exporting a `pub fn` under the same symbol (`E0103`).
-///
-/// `Lowerer::qualify_name` deliberately leaves `pub` function names unqualified so
-/// importing modules can call them by their bare name, and `merge_mir_modules` then
-/// keys merged functions by that bare name, keeping the first one it sees. Two modules
-/// exporting the same name therefore collapse into one symbol: the later module's body
-/// is dropped, and every call site, including `from B import f`, binds to the earlier
-/// module's body while the type checker went on believing it had `B`'s signature. That
-/// mismatch is silent, and when the signatures differ it reinterprets values across
-/// types (an `Int` returned where a `String` was expected becomes a wild pointer).
-///
-/// Until pub symbols are module-qualified, the ambiguous program is refused.
+/// Public function base names are project-wide, independent of arity.
 fn duplicate_pub_functions(
     project: &ProjectData,
     files: &[SourceFile],
     all_exports: &[Option<mesh_typeck::ExportedSymbols>],
 ) -> Vec<Diagnostic> {
-    // Export keys are exactly the `pub_fns` handed to the lowerer, so a key collision
-    // is a symbol collision. Same-name/different-arity pub fns inside one module are
-    // already disambiguated by `collect_exports` as `name__<arity>`.
-    let mut owners: BTreeMap<&str, Vec<ModuleId>> = BTreeMap::new();
-    for &id in &project.compilation_order {
-        let exports = all_exports[id.0 as usize].iter();
-        for name in exports.flat_map(|exports| exports.functions.keys()) {
-            owners.entry(name.as_str()).or_default().push(id);
+    #[derive(Clone, Copy)]
+    struct Owner<'a> {
+        module: ModuleId,
+        declaration: Option<&'a mesh_typeck::ExportedFunctionDeclaration>,
+    }
+
+    let mut names = BTreeMap::<&str, Vec<Owner<'_>>>::new();
+    let mut symbols = BTreeMap::<&str, Vec<Owner<'_>>>::new();
+    for &module in &project.compilation_order {
+        let Some(exports) = &all_exports[module.0 as usize] else {
+            continue;
+        };
+        let mut declared_symbols = HashSet::new();
+        for declaration in &exports.public_function_declarations {
+            let owner = Owner {
+                module,
+                declaration: Some(declaration),
+            };
+            names.entry(&declaration.name).or_default().push(owner);
+            symbols.entry(&declaration.symbol).or_default().push(owner);
+            declared_symbols.insert(declaration.symbol.as_str());
+        }
+        // Keep checking exact export keys, including exports that are not
+        // ordinary function declarations (e.g. proof values).
+        for symbol in exports.functions.keys() {
+            if !declared_symbols.contains(symbol.as_str()) {
+                symbols.entry(symbol).or_default().push(Owner {
+                    module,
+                    declaration: None,
+                });
+            }
         }
     }
 
-    owners
-        .iter()
-        .filter(|(_, modules)| modules.len() > 1)
-        .map(|(symbol, modules)| {
-            // Strip the `__<arity>` suffix `collect_exports` adds to overloaded pub fns.
-            let (display, arity) = symbol
-                .rsplit_once("__")
-                .and_then(|(base, arity)| {
-                    arity.parse::<usize>().ok().map(|arity| (base, Some(arity)))
-                })
-                .unwrap_or((symbol, None));
-            let mut declarations = modules.iter().filter_map(|&module| {
-                let idx = module.0 as usize;
-                project.module_parses[idx]
-                    .tree()
-                    .fn_defs()
-                    .find_map(|function| {
-                        let name = function.name()?;
-                        let text = name.text()?;
-                        let matches_overload = text == display
-                            && arity.is_some_and(|arity| {
-                                function
-                                    .param_list()
-                                    .map_or(0, |params| params.params().count())
-                                    == arity
-                            });
-                        if function.visibility().is_none()
-                            || (text != *symbol && !matches_overload)
-                        {
-                            return None;
-                        }
-                        let range = name.syntax().text_range();
-                        Some((
-                            &files[idx],
-                            Span::new(range.start().into(), range.end().into()),
-                            &project.graph.get(module).name,
-                        ))
-                    })
-            });
-            let message = format!("public function `{display}` is defined in more than one module");
-            let mut diagnostic = if let Some((file, span, module)) = declarations.next() {
-                Diagnostic::in_file(Code::DuplicatePubFnAcrossModules, file, message)
-                    .at(span, format!("public definition in `{module}`"))
-            } else {
-                Diagnostic::new(Code::DuplicatePubFnAcrossModules, message)
-            };
-            for (file, span, module) in declarations {
-                diagnostic =
-                    diagnostic.with_label_in(file, span, format!("public definition in `{module}`"));
-            }
-            diagnostic.with_note(format!(
-                "Public function names share one global symbol space, so a call to `{display}` would silently run only one of these definitions."
+    let across_modules =
+        |owners: &[Owner<'_>]| owners.iter().any(|owner| owner.module != owners[0].module);
+    let diagnostic = |owners: &[Owner<'_>], message: String, note: String| {
+        let mut declarations = owners.iter().filter_map(|owner| {
+            let declaration = owner.declaration?;
+            let range = declaration.name_range;
+            Some((
+                &files[owner.module.0 as usize],
+                Span::new(range.start().into(), range.end().into()),
+                format!(
+                    "public definition in `{}`",
+                    project.graph.get(owner.module).name
+                ),
             ))
-        })
-        .collect()
+        });
+        let mut d = if let Some((file, span, label)) = declarations.next() {
+            Diagnostic::in_file(Code::DuplicatePubFnAcrossModules, file, message).at(span, label)
+        } else {
+            Diagnostic::new(Code::DuplicatePubFnAcrossModules, message)
+        };
+        for (file, span, label) in declarations {
+            d = d.with_label_in(file, span, label);
+        }
+        d.with_note(note)
+    };
+
+    let mut diagnostics = Vec::new();
+    for (name, owners) in names {
+        if across_modules(&owners) {
+            diagnostics.push(diagnostic(
+                &owners,
+                format!("public function `{name}` is defined in more than one module"),
+                "Public function base names are unique across modules, even at different arities."
+                    .into(),
+            ));
+        }
+    }
+    for (symbol, owners) in symbols {
+        if !across_modules(&owners) {
+            continue;
+        }
+        // A collision between overloads of a single base name was already
+        // reported above. Distinct source names can still share an exact
+        // export key, which must remain rejected.
+        if let Some(first) = owners[0].declaration {
+            if owners.iter().all(|owner| {
+                owner
+                    .declaration
+                    .is_some_and(|decl| decl.name == first.name)
+            }) {
+                continue;
+            }
+        }
+        diagnostics.push(diagnostic(
+            &owners,
+            format!("public function symbol `{symbol}` is shared by more than one module"),
+            "Public function exports share a global symbol space.".into(),
+        ));
+    }
+    diagnostics
 }
 
 fn cluster_declaration_error(
@@ -919,6 +936,113 @@ mod tests {
         assert_eq!(codes(duplicate), ["E0103"]);
         let with_type_error = format!("{duplicate}\nfn main() do\n  let n :: Int = \"n\"\nend\n");
         assert_eq!(codes(&with_type_error), ["E0001"]);
+    }
+
+    #[test]
+    fn public_function_base_names_are_unique_across_modules() {
+        let one = "pub fn score(n :: Int) -> Int = n\n";
+        let two = "pub fn score(n :: Int, m :: Int) -> Int = n+m\n";
+        let three = "pub fn score(n :: Int, m :: Int, k :: Int) -> Int = n+m+k\n";
+        let one_two = format!("{one}{two}");
+        let two_three = format!("{two}{three}");
+        let underscore = "pub fn score__7(n :: Int) -> Int = n\n";
+        for (a, b, name) in [
+            (one, one, "score"),
+            (one, two, "score"),
+            (&one_two, one, "score"),
+            (one, &one_two, "score"),
+            (&one_two, three, "score"),
+            (&one_two, &one_two, "score"),
+            (&one_two, &two_three, "score"),
+            (underscore, underscore, "score__7"),
+        ] {
+            let dir = project(&[
+                ("a.mpl", a),
+                ("b.mpl", b),
+                ("main.mpl", "fn main() do nil end\n"),
+            ]);
+            let frontend = check(Target::Project { root: dir.path() }, &CheckOptions::cli());
+            let [d] = frontend.diagnostics.as_slice() else {
+                panic!(
+                    "expected one duplicate base-name diagnostic for {a:?}, {b:?}; got {:?}",
+                    frontend.diagnostics
+                );
+            };
+            assert_eq!(d.code(), Code::DuplicatePubFnAcrossModules);
+            assert_eq!(
+                d.message(),
+                format!("public function `{name}` is defined in more than one module")
+            );
+
+            let mut actual = vec![(
+                d.file()
+                    .unwrap()
+                    .path()
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                d.span().unwrap(),
+            )];
+            actual.extend(d.labels().iter().map(|label| {
+                (
+                    label
+                        .file()
+                        .unwrap()
+                        .path()
+                        .file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap(),
+                    label.span(),
+                )
+            }));
+            let mut expected = Vec::new();
+            for (file, source) in [("a.mpl", a), ("b.mpl", b)] {
+                for (offset, _) in source.match_indices(&format!("fn {name}(")) {
+                    let start = (offset + 3) as u32;
+                    expected.push((file, Span::new(start, start + name.len() as u32)));
+                }
+            }
+            actual.sort_by_key(|(file, span)| (*file, span.start));
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn public_function_base_names_allow_local_overloads_and_distinct_names() {
+        let dir = project(&[
+            ("a.mpl", "pub fn score(n :: Int) -> Int = n\npub fn score(n :: Int, m :: Int) -> Int = n+m\nfn helper(n :: Int) -> Int = n\n"),
+            ("b.mpl", "pub fn score__7(n :: Int) -> Int = n\nfn score(n :: Int) -> Int = n\nfn helper(n :: Int) -> Int = n\n"),
+            ("main.mpl", "fn main() do nil end\n"),
+        ]);
+        let frontend = check(Target::Project { root: dir.path() }, &CheckOptions::cli());
+        assert!(
+            frontend.diagnostics.is_empty(),
+            "{:?}",
+            frontend.diagnostics
+        );
+    }
+
+    #[test]
+    fn public_function_names_still_require_distinct_export_symbols() {
+        let dir = project(&[
+            ("a.mpl", "pub fn score(n :: Int) -> Int = n\npub fn score(n :: Int, m :: Int) -> Int = n+m\n"),
+            ("b.mpl", "pub fn score__1(n :: Int) -> Int = n\n"),
+            ("main.mpl", "fn main() do nil end\n"),
+        ]);
+        let frontend = check(Target::Project { root: dir.path() }, &CheckOptions::cli());
+        let [d] = frontend.diagnostics.as_slice() else {
+            panic!("{:?}", frontend.diagnostics);
+        };
+        assert_eq!(d.code(), Code::DuplicatePubFnAcrossModules);
+        assert_eq!(d.file().unwrap().path().file_name().unwrap(), "a.mpl");
+        assert_eq!(d.span(), Some(Span::new(7, 12)));
+        let [label] = d.labels() else {
+            panic!("{:?}", d.labels())
+        };
+        assert_eq!(label.file().unwrap().path().file_name().unwrap(), "b.mpl");
+        assert_eq!(label.span(), Span::new(7, 15));
     }
 
     #[test]

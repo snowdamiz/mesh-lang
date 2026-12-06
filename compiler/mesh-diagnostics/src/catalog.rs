@@ -1024,8 +1024,8 @@ catalog! {
         ),
     },
     DuplicatePubFnAcrossModules = E0103 "duplicate-pub-fn-across-modules" Error {
-        title: "public function symbol shared by multiple modules",
-        summary: "Two modules export a public function with the same compiler symbol. Calls could run only one of the definitions even when the import names the other module.",
+        title: "public function name or symbol shared by multiple modules",
+        summary: "Two modules export public functions with the same base name, even at different arities, or with the same compiler symbol. Overloads within one module are allowed.",
         repair: "Rename all but one public function and update its callers, or make the other functions private if their callers are in the same module.",
         topic: "projects",
         example: (
