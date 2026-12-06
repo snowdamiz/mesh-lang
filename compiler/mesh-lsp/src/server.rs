@@ -28,10 +28,10 @@ use mesh_parser::ast::AstNode;
 use mesh_parser::SyntaxKind;
 use mesh_parser::SyntaxNode;
 
-use crate::analysis::{self, AnalysisResult};
+use crate::analysis::{self, AnalysisResult, DocumentKind};
 use crate::diagnostics::{self, PublishedDiagnostic};
 use crate::syntax::name_child_text;
-use crate::SourceValidator;
+use crate::{SourceCoverage, SourceValidator};
 
 /// Per-document state stored in the server.
 struct DocumentState {
@@ -40,6 +40,8 @@ struct DocumentState {
     /// Which edit `source` is; see [`Documents::edit`].
     revision: u64,
     version: i32,
+    text_generation: u64,
+    kind: DocumentKind,
     path: Option<PathBuf>,
     scope: DiagnosticScope,
     owner: AnalysisOwner,
@@ -82,7 +84,9 @@ struct OwnerDiagnostics {
     published_generation: u64,
     loaded: bool,
     preparation: HashMap<Url, Vec<PublishedDiagnostic>>,
-    incomplete: Option<&'static str>,
+    coverage: Option<SourceCoverage>,
+    text_generations: HashMap<Url, u64>,
+    dependency_roots: HashSet<PathBuf>,
     by_uri: HashMap<Url, Vec<PublishedDiagnostic>>,
 }
 
@@ -90,6 +94,8 @@ struct OwnerDiagnostics {
 struct ScopeDiagnostics {
     entry: Option<Url>,
     owners: HashMap<AnalysisOwner, OwnerDiagnostics>,
+    sent: HashMap<Url, Publication>,
+    force: HashSet<Url>,
     by_uri: HashMap<Url, Vec<PublishedDiagnostic>>,
 }
 
@@ -155,17 +161,12 @@ fn lsp_diagnostics_equal(
 }
 
 impl ScopeDiagnostics {
-    fn recompute_effective(
-        &mut self,
-        scope: &DiagnosticScope,
-    ) -> HashMap<Url, Vec<PublishedDiagnostic>> {
+    fn recompute_effective(&mut self, scope: &DiagnosticScope) {
         let mut uris = HashSet::new();
         for owner in self.owners.values() {
             if owner.published_generation > 0 {
                 uris.extend(owner.by_uri.keys().cloned());
-                if owner.published_revision == owner.revision {
-                    uris.extend(owner.preparation.keys().cloned());
-                }
+                uris.extend(owner.preparation.keys().cloned());
             }
         }
         let mut next = HashMap::with_capacity(uris.len());
@@ -173,11 +174,9 @@ impl ScopeDiagnostics {
         owners.sort_unstable_by(|(a, _), (b, _)| owner_sort_key(a).cmp(&owner_sort_key(b)));
         for uri in uris {
             let diagnostics = match scope {
-                DiagnosticScope::Loose(loose_uri) => self
-                    .owners
-                    .get(&AnalysisOwner::Loose(loose_uri.clone()))
-                    .filter(|state| state.published_generation > 0)
-                    .and_then(|state| state.by_uri.get(&uri)),
+                DiagnosticScope::Loose(_) => {
+                    owners.iter().find_map(|(_, state)| state.by_uri.get(&uri))
+                }
                 DiagnosticScope::Project(_) => {
                     let role = uri_role(scope, &uri);
                     self.authoritative_diagnostics(&uri, role)
@@ -185,9 +184,6 @@ impl ScopeDiagnostics {
             };
             let mut combined = diagnostics.cloned().unwrap_or_default();
             for (_, owner) in &owners {
-                if owner.published_revision != owner.revision {
-                    continue;
-                }
                 if let Some(preparation) = owner.preparation.get(&uri) {
                     for diagnostic in preparation {
                         if !combined
@@ -203,7 +199,7 @@ impl ScopeDiagnostics {
                 next.insert(uri, combined);
             }
         }
-        std::mem::replace(&mut self.by_uri, next)
+        self.by_uri = next;
     }
 
     fn authoritative_diagnostics(
@@ -264,7 +260,7 @@ impl ScopeDiagnostics {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Publication {
     uri: Url,
     version: Option<i32>,
@@ -280,6 +276,8 @@ struct Pending {
     force_publish: bool,
     cancelled: Arc<AtomicBool>,
     source: String,
+    kind: DocumentKind,
+    text_generations: HashMap<Url, u64>,
     open_documents: Vec<(String, String)>,
 }
 
@@ -287,31 +285,61 @@ impl Documents {
     /// Records `source` as the document's latest text. Each edit gets a
     /// revision no edit had before, of any document and across closing and
     /// reopening, so an analysis of an older text is recognized.
+    #[cfg(test)]
     fn edit(&mut self, uri: &Url, version: i32, source: String) -> Vec<Pending> {
+        self.edit_document(uri, version, source, "")
+    }
+
+    fn edit_document(
+        &mut self,
+        uri: &Url,
+        version: i32,
+        source: String,
+        language_id: &str,
+    ) -> Vec<Pending> {
+        if self
+            .open
+            .get(uri)
+            .is_some_and(|state| version <= state.version)
+        {
+            return vec![];
+        }
+        self.last_generation += 1;
+        let generation = self.last_generation;
         let state = self.open.entry(uri.clone()).or_insert_with(|| {
             let path = analysis::canonical_file_path(uri.as_str());
-            let (scope, owner) = match path
-                .as_deref()
-                .and_then(|path| analysis::find_project_root(path).map(|root| (root, path)))
-            {
-                Some((root, path)) => {
-                    let owner = match analysis::project_role(&root, path) {
-                        analysis::ProjectRole::Project => AnalysisOwner::Project,
-                        analysis::ProjectRole::TestHelper => AnalysisOwner::TestHelpers,
-                        analysis::ProjectRole::TestFile => AnalysisOwner::TestFile(uri.clone()),
-                        analysis::ProjectRole::Law => AnalysisOwner::Law(uri.clone()),
-                    };
-                    (DiagnosticScope::Project(root), owner)
-                }
-                None => (
+            let kind = DocumentKind::from_document(language_id, path.as_deref());
+            let (scope, owner) = if kind == DocumentKind::Law {
+                (
                     DiagnosticScope::Loose(uri.clone()),
-                    AnalysisOwner::Loose(uri.clone()),
-                ),
+                    AnalysisOwner::Law(uri.clone()),
+                )
+            } else {
+                match path
+                    .as_deref()
+                    .and_then(|path| analysis::find_project_root(path).map(|root| (root, path)))
+                {
+                    Some((root, path)) => {
+                        let owner = match analysis::project_role(&root, path) {
+                            analysis::ProjectRole::Project => AnalysisOwner::Project,
+                            analysis::ProjectRole::TestHelper => AnalysisOwner::TestHelpers,
+                            analysis::ProjectRole::TestFile => AnalysisOwner::TestFile(uri.clone()),
+                            analysis::ProjectRole::Law => AnalysisOwner::Law(uri.clone()),
+                        };
+                        (DiagnosticScope::Project(root), owner)
+                    }
+                    None => (
+                        DiagnosticScope::Loose(uri.clone()),
+                        AnalysisOwner::Loose(uri.clone()),
+                    ),
+                }
             };
             DocumentState {
                 source: String::new(),
                 revision: 0,
                 version,
+                text_generation: generation,
+                kind,
                 path,
                 scope,
                 owner,
@@ -320,10 +348,9 @@ impl Documents {
         });
         state.source = source;
         state.version = version;
+        state.text_generation = generation;
         let scope = state.scope.clone();
         let owner = state.owner.clone();
-        self.last_generation += 1;
-        let generation = self.last_generation;
         let mut pending = vec![self.start_analysis(uri, generation, true)];
         pending.extend(self.dependent_pending(&scope, &owner, generation));
         pending
@@ -347,6 +374,7 @@ impl Documents {
         owner_state.revision = revision;
         owner_state.queued_generation = generation;
         let source = state.source.clone();
+        let kind = state.kind;
         let mut open: Vec<_> = self.open.iter().collect();
         open.sort_unstable_by_key(|(_, state)| state.revision);
         Pending {
@@ -356,24 +384,55 @@ impl Documents {
             force_publish,
             cancelled,
             source,
+            kind,
+            text_generations: open
+                .iter()
+                .map(|(uri, state)| ((*uri).clone(), state.text_generation))
+                .collect(),
             open_documents: open
                 .into_iter()
+                .filter(|(_, state)| state.kind == DocumentKind::Mesh)
                 .map(|(uri, state)| (uri.to_string(), state.source.clone()))
                 .collect(),
         }
     }
 
     fn watched(&mut self, paths: &[PathBuf]) -> Vec<Pending> {
+        let paths: Vec<_> = paths
+            .iter()
+            .filter(|path| {
+                path.extension().is_some_and(|ext| ext == "mpl")
+                    || path.file_name().is_some_and(|name| name == "mesh.toml")
+            })
+            .collect();
+        if paths.is_empty() {
+            return vec![];
+        }
         let mut owners = HashSet::new();
+        let mut current_roots = HashMap::new();
         for state in self.open.values() {
-            if matches!(state.owner, AnalysisOwner::Law(_)) {
+            if state.kind == DocumentKind::Law {
                 continue;
             }
             let affected = match &state.scope {
-                DiagnosticScope::Project(root) => paths.iter().any(|path| path.starts_with(root)),
-                DiagnosticScope::Loose(_) => {
-                    state.path.as_ref().is_some_and(|path| paths.contains(path))
+                DiagnosticScope::Project(root) => {
+                    let known =
+                        &self.diagnostics[&state.scope].owners[&state.owner].dependency_roots;
+                    let deps = current_roots.entry(root).or_insert_with(|| {
+                        mesh_pkg::manifest::source_dependency_roots(root).unwrap_or_default()
+                    });
+                    paths.iter().any(|path| {
+                        path.starts_with(root)
+                            || known
+                                .iter()
+                                .chain(deps.iter())
+                                .any(|dep| path.starts_with(dep))
+                    })
                 }
+                DiagnosticScope::Loose(_) => state
+                    .path
+                    .as_ref()
+                    .is_some_and(|path| paths.contains(&path)),
             };
             if affected {
                 owners.insert((state.scope.clone(), state.owner.clone()));
@@ -463,6 +522,14 @@ impl Documents {
             .collect()
     }
 
+    fn cancel_all(&mut self) {
+        for scope in self.diagnostics.values() {
+            for owner in scope.owners.values() {
+                owner.cancelled.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
     fn close(&mut self, uri: &Url) -> (Vec<Pending>, Vec<Publication>) {
         let Some(state) = self.open.remove(uri) else {
             return (vec![], vec![]);
@@ -474,13 +541,23 @@ impl Documents {
         {
             owner.cancelled.store(true, Ordering::Relaxed);
         }
+        if let Some(scope) = self.diagnostics.get_mut(&state.scope) {
+            scope.force.remove(uri);
+        }
         let has_remaining_in_scope = self.open.values().any(|other| other.scope == state.scope);
         if !has_remaining_in_scope {
-            let mut by_uri = self.diagnostics.remove(&state.scope).unwrap().by_uri;
-            by_uri.entry(uri.clone()).or_default();
-            let clears = by_uri
-                .into_keys()
-                .map(|uri| self.publication(uri, vec![]))
+            let mut sent = self.diagnostics.remove(&state.scope).unwrap().sent;
+            sent.retain(|_, publication| !publication.diagnostics.is_empty());
+            let mut uris: HashSet<_> = sent.into_keys().collect();
+            uris.insert(uri.clone());
+            let clears = uris
+                .into_iter()
+                .filter(|uri| !self.open.contains_key(uri))
+                .map(|uri| Publication {
+                    uri,
+                    version: None,
+                    diagnostics: vec![],
+                })
                 .collect();
             return (vec![], clears);
         }
@@ -489,20 +566,19 @@ impl Documents {
         let generation = self.last_generation;
         let same_owner = self.owner_document(&state.scope, &state.owner);
         let mut pending = Vec::new();
-        let mut updates = Vec::new();
+        let should_flush = same_owner.is_none();
         if let Some(remaining) = same_owner {
             pending.push(self.start_analysis(&remaining, generation, true));
-        } else if let Some(prev_effective) = self.diagnostics.get_mut(&state.scope).map(|scope| {
+        } else if let Some(scope) = self.diagnostics.get_mut(&state.scope) {
             scope.owners.remove(&state.owner);
-            scope.recompute_effective(&state.scope)
-        }) {
-            updates = self.diff_publications(
-                &prev_effective,
-                &self.diagnostics[&state.scope].by_uri,
-                None,
-            );
+            scope.recompute_effective(&state.scope);
         }
         pending.extend(self.dependent_pending(&state.scope, &state.owner, generation));
+        let updates = if should_flush {
+            self.flush_publications(&state.scope)
+        } else {
+            vec![]
+        };
         (pending, updates)
     }
 
@@ -562,12 +638,16 @@ impl Documents {
             .map_or_else(HashMap::new, |outcome| {
                 diagnostics::by_uri(&outcome.diagnostics, &preparation_anchor, &uri_for)
             });
-        let incomplete = analysis
+        let coverage = analysis
             .preparation
             .as_ref()
-            .map(|outcome| outcome.incomplete);
+            .map(|outcome| outcome.coverage);
+        if coverage == Some(SourceCoverage::Cancelled) {
+            return None;
+        }
+        let dependency_roots = analysis.dependency_roots.clone();
         let mut disagreed_owners = Vec::new();
-        let prev_effective = {
+        {
             let scope_diagnostics = self.diagnostics.get_mut(&scope)?;
             if entry_uri.is_some() {
                 scope_diagnostics.entry = entry_uri;
@@ -604,15 +684,18 @@ impl Documents {
             owner_diagnostics.loaded = loaded;
             owner_diagnostics.by_uri = owner_by_uri;
             owner_diagnostics.preparation = preparation;
-            owner_diagnostics.incomplete = incomplete;
-            scope_diagnostics.recompute_effective(&scope)
-        };
+            owner_diagnostics.coverage = coverage;
+            owner_diagnostics.text_generations = pending.text_generations.clone();
+            if loaded {
+                owner_diagnostics.dependency_roots = dependency_roots.into_iter().collect();
+            }
+            if pending.force_publish {
+                scope_diagnostics.force.insert(pending.uri.clone());
+            }
+            scope_diagnostics.recompute_effective(&scope);
+        }
 
-        let updates = self.diff_publications(
-            &prev_effective,
-            &self.diagnostics[&scope].by_uri,
-            pending.force_publish.then_some(&pending.uri),
-        );
+        let updates = self.flush_publications(&scope);
         disagreed_owners.sort_by(|a, b| owner_sort_key(a).cmp(&owner_sort_key(b)));
         let followup_uris: Vec<Url> = disagreed_owners
             .into_iter()
@@ -625,68 +708,108 @@ impl Documents {
         Some((updates, followups))
     }
 
-    fn diff_publications(
-        &self,
-        prev_effective: &HashMap<Url, Vec<PublishedDiagnostic>>,
-        current_effective: &HashMap<Url, Vec<PublishedDiagnostic>>,
-        force_uri: Option<&Url>,
-    ) -> Vec<Publication> {
-        let mut updates = Vec::new();
-        for (uri, diagnostics) in current_effective {
-            let changed = prev_effective
-                .get(uri)
-                .map(|prev| prev.iter().map(|d| &d.lsp).collect::<Vec<_>>())
-                != Some(diagnostics.iter().map(|d| &d.lsp).collect::<Vec<_>>());
-            if force_uri == Some(uri) || changed {
-                updates.push(self.publication(
-                    uri.clone(),
-                    diagnostics.iter().map(|d| d.lsp.clone()).collect(),
-                ));
-            }
+    // A pending owner retains its entire previous result, but a publication
+    // for an open URI must be backed by the current text of that URI. Keep
+    // the last actually sent result separately so a deferred clear is not lost.
+    fn ready_for_uri(&self, scope: &DiagnosticScope, uri: &Url) -> bool {
+        let Some(open) = self.open.get(uri) else {
+            return true;
+        };
+        if &open.scope != scope {
+            return false;
         }
-        if let Some(uri) = force_uri {
-            if !current_effective.contains_key(uri) {
-                updates.push(self.publication(uri.clone(), vec![]));
-            }
-        }
-        for old_uri in prev_effective.keys() {
-            if !current_effective.contains_key(old_uri) && force_uri != Some(old_uri) {
-                updates.push(self.publication(old_uri.clone(), vec![]));
-            }
-        }
-        updates
+        let scope = &self.diagnostics[scope];
+        let current = |owner: &OwnerDiagnostics| {
+            owner.published_revision == owner.revision
+                && owner.text_generations.get(uri) == Some(&open.text_generation)
+        };
+        scope.owners.get(&open.owner).is_some_and(current)
+            && scope
+                .owners
+                .values()
+                .filter(|owner| owner.preparation.contains_key(uri))
+                .all(current)
     }
 
-    fn publication(&self, uri: Url, diagnostics: Vec<Diagnostic>) -> Publication {
-        Publication {
-            version: self.open.get(&uri).map(|state| state.version),
-            uri,
-            diagnostics,
+    fn flush_publications(&mut self, key: &DiagnosticScope) -> Vec<Publication> {
+        let scope = &self.diagnostics[key];
+        let mut uris: HashSet<_> = scope
+            .by_uri
+            .keys()
+            .chain(scope.sent.keys())
+            .chain(scope.force.iter())
+            .cloned()
+            .collect();
+        uris.extend(
+            self.open
+                .iter()
+                .filter(|(_, state)| &state.scope == key)
+                .map(|(uri, _)| uri.clone()),
+        );
+        let mut updates = Vec::new();
+        for uri in uris {
+            if !self.ready_for_uri(key, &uri) {
+                continue;
+            }
+            let version = self.open.get(&uri).map(|state| state.version);
+            let diagnostics = scope
+                .by_uri
+                .get(&uri)
+                .map(|ds| ds.iter().map(|d| d.lsp.clone()).collect())
+                .unwrap_or_default();
+            let publication = Publication {
+                uri: uri.clone(),
+                version,
+                diagnostics,
+            };
+            let changed = match scope.sent.get(&uri) {
+                Some(old) if version.is_none() && publication.diagnostics.is_empty() => {
+                    !old.diagnostics.is_empty()
+                }
+                Some(old) => *old != publication,
+                None => version.is_some() || !publication.diagnostics.is_empty(),
+            };
+            if changed || scope.force.contains(&uri) {
+                updates.push(publication);
+            }
         }
+        let scope = self.diagnostics.get_mut(key).unwrap();
+        for publication in &updates {
+            scope.force.remove(&publication.uri);
+            scope
+                .sent
+                .insert(publication.uri.clone(), publication.clone());
+        }
+        scope.sent.retain(|uri, publication| {
+            self.open.contains_key(uri) || !publication.diagnostics.is_empty()
+        });
+        updates.sort_by(|a, b| a.uri.as_str().cmp(b.uri.as_str()));
+        updates
     }
 
     fn published_diagnostics(&self, uri: &Url) -> Option<&[PublishedDiagnostic]> {
         if let Some(open) = self.open.get(uri) {
-            let scope = self.diagnostics.get(&open.scope)?;
-            let owner = scope.owners.get(&open.owner)?;
-            return (owner.published_revision == owner.revision)
-                .then(|| scope.by_uri.get(uri).map(Vec::as_slice))
-                .flatten();
+            if !self.ready_for_uri(&open.scope, uri) {
+                return None;
+            }
+            return self
+                .diagnostics
+                .get(&open.scope)?
+                .by_uri
+                .get(uri)
+                .map(Vec::as_slice);
         }
         self.diagnostics
             .values()
             .filter_map(|scope| {
                 let diagnostics = scope.by_uri.get(uri)?;
-                let revision = scope
-                    .owners
-                    .values()
-                    .filter(|owner| {
-                        owner.published_revision == owner.revision
-                            && (owner.by_uri.contains_key(uri)
-                                || owner.preparation.contains_key(uri))
-                    })
-                    .map(|owner| owner.published_revision)
-                    .max()?;
+                let mut contributors = scope.owners.values().filter(|owner| {
+                    owner.by_uri.contains_key(uri) || owner.preparation.contains_key(uri)
+                });
+                let revision = contributors.try_fold(0, |revision, owner| {
+                    (owner.published_revision == owner.revision)
+                        .then_some(revision.max(owner.published_revision))
+                })?;
                 Some((revision, diagnostics.as_slice()))
             })
             .max_by_key(|(revision, _)| *revision)
@@ -696,20 +819,29 @@ impl Documents {
     /// The latest analysis of the document at `uri`.
     fn analysis(&self, uri: &Url) -> Option<&AnalysisResult> {
         let state = self.open.get(uri)?;
-        if state.path.as_deref().is_some_and(analysis::is_law) {
+        if state.kind == DocumentKind::Law {
             return None;
         }
         state.analysis.as_ref()
     }
 
-    fn incomplete(&self, uri: &Url) -> Option<&'static str> {
+    fn coverage(&self, uri: &Url) -> Option<SourceCoverage> {
         let state = self.open.get(uri)?;
         self.diagnostics
             .get(&state.scope)?
             .owners
             .get(&state.owner)?
-            .incomplete
+            .coverage
     }
+}
+
+fn changed_coverage_notice(
+    before: Option<SourceCoverage>,
+    after: Option<SourceCoverage>,
+) -> Option<&'static str> {
+    after
+        .filter(|status| Some(*status) != before)
+        .and_then(SourceCoverage::notice)
 }
 
 /// Type checking recurses as deep as the program nests, so analysis gets
@@ -720,7 +852,7 @@ const ANALYSIS_STACK_BYTES: usize = 512 * 1024 * 1024;
 /// reading the editor's messages, and an edit made meanwhile is seen.
 async fn analyze(
     pending: Pending,
-    validator: Option<&'static dyn SourceValidator>,
+    validator: Option<Arc<dyn SourceValidator>>,
 ) -> Option<(Pending, AnalysisResult)> {
     let (sender, receiver) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
@@ -731,7 +863,8 @@ async fn analyze(
                 pending.uri.as_str(),
                 &pending.source,
                 &pending.open_documents,
-                validator,
+                pending.kind,
+                validator.as_deref(),
                 &pending.cancelled,
             );
             let _ = sender.send((pending, analysis));
@@ -751,7 +884,7 @@ pub struct MeshBackend {
     /// Held from finding an analysis current until its diagnostics are
     /// sent, so that an older text's cannot be sent after a newer one's.
     publishing: tokio::sync::Mutex<()>,
-    validator: Option<&'static dyn SourceValidator>,
+    validator: Option<Arc<dyn SourceValidator>>,
 }
 
 impl MeshBackend {
@@ -762,7 +895,7 @@ impl MeshBackend {
 
     pub(crate) fn with_validator(
         client: Client,
-        validator: Option<&'static dyn SourceValidator>,
+        validator: Option<Arc<dyn SourceValidator>>,
     ) -> Self {
         Self {
             client,
@@ -774,10 +907,13 @@ impl MeshBackend {
 
     /// Analyze the document's new text and publish its diagnostics, unless
     /// it changes again first.
-    async fn analyze_and_publish(&self, uri: Url, version: i32, source: String) {
+    async fn analyze_and_publish(&self, uri: Url, version: i32, source: String, language_id: &str) {
         let pending = {
             let _publishing = self.publishing.lock().await;
-            self.documents.lock().unwrap().edit(&uri, version, source)
+            self.documents
+                .lock()
+                .unwrap()
+                .edit_document(&uri, version, source, language_id)
         };
         self.publish_analyses(pending).await;
     }
@@ -789,7 +925,7 @@ impl MeshBackend {
                 continue;
             }
             let uri = item.uri.clone();
-            let Some((item, analysis)) = analyze(item, self.validator).await else {
+            let Some((item, analysis)) = analyze(item, self.validator.clone()).await else {
                 self.client
                     .log_message(
                         MessageType::ERROR,
@@ -801,10 +937,10 @@ impl MeshBackend {
             let _publishing = self.publishing.lock().await;
             let (result, notice) = {
                 let mut documents = self.documents.lock().unwrap();
-                let before = documents.incomplete(&item.uri);
+                let before = documents.coverage(&item.uri);
                 let result = documents.finish(&item, analysis);
-                let now = documents.incomplete(&item.uri);
-                (result, now.filter(|status| Some(*status) != before))
+                let now = documents.coverage(&item.uri);
+                (result, changed_coverage_notice(before, now))
             };
             if let Some((updates, followups)) = result {
                 self.publish(updates).await;
@@ -868,18 +1004,20 @@ impl LanguageServer for MeshBackend {
     }
 
     async fn shutdown(&self) -> Result<()> {
-        for scope in self.documents.lock().unwrap().diagnostics.values() {
-            for owner in scope.owners.values() {
-                owner.cancelled.store(true, Ordering::Relaxed);
-            }
-        }
+        let _publishing = self.publishing.lock().await;
+        self.documents.lock().unwrap().cancel_all();
         Ok(())
     }
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
         let document = params.text_document;
-        self.analyze_and_publish(document.uri, document.version, document.text)
-            .await;
+        self.analyze_and_publish(
+            document.uri,
+            document.version,
+            document.text,
+            &document.language_id,
+        )
+        .await;
     }
 
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
@@ -887,7 +1025,7 @@ impl LanguageServer for MeshBackend {
         // We use TextDocumentSyncKind::FULL, so the first content change
         // contains the entire document.
         if let Some(change) = params.content_changes.into_iter().next() {
-            self.analyze_and_publish(document.uri, document.version, change.text)
+            self.analyze_and_publish(document.uri, document.version, change.text, "")
                 .await;
         }
     }
@@ -1061,7 +1199,7 @@ impl LanguageServer for MeshBackend {
             return Ok(None);
         };
 
-        if doc.path.as_deref().is_some_and(analysis::is_law) {
+        if doc.kind == DocumentKind::Law {
             return Ok(None);
         }
         let config = mesh_fmt::FormatConfig {
@@ -1276,6 +1414,7 @@ mod tests {
 
         let first = documents.edit(&uri, 1, broken.to_string()).remove(0);
         let second = documents.edit(&uri, 2, fixed.to_string()).remove(0);
+        assert!(documents.edit(&uri, 1, broken.to_string()).is_empty());
         assert!(first.cancelled.load(Ordering::Relaxed));
         assert!(!second.cancelled.load(Ordering::Relaxed));
         let (first_analysis, second_analysis) = (analyzed(&first), analyzed(&second));
@@ -1417,6 +1556,305 @@ mod tests {
 
     const MAIN: &str = "fn main() do\nend\n";
     const BROKEN_TEST: &str = "test(\"a\") do\n  assert(cuont == 1)\nend\n";
+
+    struct FakeValidator {
+        preparation: bool,
+    }
+
+    impl SourceValidator for FakeValidator {
+        fn prepare(
+            &self,
+            analysis: &mesh_pkg::frontend::Analysis,
+            _: &crate::SourceWork,
+        ) -> crate::ValidationOutcome {
+            let diagnostic = self.preparation.then(|| {
+                mesh_diagnostics::Diagnostic::in_file(
+                    mesh_diagnostics::Code::ExportSymbolCollision,
+                    &analysis.files[0],
+                    "fake declaration finding",
+                )
+            });
+            crate::ValidationOutcome {
+                // Two identical findings exercise merge dedup, not the compiler.
+                diagnostics: diagnostic
+                    .into_iter()
+                    .flat_map(|d| [d.clone(), d])
+                    .collect(),
+                coverage: SourceCoverage::Partial("fake declaration coverage"),
+            }
+        }
+
+        fn law_syntax(&self, file: &SourceFile, _: &crate::SourceWork) -> crate::ValidationOutcome {
+            crate::ValidationOutcome {
+                diagnostics: vec![mesh_diagnostics::Diagnostic::in_file(
+                    mesh_diagnostics::Code::LawSyntax,
+                    file,
+                    "fake law finding",
+                )],
+                coverage: SourceCoverage::Partial("fake law syntax coverage"),
+            }
+        }
+    }
+
+    fn with_fake(pending: &Pending, preparation: bool) -> AnalysisResult {
+        analysis::analyze_document_with_validator(
+            pending.uri.as_str(),
+            &pending.source,
+            &pending.open_documents,
+            pending.kind,
+            Some(&FakeValidator { preparation }),
+            &pending.cancelled,
+        )
+    }
+
+    #[test]
+    fn pending_project_preparation_is_never_published_as_a_new_document_version() {
+        let (_temp, uris) = test_project(&[
+            ("main.mpl", MAIN),
+            ("tests/a.test.mpl", "test(\"a\") do assert(true) end\n"),
+        ]);
+        let [main, test] = &uris[..] else {
+            unreachable!()
+        };
+        let mut docs = Documents::default();
+        let first = docs.edit(main, 1, MAIN.into()).remove(0);
+        let (updates, _) = docs.finish(&first, with_fake(&first, true)).unwrap();
+        assert_eq!(
+            codes(updates.iter().find(|p| &p.uri == main).unwrap()),
+            ["E0108"]
+        );
+        assert_eq!(
+            docs.coverage(main),
+            Some(SourceCoverage::Partial("fake declaration coverage"))
+        );
+
+        let test_pending = docs
+            .edit(test, 1, "test(\"a\") do assert(true) end\n".into())
+            .remove(0);
+        // Hold project v2 at the completion barrier, then finish the other
+        // owner. No wall-clock timing or actual checker is involved.
+        let mut edits = docs.edit(main, 2, MAIN.into());
+        let project = edits.remove(0);
+        let other = edits.remove(0);
+        assert!(test_pending.cancelled.load(Ordering::Relaxed));
+        let (updates, _) = docs.finish(&other, with_fake(&other, false)).unwrap();
+        assert!(updates.iter().all(|p| &p.uri != main), "{updates:?}");
+        assert!(docs.published_diagnostics(main).is_none());
+        let (updates, _) = docs.finish(&project, with_fake(&project, false)).unwrap();
+        assert!(
+            updates.contains(&Publication {
+                uri: main.clone(),
+                version: Some(2),
+                diagnostics: vec![]
+            }),
+            "{updates:?}"
+        );
+        assert_eq!(
+            docs.coverage(main),
+            Some(SourceCoverage::Partial("fake declaration coverage"))
+        );
+        assert!(docs
+            .finish(&test_pending, with_fake(&test_pending, true))
+            .is_none());
+    }
+
+    #[test]
+    fn a_cross_owner_preparation_result_must_refresh_before_new_version_publication() {
+        let util_text = "pub fn one() -> Int do 1 end\n";
+        let test_text = "test(\"a\") do assert(true) end\n";
+        let (_temp, uris) = test_project(&[
+            ("main.mpl", MAIN),
+            ("util.mpl", util_text),
+            ("tests/a.test.mpl", test_text),
+        ]);
+        let [_, util, test] = &uris[..] else {
+            unreachable!()
+        };
+        let mut docs = Documents::default();
+        open(&mut docs, util, util_text);
+        let test_job = docs.edit(test, 1, test_text.into()).remove(0);
+        let mut result = with_fake(&test_job, false);
+        result.preparation.as_mut().unwrap().diagnostics.push(
+            mesh_diagnostics::Diagnostic::in_file(
+                mesh_diagnostics::Code::ExportSymbolCollision,
+                &SourceFile::new(util.to_file_path().unwrap(), util_text),
+                "fake cross-owner finding",
+            ),
+        );
+        let (updates, _) = docs.finish(&test_job, result).unwrap();
+        let publication = updates.iter().find(|p| &p.uri == util).unwrap();
+        assert_eq!(publication.version, Some(1));
+        assert_eq!(codes(publication), ["E0108"]);
+
+        let mut jobs = docs.edit(util, 2, util_text.into());
+        let project = jobs.remove(0);
+        let test = jobs.remove(0);
+        let (updates, _) = docs.finish(&project, with_fake(&project, false)).unwrap();
+        assert!(updates.iter().all(|p| &p.uri != util));
+        assert!(docs.published_diagnostics(util).is_none());
+        let (updates, _) = docs.finish(&test, with_fake(&test, false)).unwrap();
+        assert!(
+            updates.contains(&Publication {
+                uri: util.clone(),
+                version: Some(2),
+                diagnostics: vec![]
+            }),
+            "{updates:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn injected_validator_cannot_publish_after_a_newer_version() {
+        struct BarrierValidator {
+            started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            release: Mutex<std::sync::mpsc::Receiver<()>>,
+        }
+        impl SourceValidator for BarrierValidator {
+            fn prepare(
+                &self,
+                _: &mesh_pkg::frontend::Analysis,
+                work: &crate::SourceWork,
+            ) -> crate::ValidationOutcome {
+                self.started
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap()
+                    .send(())
+                    .unwrap();
+                self.release.lock().unwrap().recv().unwrap();
+                assert_eq!(work.stop_reason(), Some(crate::SourceStop::Cancelled));
+                crate::ValidationOutcome {
+                    diagnostics: vec![],
+                    coverage: SourceCoverage::Cancelled,
+                }
+            }
+            fn law_syntax(
+                &self,
+                _: &SourceFile,
+                _: &crate::SourceWork,
+            ) -> crate::ValidationOutcome {
+                unreachable!("Mesh source only")
+            }
+        }
+
+        let uri = Url::parse("file:///nowhere/barrier.mpl").unwrap();
+        let mut docs = Documents::default();
+        let first = docs.edit(&uri, 1, MAIN.into()).remove(0);
+        let (started, at_barrier) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let validator = Arc::new(BarrierValidator {
+            started: Mutex::new(Some(started)),
+            release: Mutex::new(released),
+        });
+        let running = tokio::spawn(analyze(first, Some(validator)));
+        at_barrier.await.unwrap();
+        let latest = docs.edit(&uri, 2, MAIN.into()).remove(0);
+        release.send(()).unwrap();
+        let (first, result) = running.await.unwrap().unwrap();
+        assert!(docs.finish(&first, result).is_none());
+        let (updates, _) = docs.finish(&latest, with_fake(&latest, false)).unwrap();
+        assert_eq!(
+            updates,
+            [Publication {
+                uri: uri.clone(),
+                version: Some(2),
+                diagnostics: vec![]
+            }]
+        );
+        let coverage = docs.coverage(&uri);
+        assert_eq!(
+            changed_coverage_notice(None, coverage),
+            Some("fake declaration coverage")
+        );
+        assert_eq!(changed_coverage_notice(coverage, coverage), None);
+        assert_eq!(
+            changed_coverage_notice(coverage, Some(SourceCoverage::Cancelled)),
+            None
+        );
+    }
+
+    #[test]
+    fn law_language_id_is_isolated_and_ordinary_watches_refresh_only_mesh() {
+        let (temp, uris) = test_project(&[("main.mpl", MAIN), ("tests/a.law", "")]);
+        let [main, law] = &uris[..] else {
+            unreachable!()
+        };
+        let untitled = Url::parse("untitled:Untitled-1").unwrap();
+        let loose = Url::from_file_path(temp.path().parent().unwrap().join("loose.law")).unwrap();
+        let renamed = Url::from_file_path(temp.path().join("draft.txt")).unwrap();
+        let mut docs = Documents::default();
+        let main_job = docs.edit(main, 1, MAIN.into()).remove(0);
+        for uri in [law, &untitled, &loose, &renamed] {
+            let job = docs
+                .edit_document(
+                    uri,
+                    7,
+                    "law identity(n :: Int) -> Int do n end".into(),
+                    "mesh-law",
+                )
+                .remove(0);
+            assert_eq!(job.kind, DocumentKind::Law);
+            assert!(docs.is_current(&main_job));
+            let (updates, followups) = docs.finish(&job, with_fake(&job, false)).unwrap();
+            assert!(followups.is_empty());
+            assert_eq!(updates.len(), 1);
+            assert_eq!(updates[0].uri, *uri);
+            assert_eq!(updates[0].version, Some(7));
+            assert_eq!(codes(&updates[0]), ["P0201"]);
+            assert!(docs.analysis(uri).is_none());
+            assert!(docs
+                .watched(&[
+                    temp.path().join("tests/a.law"),
+                    loose.to_file_path().unwrap()
+                ])
+                .is_empty());
+            let (_, clears) = docs.close(uri);
+            assert_eq!(
+                clears,
+                [Publication {
+                    uri: uri.clone(),
+                    version: None,
+                    diagnostics: vec![]
+                }]
+            );
+        }
+        let jobs = docs.watched(&[main.to_file_path().unwrap()]);
+        assert_eq!(jobs.len(), 1);
+        assert!(main_job.cancelled.load(Ordering::Relaxed));
+        assert!(docs.is_current(&jobs[0]));
+        docs.cancel_all();
+        assert!(jobs[0].cancelled.load(Ordering::Relaxed));
+        assert!(docs.finish(&jobs[0], with_fake(&jobs[0], false)).is_none());
+    }
+
+    #[test]
+    fn dependency_source_and_manifest_saves_refresh_the_reading_project() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let app = root.join("app");
+        let dep = root.join("dep");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&dep).unwrap();
+        std::fs::write(app.join("mesh.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ndep = { path = \"../dep\" }\n").unwrap();
+        std::fs::write(
+            dep.join("mesh.toml"),
+            "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(dep.join("helper.mpl"), "pub fn size() -> Int do 1 end\n").unwrap();
+        std::fs::write(app.join("main.mpl"), MAIN).unwrap();
+        let main = Url::from_file_path(app.join("main.mpl")).unwrap();
+        let mut docs = Documents::default();
+        open(&mut docs, &main, MAIN);
+        assert!(docs.watched(&[dep.join("identity.law")]).is_empty());
+        for path in [dep.join("helper.mpl"), dep.join("mesh.toml")] {
+            let jobs = docs.watched(&[path]);
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].uri, main);
+            docs.finish(&jobs[0], analyzed(&jobs[0])).unwrap();
+        }
+    }
 
     /// A project analysis does not check test files or the helpers under
     /// `tests/`: what their analyses published stays.

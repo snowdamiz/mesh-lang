@@ -64,15 +64,49 @@ impl<'a> SourceWork<'a> {
         }
     }
 
-    pub fn stopped(&self) -> bool {
-        self.cancelled.load(Ordering::Relaxed) || Instant::now() >= self.deadline
+    pub fn stop_reason(&self) -> Option<SourceStop> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            Some(SourceStop::Cancelled)
+        } else if Instant::now() >= self.deadline {
+            Some(SourceStop::DeadlineExpired)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SourceStop {
+    Cancelled,
+    DeadlineExpired,
+}
+
+/// Coverage of the currently admitted editor stages, never a proof verdict.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SourceCoverage {
+    Partial(&'static str),
+    BudgetExceeded(&'static str),
+    DeadlineExpired(&'static str),
+    NotApplicable(&'static str),
+    Cancelled,
+}
+
+impl SourceCoverage {
+    pub fn notice(self) -> Option<&'static str> {
+        match self {
+            Self::Partial(message)
+            | Self::BudgetExceeded(message)
+            | Self::DeadlineExpired(message)
+            | Self::NotApplicable(message) => Some(message),
+            Self::Cancelled => None,
+        }
     }
 }
 
 pub struct ValidationOutcome {
     pub diagnostics: Vec<mesh_diagnostics::Diagnostic>,
     /// Information about what was not checked, not a compiler diagnostic.
-    pub incomplete: &'static str,
+    pub coverage: SourceCoverage,
 }
 
 /// Run the Mesh LSP server on stdin/stdout.
@@ -84,13 +118,13 @@ pub async fn run_server() {
     run(None).await;
 }
 
-pub async fn run_server_with_validator(validator: &'static dyn SourceValidator) {
+pub async fn run_server_with_validator(validator: Arc<dyn SourceValidator>) {
     run(Some(validator)).await;
 }
 
-async fn run(validator: Option<&'static dyn SourceValidator>) {
+async fn run(validator: Option<Arc<dyn SourceValidator>>) {
     let (service, socket) =
-        LspService::new(|client| MeshBackend::with_validator(client, validator));
+        LspService::new(|client| MeshBackend::with_validator(client, validator.clone()));
     let exited = Arc::new(Notify::new());
     let service = ExitWatch {
         service,
@@ -131,6 +165,19 @@ impl Service<Request> for ExitWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_work_distinguishes_deadline_and_cancellation() {
+        let cancelled = AtomicBool::new(false);
+        let work = SourceWork {
+            cancelled: &cancelled,
+            deadline: Instant::now(),
+        };
+        assert_eq!(work.stop_reason(), Some(SourceStop::DeadlineExpired));
+        cancelled.store(true, Ordering::Relaxed);
+        assert_eq!(work.stop_reason(), Some(SourceStop::Cancelled));
+        assert_eq!(SourceCoverage::Cancelled.notice(), None);
+    }
 
     #[tokio::test]
     async fn the_server_stops_when_the_client_says_exit() {

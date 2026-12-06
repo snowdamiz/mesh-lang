@@ -114,19 +114,23 @@ function findMeshc(): MeshcResolution {
   };
 }
 
-async function startClient(meshcPath: string) {
+async function startClient(meshcPath: string, context: ExtensionContext) {
   const serverOptions: ServerOptions = {
     command: meshcPath,
     args: ["lsp"],
   };
 
+  const watcher = workspace.createFileSystemWatcher("**/{*.mpl,*.law,mesh.toml}");
+  context.subscriptions.push(watcher);
+
   const clientOptions: LanguageClientOptions = {
     documentSelector: [
       { scheme: "file", language: "mesh" },
       { scheme: "file", language: "mesh-law" },
+      { scheme: "untitled", language: "mesh-law" },
     ],
     synchronize: {
-      fileEvents: workspace.createFileSystemWatcher("**/{*.mpl,*.law,mesh.toml}"),
+      fileEvents: watcher,
     },
   };
 
@@ -188,7 +192,7 @@ export async function activate(
   );
 
   try {
-    await startClient(resolution.meshcPath);
+    await startClient(resolution.meshcPath, context);
     log(`Mesh LSP started successfully from ${resolution.meshcPath}`);
   } catch (error) {
     reportStartFailure(resolution.meshcPath, error);

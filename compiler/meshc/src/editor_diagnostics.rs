@@ -5,7 +5,7 @@
 //! editor work contract, so they must not be started through this interface.
 
 use mesh_diagnostics::SourceFile;
-use mesh_lsp::{SourceValidator, SourceWork, ValidationOutcome};
+use mesh_lsp::{SourceCoverage, SourceStop, SourceValidator, SourceWork, ValidationOutcome};
 use mesh_pkg::frontend::Analysis;
 
 pub(crate) struct Validator;
@@ -15,28 +15,20 @@ const MAX_MODULES: usize = 64;
 
 impl SourceValidator for Validator {
     fn prepare(&self, analysis: &Analysis, work: &SourceWork) -> ValidationOutcome {
-        if work.stopped() {
-            return stopped();
+        if let Some(reason) = work.stop_reason() {
+            return stopped(reason);
         }
         // Bound the additional source scan, not the existing frontend. The
         // total number of declarations is bounded by the checked source bytes.
         let project = &analysis.project;
-        let within_budget = project.module_sources.len() <= MAX_MODULES
-            && project
-                .module_sources
-                .iter()
-                .try_fold(0usize, |sum, source| {
-                    sum.checked_add(source.len())
-                        .filter(|&n| n <= MAX_SOURCE_BYTES)
-                })
-                .is_some();
-        if work.stopped() {
-            return stopped();
+        let budget = source_budget(&project.module_sources, MAX_MODULES, MAX_SOURCE_BYTES);
+        if let Some(reason) = work.stop_reason() {
+            return stopped(reason);
         }
-        if !within_budget {
+        if let Err(coverage) = budget {
             return ValidationOutcome {
                 diagnostics: vec![],
-                incomplete: "Build preparation not checked: editor source budget. Native proof and MIR checks not run.",
+                coverage,
             };
         }
         let diagnostics = crate::prepare_build_declarations(
@@ -49,39 +41,93 @@ impl SourceValidator for Validator {
         .map(|diagnostic| analysis.relocate_test_diagnostic(diagnostic))
         .into_iter()
         .collect();
-        if work.stopped() {
-            return stopped();
+        if let Some(reason) = work.stop_reason() {
+            return stopped(reason);
         }
         ValidationOutcome {
             diagnostics,
-            incomplete: "Build declaration preparation checked. MIR, artifact entry and native proof diagnostics not run in editor.",
+            coverage: SourceCoverage::Partial("Build declaration preparation checked. MIR, artifact entry and native proof diagnostics not run in editor."),
         }
     }
 
     fn law_syntax(&self, file: &SourceFile, work: &SourceWork) -> ValidationOutcome {
-        if work.stopped() {
-            return stopped();
+        if let Some(reason) = work.stop_reason() {
+            return stopped(reason);
         }
-        if file.text().is_none_or(|text| text.len() > MAX_SOURCE_BYTES) {
+        let Some(text) = file.text() else {
             return ValidationOutcome {
                 diagnostics: vec![],
-                incomplete: "Law syntax not checked: editor source budget. Standalone native verification not run.",
+                coverage: SourceCoverage::NotApplicable("Law syntax not checked: no written source. Standalone native verification not run."),
+            };
+        };
+        if text.len() > MAX_SOURCE_BYTES {
+            return ValidationOutcome {
+                diagnostics: vec![],
+                coverage: SourceCoverage::BudgetExceeded("Law syntax not checked: editor source budget. Standalone native verification not run."),
             };
         }
         let diagnostics = crate::verify::law_syntax_diagnostics(file);
-        if work.stopped() {
-            return stopped();
+        if let Some(reason) = work.stop_reason() {
+            return stopped(reason);
         }
         ValidationOutcome {
             diagnostics,
-            incomplete: "Written law syntax checked. Standalone law discovery, binding and native verification not run in editor.",
+            coverage: SourceCoverage::Partial("Written law syntax checked. Standalone law discovery, binding and native verification not run in editor."),
         }
     }
 }
 
-fn stopped() -> ValidationOutcome {
+fn stopped(reason: SourceStop) -> ValidationOutcome {
     ValidationOutcome {
         diagnostics: vec![],
-        incomplete: "Additional source diagnostics incomplete: editor work stopped. Native verification and MIR checks not run.",
+        coverage: match reason {
+            SourceStop::Cancelled => SourceCoverage::Cancelled,
+            SourceStop::DeadlineExpired => SourceCoverage::DeadlineExpired("Additional source diagnostics incomplete: editor deadline expired. Native verification and MIR checks not run."),
+        },
+    }
+}
+
+fn source_budget(
+    sources: &[String],
+    max_modules: usize,
+    max_bytes: usize,
+) -> Result<(), SourceCoverage> {
+    let within_budget = sources.len() <= max_modules
+        && sources
+            .iter()
+            .try_fold(0usize, |sum, source| {
+                sum.checked_add(source.len()).filter(|&n| n <= max_bytes)
+            })
+            .is_some();
+    within_budget.then_some(()).ok_or(SourceCoverage::BudgetExceeded("Build preparation not checked: editor source budget. MIR, artifact entry and native proof diagnostics not run."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_budget_accounts_for_modules_and_bytes_without_running_more_stages() {
+        let sources = [
+            "fn main() do nil end".to_string(),
+            "pub fn one() -> Int do 1 end".to_string(),
+        ];
+        let bytes = sources.iter().map(String::len).sum();
+        assert_eq!(source_budget(&sources, 2, bytes), Ok(()));
+        for budget in [
+            source_budget(&sources, 1, bytes),
+            source_budget(&sources, 2, bytes - 1),
+        ] {
+            assert!(matches!(budget, Err(SourceCoverage::BudgetExceeded(_))));
+        }
+        assert_eq!(
+            stopped(SourceStop::Cancelled).coverage,
+            SourceCoverage::Cancelled
+        );
+        assert!(matches!(
+            stopped(SourceStop::DeadlineExpired).coverage,
+            SourceCoverage::DeadlineExpired(_)
+        ));
+        assert!(stopped(SourceStop::DeadlineExpired).diagnostics.is_empty());
     }
 }

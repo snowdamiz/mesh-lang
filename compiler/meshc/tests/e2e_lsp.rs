@@ -572,6 +572,15 @@ impl LspSession {
         diagnostics
     }
 
+    fn diagnostics_at(&mut self, uri: &str, version: Option<i32>, phase: &str) -> Vec<Value> {
+        let message = self.recv_matching(phase, |m| {
+            m["method"] == "textDocument/publishDiagnostics"
+                && m["params"]["uri"] == uri
+                && m["params"]["version"] == json!(version)
+        });
+        message["params"]["diagnostics"].as_array().unwrap().clone()
+    }
+
     fn stderr_output(&self) -> String {
         self.stderr.lock().unwrap().clone()
     }
@@ -889,14 +898,14 @@ fn lsp_build_declaration_diagnostics_follow_overlay() {
     session.notify("initialized", json!({}));
     session.notify("textDocument/didOpen", json!({"textDocument": {"uri": main_uri, "languageId": "mesh", "version": 1, "text": main}}));
     assert!(session
-        .wait_for_diagnostics(&main_uri, "clean entry")
+        .diagnostics_at(&main_uri, Some(1), "clean entry")
         .is_empty());
     session.notify("textDocument/didOpen", json!({"textDocument": {"uri": helper_uri, "languageId": "mesh", "version": 1, "text": helper}}));
     assert!(session
-        .wait_for_diagnostics(&helper_uri, "clean helper")
+        .diagnostics_at(&helper_uri, Some(1), "clean helper")
         .is_empty());
     session.notify("textDocument/didChange", json!({"textDocument": {"uri": helper_uri, "version": 2}, "contentChanges": [{"text": duplicate}]}));
-    let diagnostics = session.wait_for_diagnostics(&main_uri, "unsaved duplicate");
+    let diagnostics = session.diagnostics_at(&main_uri, Some(1), "unsaved duplicate");
     assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
     let editor = &diagnostics[0];
     assert_eq!(editor["code"], cli["code"]);
@@ -911,7 +920,7 @@ fn lsp_build_declaration_diagnostics_follow_overlay() {
     );
     session.notify("textDocument/didChange", json!({"textDocument": {"uri": helper_uri, "version": 3}, "contentChanges": [{"text": helper}]}));
     assert!(session
-        .wait_for_diagnostics(&main_uri, "restored declaration")
+        .diagnostics_at(&main_uri, Some(1), "restored declaration")
         .is_empty());
     assert_eq!(fs::read_to_string(root.join("helper.mpl")).unwrap(), helper);
     // Several ordinary typing updates may supersede a preparation scan. The
@@ -930,6 +939,27 @@ fn lsp_build_declaration_diagnostics_follow_overlay() {
             && m["params"]["version"] == 9
     });
     assert_eq!(latest["params"]["diagnostics"], json!([]));
+    let messages_before_latest = session.pending.len();
+    // Verify the actual diagnostic URI with a distinct current editor
+    // version, not just the clean helper which never owned the collision.
+    session.notify("textDocument/didChange", json!({"textDocument": {"uri": main_uri, "version": 2}, "contentChanges": [{"text": main}]}));
+    assert!(session
+        .diagnostics_at(&main_uri, Some(2), "current entry after burst")
+        .is_empty());
+    assert!(
+        session
+            .pending
+            .iter()
+            .skip(messages_before_latest)
+            .all(|m| {
+                m["method"] != "textDocument/publishDiagnostics"
+                    || m["params"]["uri"] != main_uri
+                    || m["params"]["diagnostics"]
+                        .as_array()
+                        .is_some_and(|ds| ds.iter().all(|d| d["code"] != "E0108"))
+            }),
+        "stale collision arrived after the final helper generation"
+    );
     let hover = session.request(
         "textDocument/hover",
         json!({"textDocument": {"uri": helper_uri}, "position": {"line": 2, "character": 5}}),
@@ -944,6 +974,7 @@ fn lsp_build_declaration_diagnostics_follow_overlay() {
     session.recv_matching("entry after helper close", |m| {
         m["method"] == "textDocument/publishDiagnostics"
             && m["params"]["uri"] == main_uri
+            && m["params"]["version"] == 2
             && m["params"]["diagnostics"] == json!([])
     });
     write_file(&root.join("helper.mpl"), &duplicate).unwrap();
@@ -954,6 +985,7 @@ fn lsp_build_declaration_diagnostics_follow_overlay() {
     let saved = session.recv_matching("saved closed module collision", |m| {
         m["method"] == "textDocument/publishDiagnostics"
             && m["params"]["uri"] == main_uri
+            && m["params"]["version"] == 2
             && m["params"]["diagnostics"]
                 .as_array()
                 .is_some_and(|ds| ds.iter().any(|d| d["code"] == "E0108"))
@@ -965,7 +997,7 @@ fn lsp_build_declaration_diagnostics_follow_overlay() {
         json!({"changes": [{"uri": helper_uri, "type": 2}]}),
     );
     assert!(session
-        .wait_for_diagnostics(&main_uri, "saved repair")
+        .diagnostics_at(&main_uri, Some(2), "saved repair")
         .is_empty());
     assert_eq!(fs::read_dir(&root).unwrap().count(), 3);
 }
@@ -981,37 +1013,172 @@ fn lsp_law_only_open_reports_incomplete_coverage_without_mesh_queries() {
     .unwrap();
     write_file(&root.join("main.mpl"), "fn main() do nil end\n").unwrap();
     let path = root.join("identity.law");
-    let uri = file_uri(&path);
-    let source = "logic\ntheorem reflexive(n :: Nat) do n == n end\nproof reflexive do refl end\n";
     let mut session = LspSession::new(&root, artifact_dir("law-only-syntax"), "law-only");
     session.request(
         "initialize",
         json!({"processId": null, "rootUri": file_uri(&root), "capabilities": {}}),
     );
     session.notify("initialized", json!({}));
-    session.notify("textDocument/didOpen", json!({"textDocument": {"uri": uri, "languageId": "mesh-law", "version": 1, "text": source}}));
-    assert!(session.wait_for_diagnostics(&uri, "law grammar").is_empty());
-    let notice = session.recv_matching("law coverage notice", |m| {
-        m["method"] == "window/logMessage"
-            && m["params"]["message"].as_str().is_some_and(|text| {
-                text.contains("Standalone law discovery, binding and native verification not run")
-            })
-    });
-    assert!(notice["params"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("Written law syntax checked"));
-    let hover = session.request(
-        "textDocument/hover",
-        json!({"textDocument": {"uri": uri}, "position": {"line": 1, "character": 8}}),
-    );
-    assert!(hover["result"].is_null());
-    let format = session.request(
-        "textDocument/formatting",
-        json!({"textDocument": {"uri": uri}, "options": {"tabSize": 2, "insertSpaces": true}}),
-    );
-    assert!(format["result"].is_null());
+    let logic = "logic\ntheorem reflexive(n :: Nat) do n == n end\nproof reflexive do refl end\n";
+    let result = "from Helper import identity\nlaw identity(n :: Int) -> Int do n end\n";
+    write_file(
+        &root.join("helper.mpl"),
+        "pub fn identity(n :: Int) -> Int do n end\n",
+    )
+    .unwrap();
+    for (uri, language, valid, broken, code) in [
+        (
+            file_uri(&path),
+            "mesh-law",
+            logic,
+            "logic\ntheorem reflexive(n :: Nat) do n == n\n",
+            "P0301",
+        ),
+        (
+            "untitled:Untitled-1".to_string(),
+            "mesh-law",
+            result,
+            "from Helper import identity\nlaw identity(n :: Int) -> Int do n\n",
+            "P0201",
+        ),
+        (
+            file_uri(&root.join("draft.txt")),
+            "mesh-law",
+            result,
+            "from Helper import identity\nlaw identity(n :: Int) -> Int do n\n",
+            "P0201",
+        ),
+    ] {
+        session.notify("textDocument/didOpen", json!({"textDocument": {"uri": uri, "languageId": language, "version": 1, "text": broken}}));
+        let diagnostics = session.diagnostics_at(&uri, Some(1), "written law syntax error");
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0]["code"], code);
+        let notice = session.recv_matching("law coverage notice", |m| {
+            m["method"] == "window/logMessage"
+                && m["params"]["message"].as_str().is_some_and(|text| {
+                    text.starts_with(&uri)
+                        && text.contains(
+                            "Standalone law discovery, binding and native verification not run",
+                        )
+                })
+        });
+        assert!(notice["params"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Written law syntax checked"));
+        session.notify("textDocument/didChange", json!({"textDocument": {"uri": uri, "version": 2}, "contentChanges": [{"text": valid}]}));
+        assert!(session
+            .diagnostics_at(&uri, Some(2), "written law syntax repaired")
+            .is_empty());
+        let hover = session.request(
+            "textDocument/hover",
+            json!({"textDocument": {"uri": uri}, "position": {"line": 1, "character": 8}}),
+        );
+        assert!(hover["result"].is_null());
+        let format = session.request(
+            "textDocument/formatting",
+            json!({"textDocument": {"uri": uri}, "options": {"tabSize": 2, "insertSpaces": true}}),
+        );
+        assert!(format["result"].is_null());
+        session.notify("textDocument/didChange", json!({"textDocument": {"uri": uri, "version": 3}, "contentChanges": [{"text": broken}]}));
+        let diagnostics = session.diagnostics_at(&uri, Some(3), "written law syntax error again");
+        assert_eq!(diagnostics[0]["code"], code);
+        session.notify(
+            "textDocument/didClose",
+            json!({"textDocument": {"uri": uri}}),
+        );
+        assert!(session
+            .diagnostics_at(&uri, None, "law close clear")
+            .is_empty());
+        assert!(!session
+            .pending
+            .iter()
+            .any(|m| m["method"] == "window/logMessage"
+                && m["params"]["message"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with(&uri))));
+    }
     assert!(!path.exists());
+    assert!(!root.join("draft.txt").exists());
+}
+
+#[test]
+fn lsp_fileless_cluster_diagnostic_uses_manifest_and_clears() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let manifest = root.join("mesh.toml");
+    write_file(
+        &manifest,
+        &package_manifest("editor-route-counts", "main.mpl"),
+    )
+    .unwrap();
+    let handler =
+        "pub fn handle(_req :: Request) -> Response do\n  HTTP.response(200, \"ok\")\nend\n";
+    let main = "from Handler import handle\nfn main() do\n  let _ = HTTP.router() |> HTTP.on_get(\"/one\", HTTP.clustered(2, handle))\nend\n";
+    let router = "from Handler import handle\npub fn build() do\n  HTTP.router() |> HTTP.on_get(\"/two\", HTTP.clustered(3, handle))\nend\n";
+    let fixed = main.replace("HTTP.clustered(2, handle)", "HTTP.clustered(3, handle)");
+    let path = root.join("main.mpl");
+    write_file(&path, main).unwrap();
+    write_file(&root.join("handler.mpl"), handler).unwrap();
+    write_file(&root.join("router.mpl"), router).unwrap();
+    let cli = Command::new(meshc_bin())
+        .args(["build", "--json"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(!cli.status.success());
+    let stderr = String::from_utf8_lossy(&cli.stderr);
+    assert!(
+        stderr
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|d| d["code"] == "CFG0001"),
+        "{stderr}"
+    );
+    let uri = file_uri(&path);
+    let manifest_uri = file_uri(&manifest);
+    let mut session = LspSession::new(&root, artifact_dir("cluster-manifest-anchor"), "cluster");
+    session.request(
+        "initialize",
+        json!({"processId": null, "rootUri": file_uri(&root), "capabilities": {}}),
+    );
+    session.notify("initialized", json!({}));
+    session.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": uri, "languageId": "mesh", "version": 1, "text": main}}),
+    );
+    let diagnostics =
+        session.diagnostics_at(&manifest_uri, None, "fileless preparation diagnostic");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0]["code"], "CFG0001");
+    assert_eq!(
+        diagnostics[0]["range"],
+        json!({"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}})
+    );
+    session.notify(
+        "textDocument/didChange",
+        json!({"textDocument": {"uri": uri, "version": 2}, "contentChanges": [{"text": fixed}]}),
+    );
+    assert!(session
+        .diagnostics_at(&manifest_uri, None, "fileless preparation repair")
+        .is_empty());
+    session.diagnostics_at(&uri, Some(2), "current source version");
+    session.notify(
+        "textDocument/didChange",
+        json!({"textDocument": {"uri": uri, "version": 3}, "contentChanges": [{"text": main}]}),
+    );
+    assert_eq!(
+        session.diagnostics_at(&manifest_uri, None, "fileless preparation restored")[0]["code"],
+        "CFG0001"
+    );
+    session.notify(
+        "textDocument/didClose",
+        json!({"textDocument": {"uri": uri}}),
+    );
+    assert!(session
+        .diagnostics_at(&manifest_uri, None, "last owner close clear")
+        .is_empty());
+    assert_eq!(fs::read_to_string(&path).unwrap(), main);
 }
 
 #[test]
