@@ -6783,7 +6783,11 @@ fn infer_multi_clause_fn(
 
         // Unify with return type annotation if present.
         if let Some(ref ret_ann) = return_type_annotation {
-            ctx.unify(ret_ann.clone(), body_ty, ConstraintOrigin::Builtin)?;
+            ctx.unify(
+                ret_ann.clone(),
+                body_ty,
+                ConstraintOrigin::Expr { span: body_span },
+            )?;
         }
 
         env.pop_scope();
