@@ -306,3 +306,65 @@ fn test_supervisor_brutal_kill_shutdown() {
     );
     assert_no_errors(&result);
 }
+
+#[test]
+fn public_supervisor_can_be_imported_and_started() {
+    let definition = mesh_parser::parse(
+        "pub supervisor AppSup do\n  strategy: one_for_one\nend\n\
+         supervisor PrivateSup do\n  strategy: one_for_one\nend",
+    );
+    let checked = mesh_typeck::check(&definition);
+    assert_no_errors(&checked);
+    let exports = mesh_typeck::collect_exports(&definition, &checked);
+    let mut imports = mesh_typeck::ImportContext::empty();
+    imports.module_exports.insert(
+        "Sup".into(),
+        mesh_typeck::ModuleExports::new("Sup".into(), &exports),
+    );
+    for source in [
+        "from Sup import AppSup\nfn start() -> Pid<()> do spawn(AppSup) end",
+        "import Sup\nfn start() -> Pid<()> do spawn(Sup.AppSup) end",
+    ] {
+        assert_no_errors(&mesh_typeck::check_with_imports(
+            &mesh_parser::parse(source),
+            &imports,
+        ));
+    }
+}
+
+#[test]
+fn private_supervisor_remains_private_to_its_module() {
+    let definition = mesh_parser::parse("supervisor PrivateSup do\n  strategy: one_for_one\nend");
+    let checked = mesh_typeck::check(&definition);
+    assert_no_errors(&checked);
+    let exports = mesh_typeck::collect_exports(&definition, &checked);
+    let mut imports = mesh_typeck::ImportContext::empty();
+    imports.module_exports.insert(
+        "Sup".into(),
+        mesh_typeck::ModuleExports::new("Sup".into(), &exports),
+    );
+    let rejected = mesh_typeck::check_with_imports(
+        &mesh_parser::parse("from Sup import PrivateSup"),
+        &imports,
+    );
+    assert_has_error(
+        &rejected,
+        |error| {
+            matches!(error, TypeError::PrivateItem { module_name, name, .. }
+            if module_name == "Sup" && name == "PrivateSup")
+        },
+        "private item in Sup",
+    );
+    let rejected = mesh_typeck::check_with_imports(
+        &mesh_parser::parse("import Sup\nfn start() do spawn(Sup.PrivateSup) end"),
+        &imports,
+    );
+    assert_has_error(
+        &rejected,
+        |error| {
+            matches!(error, TypeError::NoSuchModuleFunction { module, name, .. }
+            if module == "Sup" && name == "PrivateSup")
+        },
+        "private name unavailable through qualification",
+    );
+}

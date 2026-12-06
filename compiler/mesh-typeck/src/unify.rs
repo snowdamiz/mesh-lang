@@ -151,6 +151,8 @@ pub struct InferCtx {
     /// Populated during ImportDecl processing, read during field access resolution.
     /// Key is the module namespace name, value maps function/type name to its scheme.
     pub qualified_modules: FxHashMap<String, FxHashMap<String, Scheme>>,
+    /// Which members of each qualified module are supervisor starters.
+    pub qualified_supervisors: FxHashMap<String, FxHashSet<String>>,
     /// Function names imported via `from Module import name1, name2`.
     /// Tracked so the MIR lowerer can skip trait dispatch for these.
     pub imported_functions: Vec<String>,

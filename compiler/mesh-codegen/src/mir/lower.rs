@@ -418,7 +418,6 @@ struct Lowerer<'a> {
     actors: Vec<super::MirActor>,
     /// Actors with terminate clauses, collected before lowering their callers.
     actor_terminate_callbacks: HashSet<String>,
-    supervisor_starters: HashSet<String>,
     /// While lowering a supervisor child's start: the `spawn` that ends it,
     /// which runs the spawned actor in place (`supervisor_child_entry`).
     supervised_spawn: Option<TextRange>,
@@ -859,7 +858,6 @@ impl<'a> Lowerer<'a> {
             service_dispatch: HashMap::new(),
             actors: Vec::new(),
             actor_terminate_callbacks: HashSet::new(),
-            supervisor_starters: HashSet::new(),
         }
     }
 
@@ -1858,7 +1856,9 @@ impl<'a> Lowerer<'a> {
                 let (_, ty, _) = fns.iter().find(|(name, _, _)| *name == symbol)?;
                 Self::ty_contains_var(ty).then_some(symbol)?
             }
-            FunctionReference::LawHelper(_) | FunctionReference::TestAssertion(_) => return None,
+            FunctionReference::LawHelper(_)
+            | FunctionReference::TestAssertion(_)
+            | FunctionReference::Supervisor(_) => return None,
             mesh_typeck::FunctionReference::Imported(name) => {
                 self.types
                     .get(&range)
@@ -2122,7 +2122,6 @@ impl<'a> Lowerer<'a> {
                 }
                 Item::SupervisorDef(sup_def) => {
                     if let Some(name) = sup_def.name().and_then(|n| n.text()) {
-                        self.supervisor_starters.insert(name.clone());
                         // Supervisor definitions produce a function that returns Pid
                         let fn_ty = self.resolve_range(sup_def.syntax().text_range());
                         self.known_functions.insert(name.clone(), fn_ty.clone());
@@ -14482,14 +14481,14 @@ impl<'a> Lowerer<'a> {
             .map(|list| list.args().collect::<Vec<_>>())
             .unwrap_or_default()
             .into_iter();
-        // The type checker spawns an actor by its name (E0089), and no
-        // module exports one to name it through.
         let actor = args
             .next()
-            .and_then(|actor| NameRef::cast(actor.syntax().clone()))
-            .expect("the type checker spawns an actor by its name");
+            .expect("the type checker gives spawn its function");
         let range = actor.syntax().text_range();
-        let actor = actor.text().expect("a name has its text");
+        let func = self.lower_callee(&actor);
+        let actor = func
+            .var_name()
+            .expect("the type checker spawns an actor by its name (E0089)");
         let (params, _) = fun_parts(
             self.get_ty(range)
                 .expect("the type checker types the spawned actor"),
@@ -14500,7 +14499,7 @@ impl<'a> Lowerer<'a> {
             .collect();
         // An actor with parameters runs as its body function.
         let callee = if params.is_empty() {
-            actor
+            actor.to_owned()
         } else {
             format!("__actor_{actor}_body")
         };
@@ -15166,7 +15165,11 @@ impl<'a> Lowerer<'a> {
             .expect("the type checker spawns an actor by its name (E0089)");
         // The starter already spawns the supervisor and returns its PID.
         // Scheduling the starter as an actor instead returns its launcher's PID.
-        if spawn.placement() == SpawnPlacement::Shared && self.supervisor_starters.contains(fn_name)
+        if spawn.placement() == SpawnPlacement::Shared
+            && matches!(
+                self.function_references.get(&actor.syntax().text_range()),
+                Some(FunctionReference::Supervisor(_))
+            )
         {
             return MirExpr::Call {
                 func,

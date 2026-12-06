@@ -140,6 +140,9 @@ pub struct ModuleExports {
     /// Actors are always exported (no `pub` prefix in grammar, same as services).
     pub actor_defs: FxHashMap<String, Scheme>,
 
+    /// Public supervisor starters (name -> type scheme).
+    pub supervisor_defs: FxHashMap<String, Scheme>,
+
     /// Names of private (non-pub) items, for distinguishing "private" from "nonexistent" in errors.
     pub private_names: FxHashSet<String>,
 
@@ -179,6 +182,7 @@ impl ModuleExports {
             sum_type_defs: exports.sum_type_defs.clone(),
             service_defs: exports.service_defs.clone(),
             actor_defs: exports.actor_defs.clone(),
+            supervisor_defs: exports.supervisor_defs.clone(),
             private_names: exports.private_names.clone(),
             type_aliases: exports.type_aliases.clone(),
             resource_types: exports.resource_types.clone(),
@@ -202,6 +206,7 @@ impl ModuleExports {
             .functions
             .values_mut()
             .chain(module.actor_defs.values_mut())
+            .chain(module.supervisor_defs.values_mut())
             .chain(
                 module
                     .service_defs
@@ -265,6 +270,8 @@ pub struct ExportedSymbols {
     pub service_defs: FxHashMap<String, ServiceExportInfo>,
     /// Actor definitions (name -> type scheme).
     pub actor_defs: FxHashMap<String, Scheme>,
+    /// Public supervisor definitions (name -> starter type scheme).
+    pub supervisor_defs: FxHashMap<String, Scheme>,
     /// Trait definitions declared in this module.
     pub trait_defs: Vec<TraitDef>,
     /// Trait impls declared in this module.
@@ -370,6 +377,8 @@ impl TestAssertion {
 pub enum FunctionReference {
     Defined(String),
     Imported(String),
+    /// A supervisor starter already starts the supervisor and returns its PID.
+    Supervisor(String),
     /// A direct reference to a registered test assertion, not a user function.
     TestAssertion(TestAssertion),
     /// An explicitly selected, already checked law-only helper's exact MIR symbol.
@@ -379,7 +388,10 @@ pub enum FunctionReference {
 impl FunctionReference {
     pub fn name(&self) -> &str {
         match self {
-            Self::Defined(name) | Self::Imported(name) | Self::LawHelper(name) => name,
+            Self::Defined(name)
+            | Self::Imported(name)
+            | Self::Supervisor(name)
+            | Self::LawHelper(name) => name,
             Self::TestAssertion(assertion) => assertion.name(),
         }
     }
@@ -578,6 +590,7 @@ pub fn collect_exports(parse: &mesh_parser::Parse, typeck: &TypeckResult) -> Exp
             Item::TypeAliasDef(def) => (def.name(), def.visibility().is_some()),
             Item::InterfaceDef(def) => (def.name(), def.visibility().is_some()),
             Item::ActorDef(def) => (def.name(), true),
+            Item::SupervisorDef(def) => (def.name(), def.visibility().is_some()),
             _ => continue,
         };
         let Some((name, name_range)) =
@@ -660,10 +673,15 @@ pub fn collect_exports(parse: &mesh_parser::Parse, typeck: &TypeckResult) -> Exp
                 let def = typeck.trait_registry.get_trait(&name).cloned();
                 exports.trait_defs.extend(def);
             }
-            _ => {
+            Item::SupervisorDef(_) => {
+                let scheme = ty.map(|ty| (name, Scheme::normalize_from_ty(ty.clone())));
+                exports.supervisor_defs.extend(scheme);
+            }
+            Item::ActorDef(_) => {
                 let scheme = ty.map(|ty| (name, Scheme::normalize_from_ty(ty.clone())));
                 exports.actor_defs.extend(scheme);
             }
+            _ => unreachable!("only exportable items reach this match"),
         }
     }
     for (name, info) in &typeck.local_service_exports {
