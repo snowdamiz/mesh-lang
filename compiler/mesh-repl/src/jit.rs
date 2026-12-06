@@ -2959,11 +2959,11 @@ fn eval_expression(input: &str, session: &mut ReplSession) -> Result<EvalResult,
     };
     let value = match shown {
         Some(((parse, typeck), wrapper)) => {
-            let mir = mesh_codegen::lower_to_mir_module(&parse, &typeck).map_err(rendered)?;
+            let mir = mesh_codegen::lower_repl_to_mir_module(&parse, &typeck).map_err(rendered)?;
             jit_execute(&mir, &wrapper, SHOWN)?
         }
         None => {
-            let mir = mesh_codegen::lower_to_mir_module(&parse, &typeck).map_err(rendered)?;
+            let mir = mesh_codegen::lower_repl_to_mir_module(&parse, &typeck).map_err(rendered)?;
             jit_execute(&mir, &wrapper_fn, &result_type_name)?
         }
     };
