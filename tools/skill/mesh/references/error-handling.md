@@ -4,7 +4,7 @@
 
 ## Handling and propagation
 
-A `case` handles the variants explicitly. Postfix `?` unwraps `Ok` or `Some`, or exits the enclosing function or closure immediately with `Err` or `None`. The enclosing return type must be the corresponding `Result` or `Option`, and can be inferred when the error type does not change. Handle failures explicitly in `main`, which returns unit.
+A `case` handles the variants explicitly. Postfix `?` unwraps `Ok` or `Some`, or exits the enclosing function or closure immediately with `Err` or `None`. The enclosing return type must be the corresponding `Result` or `Option`, and can be inferred when the error type does not change. Handle failures explicitly in `main`, which returns unit. Inside an actor body, `?` unwraps `Some` or `Ok` and continues. On `None` or `Err`, it ends the actor normally without running later statements.
 
 Multiple `?` operations stop at the first failure or absence. After a pipe, `x |> parse()?` means `(x |> parse())?`. Converting errors via `From<SourceError>` during `?` requires an explicit return type annotation (`-> Result<T, TargetErr>`); without one, `?` unifies error types directly and fails with E0036. `Result.map_err` can supply a conversion or add context before propagation.
 

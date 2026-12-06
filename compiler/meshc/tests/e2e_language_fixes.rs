@@ -926,6 +926,341 @@ end
 }
 
 #[test]
+fn declared_bounds_on_compound_types_reject_the_wrong_call() {
+    let source = r##"
+interface Label do
+  fn label(self) -> String
+end
+impl Label for String do
+  fn label(self) -> String = self
+end
+fn count<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)
+fn first() -> Int = count(["ok"])
+fn second() -> Int = count([1])
+fn main() do
+  println("#{first()}")
+  println("#{second()}")
+end
+"##;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let project = dir.path().join("main.mpl");
+    std::fs::write(&project, source).expect("main.mpl");
+    let output = Command::new(find_meshc())
+        .args(["check", "--json"])
+        .arg(&project)
+        .output()
+        .expect("meshc check");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    let diagnostics = parse_json_diagnostics(&stderr);
+    assert_eq!(diagnostics.len(), 1, "{stderr}");
+    let error = &diagnostics[0];
+    assert_eq!(error["code"], "E0006", "{stderr}");
+    assert_eq!(
+        error["message"], "`Int` does not implement `Label`",
+        "{stderr}"
+    );
+    let start = source.find("count([1])").unwrap();
+    assert_eq!(error["spans"][0]["start"], start, "{stderr}");
+    assert_eq!(
+        error["spans"][0]["end"],
+        start + "count([1])".len(),
+        "{stderr}"
+    );
+
+    let valid = source.replace("count([1])", "count([\"next\", \"caller\"])");
+    for opt in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(&valid, &["--opt-level", opt])),
+            "1\n2\n"
+        );
+    }
+}
+
+#[test]
+fn final_signature_bounds_cross_module_instantiation() {
+    let module = r#"
+pub interface Label do
+  fn label(self) -> String
+end
+impl Label for String do
+  fn label(self) -> String = self
+end
+impl Label for Bool do
+  fn label(self) -> String = "bool"
+end
+pub fn count<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)
+fn label_check<T>(x :: T) -> Int where T: Label = 1
+pub fn second_label(p) = label_check(Tuple.second(p))
+fn empty<T>() -> List<T> where T: Label = []
+pub fn relay() = empty()
+pub fn make_counter() = fn xs -> count(xs) end
+pub fn count_nonempty<T>([]) -> Int where T: Label = 0
+fn count_nonempty(xs :: List<T>) = List.length(xs)
+pub fn neighbor(xs) = List.length(xs)
+pub fn count_nonempty(a, b) = a + b
+"#;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("bounds.mpl"), module).unwrap();
+    let main = project.join("main.mpl");
+    let source = |body: &str| {
+        format!(
+        "import Bounds\nfrom Bounds import count, second_label, relay, make_counter, count_nonempty, neighbor\nfn main() do\n  {body}\nend\n"
+    )
+    };
+    let check = |body| {
+        let source = source(body);
+        std::fs::write(&main, &source).unwrap();
+        let output = Command::new(find_meshc())
+            .args(["check", "--json"])
+            .arg(&project)
+            .output()
+            .expect("meshc check");
+        (source, output)
+    };
+    for (body, call) in [
+        ("Bounds.count([1])", "Bounds.count([1])"),
+        ("count([1])", "count([1])"),
+        (
+            "Bounds.second_label((\"ok\", 1))",
+            "Bounds.second_label((\"ok\", 1))",
+        ),
+        (
+            "second_label((1, 1, \"ok\"))",
+            "second_label((1, 1, \"ok\"))",
+        ),
+        ("let xs :: List<Int> = Bounds.relay()", "Bounds.relay()"),
+        ("let xs :: List<Int> = relay()", "relay()"),
+        (
+            "let f = Bounds.make_counter()\n f([1])",
+            "Bounds.make_counter()",
+        ),
+        ("let f = make_counter()\n f([1])", "make_counter()"),
+        ("Bounds.count_nonempty([1])", "Bounds.count_nonempty([1])"),
+        ("count_nonempty([1])", "count_nonempty([1])"),
+        ("let f = count\n f([true])\n f([1])", "count"),
+    ] {
+        let (source, output) = check(body);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{body}: {stderr}");
+        let diagnostics = parse_json_diagnostics(&stderr);
+        assert_eq!(diagnostics.len(), 1, "{body}: {stderr}");
+        let error = &diagnostics[0];
+        assert_eq!(error["code"], "E0006", "{body}: {stderr}");
+        assert_eq!(
+            error["message"], "`Int` does not implement `Label`",
+            "{body}: {stderr}"
+        );
+        let span = &error["spans"][0];
+        assert_eq!(span["file"], main.to_str().unwrap(), "{body}: {stderr}");
+        let start = span["start"].as_u64().unwrap() as usize;
+        let end = span["end"].as_u64().unwrap() as usize;
+        assert!(start >= source.find("fn main()").unwrap());
+        assert_eq!(&source[start..end], call, "{body}: {stderr}");
+    }
+
+    let (_, output) = check(
+        r#"
+  Bounds.count(["a"])
+  count([true])
+  Bounds.second_label((1, "a"))
+  second_label((1, true, 2))
+  let strings :: List<String> = Bounds.relay()
+  let bools :: List<Bool> = relay()
+  let f = Bounds.make_counter()
+  f(["ok"])
+  let g = make_counter()
+  g([true])
+  Bounds.count_nonempty(["a"])
+  count_nonempty([true])
+  neighbor([1])
+  Bounds.count_nonempty(2, 3)
+  let count = fn xs -> List.length(xs) end
+  count([1])
+"#,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let valid = source(
+        r##"
+  println("#{Bounds.count(["a", "b"])}")
+  println("#{second_label((1, "ok", 2))}")
+  println("#{count_nonempty([true])}")
+  println("#{neighbor([1, 2, 3])}")
+  println("#{Bounds.count_nonempty(2, 3)}")
+"##,
+    );
+    std::fs::write(&main, valid).unwrap();
+    for opt in ["0", "2"] {
+        let executable = dir.path().join(format!("out-O{opt}"));
+        let output = Command::new(find_meshc())
+            .args(["build", "--opt-level", opt, "-o"])
+            .arg(&executable)
+            .arg(&project)
+            .output()
+            .expect("meshc build");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let output = Command::new(executable).output().expect("run");
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "2\n1\n1\n3\n5\n");
+    }
+}
+
+#[test]
+fn named_signature_bounds_do_not_follow_shadowed_bindings() {
+    let module = r#"
+pub interface Label do
+  fn label(self) -> String
+end
+impl Label for String do
+  fn label(self) -> String = self
+end
+pub fn length<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)
+pub fn count<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)
+"#;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("bounds.mpl"), module).unwrap();
+    let main = project.join("main.mpl");
+    let check = |source: &str| {
+        std::fs::write(&main, source).unwrap();
+        let output = Command::new(find_meshc())
+            .args(["check", "--json"])
+            .arg(&project)
+            .output()
+            .expect("meshc check");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            matches!(output.status.code(), Some(0 | 1)),
+            "{source}: {stderr}"
+        );
+        (output.status.code(), parse_json_diagnostics(&stderr))
+    };
+    for body in [
+        "let count = fn x -> x end\nfn main() do count(1) end",
+        "let count = fn xs -> List.length(xs) end\nfn main() do count([1]) end",
+        "let count = fn x -> x end\nfn main() do let f = count\n f(1) end",
+    ] {
+        let source = format!("from Bounds import count\n{body}");
+        let (status, diagnostics) = check(&source);
+        // Project checking disallows module-level lets. The typechecker must
+        // not crash or add a trait failure from the now-shadowed declaration.
+        assert_eq!(status, Some(1), "{source}: {diagnostics:?}");
+        assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
+        assert_eq!(diagnostics[0]["code"], "E0080");
+    }
+    let imports = "import Bounds\nfrom Bounds import length\nfrom String import length";
+    let valid = format!("{imports}\nfn main() do length(\"hi\")\n Bounds.length([\"ok\"]) end");
+    assert_eq!(check(&valid), (Some(0), vec![]));
+    let invalid = valid.replace("Bounds.length([\"ok\"])", "Bounds.length([1])");
+    let (status, diagnostics) = check(&invalid);
+    assert_eq!(status, Some(1));
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0]["code"], "E0006");
+    assert_eq!(
+        diagnostics[0]["message"],
+        "`Int` does not implement `Label`"
+    );
+    let span = &diagnostics[0]["spans"][0];
+    assert_eq!(span["file"], main.to_str().unwrap());
+    assert_eq!(span["start"], invalid.find("Bounds.length([1])").unwrap());
+    assert_eq!(
+        span["end"],
+        invalid.find("Bounds.length([1])").unwrap() + "Bounds.length([1])".len()
+    );
+
+    std::fs::write(
+        project.join("other.mpl"),
+        "pub fn count(x :: Int) -> Int = x\n",
+    )
+    .unwrap();
+    let (status, diagnostics) =
+        check("from Bounds import count\nfrom Other import count\nfn main() do count(1) end");
+    assert_eq!(status, Some(1));
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0]["code"], "E0103");
+    assert_eq!(
+        diagnostics[0]["message"],
+        "public function `count` is defined in more than one module"
+    );
+}
+
+#[test]
+fn inline_module_later_clause_uses_its_own_generic_scope() {
+    let source = r#"
+interface Label do
+  fn label(self) -> String
+end
+impl Label for String do
+  fn label(self) -> String = self
+end
+module Bounds do
+  pub fn count_nonempty<T>([]) -> Int where T: Label = 0
+  fn count_nonempty(xs :: List<T>) = List.length(xs)
+end
+import Bounds
+fn main() do
+  Bounds.count_nonempty(["ok"])
+end
+"#;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let main = dir.path().join("main.mpl");
+    let check = |source: &str| {
+        std::fs::write(&main, source).unwrap();
+        let output = Command::new(find_meshc())
+            .args(["check", "--json"])
+            .arg(dir.path())
+            .output()
+            .expect("meshc check");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        (output.status.code(), parse_json_diagnostics(&stderr))
+    };
+    assert_eq!(check(source), (Some(0), vec![]));
+    let invalid = source.replace(
+        "Bounds.count_nonempty([\"ok\"])",
+        "Bounds.count_nonempty([1])",
+    );
+    let (status, diagnostics) = check(&invalid);
+    assert_eq!(status, Some(1));
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0]["code"], "E0006");
+    assert_eq!(
+        diagnostics[0]["message"],
+        "`Int` does not implement `Label`"
+    );
+    let span = &diagnostics[0]["spans"][0];
+    assert_eq!(span["file"], main.to_str().unwrap());
+    assert_eq!(
+        span["start"],
+        invalid.find("Bounds.count_nonempty([1])").unwrap()
+    );
+    assert_eq!(
+        span["end"],
+        invalid.find("Bounds.count_nonempty([1])").unwrap() + "Bounds.count_nonempty([1])".len()
+    );
+
+    let unknown = source
+        .replace("List<T>", "List<Misspelled>")
+        .replace("Bounds.count_nonempty([\"ok\"])", "1");
+    let (status, diagnostics) = check(&unknown);
+    assert_eq!(status, Some(1));
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0]["code"], "E0069");
+    assert_eq!(diagnostics[0]["message"], "unknown type `Misspelled`");
+}
+
+#[test]
 fn generic_function_specializes_per_source_type() {
     let source = r##"
 fn each<T>(xs :: List<T>) -> List<String> where T: Display do
@@ -3009,6 +3344,119 @@ end
             run_built(&build_with_args(source, &["--opt-level", opt])),
             "true false\n1 false\n2 true false\n1 false 1 3\n1 false 1 3\n",
             "O{opt}"
+        );
+    }
+}
+
+#[test]
+fn map_merge_empty_string_maps_preserve_content_and_versions() {
+    let source = r##"
+fn fresh_empty<K, V>() -> Map<K, V> do
+  %{}
+end
+
+fn show(merged :: Map<String, Int>, source :: Map<String, Int>, key :: String) do
+  let updated = Map.put(merged, key, 99)
+  let deleted = Map.delete(merged, key)
+  println("#{Map.has_key(merged, key)} #{Map.get(merged, key)} #{Map.size(updated)} #{Map.get(updated, key)} #{Map.size(deleted)} #{merged == source} #{source == merged} #{Map.get(source, key)}")
+end
+
+fn main() do
+  let empty :: Map<String, Int> = Map.new()
+  let generic :: Map<String, Int> = fresh_empty()
+  let source = %{"alpha" => 10, "beta" => 20}
+  let k = "al" <> "pha"
+  show(Map.merge(empty, source), source, k)
+  show(Map.merge(generic, source), source, k)
+  show(Map.new() |> Map.merge(source), source, k)
+  println("#{Map.size(empty)} #{Map.size(generic)} #{Map.size(source)} #{Map.get(source, k)}")
+end
+"##;
+    let line = "true 10 2 99 1 true true 10\n";
+    let expected = format!("{line}{line}{line}0 0 2 10\n");
+    for level in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(source, &["--opt-level", level])),
+            expected,
+            "O{level}"
+        );
+    }
+}
+
+#[test]
+fn map_merge_empty_preserves_indexed_string_versions() {
+    let source = r##"
+fn main() do
+  let empty :: Map<String, Int> = Map.new()
+  let old = List.reduce(Range.to_list(0..12), %{}, fn acc, i -> Map.put(acc, "k#{i}", i) end)
+  let newer = Map.put(old, "k12", 12)
+  let merged = Map.merge(empty, old)
+  let key = "k" <> "5"
+  let updated = Map.put(merged, key, 500)
+  let deleted = Map.delete(merged, key)
+  println("#{Map.size(merged)} #{Map.get(merged, key)} #{Map.size(updated)} #{Map.get(updated, key)} #{Map.size(deleted)} #{Map.has_key(deleted, key)}")
+  println("#{old == merged} #{merged == old} #{Map.size(old)} #{Map.get(old, key)} #{Map.has_key(old, "k12")} #{Map.size(newer)} #{Map.get(newer, key)} #{Map.size(empty)}")
+end
+"##;
+    for level in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(source, &["--opt-level", level])),
+            "12 5 12 500 11 false\ntrue true 12 5 false 13 5 0\n",
+            "O{level}"
+        );
+    }
+}
+
+#[test]
+fn map_merge_empty_atom_map_from_put_preserves_keys() {
+    let source = r##"
+fn label() -> Atom do
+  :alpha
+end
+
+fn main() do
+  let empty :: Map<Atom, Int> = Map.new()
+  let source = Map.put(empty, label(), 10)
+  let merged = Map.merge(empty, source)
+  let updated = Map.put(merged, :alpha, 20)
+  println("#{Map.get(source, :alpha)} #{Map.has_key(merged, :alpha)} #{Map.size(updated)} #{Map.get(updated, :alpha)} #{Map.size(empty)}")
+end
+"##;
+    for level in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(source, &["--opt-level", level])),
+            "10 true 1 20 0\n",
+            "O{level}"
+        );
+    }
+}
+
+#[test]
+fn map_merge_retains_existing_typed_key_semantics() {
+    let source = r##"
+fn main() do
+  let key = "al" <> "pha"
+  let empty :: Map<String, Int> = %{}
+  let left = %{"alpha" => 1, "left" => 2}
+  let right = %{"alpha" => 10, "right" => 20}
+  let merged = Map.merge(left, right)
+  let removed = Map.delete(Map.delete(left, key), "left")
+  println("#{Map.get(Map.merge(empty, right), key)} #{Map.get(Map.merge(removed, right), key)} #{Map.get(Map.merge(right, empty), key)}")
+  println("#{Map.size(merged)} #{Map.get(merged, key)} #{Map.get(left, key)} #{Map.get(right, key)}")
+  let empty_int :: Map<Int, Int> = Map.new()
+  let ints = Map.merge(empty_int, %{1 => 10, 2 => 20})
+  let ints2 = Map.merge(ints, %{1 => 100})
+  println("#{Map.size(ints2)} #{Map.get(ints2, 1)} #{Map.get(ints, 1)} #{Map.size(empty_int)}")
+  let empty_tuple :: Map<(Int, String), Int> = Map.new()
+  let tuples = Map.merge(empty_tuple, %{(1, "alpha") => 10})
+  println("#{Map.get(tuples, (1, key))} #{Map.size(Map.put(tuples, (1, key), 20))}")
+end
+"##;
+    for level in ["0", "2"] {
+        assert_eq!(
+            run_built(&build_with_args(source, &["--opt-level", level])),
+            "10 10 10\n3 10 1 10\n2 100 10 0\n10 1\n",
+            "O{level}"
         );
     }
 }
@@ -8315,6 +8763,89 @@ end
 }
 
 #[test]
+fn overwritten_function_exports_check_with_the_replacement_signature() {
+    let prelude = r#"
+pub interface Label do
+  fn label(self) -> String
+end
+impl Label for String do
+  fn label(self) -> String = self
+end
+"#;
+    let overloads = "pub fn foo<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)\npub fn foo(a :: Int, b :: Int) -> Int = a + b\n";
+    let dir = tempfile::tempdir().expect("temp dir");
+    let project = dir.path();
+    let bounds = project.join("bounds.mpl");
+    let main = project.join("main.mpl");
+    let check = |module: &str, source: &str| {
+        std::fs::write(&bounds, module).unwrap();
+        std::fs::write(&main, source).unwrap();
+        let output = Command::new(find_meshc())
+            .args(["check", "--json"])
+            .arg(project)
+            .output()
+            .expect("meshc check");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            matches!(output.status.code(), Some(0 | 1)),
+            "{module}\n{source}: {stderr}"
+        );
+        (output.status.code(), parse_json_diagnostics(&stderr))
+    };
+    for (replacement, arg) in [
+        (
+            "pub fn foo__1(xs :: List<Int>) -> Int = List.length(xs)",
+            "[1]",
+        ),
+        ("pub fn foo__1(x :: Int) -> Int = x", "1"),
+    ] {
+        let module = format!("{prelude}{overloads}{replacement}");
+        for (import, name) in [
+            ("from Bounds import foo__1", "foo__1"),
+            ("from Bounds import foo", "foo"),
+            ("import Bounds", "Bounds.foo"),
+        ] {
+            let source = format!("{import}\nfn main() do {name}({arg}) end");
+            assert_eq!(check(&module, &source), (Some(0), vec![]), "{source}");
+        }
+    }
+    let module =
+        format!("{prelude}pub fn foo__1(xs :: List<Int>) -> Int = List.length(xs)\n{overloads}");
+    let source = "import Bounds\nfn main() do Bounds.foo([\"ok\"]) end";
+    assert_eq!(check(&module, source), (Some(0), vec![]));
+    let invalid = source.replace("[\"ok\"]", "[1]");
+    let (status, diagnostics) = check(&module, &invalid);
+    assert_eq!(status, Some(1));
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0]["code"], "E0006");
+    assert_eq!(
+        diagnostics[0]["message"],
+        "`Int` does not implement `Label`"
+    );
+    let span = &diagnostics[0]["spans"][0];
+    let call = "Bounds.foo([1])";
+    assert_eq!(span["file"], main.to_str().unwrap());
+    assert_eq!(span["start"], invalid.find(call).unwrap());
+    assert_eq!(span["end"], invalid.find(call).unwrap() + call.len());
+
+    for (replacement, arg) in [
+        (
+            "pub fn count(xs :: List<Int>) -> Int = List.length(xs)",
+            "[1]",
+        ),
+        ("pub fn count(x :: Int) -> Int = x", "1"),
+    ] {
+        let module = format!("{prelude}pub fn count<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)\nfn sep() = 0\n{replacement}");
+        let source = format!("from Bounds import count\nfn main() do count({arg}) end");
+        let (status, diagnostics) = check(&module, &source);
+        assert_eq!(status, Some(1));
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0]["code"], "E0023");
+        assert_eq!(diagnostics[0]["spans"][0]["file"], bounds.to_str().unwrap());
+    }
+}
+
+#[test]
 fn grouped_default_calls_preserve_type_directed_dispatch() {
     let source = r##"
 struct Cfg do
@@ -8676,6 +9207,571 @@ end
         "struct Boxed do\n  x :: Int\nend deriving()\n\nfn main() do\n  println(to_string(Boxed { x: 1 }))\nend\n",
     );
     assert!(err_missing_trait.contains("[E0006]"), "{err_missing_trait}");
+}
+
+#[test]
+fn family7_ordinary_value_joins_and_calls() {
+    for level in ["0", "2"] {
+        let built = build_with_args(
+            include_str!("../../../tests/e2e/family7/joins.mpl"),
+            &["--opt-level", level],
+        );
+        assert_eq!(run_built(&built), "if 1 one\nindirect 1 one\nclosure 1 one\nif 2 two\nindirect 2 two\nclosure 2 two\ncase 0 0\ncase 3 9\ncase -2 4\n");
+    }
+    assert_eq!(
+        run(include_str!("../../../tests/e2e/family7/eval-once.mpl")),
+        "eval 1\neval 2\n2\neval -3\n3\nfloat 1.5\nfloat 0.5\n0.5\nfloat 2.0\nfloat 3.0\n8.0\n"
+    );
+    assert_eq!(
+        run(include_str!("../../../tests/e2e/family7/runtime-bool.mpl")),
+        "true yes false\nfalse no true\nyes\nno\n"
+    );
+    assert_eq!(
+        run(include_str!(
+            "../../../tests/e2e/family7/callback-scalar-controls.mpl"
+        )),
+        "[3.0, 5.0]\n[1, 3]\n[1, 0]\n0\n"
+    );
+}
+
+#[test]
+fn family7_persistent_queue_branches() {
+    assert_eq!(run(include_str!("../../../tests/e2e/family7/queue.mpl")), "inv:v=1|a=1,1|b=2,1|c=1,2\nempty:true,0|f1=1,f2=2\nq1=[1]|q2=[1, 2]|c=[2]|q3=[1, 3]\nq4=[1, 2, 4]|r1=[2, 4]|q5=[2, 4, 5]|r2=[4, 5]|q6=[1, 2, 4, 6]\nstr:sf=é|sq1=[é]|sq2=[é, α]|sq3=[é, β]|srest=[α]\n");
+}
+
+fn run_family7_local_io(
+    source: &str,
+    input: &[u8],
+    setup: impl FnOnce(&std::path::Path),
+    check: impl FnOnce(&std::path::Path),
+) -> String {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let built = build(source, false);
+    assert!(built.ok, "build failed: {}", built.stderr);
+    // The child only reads/writes tiny files in this test's owned directory.
+    let cwd = built.dir.path();
+    setup(cwd);
+    let mut child = Command::new(cwd.join("project/project"))
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run binary");
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "binary failed: {:?}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    check(cwd);
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn family7_ordinary_local_file_contracts() {
+    assert_eq!(
+        run_family7_local_io(
+            include_str!("../../../tests/e2e/family7/file-utf8.mpl"),
+            b"",
+            |cwd| {
+                std::fs::write(cwd.join("utf8.txt"), "é".as_bytes()).unwrap();
+                std::fs::write(cwd.join("bad_utf8.bin"), b"\xff\xfe\x80").unwrap();
+                std::fs::create_dir(cwd.join("subdir")).unwrap();
+            },
+            |cwd| {
+                assert_eq!(std::fs::read(cwd.join("multi.txt")).unwrap(), "héllo\n世界\n".as_bytes());
+                assert_eq!(std::fs::read(cwd.join("empty.txt")).unwrap(), b"");
+                assert!(!cwd.join("cycle.txt").exists());
+            },
+        ),
+        "read_e:ok:é\nrw_multi:ok:héllo\n世界\n|size:14\nempty:ok:|size:0\nappend:ok:AB|exists_before:true|exists_after:false\nmissing:err\ninvalid_utf8:err\ndir_size:err:path is not a regular file\ndel_missing:err\n"
+    );
+    assert_eq!(
+        run_family7_local_io(
+            include_str!("../../../tests/e2e/family7/file-eof.mpl"),
+            b"",
+            |cwd| {
+                std::fs::write(cwd.join("sample.bin"), b"\xff\xfe\x01").unwrap();
+            },
+            |_| {},
+        ),
+        "all:ok:fffe01:len=3\nnear_eof:ok:01:len=1\nat_eof:ok::len=0\npast_eof:ok::len=0\nmissing:err\n"
+    );
+    assert_eq!(
+        run_family7_local_io(
+            include_str!("../../../tests/e2e/family7/file-range.mpl"),
+            b"",
+            |cwd| {
+                std::fs::write(cwd.join("sample.bin"), b"\x01\x02\x03").unwrap();
+            },
+            |cwd| {
+                assert!(!cwd.join("should_not_create.bin").exists());
+            },
+        ),
+        "min_valid:ok:01\nr_len0:err:invalid binary file range\nw_empty:err:invalid binary file range\n"
+    );
+    assert_eq!(
+        run_family7_local_io(
+            include_str!("../../../tests/e2e/family7/file-write.mpl"),
+            b"",
+            |_| {},
+            |cwd| {
+                assert_eq!(std::fs::read(cwd.join("w.bin")).unwrap(), b"\xaa\xbb");
+                assert_eq!(std::fs::read(cwd.join("w2.bin")).unwrap(), b"");
+            },
+        ),
+        "init:010203:sz=3\npatch:010903:sz=3\ngap:0109030005:sz=5\nbad_trunc_off1:err:invalid binary file write|still:0109030005\nbad_trunc_empty:err:invalid binary file range|still:0109030005\ntrunc0:aabb:sz=2\nempty_via_write:sz=0\n"
+    );
+    assert_eq!(
+        run_family7_local_io(
+            include_str!("../../../tests/e2e/family7/file-rename.mpl"),
+            b"",
+            |_| {},
+            |cwd| {
+                assert_eq!(std::fs::read(cwd.join("dest.txt")).unwrap(), "new-data-é".as_bytes());
+                assert_eq!(std::fs::read(cwd.join("b.txt")).unwrap(), b"fresh");
+                assert!(!cwd.join("src.txt").exists());
+                assert!(!cwd.join("a.txt").exists());
+            },
+        ),
+        "sync_src:ok\nrename_replace:ok\ndest:new-data-é|src_exists:false\nrename_fresh:ok|b:fresh|a_exists:false\nmissing_rename:err|dest_preserved:new-data-é\nmissing_sync:err\n"
+    );
+    let built = build(
+        include_str!("../../../tests/e2e/family7/reject-io.mpl"),
+        true,
+    );
+    assert!(!built.ok, "{}", built.stderr);
+    assert!(parse_json_diagnostics(&built.stderr)
+        .iter()
+        .any(|d| d["code"] == "E0001"));
+}
+
+#[test]
+fn family7_io_read_line_contracts() {
+    assert_eq!(run_family7_local_io(include_str!("../../../tests/e2e/family7/line-variants.mpl"), "crlf\r\nlf\n\ncafé\nlast".as_bytes(), |_| {}, |_| {}), "0:Ok(crlf)|len=4\n1:Ok(lf)|len=2\n2:Ok()|len=0\n3:Ok(café)|len=4\n4:Ok(last)|len=4\n5:Err(end of input)\ntotal=5\n");
+    assert_eq!(
+        run_family7_local_io(
+            include_str!("../../../tests/e2e/family7/line-eof.mpl"),
+            b"",
+            |_| {},
+            |_| {}
+        ),
+        "Err(end of input)\n"
+    );
+    assert_eq!(
+        run_family7_local_io(
+            include_str!("../../../tests/e2e/family7/line-invalid.mpl"),
+            b"\xff\xfe\n",
+            |_| {},
+            |_| {}
+        ),
+        "Err_nonempty=true\n"
+    );
+}
+
+// Ordinary local coordination. The program-level receives are bounded, and
+// the process has an independent timeout so a missing reply cannot hang CI.
+fn run_local_coordination(source: &str, level: &str, workers: Option<&str>) -> String {
+    let built = build_with_args(source, &["--opt-level", level]);
+    assert!(built.ok, "build failed:\n{}", built.stderr);
+    let mut command = Command::new(built.dir.path().join("project/project"));
+    if let Some(workers) = workers {
+        command
+            .env("MESH_SCHEDULER_MIN_WORKERS", workers)
+            .env("MESH_SCHEDULER_MAX_WORKERS", workers);
+    }
+    let child = command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("run binary");
+    let output = artifacts::wait_with_timeout(child, std::time::Duration::from_secs(12))
+        .unwrap_or_else(|timed_out| panic!("{timed_out}"));
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "level {level}: {}",
+        artifacts::command_output_text(&output)
+    );
+    String::from_utf8(output.stdout).expect("UTF-8 output")
+}
+
+const LOCAL_TYPED: &str = r##"actor echo(r :: Pid<Int>) do
+  receive do
+    n -> send(r, n + 1)
+    after 2000 -> panic("echo timeout")
+  end
+end
+actor coordinator() do
+  let a = spawn(echo, self())
+  let b = spawn(echo, self())
+  println("#{a} #{b} #{a == a} #{a != b}")
+  send(a, 41)
+  let v = receive do n -> n + 0 after 2000 -> -1 end
+  println("first=#{v}")
+  send(b, 9)
+  let x = receive do n -> n + 0 after 2000 -> -1 end
+  println("second=#{x}")
+end
+fn main() do
+  spawn(coordinator)
+end
+"##;
+
+const LOCAL_FIFO_SINGLE: &str = r##"actor collector(parent :: Pid<Int>, acc :: Int, count :: Int) do
+  receive do
+    n ->
+      if count == 3 do
+        send(parent, acc * 10 + n)
+      else
+        collector(parent, acc * 10 + n, count + 1)
+      end
+    after 2000 -> send(parent, -1)
+  end
+end
+actor driver() do
+  let p = spawn(collector, self(), 0, 1)
+  let a = send(p, 1)
+  let b = p |> send(2)
+  let c = 3 |2> send(p)
+  let v = receive do n -> n + 0 after 2000 -> -2 end
+  println("#{a} #{b} #{c} #{v}")
+end
+fn main() do
+  spawn(driver)
+end
+"##;
+
+const LOCAL_FIFO_MULTI_V2: &str = r##"actor collector(parent :: Pid<Int>, remaining :: Int) do
+  receive do
+    n ->
+      send(parent, n + 0)
+      if remaining > 1 do
+        collector(parent, remaining - 1)
+      end
+    after 2000 ->
+      send(parent, -1)
+      ()
+  end
+end
+actor sender(target :: Pid<Int>, a :: Int, b :: Int) do
+  send(target, a)
+  send(target, b)
+end
+actor driver() do
+  let p = spawn(collector, self(), 4)
+  spawn(sender, p, 1, 2)
+  spawn(sender, p, 10, 20)
+  let a = receive do n -> n + 0 after 2000 -> -1 end
+  let b = receive do n -> n + 0 after 2000 -> -2 end
+  let c = receive do n -> n + 0 after 2000 -> -3 end
+  let d = receive do n -> n + 0 after 2000 -> -4 end
+  println("#{a} #{b} #{c} #{d}")
+end
+fn main() do
+  spawn(driver)
+end
+"##;
+
+const LOCAL_GROUPED: &str = r##"actor child(parent :: Pid<Int>) do
+  receive do
+    n -> send(parent, n + 1)
+    after 2000 -> send(parent, -1)
+  end
+end
+actor pair(parent :: Pid<Int>) do
+  let peer = spawn grouped(child, self())
+  send(peer, 41)
+  let n = receive do x -> x + 0 after 2000 -> -2 end
+  send(parent, n)
+  send(parent, if peer != self() do 1 else 0 end)
+end
+actor coordinator() do
+  let p = spawn grouped(pair, self())
+  let v = receive do n -> n + 0 after 2000 -> -3 end
+  let x = receive do n -> n + 0 after 2000 -> -4 end
+  println("#{v} #{x} #{p != self()}")
+end
+fn main() do
+  spawn(coordinator)
+end
+"##;
+
+const LOCAL_JOBS: &str = r##"fn fmt_int(r :: Result<Int, String>) -> String do
+  case r do
+    Ok(n) -> "ok:#{n}"
+    Err(e) -> "err:#{e}"
+  end
+end
+
+fn main() do
+  let first = Job.async(fn () -> 1 end)
+  let second = Job.async(fn () -> 2 end)
+  println("first=#{fmt_int(Job.await(first))}")
+  println("second=#{fmt_int(Job.await_timeout(second, 3000))}")
+  let mapped = Job.map([1, 2, 3], fn (x) -> x * 10 end)
+  println("map=#{String.join(List.map(mapped, fn (r) -> fmt_int(r) end), ",")}")
+  let empty :: List<Int> = []
+  println("empty_len=#{List.length(Job.map(empty, fn (x) -> x + 1 end))}")
+end
+"##;
+
+const LOCAL_TIMERS: &str = r##"actor sleeper(done :: Channel<String>) do
+  send(self(), 17)
+  Timer.send_after(self(), 5, 23)
+  let start = Monotonic.now_nanos()
+  let result = receive do
+    after 30 -> 42
+  end
+  let elapsed = Monotonic.now_nanos() - start
+  let first = receive do n -> n + 0 after 1000 -> -1 end
+  let second = receive do n -> n + 0 after 1000 -> -1 end
+  let start2 = Monotonic.now_nanos()
+  let third = receive do n -> n + 0 after 20 -> 77 end
+  let elapsed2 = Monotonic.now_nanos() - start2
+  let _ = Channel.try_send(done, "#{result} #{first} #{second} #{elapsed >= 30000000} #{third} #{elapsed2 >= 20000000}")
+end
+
+actor reminder(start_ns :: Int, done :: Channel<String>) do
+  let msg = receive do
+    m -> m
+    after 3000 -> "timeout"
+  end
+  let elapsed = Monotonic.now_nanos() - start_ns
+  let _ = Channel.try_send(done, "send_after=#{msg}:#{elapsed >= 35000000}")
+end
+
+actor plain_target(done :: Channel<String>) do
+  let msg = receive do
+    m -> m
+    after 3000 -> "timeout"
+  end
+  let _ = Channel.try_send(done, "plain_fn=#{msg}")
+end
+
+fn notify_plain() -> Int do
+  send(Process.whereis("ordinary-timer-target"), "from_plain_fn")
+end
+
+fn run() -> Int!String do
+  let done = Channel.bounded(2, :reject_newest)?
+  let start = Monotonic.now_nanos()
+  Timer.sleep(30)
+  println("sleep_ok=#{Monotonic.now_nanos() - start >= 30000000}")
+
+  let _ = spawn(sleeper, done)
+  println(Channel.recv(done, 3_000_000_000)?)
+
+  let t0 = Monotonic.now_nanos()
+  let target :: Pid<String> = spawn(reminder, t0, done)
+  Timer.send_after(target, 35, "ping-#{1 + 2}")
+  println(Channel.recv(done, 3_000_000_000)?)
+
+  let plain :: Pid<String> = spawn(plain_target, done)
+  let registered = Process.register("ordinary-timer-target", plain)
+  println("registered=#{registered}")
+  Timer.apply_after(10, notify_plain)
+  println(Channel.recv(done, 3_000_000_000)?)
+  Ok(0)
+end
+
+fn main() do
+  case run() do
+    Ok(_) -> println("done")
+    Err(e) -> println("err=#{e}")
+  end
+end
+"##;
+
+const LOCAL_CHANNELS: &str = r##"fn run() -> Int!String do
+  let fifo = Channel.bounded(4, :reject_newest)?
+  let first_status = Channel.try_send(fifo, 10)?
+  let second_status = Channel.try_send(fifo, 20)?
+  println("fifo_status=#{first_status},#{second_status}")
+  println("fifo_depth=#{Channel.depth(fifo)},#{Channel.byte_depth(fifo)},#{Channel.dropped(fifo)}")
+  let first = Channel.recv(fifo, 0)?
+  let second = Channel.recv(fifo, 0)?
+  println("fifo_out=#{first},#{second}")
+  println("fifo_after=#{Channel.depth(fifo)},#{Channel.dropped(fifo)}")
+
+  let latest = Channel.bounded(3, :latest_only)?
+  let _ = Channel.try_send(latest, "x")?
+  let _ = Channel.try_send(latest, "y")?
+  let _ = Channel.try_send(latest, "z")?
+  println("latest_depth=#{Channel.depth(latest)},#{Channel.byte_depth(latest)},#{Channel.dropped(latest)}")
+  let timeout = Duration.millis(10)?
+  let value = Channel.recv(latest, timeout)?
+  println("latest_out=#{value}")
+  println("latest_after=#{Channel.depth(latest)},#{Channel.byte_depth(latest)},#{Channel.dropped(latest)}")
+  Ok(0)
+end
+
+fn main() do
+  case run() do
+    Ok(_) -> println("done")
+    Err(e) -> println("err=#{e}")
+  end
+end
+"##;
+
+const LOCAL_RANDOM: &str = r##"fn main() do
+  let lowest = -9223372036854775807 - 1
+  let highest = 9223372036854775807
+  let s42 = Random.seed(42)
+  let s0 = Random.seed(0)
+  let sneg = Random.seed(-1)
+  println("seed42=#{s42} seed0=#{s0} seedneg=#{sneg}")
+
+  let (s1, v1) = Random.next_int(s42, 1, 100)
+  let (s1b, v1b) = Random.next_int(s42, 1, 100)
+  println("step1=#{s1} #{v1} same=#{s1 == s1b && v1 == v1b}")
+
+  let (s2, v_single) = Random.next_int(s1, 5, 5)
+  let (s3, v_neg_single) = Random.next_int(s2, -7, -7)
+  println("single=#{s2} #{v_single} neg_single=#{s3} #{v_neg_single}")
+
+  let (s4, v_neg_range) = Random.next_int(s3, -100, -50)
+  println("neg_range=#{s4} #{v_neg_range} in_bounds=#{v_neg_range >= -100 && v_neg_range <= -50}")
+
+  let (s5, v_full) = Random.next_int(s42, lowest, highest)
+  println("full=#{s5} #{v_full} in_bounds=#{v_full >= lowest && v_full <= highest}")
+
+  let (s0_a, v0_a) = Random.next_int(0, 0, highest)
+  let (s0_b, v0_b) = Random.next_int(s0, 0, highest)
+  println("zero_raw=#{s0_a} #{v0_a} eq_seeded=#{s0_a == s0_b && v0_a == v0_b}")
+
+  let (p1_s, p1_v) = Random.next_unit_ppm(s42)
+  let (p2_s, p2_v) = Random.next_unit_ppm(p1_s)
+  let (p3_s, p3_v) = Random.next_unit_ppm(p2_s)
+  println("ppm1=#{p1_s} #{p1_v} ok=#{p1_v >= 0 && p1_v < 1000000}")
+  println("ppm2=#{p2_s} #{p2_v} ok=#{p2_v >= 0 && p2_v < 1000000}")
+  println("ppm3=#{p3_s} #{p3_v} ok=#{p3_v >= 0 && p3_v < 1000000}")
+end
+"##;
+
+#[test]
+fn local_actor_typed_pids_and_single_sender_fifo() {
+    for level in ["0", "2"] {
+        let output = run_local_coordination(LOCAL_TYPED, level, None);
+        let lines: Vec<_> = output.lines().collect();
+        assert_eq!(lines.len(), 3, "{output}");
+        let fields: Vec<_> = lines[0].split_whitespace().collect();
+        assert_eq!(fields.len(), 4, "{output}");
+        for pid in &fields[..2] {
+            let id = pid
+                .strip_prefix("<0.")
+                .and_then(|id| id.strip_suffix('>'))
+                .and_then(|id| id.parse::<u64>().ok())
+                .expect("local PID");
+            assert_ne!(id, 0, "{output}");
+        }
+        assert_ne!(fields[0], fields[1], "{output}");
+        assert_eq!(&fields[2..], ["true", "true"], "{output}");
+        assert_eq!(&lines[1..], ["first=42", "second=10"], "{output}");
+
+        assert_eq!(
+            run_local_coordination(LOCAL_FIFO_SINGLE, level, None),
+            "0 0 0 123\n"
+        );
+        assert_eq!(
+            run_local_coordination(LOCAL_GROUPED, level, None),
+            "42 1 true\n"
+        );
+    }
+}
+
+#[test]
+fn local_actor_fifo_is_per_sender_not_global() {
+    for level in ["0", "2"] {
+        for workers in [None, Some("1")] {
+            let output = run_local_coordination(LOCAL_FIFO_MULTI_V2, level, workers);
+            let messages: Vec<i32> = output
+                .split_whitespace()
+                .map(|n| n.parse().expect("integer reply"))
+                .collect();
+            let mut sorted = messages.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, [1, 2, 10, 20], "{output}");
+            let position = |n| messages.iter().position(|&value| value == n).unwrap();
+            assert!(position(1) < position(2), "{output}");
+            assert!(position(10) < position(20), "{output}");
+        }
+    }
+}
+
+#[test]
+fn ordinary_local_jobs_return_results_in_input_order() {
+    for level in ["0", "2"] {
+        assert_eq!(
+            run_local_coordination(LOCAL_JOBS, level, None),
+            concat!(
+                "first=ok:1\n",
+                "second=ok:2\n",
+                "map=ok:10,ok:20,ok:30\n",
+                "empty_len=0\n",
+            )
+        );
+    }
+}
+
+#[test]
+fn live_local_timers_deliver_and_preserve_queued_messages() {
+    for level in ["0", "2"] {
+        assert_eq!(
+            run_local_coordination(LOCAL_TIMERS, level, None),
+            concat!(
+                "sleep_ok=true\n",
+                "42 17 23 true 77 true\n",
+                "send_after=ping-3:true\n",
+                "registered=0\n",
+                "plain_fn=from_plain_fn\n",
+                "done\n",
+            )
+        );
+    }
+}
+
+#[test]
+fn local_channel_fifo_and_latest_only_without_capacity_pressure() {
+    for level in ["0", "2"] {
+        assert_eq!(
+            run_local_coordination(LOCAL_CHANNELS, level, None),
+            concat!(
+                "fifo_status=0,0\n",
+                "fifo_depth=2,16,0\n",
+                "fifo_out=10,20\n",
+                "fifo_after=0,0\n",
+                "latest_depth=1,8,2\n",
+                "latest_out=z\n",
+                "latest_after=0,0,2\n",
+                "done\n",
+            )
+        );
+    }
+}
+
+#[test]
+fn deterministic_random_state_and_unit_draws_match_golden_values() {
+    for level in ["0", "2"] {
+        assert_eq!(
+            run_local_coordination(LOCAL_RANDOM, level, None),
+            concat!(
+                "seed42=42 seed0=-7046029254386353131 seedneg=-1\n",
+                "step1=1409286176 1 same=true\n",
+                "single=47299340976525346 5 neg_single=142435135655313518 -7\n",
+                "neg_range=4637185482584944939 -78 in_bounds=true\n",
+                "full=1409286176 -2968352952645082208 in_bounds=true\n",
+                "zero_raw=285734347287933762 973819730272012410 eq_seeded=true\n",
+                "ppm1=1409286176 693600 ok=true\n",
+                "ppm2=47299340976525346 505498 ok=true\n",
+                "ppm3=142435135655313518 217846 ok=true\n",
+            )
+        );
+    }
 }
 
 // Ordinary values, collections, numerics, and errors.

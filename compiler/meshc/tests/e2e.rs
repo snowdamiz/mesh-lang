@@ -9213,6 +9213,21 @@ end
 }
 
 #[test]
+fn family7_cross_module_result_map_err_and_try() {
+    let output = compile_multifile_and_run(&[
+        (
+            "source.mpl",
+            include_str!("../../../tests/e2e/family7/import-map-tag/source.mpl"),
+        ),
+        (
+            "main.mpl",
+            include_str!("../../../tests/e2e/family7/import-map-tag/main.mpl"),
+        ),
+    ]);
+    assert_eq!(output, "explicit reached\nok:8\ncombinator reached\nok:8\nunavailable\nunavailable\nbad input\nbad input\n");
+}
+
+#[test]
 fn e2e_family6_cross_module_generic_tuple_and_computed_index() {
     let output = compile_multifile_and_run(&[
         (
