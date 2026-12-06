@@ -538,7 +538,10 @@ impl ReadView<'_, '_> {
                 ProjectAnchor::UnreadManifest { path } => SourceFile::unread(path),
             };
             self.target(file.path(), file.text(), targets, true)?;
-            file
+            // The manifest identifies a fileless project finding, not a source
+            // location. Match the foundation's zero-width project anchor even
+            // when the manifest text was captured and revalidated.
+            SourceFile::unread(file.path())
         };
         for label in diagnostic.labels() {
             self.work.charge(1)?;
@@ -1251,6 +1254,10 @@ mod tests {
         let span = Span::new(7, 11);
         let range = Range::new(Position::new(0, 7), Position::new(0, 9));
         let fileless = Diagnostic::new(Code::ArtifactEntryMissing, "fake artifact finding");
+        let manifest_finding =
+            Diagnostic::in_file(Code::ArtifactEntryMissing, &manifest, fileless.message());
+        let other_fileless =
+            Diagnostic::new(Code::ArtifactEntryMissing, "different project finding");
         let flags_finding =
             Diagnostic::in_file(Code::LawFalsified, &flags, "fake flags finding").at(span, "");
         let law_finding = Diagnostic::in_file(Code::LawFalsified, &law, "fake law finding")
@@ -1274,7 +1281,13 @@ mod tests {
                 phase(verify.clone(), vec![law_finding.clone()]),
                 phase(
                     prepare.clone(),
-                    vec![fileless.clone(), flags_finding.clone(), fileless.clone()],
+                    vec![
+                        fileless.clone(),
+                        flags_finding.clone(),
+                        fileless.clone(),
+                        manifest_finding,
+                        other_fileless,
+                    ],
                 ),
             ],
             coverage: NOTICE,
@@ -1291,11 +1304,28 @@ mod tests {
             [prepare.clone(), verify.clone()]
         );
         let primary = &result.phases[&prepare].by_uri;
-        assert_eq!(primary[&uri(&manifest)].len(), 1);
+        let manifest_findings = &primary[&uri(&manifest)];
+        assert_eq!(manifest_findings.len(), 3);
+        let foundation = crate::diagnostics::by_uri(
+            std::slice::from_ref(&fileless),
+            &SourceFile::unread(manifest.path()),
+            &|path| Url::from_file_path(path).ok(),
+        );
+        assert_eq!(manifest_findings[0].lsp, foundation[&uri(&manifest)][0].lsp);
+        assert_eq!(manifest_findings[0].lsp.range, Range::default());
         assert_eq!(
-            primary[&uri(&manifest)][0].lsp.range,
+            manifest_findings[1].lsp.message,
+            manifest_findings[0].lsp.message
+        );
+        assert_eq!(
+            manifest_findings[1].lsp.range,
             Range::new(Position::new(0, 0), Position::new(0, 9))
         );
+        assert_eq!(manifest_findings[2].lsp.range, Range::default());
+        assert!(manifest_findings[2]
+            .lsp
+            .message
+            .contains("different project finding"));
         assert_eq!(primary[&uri(&flags)][0].lsp.range, range);
         let law_published = &result.phases[&verify].by_uri[&uri(&law)][0];
         assert_eq!(law_published.lsp.range, range);
