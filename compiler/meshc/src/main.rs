@@ -39,6 +39,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod cluster;
 mod editor_diagnostics;
+#[cfg(test)]
+mod editor_worker;
 mod explain;
 mod guide;
 mod library_bindings;
