@@ -1,0 +1,81 @@
+name: Audit A2 family 6 supplemental qualification (#121)
+
+on:
+  push:
+    branches:
+      - audit/hosted-a2f6-qualification-carrier-bff5
+
+permissions:
+  contents: read
+
+jobs:
+  ordinary:
+    name: Exact parent and candidate ordinary gates
+    if: github.repository == 'snowdamiz/mesh-lang'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Checkout the carrier recipe
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: carrier
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout exact parent (bff5fc60)
+        uses: actions/checkout@v7
+        with:
+          ref: bff5fc60ada7400c46da8dc996a519f8d8e90e94
+          path: parent
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout exact reviewed #121 (5298ef65)
+        uses: actions/checkout@v7
+        with:
+          ref: 5298ef65e338c2c56869d1792763bf391f057880
+          path: candidate
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Install pinned LLVM 21.1.8 (repository Linux performance toolchain)
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/LLVM-21.1.8-Linux-X64.tar.xz"
+          curl --fail --silent --show-error --location --retry 3 --retry-all-errors \
+            https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/LLVM-21.1.8-Linux-X64.tar.xz \
+            --output "$archive"
+          printf '%s  %s\n' b3b7f2801d15d50736acea3c73982994d025b01c2f035b91ae3b49d1b575732b "$archive" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/a2f6-llvm"
+          tar -xJf "$archive" --strip-components=1 -C "$RUNNER_TEMP/a2f6-llvm"
+          rm "$archive"
+          echo "LLVM_SYS_211_PREFIX=$RUNNER_TEMP/a2f6-llvm" >> "$GITHUB_ENV"
+
+      - name: Install pinned Rust (repository performance toolchain)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.99.0'
+          targets: x86_64-unknown-linux-gnu
+          components: rustfmt
+
+      - name: Checker-free locked builds and selected ordinary qualification
+        shell: bash
+        run: python3 carrier/.github/audit/a2f6/qualify.py
+
+      - name: Upload command, output, count and identity evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: a2f6-5298ef65-over-bff5-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/a2f6-evidence/
+          if-no-files-found: warn
+          retention-days: 14

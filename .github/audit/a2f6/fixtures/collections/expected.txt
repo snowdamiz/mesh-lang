@@ -1,0 +1,18 @@
+last:30,7,30
+nth:10,7,30
+flatten:[1, 2, 3]|[]|[a, é]|[[1], [2], [3]]
+zero:[]
+take:1
+take:2
+two:[1, 2]
+window:[3, 4, 5, 6, 7]
+any:1
+any:true|2|false
+all:0
+all:false|2|true
+find:1
+find:2
+find:Some(2)|1
+negative:[]|[10, 20, 30]|[]|[10, 20, 30]
+duplicates:1,2|1,2|1,2
+order:[b, a, c]|[(b, 2), (a, 1), (c, 3)]|[3, 1, 2]|[b, c, d]
