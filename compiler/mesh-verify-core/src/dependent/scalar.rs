@@ -103,7 +103,12 @@ impl Kernel<'_> {
                 + model.nodes.len()
                 + 64 * model.inputs.len()) as u64,
         )?;
-        scalar_certificate::check(&model, certificate).map_err(certificate_error)
+        scalar_certificate::check_for_profile(
+            &model,
+            certificate,
+            scalar_circuit::CircuitProfile::V2,
+        )
+        .map_err(certificate_error)
     }
 }
 

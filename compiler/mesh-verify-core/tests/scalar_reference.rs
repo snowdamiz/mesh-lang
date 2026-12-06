@@ -95,6 +95,83 @@ fn cases() -> Vec<Case> {
     let min = i64::MIN;
     let max = i64::MAX;
 
+    // Independent expected words at signed wrap boundaries. The zero-test
+    // law below retains real product gates rather than polynomial-folding.
+    for (name, commuted) in [
+        ("negative_three_wrap", false),
+        ("negative_three_wrap_commuted", true),
+    ] {
+        let mut b = Builder::new(&[Int]);
+        let minus_three = b.int(-3);
+        let product = if commuted {
+            b.bin(B::Mul, minus_three, 0)
+        } else {
+            b.bin(B::Mul, 0, minus_three)
+        };
+        let four = b.int(4);
+        let shifted = b.bin(B::Mul, 0, four);
+        let expected = b.bin(B::Sub, 0, shifted);
+        cases.push(
+            b.case(
+                name,
+                product,
+                expected,
+                true,
+                [min, min + 1, -1, 0, 1, max - 1, max]
+                    .into_iter()
+                    .map(|x| same(&[VInt(x)], VInt(x.wrapping_mul(-3))))
+                    .collect(),
+            ),
+        );
+    }
+
+    let mut b = Builder::new(&[Int]);
+    let minus_three = b.int(-3);
+    let product = b.bin(B::Mul, 0, minus_three);
+    let zero = b.int(0);
+    let actual = b.bin(B::Eq, product, zero);
+    let expected = b.bin(B::Eq, 0, zero);
+    cases.push(
+        b.case(
+            "negative_three_is_invertible",
+            actual,
+            expected,
+            true,
+            [min, -1, 0, 1, max]
+                .into_iter()
+                .map(|x| same(&[VInt(x)], VBool(x == 0)))
+                .collect(),
+        ),
+    );
+
+    let mut b = Builder::new(&[Int, Bool]);
+    let minus_three = b.int(-3);
+    let product = b.bin(B::Mul, 0, minus_three);
+    let zero = b.int(0);
+    let negative = b.bin(B::Lt, product, zero);
+    let actual = b.select(1, negative, 1);
+    let expected = b.bool(false);
+    cases.push(
+        b.case(
+            "negative_three_nested_signed_comparison",
+            actual,
+            expected,
+            false,
+            [min, -1, 0, 1, max]
+                .into_iter()
+                .flat_map(|x| {
+                    [false, true].into_iter().map(move |flag| {
+                        sample(
+                            &[VInt(x), VBool(flag)],
+                            VBool(flag && x.wrapping_mul(-3) < 0),
+                            VBool(false),
+                        )
+                    })
+                })
+                .collect(),
+        ),
+    );
+
     let mut b = Builder::new(&[Int]);
     let one = b.int(1);
     let increment = b.bin(B::Add, 0, one);
@@ -481,6 +558,7 @@ fn check_native(case: &Case) {
         Ok(Decision::Equivalent(cert)) => {
             assert!(case.equivalent, "{}: expected different", case.name);
             scalar_certificate::check(&case.model, &cert).unwrap();
+            mesh_verify_core::scalar_independent::check(&case.model, &cert).unwrap();
             println!("{}: native equivalent", case.name);
         }
         Ok(Decision::Different {

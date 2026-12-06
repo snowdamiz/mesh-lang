@@ -22,8 +22,9 @@ sys.modules[spec.name] = baseline
 spec.loader.exec_module(baseline)
 
 TOOL_REMOVAL = {"scalar.missing-z3", "proof.flags-missing-lean"}
+# The parity runner validates freshly issued candidate artifacts, not historical replay.
 NATIVE_FORMATS = {
-    "mesh-native-replay": (2, 2, "scalar-bdd-equivalence"),
+    "mesh-native-replay": (3, 3, "scalar-bdd-equivalence"),
     "mesh-native-proof-replay": (1, 1, "first-order-proof"),
     "mesh-native-list-replay": (1, 1, "list-proof"),
     "mesh-native-dependent-replay": (2, 2, "dependent-proof"),

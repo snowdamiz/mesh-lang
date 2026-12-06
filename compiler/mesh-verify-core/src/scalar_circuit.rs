@@ -12,6 +12,14 @@ use std::fmt;
 mod scalar_polynomial;
 use scalar_polynomial::Normalizer;
 
+/// Positional scalar circuit conventions. V2 is frozen for historical
+/// standalone replay and the dependent V2 scalar proof rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CircuitProfile {
+    V2,
+    V3,
+}
+
 pub type GateId = u32;
 
 pub const MAX_INPUT_BITS: usize = 4_096;
@@ -109,10 +117,18 @@ fn limit(resource: &'static str, limit: usize) -> CircuitError {
 
 impl Circuit {
     pub fn build(model: &Model) -> Result<Self, CircuitError> {
-        Self::build_with_normalization(model, true)
+        Self::build_for_profile(model, CircuitProfile::V3)
     }
 
-    fn build_with_normalization(model: &Model, normalize: bool) -> Result<Self, CircuitError> {
+    pub fn build_for_profile(model: &Model, profile: CircuitProfile) -> Result<Self, CircuitError> {
+        Self::build_with_normalization(model, true, profile)
+    }
+
+    fn build_with_normalization(
+        model: &Model,
+        normalize: bool,
+        profile: CircuitProfile,
+    ) -> Result<Self, CircuitError> {
         let validated = model.validate().map_err(CircuitError::Model)?;
         let bit_count = model.inputs.iter().try_fold(0usize, |total, sort| {
             let width = match sort {
@@ -178,7 +194,7 @@ impl Circuit {
                     _ => return Err(CircuitError::InvalidTranslation),
                 },
                 Node::Binary { op, lhs, rhs } => {
-                    builder.binary(op, values[lhs as usize], values[rhs as usize])?
+                    builder.binary(op, values[lhs as usize], values[rhs as usize], profile)?
                 }
                 Node::Select { condition, yes, no } => {
                     let Bits::Bool(c) = values[condition as usize] else {
@@ -358,7 +374,13 @@ impl Builder {
         }
     }
 
-    fn binary(&mut self, op: BinaryOp, a: Bits, b: Bits) -> Result<Bits, CircuitError> {
+    fn binary(
+        &mut self,
+        op: BinaryOp,
+        a: Bits,
+        b: Bits,
+        profile: CircuitProfile,
+    ) -> Result<Bits, CircuitError> {
         use BinaryOp::*;
         if matches!(op, Eq | NotEq) {
             let different = self.different(a, b)?;
@@ -373,7 +395,7 @@ impl Builder {
             (Or, Bits::Bool(a), Bits::Bool(b)) => Bits::Bool(self.or(a, b)?),
             (Add, Bits::Int(a), Bits::Int(b)) => Bits::Int(self.add(a, b, ZERO)?),
             (Sub, Bits::Int(a), Bits::Int(b)) => Bits::Int(self.sub(a, b)?),
-            (Mul, Bits::Int(a), Bits::Int(b)) => Bits::Int(self.mul(a, b)?),
+            (Mul, Bits::Int(a), Bits::Int(b)) => Bits::Int(self.mul(a, b, profile)?),
             (Lt, Bits::Int(a), Bits::Int(b)) => Bits::Bool(self.lt(a, b)?),
             (Gt, Bits::Int(a), Bits::Int(b)) => Bits::Bool(self.lt(b, a)?),
             (LtEq, Bits::Int(a), Bits::Int(b)) => {
@@ -431,8 +453,29 @@ impl Builder {
 
     /// Schoolbook low-word multiplication. Row j represents (a AND b[j])
     /// shifted left by j; bits >= 64 cannot contribute to a low-word sum.
-    fn mul(&mut self, mut a: Word, mut b: Word) -> Result<Word, CircuitError> {
+    fn mul(
+        &mut self,
+        mut a: Word,
+        mut b: Word,
+        profile: CircuitProfile,
+    ) -> Result<Word, CircuitError> {
         self.charge()?;
+        if profile == CircuitProfile::V3 {
+            let other = if constant(&a) == Some(-3) {
+                Some(b)
+            } else if constant(&b) == Some(-3) {
+                Some(a)
+            } else {
+                None
+            };
+            if let Some(word) = other {
+                // In Z/(2^64), -3*x = x - 4*x. Shift the existing wires,
+                // zero-fill the low two bits, and discard the high two.
+                let mut shifted = [ZERO; WIDTH];
+                shifted[2..].copy_from_slice(&word[..WIDTH - 2]);
+                return self.sub(word, shifted);
+            }
+        }
         // Multiplication is commutative modulo 2^64. Choose a deterministic
         // sparse row operand to skip zero rows, with full IDs as a tiebreak.
         let key = |word: &Word| (word.iter().filter(|&&bit| bit != ZERO).count(), *word);
@@ -714,6 +757,57 @@ mod tests {
     }
 
     #[test]
+    fn negative_three_word_translation_matches_wrapping_arithmetic() {
+        for constant in [i64::MIN, -3, -1, 0, 1, 2, 4, i64::MAX] {
+            for commuted in [false, true] {
+                let (lhs, rhs) = if commuted { (1, 0) } else { (0, 1) };
+                let model = Model {
+                    inputs: vec![Sort::Int, Sort::Int],
+                    nodes: vec![
+                        input(0),
+                        Node::Int(constant),
+                        Node::Binary {
+                            op: BinaryOp::Mul,
+                            lhs,
+                            rhs,
+                        },
+                        input(1),
+                    ],
+                    actual: 2,
+                    expected: 3,
+                };
+                let legacy = Circuit::build_for_profile(&model, CircuitProfile::V2).unwrap();
+                let current = Circuit::build_for_profile(&model, CircuitProfile::V3).unwrap();
+                if constant != -3 {
+                    assert_eq!(legacy, current);
+                } else {
+                    assert!(current.gates.len() < legacy.gates.len());
+                }
+                for (x, _) in integer_pairs() {
+                    let product = x.wrapping_mul(constant);
+                    if constant == -3 {
+                        assert_eq!(product, x.wrapping_sub(x.wrapping_shl(2)));
+                    }
+                    for expected in [product, product ^ 1] {
+                        let values = [Value::Int(x), Value::Int(expected)];
+                        assert_eq!(
+                            model.evaluate(&values).unwrap(),
+                            (Value::Int(product), Value::Int(expected))
+                        );
+                        assert_eq!(evaluate(&legacy, &values), product != expected);
+                        assert_eq!(evaluate(&current, &values), product != expected);
+                    }
+                }
+            }
+        }
+        let model = binary_model(BinaryOp::Mul, Sort::Int);
+        assert_eq!(
+            Circuit::build_for_profile(&model, CircuitProfile::V2).unwrap(),
+            Circuit::build_for_profile(&model, CircuitProfile::V3).unwrap()
+        );
+    }
+
+    #[test]
     fn mixed_select_negation_and_constant_arithmetic() {
         let model = Model {
             inputs: vec![Sort::Int, Sort::Bool, Sort::Int, Sort::Int],
@@ -899,7 +993,8 @@ mod tests {
             };
             crate::scalar_certificate::check(&model, &cert).unwrap();
             crate::scalar_independent::check(&model, &cert).unwrap();
-            let plain = Circuit::build_with_normalization(&model, false).unwrap();
+            let plain =
+                Circuit::build_with_normalization(&model, false, CircuitProfile::V3).unwrap();
             assert_ne!(plain.gates, circuit.gates);
             for (a, b) in integer_pairs().into_iter().step_by(13) {
                 let inputs = [Value::Int(a), Value::Int(b), Value::Int(a.wrapping_add(b))];
@@ -1073,7 +1168,8 @@ mod tests {
                 },
             };
             let circuit = Circuit::build(&model).unwrap();
-            let plain = Circuit::build_with_normalization(&model, false).unwrap();
+            let plain =
+                Circuit::build_with_normalization(&model, false, CircuitProfile::V3).unwrap();
             if iteration % 3 == 0 {
                 assert_eq!(circuit.gates, vec![Gate::Const(false)]);
             }
@@ -1118,7 +1214,7 @@ mod tests {
             nodes,
         };
         let circuit = Circuit::build(&model).unwrap();
-        let plain = Circuit::build_with_normalization(&model, false).unwrap();
+        let plain = Circuit::build_with_normalization(&model, false, CircuitProfile::V3).unwrap();
         assert_eq!(circuit, plain);
         for (a, _) in integer_pairs().into_iter().step_by(11) {
             check(&model, &circuit, &[Value::Int(a)]);

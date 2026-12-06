@@ -88,10 +88,13 @@ with `--project` for whole-project requirement preservation; replay itself
 does not prove all obligations in that project.
 
 Native artifacts use artifact version 2 and model and semantics version 1.
-Evidence and verifier versions are 2 for automatic scalar and dependent
-artifacts and 1 for first-order and list artifacts. Version 1 preview
-artifacts and unsupported version combinations are rejected. Regenerate
-them with compatible tools; do not reuse a previous positive status.
+New standalone automatic scalar artifacts use evidence and verifier
+versions 3. Readers also replay historical scalar artifacts with the exact
+pair (2, 2), using their original circuit. Dependent artifacts (including
+embedded scalar certificates) remain at evidence and verifier versions 2;
+first-order and list artifacts remain at 1. Version 1 preview artifacts
+and unsupported version combinations are rejected. Regenerate unsupported
+artifacts with compatible tools; do not reuse a previous positive status.
 Requirement inventories remain version 1.
 
 Existing reference `.lean` and `.ndjson` exports remain separate from native

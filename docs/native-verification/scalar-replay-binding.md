@@ -71,7 +71,9 @@ trace need not change the obligation identity; this is not a source-tree hash.
 ## Wire format and identity
 
 `mesh-native-replay` scalar artifacts now use `artifact_version: 2`; version 1
-preview artifacts must be regenerated. Canonical UTF-8 JSON is the compact
+preview artifacts must be regenerated. Evidence/verifier pair (3, 3) is used
+for new standalone scalar issuance, and (2, 2) retains the historical
+circuit for replay. Other pairs are unsupported. Canonical UTF-8 JSON is the compact
 Serde representation in struct declaration order, without a trailing newline,
 whitespace outside strings, or Unicode normalization. All fields are present,
 including `null` for absent bindings, root parents, and Unit references. Unknown

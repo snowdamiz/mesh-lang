@@ -5,7 +5,7 @@
 //! gate's Boolean relation by synchronized Shannon decomposition.
 
 use crate::scalar::Model;
-use crate::scalar_circuit::{Circuit, CircuitError, Gate, MAX_GATES};
+use crate::scalar_circuit::{Circuit, CircuitError, CircuitProfile, Gate, MAX_GATES};
 use serde::{de, Deserialize, Deserializer, Serialize};
 use std::{collections::HashSet, fmt, marker::PhantomData};
 
@@ -354,9 +354,17 @@ fn check_circuit(
 /// Circuit reconstruction and model validation have their own resource limits.
 /// The checker additionally limits BDD size, gate roots, and replay work.
 pub fn check(model: &Model, cert: &Certificate) -> Result<(), CertificateError> {
+    check_for_profile(model, cert, CircuitProfile::V3)
+}
+
+pub fn check_for_profile(
+    model: &Model,
+    cert: &Certificate,
+    profile: CircuitProfile,
+) -> Result<(), CertificateError> {
     limit("BDD nodes", cert.nodes.len(), MAX_BDD_NODES)?;
     limit("gate roots", cert.gate_roots.len(), MAX_GATE_ROOTS)?;
-    let circuit = Circuit::build(model).map_err(CertificateError::Circuit)?;
+    let circuit = Circuit::build_for_profile(model, profile).map_err(CertificateError::Circuit)?;
     check_circuit(&circuit, cert, &mut Fuel(MAX_CHECK_STEPS))
 }
 

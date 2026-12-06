@@ -2920,6 +2920,66 @@ fn return_free_scalar_artifact_model_and_preservation_survive_new_return_law() {
 }
 
 #[test]
+fn native_scalar_v2_historical_arithmetic_and_v3_issuance() {
+    let dir = project();
+    let root = dir.path();
+    write(
+        root,
+        "mesh.toml",
+        "[package]\nname = \"native-profile-history\"\nversion = \"0.1.0\"\n",
+    );
+    write(root, "policy.mpl", "pub fn scaled(a :: Bool, b :: Bool) -> Bool do\n  ((if a do 1 else 2 end) + (if b do 4 else 8 end)) * -3 < -15\nend\n");
+    write(
+        root,
+        "laws/scaled.law",
+        "from Policy import scaled\nlaw scaled(a :: Bool, b :: Bool) -> Bool do\n  !a || !b\nend\n",
+    );
+    let bytes =
+        include_bytes!("../../mesh-verify-core/tests/fixtures/scalar-v2-negative-three.json");
+    let old_path = root.join("historical.mesh-proof.json");
+    fs::write(&old_path, bytes).unwrap();
+    let old = Artifact::decode(bytes).unwrap();
+    assert_native_replay_independent(root, &old_path);
+
+    let new_path = emit_scalar(root, &root.join(".new-proof"));
+    assert_ne!(fs::read(&new_path).unwrap(), bytes);
+    let new_bytes = fs::read(&new_path).unwrap();
+    let header: Value = serde_json::from_slice(&new_bytes).unwrap();
+    assert_eq!(header["evidence_version"], 3);
+    assert_eq!(header["verifier_version"], 3);
+    let new = Artifact::decode(&new_bytes).unwrap();
+    assert_eq!(new.obligation_digest, old.obligation_digest);
+    assert_eq!(new.encode().unwrap(), new_bytes);
+    assert_native_replay_independent(root, &new_path);
+    assert_fresh_native_verdict(root, &new_path, 1);
+    assert_eq!(fs::read(old_path).unwrap(), bytes);
+}
+
+#[test]
+fn native_negative_three_symbolic_zero_law_issues_and_replays() {
+    let dir = project();
+    let root = dir.path();
+    write(
+        root,
+        "policy.mpl",
+        "pub fn is_zero(x :: Int) -> Bool do\n  -3 * x == 0\nend\n",
+    );
+    write(
+        root,
+        "laws/is_zero.law",
+        "from Policy import is_zero\nlaw is_zero(x :: Int) -> Bool do\n  x == 0\nend\n",
+    );
+    let path = emit_scalar(root, &root.join(".proof"));
+    let bytes = fs::read(&path).unwrap();
+    let artifact = Artifact::decode(&bytes).unwrap();
+    assert!(artifact.certificate.nodes.len() > 64);
+    assert!(artifact.certificate.gate_roots.len() > 64);
+    assert_eq!(artifact.encode().unwrap(), bytes);
+    assert_native_replay_independent(root, &path);
+    assert_fresh_native_verdict(root, &path, 1);
+}
+
+#[test]
 fn native_scalar_artifact_is_canonical_and_replays_only_the_exact_project_obligation() {
     let dir = retry_project();
     let root = dir.path();

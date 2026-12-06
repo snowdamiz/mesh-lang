@@ -49,6 +49,16 @@ below are established; each child was already translated.
   By distributivity over binary digits each row contributes `a*b_j*2^j`
   modulo `2^64`. Rows whose multiplier bit is identically false are zero;
   columns beyond the word width are multiples of `2^64` and irrelevant.
+  Scalar evidence profile V3 recognizes either complete word as the
+  constant `-3` before selecting a row operand. It constructs
+  `x - (x << 2)` instead: set destination bits 0 and 1 to zero and
+  copy source bit `i - 2` to destination bit `i` for `2 <= i < 64`.
+  This is multiplication by four modulo `2^64` by the weighted digit
+  interpretation; the existing subtraction implements `(1 - 4)x`.
+  It neither performs signed host arithmetic nor assumes no wrap.
+  The Lean lemmas `negativeThree_shift_bits` and `negativeThree_mul`
+  establish the bit mapping and word equality at every width.
+  They do not mechanically verify the Rust translation.
 - Signed comparison flips just bit 63 in both words. This maps two's-complement
   signed order to unsigned order, since negative words are then below all
   nonnegative words, and within each half relative order is preserved. A
@@ -125,11 +135,15 @@ normalization. No partial or missing key stands for zero. This bounds the
 additional storage and expansion; the ordinary circuit limits still apply.
 Allocations remain fallible and allocation failure is a translation error.
 
-The normalization changes the deterministic circuit and can change gate-root
-positions in certificates. It is part of the experimental, not-yet-shipped
-scalar evidence profile; regenerate earlier experimental evidence rather
-than assume that its gate roots still refer to the same gates. Both evidence
-checkers reconstruct this same circuit from the original validated model.
+The normalization changed the deterministic circuit in evidence profile V2.
+Profile V3 additionally changes the multiplication-by-minus-three circuit.
+Both evidence checkers reconstruct the selected profile from the original
+validated model. New standalone scalar evidence uses the pair
+`(evidence_version, verifier_version) = (3, 3)`. Historical `(2, 2)`
+standalone evidence selects the original V2 circuit exactly, including
+the original multiplier row order. No other pair is supported. The
+dependent V2 scalar proof rule and signed-library fixtures remain explicitly
+pinned to V2; their positional evidence is not migrated.
 The rewrite is a trusted exact translation rule, not an evidence producer
 or a shortcut around checking: search must still supply and successfully
 check a certificate for equivalence. Model and certificate wire schemas are

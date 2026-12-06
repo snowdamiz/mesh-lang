@@ -1634,7 +1634,7 @@ mod tests {
 
     #[test]
     fn checked_export_measures_successful_work_across_fresh_budgets() {
-        use crate::scalar_decision::{decide, Decision};
+        use crate::scalar_decision::{decide_for_profile, Decision};
         let proposition = e(Node::Pi(
             e(Node::Bool),
             e(Node::Eq(
@@ -1646,7 +1646,9 @@ mod tests {
         let mut fuel = Budget::new(Limits::default()).unwrap();
         let mut env = dependent::check_environment(&[], &mut fuel).unwrap();
         let model = env.scalar_obligation(&proposition, &mut fuel).unwrap();
-        let Decision::Equivalent(certificate) = decide(&model).unwrap() else {
+        let Decision::Equivalent(certificate) =
+            decide_for_profile(&model, crate::scalar_circuit::CircuitProfile::V2).unwrap()
+        else {
             panic!("expected tautology");
         };
         let evidence = e(Node::ScalarProof {
@@ -1849,7 +1851,7 @@ mod tests {
 
     #[test]
     fn scalar_signed_proof_round_trip_and_tampering() {
-        use crate::scalar_decision::{decide, Decision};
+        use crate::scalar_decision::{decide_for_profile, Decision};
 
         let pi = |domain, body| e(Node::Pi(domain, body));
         let le = |a, b| {
@@ -1887,7 +1889,9 @@ mod tests {
         let mut declarations = Vec::new();
         for (ordinal, proposition) in [(0, transitivity), (1, totality)] {
             let model = env.scalar_obligation(&proposition, &mut budget).unwrap();
-            let Decision::Equivalent(certificate) = decide(&model).unwrap() else {
+            let Decision::Equivalent(certificate) =
+                decide_for_profile(&model, crate::scalar_circuit::CircuitProfile::V2).unwrap()
+            else {
                 panic!("expected signed-order tautology");
             };
             declarations.push(Declaration::Theorem {

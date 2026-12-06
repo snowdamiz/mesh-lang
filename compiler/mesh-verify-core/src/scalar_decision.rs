@@ -10,7 +10,7 @@ use crate::scalar::{Model, ModelError, Sort, Value};
 use crate::scalar_certificate::{
     self, BddNode, Certificate, CertificateError, FALSE, MAX_BDD_NODES, TRUE,
 };
-use crate::scalar_circuit::{Circuit, CircuitError, Gate};
+use crate::scalar_circuit::{Circuit, CircuitError, CircuitProfile, Gate};
 use std::collections::HashMap;
 use std::fmt;
 
@@ -319,7 +319,14 @@ impl Search {
 /// construction, evidence and checker limits. A successful equivalence is
 /// returned only after checking the complete certificate against the model.
 pub fn decide(model: &Model) -> std::result::Result<Decision, DecisionError> {
-    let circuit = Circuit::build(model).map_err(DecisionError::Circuit)?;
+    decide_for_profile(model, CircuitProfile::V3)
+}
+
+pub fn decide_for_profile(
+    model: &Model,
+    profile: CircuitProfile,
+) -> std::result::Result<Decision, DecisionError> {
+    let circuit = Circuit::build_for_profile(model, profile).map_err(DecisionError::Circuit)?;
     let mut search = Search::new(MAX_SEARCH_STEPS, MAX_BDD_NODES);
     let mut gate_roots = Vec::new();
     gate_roots
@@ -369,7 +376,8 @@ pub fn decide(model: &Model) -> std::result::Result<Decision, DecisionError> {
     drop(search.memo);
     drop(search.frames);
     drop(search.results);
-    scalar_certificate::check(model, &cert).map_err(DecisionError::Certificate)?;
+    scalar_certificate::check_for_profile(model, &cert, profile)
+        .map_err(DecisionError::Certificate)?;
     Ok(Decision::Equivalent(cert))
 }
 

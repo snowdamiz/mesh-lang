@@ -20,6 +20,7 @@
 
 use crate::scalar::{self, Model, ModelError};
 use crate::scalar_certificate::{self, Certificate, CertificateError};
+use crate::scalar_circuit::CircuitProfile;
 use serde::{de, Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -31,11 +32,11 @@ pub const ARTIFACT_VERSION: u32 = 2;
 pub const MODEL_VERSION: u32 = scalar::MODEL_VERSION;
 pub const SEMANTICS_VERSION: u32 = 1;
 /// Covers both the circuit construction and certificate representation.
-/// Version 2 adds bounded modular polynomial sharing; earlier preview
-/// certificates must be regenerated because gate positions can differ.
-pub const EVIDENCE_VERSION: u32 = 2;
+/// Version 3 adds compact multiplication by -3; V2 reconstruction is
+/// retained for historical replay. Earlier preview versions remain unsupported.
+pub const EVIDENCE_VERSION: u32 = 3;
 /// Version of the scalar evidence checking rules, not the compiler release.
-pub const VERIFIER_VERSION: u32 = 2;
+pub const VERIFIER_VERSION: u32 = 3;
 pub const EVIDENCE_KIND: &str = "scalar-bdd-equivalence";
 pub const HASH_ALGORITHM: &str = "sha256";
 pub const MAX_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
@@ -667,12 +668,9 @@ impl Artifact {
             ),
             (
                 "evidence_version",
-                self.evidence_version == EVIDENCE_VERSION,
+                matches!(self.evidence_version, 2 | EVIDENCE_VERSION),
             ),
-            (
-                "verifier_version",
-                self.verifier_version == VERIFIER_VERSION,
-            ),
+            ("verifier_version", self.circuit_profile().is_ok()),
             ("evidence_kind", self.evidence_kind == EVIDENCE_KIND),
             ("hash_algorithm", self.hash_algorithm == HASH_ALGORITHM),
         ] {
@@ -688,8 +686,24 @@ impl Artifact {
         Ok(())
     }
 
+    /// Both checkers must reconstruct the one circuit selected by the
+    /// artifact's evidence/verifier pair. Never try another profile.
+    pub fn circuit_profile(&self) -> Result<CircuitProfile, ReplayError> {
+        match (self.evidence_version, self.verifier_version) {
+            (2, 2) => Ok(CircuitProfile::V2),
+            (EVIDENCE_VERSION, VERIFIER_VERSION) => Ok(CircuitProfile::V3),
+            (2 | EVIDENCE_VERSION, _) => Err(ReplayError::UnsupportedHeader("verifier_version")),
+            _ => Err(ReplayError::UnsupportedHeader("evidence_version")),
+        }
+    }
+
     fn check_evidence(&self) -> Result<(), ReplayError> {
-        scalar_certificate::check(&self.model, &self.certificate).map_err(ReplayError::Certificate)
+        scalar_certificate::check_for_profile(
+            &self.model,
+            &self.certificate,
+            self.circuit_profile()?,
+        )
+        .map_err(ReplayError::Certificate)
     }
 
     fn canonical_json(&self) -> Result<Vec<u8>, ReplayError> {
@@ -746,9 +760,14 @@ mod tests {
             artifact.obligation_digest,
             "e751cc0e702de2fcab5dcfc82c19bf332f4c46603ca2fe772691f229e0203ccd"
         );
-        assert_eq!(artifact.encode().unwrap(), GOLDEN.as_bytes());
+        let current = GOLDEN.replace(
+            r#""evidence_version":2,"verifier_version":2"#,
+            r#""evidence_version":3,"verifier_version":3"#,
+        );
+        assert_eq!(artifact.encode().unwrap(), current.as_bytes());
+        assert_eq!(Artifact::decode(current.as_bytes()).unwrap(), artifact);
         let decoded = Artifact::decode(GOLDEN.as_bytes()).unwrap();
-        assert_eq!(decoded, artifact);
+        assert_eq!(decoded.encode().unwrap(), GOLDEN.as_bytes());
         decoded
             .check_project(&artifact.requirement, &artifact.model)
             .unwrap();
@@ -805,8 +824,19 @@ mod tests {
         let golden = GOLDEN
             .replace("\"bindings\":null", &format!("\"bindings\":{trace_json}"))
             .replace(&fixture().obligation_digest, digest);
-        assert_eq!(artifact.encode().unwrap(), golden.as_bytes());
-        assert_eq!(Artifact::decode(golden.as_bytes()).unwrap(), artifact);
+        let current = golden.replace(
+            r#""evidence_version":2,"verifier_version":2"#,
+            r#""evidence_version":3,"verifier_version":3"#,
+        );
+        assert_eq!(artifact.encode().unwrap(), current.as_bytes());
+        assert_eq!(Artifact::decode(current.as_bytes()).unwrap(), artifact);
+        assert_eq!(
+            Artifact::decode(golden.as_bytes())
+                .unwrap()
+                .encode()
+                .unwrap(),
+            golden.as_bytes()
+        );
     }
 
     #[test]
@@ -1288,8 +1318,8 @@ mod tests {
             ("artifact_version", ARTIFACT_VERSION),
             ("model_version", MODEL_VERSION),
             ("semantics_version", SEMANTICS_VERSION),
-            ("evidence_version", EVIDENCE_VERSION),
-            ("verifier_version", VERIFIER_VERSION),
+            ("evidence_version", 2),
+            ("verifier_version", 2),
         ] {
             let changed = GOLDEN.replace(
                 &format!("\"{field}\":{version}"),

@@ -1058,7 +1058,12 @@ impl Checker {
                 + model.nodes.len()
                 + 64 * model.inputs.len(),
         )?;
-        scalar_independent::check(&model, &certificate).map_err(scalar_replay_error)
+        scalar_independent::check_for_profile(
+            &model,
+            &certificate,
+            scalar_circuit::CircuitProfile::V2,
+        )
+        .map_err(scalar_replay_error)
     }
 
     // Compare head normal forms, recursively under all remaining children.
@@ -1860,8 +1865,10 @@ mod tests {
     }
 
     fn candidate(model: &Model) -> Arc<Certificate> {
-        use crate::scalar_decision::{decide, Decision};
-        let Decision::Equivalent(cert) = decide(model).unwrap() else {
+        use crate::scalar_decision::{decide_for_profile, Decision};
+        let Decision::Equivalent(cert) =
+            decide_for_profile(model, crate::scalar_circuit::CircuitProfile::V2).unwrap()
+        else {
             panic!("expected scalar equivalence");
         };
         Arc::new(cert)

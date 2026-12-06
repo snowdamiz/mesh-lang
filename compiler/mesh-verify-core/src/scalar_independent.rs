@@ -8,7 +8,7 @@
 
 use crate::scalar::Model;
 use crate::scalar_certificate::{BddNode, Certificate, FALSE, MAX_BDD_NODES, MAX_GATE_ROOTS, TRUE};
-use crate::scalar_circuit::{Circuit, CircuitError, Gate, MAX_INPUT_BITS};
+use crate::scalar_circuit::{Circuit, CircuitError, CircuitProfile, Gate, MAX_INPUT_BITS};
 use std::{collections::HashMap, fmt};
 
 pub const MAX_INDEPENDENT_STEPS: usize = 25_000_000;
@@ -374,8 +374,16 @@ fn check_circuit(circuit: &Circuit, cert: &Certificate, budget: &mut Budget) -> 
 /// model. Every error leaves equivalence unestablished. The circuit
 /// translation is shared, not independently implemented.
 pub fn check(model: &Model, cert: &Certificate) -> Result<(), IndependentError> {
+    check_for_profile(model, cert, CircuitProfile::V3)
+}
+
+pub fn check_for_profile(
+    model: &Model,
+    cert: &Certificate,
+    profile: CircuitProfile,
+) -> Result<(), IndependentError> {
     size_checks(cert)?;
-    let circuit = Circuit::build(model).map_err(IndependentError::Circuit)?;
+    let circuit = Circuit::build_for_profile(model, profile).map_err(IndependentError::Circuit)?;
     check_circuit(
         &circuit,
         cert,

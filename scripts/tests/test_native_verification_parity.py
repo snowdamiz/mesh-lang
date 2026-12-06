@@ -150,7 +150,7 @@ class ParityTests(unittest.TestCase):
         # Exercise the wire metadata of all four serializers, including scalar
         # emission (not requested by any of the pinned scalar workloads).
         formats = (
-            ("mesh-native-replay", "scalar-bdd-equivalence", 2, "scalar.retry", None),
+            ("mesh-native-replay", "scalar-bdd-equivalence", 3, "scalar.retry", None),
             ("mesh-native-list-replay", "list-proof", 1, "verdict.flags", None),
             ("mesh-native-proof-replay", "first-order-proof", 1, "verdict.propositions", "module"),
             ("mesh-native-dependent-replay", "dependent-proof", 2, "verdict.sort", "owner"),
