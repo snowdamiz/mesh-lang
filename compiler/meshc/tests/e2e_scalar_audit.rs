@@ -5,8 +5,9 @@ mod seeded_scalar;
 
 use serde_json::Value;
 use std::fs;
-use std::path::Path;
-use std::process::{Command, Output};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 struct Case {
     name: &'static str,
@@ -178,6 +179,15 @@ fn compiler(action: &str, project: &Path, backend: &str) -> Command {
     } else {
         command.env("MESH_VERIFY_BUILD_BACKEND", backend);
     }
+    if backend == "native" {
+        command
+            .env("MESH_VERIFY_Z3", project.join("missing-z3"))
+            .env("MESH_VERIFY_LEAN", project.join("missing-lean"));
+    } else {
+        command
+            .env("MESH_VERIFY_Z3", checker_path("MESH_VERIFY_Z3", "z3"))
+            .env("MESH_VERIFY_LEAN", checker_path("MESH_VERIFY_LEAN", "lean"));
+    }
     command
 }
 
@@ -194,6 +204,16 @@ fn project() -> tempfile::TempDir {
     );
     write(project.path(), "main.mpl", "fn main() do nil end\n");
     project
+}
+
+fn run_command(command: &mut Command, budget: Duration) -> Output {
+    let child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("start {command:?}: {e}"));
+    artifacts::wait_with_timeout(child, budget)
+        .unwrap_or_else(|error| panic!("{command:?}: {error}"))
 }
 
 fn checked_report(output: Output, success: bool) -> Value {
@@ -238,28 +258,61 @@ fn write_laws(project: &Path, mutant: bool) {
     }
 }
 
-fn pinned_solver_available() -> bool {
-    if std::env::var_os("MESH_VERIFY_Z3").is_some() {
-        return true;
+fn checker_path(variable: &str, executable: &str) -> PathBuf {
+    let path = std::env::var_os(variable).map(PathBuf::from).or_else(|| {
+        std::env::var_os("PATH").and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join(executable))
+                .find(|path| path.is_file())
+        })
+    });
+    path.unwrap_or_else(|| {
+        panic!("reference scalar audit requires {variable} or {executable} on PATH")
+    })
+}
+
+fn require_pinned_reference_tools() {
+    for (variable, executable, expected) in [
+        ("MESH_VERIFY_Z3", "z3", "4.15.7"),
+        ("MESH_VERIFY_LEAN", "lean", "4.36.0"),
+    ] {
+        let path = checker_path(variable, executable);
+        let result = run_command(
+            Command::new(&path).arg("--version"),
+            Duration::from_secs(10),
+        );
+        let version = String::from_utf8(result.stdout).unwrap();
+        assert!(result.status.success(), "{variable} at {path:?}: {version}");
+        assert_eq!(
+            version
+                .split_whitespace()
+                .nth(2)
+                .map(|s| s.trim_end_matches(',')),
+            Some(expected),
+            "{variable} at {path:?}: {version}"
+        );
+        println!("{variable} at {path:?}: {}", version.trim());
     }
-    let found = Command::new("z3")
-        .arg("--version")
-        .output()
-        .is_ok_and(|result| {
-            result.status.success()
-                && String::from_utf8_lossy(&result.stdout).contains("Z3 version 4.15.7 ")
-        });
-    if !found {
-        eprintln!("Scalar audit requires Z3 4.15.7 on PATH or MESH_VERIFY_Z3");
+}
+
+fn check_backend(verdict: &Value, backend: &str) {
+    if backend == "native" {
+        assert_eq!(verdict["backend"], "native", "{verdict}");
+        if verdict["status"] == "verified" {
+            assert_eq!(verdict["assurance"], "native_checked", "{verdict}");
+        } else {
+            assert!(verdict.get("assurance").is_none(), "{verdict}");
+        }
+    } else {
+        assert!(verdict.get("backend").is_none(), "{verdict}");
+        assert!(verdict.get("assurance").is_none(), "{verdict}");
     }
-    found
 }
 
 #[test]
+#[ignore = "explicit reference lane requires Z3 4.15.7 and Lean 4.36.0"]
 fn automatic_scalar_laws_and_every_reported_witness_agree_with_native_results() {
-    if !pinned_solver_available() {
-        return;
-    }
+    require_pinned_reference_tools();
     run_scalar_audit("reference");
 }
 
@@ -289,16 +342,13 @@ fn run_scalar_audit(backend: &str) {
     let verify = || {
         let mut command = compiler("verify", root, backend);
         command.arg("--json");
-        if backend == "native" {
-            command
-                .env("MESH_VERIFY_Z3", root.join("missing-z3"))
-                .env("MESH_VERIFY_LEAN", root.join("missing-lean"));
-        }
         command
     };
     write_laws(root, false);
-    let baseline = checked_report(verify().output().unwrap(), true);
+    let baseline = checked_report(run_command(&mut verify(), Duration::from_secs(90)), true);
+    println!("{backend} hand true: {baseline}");
     for case in CASES {
+        check_backend(law(&baseline, case.name), backend);
         assert_eq!(
             law(&baseline, case.name)["status"],
             "verified",
@@ -308,7 +358,8 @@ fn run_scalar_audit(backend: &str) {
     }
 
     write_laws(root, true);
-    let mutated = checked_report(verify().output().unwrap(), false);
+    let mutated = checked_report(run_command(&mut verify(), Duration::from_secs(90)), false);
+    println!("{backend} hand false: {mutated}");
     let mut runner = format!(
         "from Policy import {}\n",
         CASES
@@ -335,6 +386,7 @@ fn run_scalar_audit(backend: &str) {
     let mut labels = Vec::new();
     for case in CASES {
         let verdict = law(&mutated, case.name);
+        check_backend(verdict, backend);
         assert_eq!(verdict["status"], "falsified", "{verdict}");
         assert_ne!(verdict["actual"], verdict["expected"], "{verdict}");
         for args in case.samples {
@@ -374,17 +426,18 @@ fn run_scalar_audit(backend: &str) {
     } else {
         "runner"
     });
-    let built = compiler("build", root, backend)
-        .arg("--output")
-        .arg(&binary)
-        .output()
-        .unwrap();
+    let built = run_command(
+        compiler("build", root, backend)
+            .arg("--output")
+            .arg(&binary),
+        Duration::from_secs(60),
+    );
     assert!(
         built.status.success(),
         "{}",
         artifacts::command_output_text(&built)
     );
-    let native = Command::new(binary).output().unwrap();
+    let native = run_command(&mut Command::new(binary), Duration::from_secs(10));
     assert!(
         native.status.success(),
         "{}",
@@ -408,6 +461,17 @@ fn run_scalar_audit(backend: &str) {
 
 #[test]
 fn math_pi_and_similarly_named_locals_have_distinct_native_and_law_values() {
+    run_math_pi("native");
+}
+
+#[test]
+#[ignore = "explicit reference lane requires Z3 4.15.7 and Lean 4.36.0"]
+fn reference_math_pi_and_similarly_named_locals_have_distinct_native_and_law_values() {
+    require_pinned_reference_tools();
+    run_math_pi("reference");
+}
+
+fn run_math_pi(backend: &str) {
     artifacts::ensure_mesh_rt_staticlib();
     let dir = project();
     let root = dir.path();
@@ -434,17 +498,16 @@ end
     } else {
         "runner"
     });
-    let build = compiler("build", root, "reference")
-        .arg("--output")
-        .arg(&bin)
-        .output()
-        .unwrap();
+    let build = run_command(
+        compiler("build", root, backend).arg("--output").arg(&bin),
+        Duration::from_secs(60),
+    );
     assert!(
         build.status.success(),
         "{}",
         artifacts::command_output_text(&build)
     );
-    let native = Command::new(bin).output().unwrap();
+    let native = run_command(&mut Command::new(bin), Duration::from_secs(10));
     assert!(
         native.status.success(),
         "{}",
@@ -454,14 +517,14 @@ end
         String::from_utf8(native.stdout).unwrap().trim(),
         "42 true true"
     );
-    if pinned_solver_available() {
-        let report = checked_report(
-            compiler("verify", root, "reference")
-                .arg("--json")
-                .output()
-                .unwrap(),
-            true,
-        );
-        assert_eq!(law(&report, "identity")["status"], "verified");
-    }
+    let report = checked_report(
+        run_command(
+            compiler("verify", root, backend).arg("--json"),
+            Duration::from_secs(10),
+        ),
+        true,
+    );
+    println!("{backend} math pi: {report}");
+    check_backend(law(&report, "identity"), backend);
+    assert_eq!(law(&report, "identity")["status"], "verified");
 }
