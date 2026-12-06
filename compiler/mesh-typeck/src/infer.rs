@@ -9310,10 +9310,9 @@ fn validate_let_destructuring_element(
                 .name()
                 .map(|token| token.text().to_string())
                 .unwrap_or_default();
-            let binder = name.trim_start_matches('_');
-            if !binder.chars().next().is_some_and(char::is_lowercase) {
+            if name.starts_with(char::is_uppercase) {
                 return Err(TypeError::InvalidLetPattern {
-                    reason: "the names a pattern binds must start with a lowercase letter"
+                    reason: "the names a pattern binds must not start with an uppercase letter"
                         .to_string(),
                     span: identifier.syntax().text_range(),
                 });
@@ -15112,7 +15111,7 @@ fn infer_pattern_with_scrutinee(
             // position should resolve to constructors, not create fresh bindings.
             // Bare payload-bearing constructors like `Ok` or `Err` (no parens) are
             // treated as `Ok(_)` / `Err(_)` -- match the constructor, ignore payload.
-            // A lowercase name is always a new binding, even when a
+            // A name not starting with uppercase is a new binding, even when a
             // variable of a sum type has that name (`case v do Some(v)`).
             let constructor_like = name_text.starts_with(|c: char| c.is_uppercase());
             if let Some(scheme) = env.lookup(&name_text).filter(|_| constructor_like) {

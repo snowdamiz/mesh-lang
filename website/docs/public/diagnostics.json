@@ -1161,7 +1161,7 @@
       "category": "semantic",
       "title": "invalid destructuring pattern",
       "summary": "A `let` pattern could fail to match, or uses a form `let` cannot bind.",
-      "repair": "Bind only lowercase names, `_`, tuples, and struct patterns in `let`; match a value that may not fit with `case`.",
+      "repair": "Bind names that do not start with an uppercase letter, `_`, tuples, and struct patterns in `let`; match a value that may not fit with `case`.",
       "topic": "pattern-matching",
       "docs_url": "https://meshlang.dev/docs/errors/#e0054",
       "guide": {

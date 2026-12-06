@@ -746,10 +746,10 @@ expression: rendered
    │       ──┬──
    │         ╰──── this pattern
    │
-   │ Help: use only lowercase names, `_`, and tuple and struct patterns; use `case` for refutable patterns
+   │ Help: use names that do not start with an uppercase letter, `_`, and tuple and struct patterns; use `case` for refutable patterns
 ───╯
   = E0054: meshc explain E0054 · skill diagnostics.md#e0054 · https://meshlang.dev/docs/errors/#e0054
-{"code":"E0054","severity":"error","message":"invalid destructuring pattern: reason","file":"main.mpl","spans":[{"start":19,"end":24,"label":"this pattern","file":"main.mpl","line":2,"col":7,"end_line":2,"end_col":12}],"fix":"use only lowercase names, `_`, and tuple and struct patterns; use `case` for refutable patterns","line":2,"col":7,"name":"invalid-let-pattern","category":"semantic","notes":[],"guide":{"explain":"meshc explain E0054","skill":"references/diagnostics.md#e0054","topic":"pattern-matching"},"docs_url":"https://meshlang.dev/docs/errors/#e0054","edits":[]}
+{"code":"E0054","severity":"error","message":"invalid destructuring pattern: reason","file":"main.mpl","spans":[{"start":19,"end":24,"label":"this pattern","file":"main.mpl","line":2,"col":7,"end_line":2,"end_col":12}],"fix":"use names that do not start with an uppercase letter, `_`, and tuple and struct patterns; use `case` for refutable patterns","line":2,"col":7,"name":"invalid-let-pattern","category":"semantic","notes":[],"guide":{"explain":"meshc explain E0054","skill":"references/diagnostics.md#e0054","topic":"pattern-matching"},"docs_url":"https://meshlang.dev/docs/errors/#e0054","edits":[]}
 
 [E0056] Error: this arm has no `->` and its pattern is not a value: reason
    ╭─[ main.mpl:2:7 ]
