@@ -14,6 +14,9 @@ use crate::manifest::{self, Dependency, Manifest, DEFAULT_ENTRYPOINT};
 
 use super::{laws, DiscoveryError};
 
+mod bundle;
+pub use bundle::{FrozenBundle, FrozenBundleError, FrozenBundleSource, FrozenBundleSourceId};
+
 /// Cancellation/limits are not source errors. Unsupported input modes must
 /// not be treated as a successfully frozen project.
 #[derive(Debug)]
@@ -553,7 +556,7 @@ impl FrozenProject {
             .get(&manifest_path)
             .expect("captured root manifest");
         let mut by_path = BTreeMap::new();
-        let mut insert = |path: &Path, package: FrozenPackage| -> Result<(), FrozenReadSetError> {
+        let insert = |path: &Path, package: FrozenPackage| -> Result<(), FrozenReadSetError> {
             work.charge(1)?;
             let source = self.inputs.get(path).expect("captured input");
             let input = FrozenInput {
@@ -574,7 +577,22 @@ impl FrozenProject {
             }
             Ok(())
         };
-        insert(&manifest_path, FrozenPackage::Root)?;
+        self.visit_membership(insert)?;
+        let inputs = by_path.into_values().collect();
+        work.checkpoint()?;
+        Ok(FrozenReadSet {
+            root: self.root.clone(),
+            manifest_path: manifest.canonical_path.clone(),
+            manifest_text: manifest.shared_text(),
+            inputs,
+        })
+    }
+
+    fn visit_membership<E>(
+        &self,
+        mut insert: impl FnMut(&Path, FrozenPackage) -> Result<(), E>,
+    ) -> Result<(), E> {
+        insert(&self.root.join("mesh.toml"), FrozenPackage::Root)?;
         for dep in self.dependency_roots() {
             insert(
                 &dep.join("mesh.toml"),
@@ -608,14 +626,7 @@ impl FrozenProject {
         for rel in &self.laws.paths {
             insert(&self.root.join(rel), FrozenPackage::Root)?;
         }
-        let inputs = by_path.into_values().collect();
-        work.checkpoint()?;
-        Ok(FrozenReadSet {
-            root: self.root.clone(),
-            manifest_path: manifest.canonical_path.clone(),
-            manifest_text: manifest.shared_text(),
-            inputs,
-        })
+        Ok(())
     }
 
     pub fn root(&self) -> &Path {
@@ -735,22 +746,7 @@ fn capture_manifest_graph(
             return Ok(Arc::clone(manifest));
         }
         let source = read_disk(path, work)?;
-        let manifest = Arc::new(Manifest::from_source(
-            path,
-            source.text(),
-            Code::ManifestInvalid,
-        )?);
-        work.checkpoint()?;
-        if manifest.native.is_some() {
-            return Err(CaptureError::Deferred("native binding input capture"));
-        }
-        if manifest
-            .dependencies
-            .values()
-            .any(|dep| !matches!(dep, Dependency::Path { .. }))
-        {
-            return Err(CaptureError::Deferred("installed dependency input capture"));
-        }
+        let manifest = parse_saved_manifest(path, source.text(), work)?;
         inputs.insert(path.to_path_buf(), source);
         manifests.insert(package.to_path_buf(), manifest.clone());
         Ok(manifest)
@@ -785,6 +781,26 @@ fn capture_manifest_graph(
         inputs,
         dependencies,
     })
+}
+
+fn parse_saved_manifest(
+    path: &Path,
+    text: &str,
+    work: &WorkControl<'_>,
+) -> Result<Arc<Manifest>, CaptureError> {
+    let manifest = Arc::new(Manifest::from_source(path, text, Code::ManifestInvalid)?);
+    work.checkpoint()?;
+    if manifest.native.is_some() {
+        return Err(CaptureError::Deferred("native binding input capture"));
+    }
+    if manifest
+        .dependencies
+        .values()
+        .any(|dep| !matches!(dep, Dependency::Path { .. }))
+    {
+        return Err(CaptureError::Deferred("installed dependency input capture"));
+    }
+    Ok(manifest)
 }
 
 fn unavailable(path: &Path, error: impl std::fmt::Display) -> CaptureError {

@@ -7,6 +7,8 @@ use mesh_common::span::Span;
 
 use crate::{Code, Origin, Severity, SourceFile, SourceMap};
 
+pub mod wire;
+
 /// One diagnostic: an observation at a place, with a repair.
 ///
 /// Invariants, kept by the constructors (the fields are private):
@@ -52,7 +54,8 @@ pub struct Label {
 }
 
 /// How safely a tool may apply an [`Edit`] without a person reading it.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Applicability {
     /// The edit is the repair; applying it unseen is safe.
     MachineApplicable,
