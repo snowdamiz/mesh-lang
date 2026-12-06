@@ -1,0 +1,54 @@
+name: Hosted focused collection and actor fixes
+
+on:
+  push:
+    branches: [audit/ci-new-fixes-focused-c9a4]
+
+permissions:
+  contents: read
+
+jobs:
+  focused:
+    name: Exact c9a4 refreshed ordinary fixes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout carrier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+          path: carrier
+      - name: Checkout collection source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: fbf636ece7ed0f4eca5dd6d73cbef5db6c7b1fe5
+          persist-credentials: false
+          fetch-depth: 2
+          path: collection
+      - name: Checkout actor source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: a7acfe52e75cca01d20af2fc13e563664169479b
+          persist-credentials: false
+          fetch-depth: 2
+          path: actor
+      - name: Run exact focused tests
+        run: python3 -B carrier/scripts/ci-new-fixes-focused-c9a4.py
+      - name: Seal focused receipts
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/new-fixes-focused-receipt"
+          cd "$RUNNER_TEMP/new-fixes-focused-receipt"
+          printf 'carrier=%s\nrun=%s\nattempt=%s\njob=%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB" > run.txt
+          find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+      - name: Retain focused ordinary evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: focused-ordinary-c9a4-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/new-fixes-focused-receipt/
+          if-no-files-found: error
+          retention-days: 30
