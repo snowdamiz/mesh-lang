@@ -1373,7 +1373,8 @@ async fn deep_phase_closed_file_and_manifest_anchor_publish_dedup_and_clear_on_c
         )
     });
     let range = json!({"start":{"line":0,"character":7},"end":{"line":0,"character":9}});
-    let anchor_range = json!({"start":{"line":0,"character":0},"end":{"line":0,"character":9}});
+    // Fileless project findings share the foundation diagnostic anchor.
+    let anchor_range = json!({"start":{"line":0,"character":0},"end":{"line":0,"character":0}});
     let check = |p: &Value, uri: &Url, version: Option<i32>, code: &str, range: &Value| {
         assert_eq!(p["uri"], uri.as_str());
         if let Some(version) = version {
