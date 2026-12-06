@@ -141,64 +141,13 @@ impl FrozenProject {
         overlays: &BTreeMap<PathBuf, Arc<str>>,
         work: &WorkControl<'_>,
     ) -> Result<Self, CaptureError> {
-        work.charge(1)?;
-        let root = root
-            .canonicalize()
-            .map_err(|error| unavailable(root, error))?;
-        let mut inputs = BTreeMap::new();
-        let mut manifests = BTreeMap::new();
-
-        let mut load_manifest = |path: &Path| -> Result<Arc<Manifest>, CaptureError> {
-            work.charge(1)?;
-            let package = path.parent().expect("package manifest has a parent");
-            if let Some(manifest) = manifests.get(package) {
-                return Ok(Arc::clone(manifest));
-            }
-            let source = read_disk(path, work)?;
-            let manifest = Arc::new(Manifest::from_source(
-                path,
-                source.text(),
-                Code::ManifestInvalid,
-            )?);
-            work.checkpoint()?;
-            if manifest.native.is_some() {
-                return Err(CaptureError::Deferred("native binding input capture"));
-            }
-            if manifest
-                .dependencies
-                .values()
-                .any(|dep| !matches!(dep, Dependency::Path { .. }))
-            {
-                return Err(CaptureError::Deferred("installed dependency input capture"));
-            }
-            inputs.insert(path.to_path_buf(), source);
-            manifests.insert(package.to_path_buf(), manifest.clone());
-            Ok(manifest)
-        };
-
-        let manifest = load_manifest(&root.join("mesh.toml"))?;
-        let dependencies = manifest::discover_source_dependencies_from_manifest(
-            &root,
-            &manifest,
-            work,
-            &mut load_manifest,
-        )?;
-
-        if dependencies.packages.contains_key(&root) {
-            return Err(CaptureError::Deferred(
-                "project also discovered as its own dependency",
-            ));
-        }
-        work.charge(1)?;
-        if root
-            .join(".mesh/packages")
-            .try_exists()
-            .map_err(|error| unavailable(&root, error))?
-        {
-            return Err(CaptureError::Deferred(
-                "installed package membership capture",
-            ));
-        }
+        let root = canonical_project_root(root, work)?;
+        let ManifestGraph {
+            manifest,
+            manifests,
+            mut inputs,
+            dependencies,
+        } = capture_manifest_graph(&root, work, &mut BTreeSet::new())?;
         let lock = root.join("mesh.lock");
         work.charge(1)?;
         if lock
@@ -372,6 +321,11 @@ impl FrozenProject {
     pub fn test(&self) -> Option<&FrozenTest> {
         self.test.as_ref()
     }
+    /// Sorted canonical roots of all captured transitive path dependencies.
+    /// Never includes the project root.
+    pub fn dependency_roots(&self) -> impl Iterator<Item = &Path> {
+        self.dependencies.packages.keys().map(PathBuf::as_path)
+    }
     pub(crate) fn dependencies(&self) -> &manifest::SourceDependencyDiscovery {
         &self.dependencies
     }
@@ -379,6 +333,140 @@ impl FrozenProject {
     pub fn pending(&self) -> &BTreeSet<PathBuf> {
         &self.pending
     }
+}
+
+/// The saved manifest graph for ordinary path-dependency indexing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PathDependencyScan {
+    /// All reached manifests are ordinary path-only, non-native packages;
+    /// the root is not its own dependency and has no installed package inputs.
+    Complete {
+        root: PathBuf,
+        dependency_roots: BTreeSet<PathBuf>,
+    },
+    /// A manifest or dependency was unavailable or a deferred input mode was
+    /// encountered. Retain canonical dependency roots reached before stopping,
+    /// excluding the project root itself. A deferred root manifest stops
+    /// before visiting any dependencies. The root is canonical when resolved;
+    /// otherwise it is the requested path.
+    Incomplete {
+        root: PathBuf,
+        reached: BTreeSet<PathBuf>,
+    },
+}
+
+/// Discover dependencies from saved manifests using the frozen capture's
+/// ordinary graph rules and the caller's work control. No overlay, source,
+/// law, test, lockfile, native binding or installed package contents are read.
+pub fn discover_saved_path_dependencies(
+    root: &Path,
+    work: &WorkControl<'_>,
+) -> Result<PathDependencyScan, WorkStopped> {
+    let root = match canonical_project_root(root, work) {
+        Ok(root) => root,
+        Err(CaptureError::Stopped(reason)) => return Err(reason),
+        Err(_) => {
+            work.checkpoint()?;
+            return Ok(PathDependencyScan::Incomplete {
+                root: root.to_path_buf(),
+                reached: BTreeSet::new(),
+            });
+        }
+    };
+    let mut reached = BTreeSet::new();
+    let graph = capture_manifest_graph(&root, work, &mut reached);
+    work.checkpoint()?;
+    match graph {
+        Ok(_) => Ok(PathDependencyScan::Complete {
+            root,
+            dependency_roots: reached,
+        }),
+        Err(CaptureError::Stopped(reason)) => Err(reason),
+        Err(_) => Ok(PathDependencyScan::Incomplete { root, reached }),
+    }
+}
+
+fn canonical_project_root(root: &Path, work: &WorkControl<'_>) -> Result<PathBuf, CaptureError> {
+    work.charge(1)?;
+    root.canonicalize()
+        .map_err(|error| unavailable(root, error))
+}
+
+struct ManifestGraph {
+    manifest: Arc<Manifest>,
+    manifests: BTreeMap<PathBuf, Arc<Manifest>>,
+    inputs: BTreeMap<PathBuf, FrozenSource>,
+    dependencies: manifest::SourceDependencyDiscovery,
+}
+
+fn capture_manifest_graph(
+    root: &Path,
+    work: &WorkControl<'_>,
+    reached: &mut BTreeSet<PathBuf>,
+) -> Result<ManifestGraph, CaptureError> {
+    let mut inputs = BTreeMap::new();
+    let mut manifests = BTreeMap::new();
+
+    let mut load_manifest = |path: &Path| -> Result<Arc<Manifest>, CaptureError> {
+        work.charge(1)?;
+        let package = path.parent().expect("package manifest has a parent");
+        if package != root {
+            reached.insert(package.to_path_buf());
+        }
+        if let Some(manifest) = manifests.get(package) {
+            return Ok(Arc::clone(manifest));
+        }
+        let source = read_disk(path, work)?;
+        let manifest = Arc::new(Manifest::from_source(
+            path,
+            source.text(),
+            Code::ManifestInvalid,
+        )?);
+        work.checkpoint()?;
+        if manifest.native.is_some() {
+            return Err(CaptureError::Deferred("native binding input capture"));
+        }
+        if manifest
+            .dependencies
+            .values()
+            .any(|dep| !matches!(dep, Dependency::Path { .. }))
+        {
+            return Err(CaptureError::Deferred("installed dependency input capture"));
+        }
+        inputs.insert(path.to_path_buf(), source);
+        manifests.insert(package.to_path_buf(), manifest.clone());
+        Ok(manifest)
+    };
+
+    let manifest = load_manifest(&root.join("mesh.toml"))?;
+    let dependencies = manifest::discover_source_dependencies_from_manifest(
+        root,
+        &manifest,
+        work,
+        &mut load_manifest,
+    )?;
+
+    if dependencies.packages.contains_key(root) {
+        return Err(CaptureError::Deferred(
+            "project also discovered as its own dependency",
+        ));
+    }
+    work.charge(1)?;
+    if root
+        .join(".mesh/packages")
+        .try_exists()
+        .map_err(|error| unavailable(root, error))?
+    {
+        return Err(CaptureError::Deferred(
+            "installed package membership capture",
+        ));
+    }
+    Ok(ManifestGraph {
+        manifest,
+        manifests,
+        inputs,
+        dependencies,
+    })
 }
 
 fn unavailable(path: &Path, error: impl std::fmt::Display) -> CaptureError {
@@ -479,6 +567,200 @@ mod tests {
             Instant::now() + Duration::from_secs(30),
             allowance,
         )
+    }
+
+    fn write_package(workspace: &Path, name: &str, dependencies: &str) {
+        write(
+            &workspace.join(name),
+            "mesh.toml",
+            &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n{dependencies}"),
+        );
+    }
+
+    #[test]
+    fn discover_saved_path_dependencies_handles_transitive_diamond_and_mutual_cycle() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().canonicalize().unwrap();
+        write_package(
+            &workspace,
+            "app",
+            "[dependencies]\ndep_a = { path = \"../dep_a\" }\ndep_b = { path = \"../dep_b\" }\n",
+        );
+        for name in ["dep_a", "dep_b"] {
+            write_package(
+                &workspace,
+                name,
+                "[dependencies]\nshared = { path = \"../shared\" }\n",
+            );
+        }
+        write_package(&workspace, "shared", "");
+        write_package(
+            &workspace,
+            "app2",
+            "[dependencies]\ncycle_a = { path = \"../cycle_a\" }\n",
+        );
+        write_package(
+            &workspace,
+            "cycle_a",
+            "[dependencies]\ncycle_b = { path = \"../cycle_b\" }\n",
+        );
+        write_package(
+            &workspace,
+            "cycle_b",
+            "[dependencies]\ncycle_a = { path = \"../cycle_a\" }\n",
+        );
+
+        for (name, expected) in [
+            ("app", &["dep_a", "dep_b", "shared"][..]),
+            ("app2", &["cycle_a", "cycle_b"][..]),
+        ] {
+            // Use the ordinary input path and independently assert canonical
+            // identities in both public views, even for module-less packages.
+            let requested = temp.path().join(name);
+            let root = workspace.join(name);
+            let test = Path::new("tests/one.test.mpl");
+            write(&root, "flags.mpl", MODULE);
+            write(&root, "keep.law", LAW);
+            write(
+                &root,
+                test.to_str().unwrap(),
+                "test(\"one\") do\n  assert(true)\nend\n",
+            );
+            let expected: BTreeSet<_> = expected.iter().map(|name| workspace.join(name)).collect();
+            let cancelled = AtomicBool::new(false);
+            let work = editor_work(&cancelled, 512 * 1024);
+            assert_eq!(
+                discover_saved_path_dependencies(&requested, &work),
+                Ok(PathDependencyScan::Complete {
+                    root: root.clone(),
+                    dependency_roots: expected.clone(),
+                })
+            );
+
+            let overlays = BTreeMap::new();
+            for frozen in [
+                FrozenProject::capture(&requested, &overlays, &work).unwrap(),
+                FrozenProject::capture_test(&requested, test, &overlays, &work).unwrap(),
+            ] {
+                assert_eq!(frozen.root(), root);
+                assert_eq!(
+                    frozen.dependency_roots().collect::<Vec<_>>(),
+                    expected.iter().map(PathBuf::as_path).collect::<Vec<_>>()
+                );
+                frozen.revalidate(&overlays, &work).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn discover_saved_path_dependencies_reports_incomplete_reached_and_stops_on_work_control() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().canonicalize().unwrap();
+        let root = workspace.join("app");
+        let dependencies =
+            "[dependencies]\ndep_a = { path = \"../dep_a\" }\ndep_b = { path = \"../dep_b\" }\ndep_c = { path = \"../dep_c\" }\n";
+        write_package(&workspace, "app", dependencies);
+        write_package(
+            &workspace,
+            "dep_a",
+            "[dependencies]\nshared = { path = \"../shared\" }\n",
+        );
+        write_package(&workspace, "shared", "");
+        write_package(
+            &workspace,
+            "dep_b",
+            "[dependencies]\ntransitive = { path = \"../transitive\" }\n",
+        );
+        write_package(&workspace, "dep_c", "");
+        let git = "remote = { git = \"https://example.com/ordinary.git\", tag = \"v1.0.0\" }\n";
+        write_package(&workspace, "transitive", &format!("[dependencies]\n{git}"));
+        let cancelled = AtomicBool::new(false);
+        let work = editor_work(&cancelled, 512 * 1024);
+        assert_eq!(
+            discover_saved_path_dependencies(&root, &work),
+            Ok(PathDependencyScan::Incomplete {
+                root: root.clone(),
+                reached: BTreeSet::from([
+                    workspace.join("dep_a"),
+                    workspace.join("dep_b"),
+                    workspace.join("shared"),
+                    workspace.join("transitive"),
+                ]),
+            })
+        );
+        let overlays = BTreeMap::new();
+        assert!(matches!(
+            FrozenProject::capture(&root, &overlays, &work),
+            Err(CaptureError::Deferred("installed dependency input capture"))
+        ));
+
+        // A mixed root manifest still defers before traversing even its valid
+        // path dependencies, matching frozen capture's original ordering.
+        write_package(&workspace, "app", &format!("{dependencies}{git}"));
+        assert_eq!(
+            discover_saved_path_dependencies(&root, &work),
+            Ok(PathDependencyScan::Incomplete {
+                root: root.clone(),
+                reached: BTreeSet::new(),
+            })
+        );
+        assert!(matches!(
+            FrozenProject::capture(&root, &overlays, &work),
+            Err(CaptureError::Deferred("installed dependency input capture"))
+        ));
+
+        write_package(&workspace, "app", dependencies);
+        write_package(&workspace, "transitive", "");
+        let measured = editor_work(&cancelled, 512 * 1024);
+        let complete = discover_saved_path_dependencies(&root, &measured).unwrap();
+        assert_eq!(
+            complete,
+            PathDependencyScan::Complete {
+                root: root.clone(),
+                dependency_roots: ["dep_a", "dep_b", "dep_c", "shared", "transitive"]
+                    .into_iter()
+                    .map(|name| workspace.join(name))
+                    .collect(),
+            }
+        );
+        let units = 512 * 1024 - measured.remaining_allowance().unwrap();
+
+        // Saved non-manifest inputs do not spend any scan allowance or change
+        // its result (full frozen capture needs additional work).
+        write(&root, "mesh.lock", "version = 1\npackages = []\n");
+        write(&root, "flags.mpl", MODULE);
+        write(&root, "keep.law", LAW);
+        write(
+            &root,
+            "one.test.mpl",
+            "test(\"one\") do\n  assert(true)\nend\n",
+        );
+        write(&workspace.join("shared"), "support.mpl", MODULE);
+        let work = editor_work(&cancelled, units);
+        assert_eq!(discover_saved_path_dependencies(&root, &work), Ok(complete));
+        assert_eq!(work.remaining_allowance(), Some(0));
+        assert!(matches!(
+            FrozenProject::capture(&root, &overlays, &work),
+            Err(CaptureError::Stopped(WorkStopped::Allowance))
+        ));
+        let work = editor_work(&cancelled, units - 1);
+        assert_eq!(
+            discover_saved_path_dependencies(&root, &work),
+            Err(WorkStopped::Allowance)
+        );
+        assert_eq!(work.checkpoint(), Err(WorkStopped::Allowance));
+
+        let expired = WorkControl::editor(&cancelled, Instant::now(), units);
+        assert_eq!(
+            discover_saved_path_dependencies(&root, &expired),
+            Err(WorkStopped::Deadline)
+        );
+        cancelled.store(true, Ordering::Release);
+        let work = editor_work(&cancelled, units);
+        assert_eq!(
+            discover_saved_path_dependencies(&root, &work),
+            Err(WorkStopped::Cancelled)
+        );
     }
 
     #[test]
