@@ -2428,6 +2428,31 @@ end
 }
 
 #[test]
+fn atom_literal_parameter_patterns_are_typechecked() {
+    let source = include_str!("../../../tests/e2e/atom_parameter_patterns.mpl");
+    let parsed = mesh_parser::parse(source);
+    assert!(parsed.ok(), "{:?}", parsed.errors());
+    assert_clean(source);
+
+    for source in [
+        "fn f(:ready :: Int) = 1\nfn f(_) = 0",
+        "fn f() do fn :ready :: Int -> 1 | _ -> 0 end end",
+        "fn f() do fn (:ready :: Int) -> 1 | (_) -> 0 end end",
+    ] {
+        let parsed = mesh_parser::parse(source);
+        assert!(parsed.ok(), "{source}: {:?}", parsed.errors());
+        assert_eq!(
+            located_errors(source),
+            [(
+                "type mismatch: expected `Int`, found `Atom`".to_string(),
+                ":ready".to_string()
+            )],
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn identifier_headed_parameter_patterns_are_typechecked() {
     let source = r#"
 fn alias(x as y) -> Int = x + y
