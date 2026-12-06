@@ -1,39 +1,40 @@
 //! Read-only source preparation for the language server.
 //!
 //! The existing declaration scans and written law grammar stay on the
-//! foundation path. Deep jobs admit frozen input capture and cooperative file
-//! module registration only. Parsing, linking, type checking, MIR lowering
-//! and mathematical checking must not start in the deep worker yet.
+//! foundation path. Deep jobs admit the isolated frozen original frontend
+//! only. No build/test preparation, MIR lowering or mathematical checking
+//! is admitted by the deep worker.
 
 use mesh_common::work_control::{WorkControl, WorkStopped};
 use mesh_diagnostics::SourceFile;
 use mesh_lsp::{
-    CapturedSource, CapturedSourceOrigin, DeepReadSet, DeepSnapshot, DeepValidation, DeepValidator,
-    OverlayScope, ProjectAnchor, SourceCoverage, SourceStop, SourceValidator, SourceWork,
-    ValidationOutcome,
+    CapturedSource, CapturedSourceOrigin, DeepPhase, DeepPhaseOutcome, DeepReadSet, DeepSnapshot,
+    DeepValidation, DeepValidator, OverlayScope, ProjectAnchor, SourceCoverage, SourceStop,
+    SourceValidator, SourceWork, ValidationOutcome,
 };
 use mesh_pkg::frontend::Analysis;
 use mesh_pkg::project::snapshot::{CaptureError, FrozenPackage, FrozenProject, FrozenReadSetError};
 
-use crate::editor_worker::{
-    AttemptError, DeferredReason, RegistrationClient, RegistrationObservation,
-};
+use crate::editor_worker::{AttemptError, Stage, WorkerClient, WorkerObservation};
 
 pub(crate) struct Validator {
-    worker: RegistrationClient,
+    worker: WorkerClient,
+    stage: Stage,
 }
 
 impl Validator {
     pub(crate) fn new() -> Self {
         Self {
-            worker: RegistrationClient::new(),
+            worker: WorkerClient::new(),
+            stage: Stage::CheckOriginalFrontend,
         }
     }
 
     #[cfg(test)]
     fn for_unit_tests() -> Self {
         Self {
-            worker: RegistrationClient::in_process(),
+            worker: WorkerClient::in_process(),
+            stage: Stage::RegisterOriginal,
         }
     }
 }
@@ -131,7 +132,7 @@ impl DeepValidator for Validator {
         let captured = (|| {
             let frozen = FrozenProject::capture(&snapshot.root, &overlays, work)?;
             // The server's earlier saved manifest scan selected the overlays.
-            // Only register files if that complete, sorted root set agrees
+            // Only admit original work if that complete, sorted root set agrees
             // with the independently captured saved graph.
             if !snapshot.dependency_roots_complete
                 || !frozen
@@ -147,11 +148,17 @@ impl DeepValidator for Validator {
             Err(error) => return capture_failure(error),
         };
         let capture_units = before_capture - work.remaining_allowance().unwrap();
-        let registration =
-            self.worker
-                .register(&frozen, &overlays, work, snapshot.generation, capture_units);
-        let coverage = match registration {
-            Ok(RegistrationObservation::Registered) => {
+        let observation = self.worker.run(
+            &frozen,
+            &overlays,
+            work,
+            snapshot.generation,
+            self.stage,
+            capture_units,
+        );
+        let mut phases = Vec::new();
+        let coverage = match observation {
+            Ok(WorkerObservation::Registered) => {
                 if frozen.modules().len() > 1 {
                     if frozen.pending().is_empty() {
                         "Deep diagnostics incomplete: frozen original-entry and path dependency file modules registered and source, dependency and law inputs revalidated; parsing, graph linking, type checking, MIR and native proof checks not run."
@@ -164,15 +171,31 @@ impl DeepValidator for Validator {
                     "Deep diagnostics incomplete: frozen original-entry file modules registered and source and law inputs revalidated; parsing, graph linking, type checking, MIR and native proof checks not run."
                 }
             }
-            // The parent checks diagnostic source mapping but still does not
-            // admit deep findings. The foundation owns existing load errors.
-            Ok(RegistrationObservation::BlockedBySource(_)
-                | RegistrationObservation::Deferred(DeferredReason::DiagnosticUnavailable)) => "Deep diagnostics incomplete: frozen frontend registration failed; no checked deep analysis or native proof checks.",
-            Ok(RegistrationObservation::Deferred(_)) => "Deep diagnostics incomplete: frozen worker registration deferred; no checked deep analysis or native proof checks.",
+            // Registration-only controls never publish deep findings.
+            Ok(WorkerObservation::RegistrationBlocked(_)) => "Deep diagnostics incomplete: frozen frontend registration failed; no checked deep analysis or native proof checks.",
+            Ok(WorkerObservation::FrontendFinished(diagnostics)) => {
+                let coverage = frontend_coverage(&frozen, false);
+                phases.push(DeepPhaseOutcome {
+                    phase: DeepPhase::PrepareProject,
+                    diagnostics,
+                    coverage: SourceCoverage::Partial(coverage),
+                });
+                coverage
+            }
+            Ok(WorkerObservation::FrontendBlocked(diagnostics)) => {
+                let coverage = frontend_coverage(&frozen, true);
+                phases.push(DeepPhaseOutcome {
+                    phase: DeepPhase::PrepareProject,
+                    diagnostics,
+                    coverage: SourceCoverage::Partial(coverage),
+                });
+                coverage
+            }
+            Ok(WorkerObservation::Deferred(_)) => "Deep diagnostics incomplete: frozen worker computation or diagnostic mapping deferred; no checked deep analysis or native proof checks.",
             Err(AttemptError::Stopped(reason)) => return Err(reason),
             Err(AttemptError::Revalidation(error)) => return capture_failure(error),
-            Err(AttemptError::FrozenInput) => return Ok(incomplete_capture("Deep diagnostics incomplete: frozen project inputs unavailable for worker registration.")),
-            Err(_) => return Ok(incomplete_capture("Deep diagnostics incomplete: isolated registration worker unavailable; no checked deep analysis or native proof checks.")),
+            Err(AttemptError::FrozenInput) => return Ok(incomplete_capture("Deep diagnostics incomplete: frozen project inputs unavailable for isolated frontend.")),
+            Err(_) => return Ok(incomplete_capture("Deep diagnostics incomplete: isolated diagnostic worker unavailable; no checked deep analysis or native proof checks.")),
         };
         let read_set = match frozen.read_set(work) {
             Ok(read_set) => read_set,
@@ -214,16 +237,29 @@ impl DeepValidator for Validator {
                 sources,
                 revalidated: true,
             }),
-            phases: Vec::new(),
+            phases,
             coverage: SourceCoverage::Partial(coverage),
         })
+    }
+}
+
+// Stage completion only: neither an ordinary frontend success nor a source
+// block completes PrepareProject, and pending membership is kept explicit.
+fn frontend_coverage(frozen: &FrozenProject, blocked: bool) -> &'static str {
+    match (blocked, frozen.modules().len() > 1, frozen.pending().is_empty()) {
+        (false, false, true) => "Deep diagnostics incomplete: frozen original-entry frontend checked and source and law inputs revalidated; build/test preparation, MIR and native proof checks not run.",
+        (false, true, true) => "Deep diagnostics incomplete: frozen original-entry and path dependency frontend checked and source, dependency and law inputs revalidated; build/test preparation, MIR and native proof checks not run.",
+        (false, false, false) => "Deep diagnostics incomplete: frozen original-entry frontend checked and inputs revalidated; some open documents are outside captured membership. Build/test preparation, MIR and native proof checks not run.",
+        (false, true, false) => "Deep diagnostics incomplete: frozen original-entry and path dependency frontend checked and source, dependency and law inputs revalidated; some open documents are outside captured membership. Build/test preparation, MIR and native proof checks not run.",
+        (true, _, true) => "Deep diagnostics incomplete: frozen original-entry frontend blocked by source diagnostics and inputs revalidated; build/test preparation, MIR and native proof checks not run.",
+        (true, _, false) => "Deep diagnostics incomplete: frozen original-entry frontend blocked by source diagnostics and inputs revalidated; some open documents are outside captured membership. Build/test preparation, MIR and native proof checks not run.",
     }
 }
 
 fn capture_failure(error: CaptureError) -> Result<DeepValidation, WorkStopped> {
     match error {
         CaptureError::Stopped(reason) => Err(reason),
-        CaptureError::Changed => Ok(incomplete_capture("Deep diagnostics incomplete: saved project inputs changed during capture or frontend registration.")),
+        CaptureError::Changed => Ok(incomplete_capture("Deep diagnostics incomplete: saved project inputs changed during capture or original frontend work.")),
         CaptureError::Unavailable(_) => Ok(incomplete_capture("Deep diagnostics incomplete: saved project inputs unavailable.")),
         CaptureError::Deferred(_) => Ok(incomplete_capture("Deep diagnostics incomplete: this project's input mode is not admitted for frozen capture.")),
     }
@@ -344,7 +380,7 @@ mod tests {
             assert_eq!(outcome.coverage, SourceCoverage::Partial(expected));
         };
         let registered = "Deep diagnostics incomplete: frozen original-entry and path dependency file modules registered and source, dependency and law inputs revalidated; parsing, graph linking, type checking, MIR and native proof checks not run.";
-        let changed = "Deep diagnostics incomplete: saved project inputs changed during capture or frontend registration.";
+        let changed = "Deep diagnostics incomplete: saved project inputs changed during capture or original frontend work.";
         check(&snapshot, registered);
         let frozen = FrozenProject::capture(
             &snapshot.root,
@@ -530,7 +566,7 @@ mod tests {
         assert_eq!(outcome.read_set, expected);
         assert_eq!(outcome.coverage, SourceCoverage::Partial("Deep diagnostics incomplete: frozen original-entry and path dependency file modules registered and source, dependency and law inputs revalidated; some open documents are outside captured membership. Parsing, graph linking, type checking, MIR and native proof checks not run."));
 
-        let changed = SourceCoverage::Partial("Deep diagnostics incomplete: saved project inputs changed during capture or frontend registration.");
+        let changed = SourceCoverage::Partial("Deep diagnostics incomplete: saved project inputs changed during capture or original frontend work.");
         snapshot.dependency_roots_complete = false;
         let outcome = validate(&snapshot);
         assert_eq!(outcome.read_set, None);

@@ -1,5 +1,5 @@
-//! Private one-shot frozen original registration. Nothing here admits a
-//! checked frontend, build/test preparation, or a publishable deep finding.
+//! Private one-shot original-project registration or ordinary frontend.
+//! The parent owns revalidation and publication; no later stage is admitted.
 
 mod process;
 use process::Executable;
@@ -8,9 +8,12 @@ pub(crate) use process::{entry, is_worker_invocation};
 use mesh_common::work_control::{WorkControl, WorkStopped};
 use mesh_diagnostics::{
     wire::{SourceId, WireDiagnostic},
-    Diagnostic, SourceFile,
+    Diagnostic, Severity, SourceFile,
 };
-use mesh_pkg::frontend::{register_frozen_worker_original, WorkerOriginalRegistration};
+use mesh_pkg::frontend::{
+    check_frozen_worker_original, register_frozen_worker_original, WorkerOriginalFrontend,
+    WorkerOriginalRegistration,
+};
 use mesh_pkg::project::snapshot::{CaptureError, FrozenBundle, FrozenBundleError, FrozenProject};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
@@ -23,7 +26,7 @@ use std::{
     time::Instant,
 };
 
-const PROTOCOL: u32 = 1;
+const PROTOCOL: u32 = 2;
 // The existing scheduler's whole-job allowance, not a new admission budget.
 const MAX_GRANT: usize = 512 * 1024;
 
@@ -36,14 +39,22 @@ struct BuildIdentity([u8; 32]);
 struct JobId(u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Stage {
+    RegisterOriginal,
+    CheckOriginalFrontend,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Identity {
     protocol: u32,
     build: BuildIdentity,
     job: JobId,
+    stage: Stage,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct RegistrationRequest {
+struct WorkerRequest {
     identity: Identity,
     grant: NonZeroU32,
     reply_limit: NonZeroU32,
@@ -51,17 +62,19 @@ struct RegistrationRequest {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct RegistrationReply {
+struct WorkerReply {
     identity: Identity,
     charged: u32,
-    status: RegistrationStatus,
+    status: WorkerStatus,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum RegistrationStatus {
+enum WorkerStatus {
     Registered,
-    BlockedBySource(WireDiagnostic),
+    RegistrationBlocked(WireDiagnostic),
+    FrontendFinished(Vec<WireDiagnostic>),
+    FrontendBlocked(Vec<WireDiagnostic>),
     Deferred(DeferredReason),
     Stopped(StopReason),
 }
@@ -70,7 +83,7 @@ enum RegistrationStatus {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum DeferredReason {
     FrozenInput,
-    UncontrolledRegistration,
+    UncontrolledWork,
     DiagnosticUnavailable,
 }
 
@@ -80,6 +93,18 @@ enum StopReason {
     Cancelled,
     Deadline,
     Allowance,
+}
+
+impl WorkerStatus {
+    fn matches_stage(&self, stage: Stage) -> bool {
+        match self {
+            Self::Registered | Self::RegistrationBlocked(_) => stage == Stage::RegisterOriginal,
+            Self::FrontendFinished(_) | Self::FrontendBlocked(_) => {
+                stage == Stage::CheckOriginalFrontend
+            }
+            Self::Deferred(_) | Self::Stopped(_) => true,
+        }
+    }
 }
 
 impl From<WorkStopped> for StopReason {
@@ -152,7 +177,7 @@ struct CappedBytes {
 impl Write for CappedBytes {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.len() > self.limit - self.bytes.len() {
-            return Err(io::Error::other("registration payload allowance"));
+            return Err(io::Error::other("worker payload allowance"));
         }
         self.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
@@ -244,16 +269,18 @@ impl SourceTable {
 
 // An observation is not a DeepPhase result and has no publication eligibility.
 #[derive(Debug, PartialEq)]
-pub(crate) enum RegistrationObservation {
+pub(crate) enum WorkerObservation {
     Registered,
-    BlockedBySource(Diagnostic),
+    RegistrationBlocked(Diagnostic),
+    FrontendFinished(Vec<Diagnostic>),
+    FrontendBlocked(Vec<Diagnostic>),
     Deferred(DeferredReason),
 }
 
 // Revalidation reserves the original measured capture cost for unchanged
 // inputs plus bounded membership comparison/projection. Changed membership
 // can cost more; the parent ledger then stops rather than accepting a result.
-// Reply mapping gets a second reply-sized reservation for source visits.
+// Reply mapping gets a second reply-sized reservation for diagnostic/source visits.
 struct ParentReserve {
     request_bytes: NonZeroU32,
     reply_bytes: NonZeroU32,
@@ -291,7 +318,7 @@ impl ParentReserve {
 
 // Retain the original capture and the *same* parent ledger through acceptance.
 // Consuming this attempt prevents accepting the reply twice.
-struct RegistrationAttempt<'p, 'w, 'c> {
+struct WorkerAttempt<'p, 'w, 'c> {
     frozen: &'p FrozenProject,
     work: &'w WorkControl<'c>,
     identity: Identity,
@@ -300,14 +327,15 @@ struct RegistrationAttempt<'p, 'w, 'c> {
     sources: SourceTable,
 }
 
-impl<'p, 'w, 'c> RegistrationAttempt<'p, 'w, 'c> {
+impl<'p, 'w, 'c> WorkerAttempt<'p, 'w, 'c> {
     fn prepare(
         frozen: &'p FrozenProject,
         work: &'w WorkControl<'c>,
         build: BuildIdentity,
         job: JobId,
+        stage: Stage,
         capture_units: usize,
-    ) -> Result<(Self, Payload<RegistrationRequest>), AttemptError> {
+    ) -> Result<(Self, Payload<WorkerRequest>), AttemptError> {
         work.checkpoint()?;
         if work.remaining_allowance().is_none() {
             return Err(AttemptError::UncontrolledWork);
@@ -331,9 +359,10 @@ impl<'p, 'w, 'c> RegistrationAttempt<'p, 'w, 'c> {
             protocol: PROTOCOL,
             build,
             job,
+            stage,
         };
         let request = Payload::encode(
-            &RegistrationRequest {
+            &WorkerRequest {
                 identity,
                 grant,
                 reply_limit: parent_reserve.reply_bytes,
@@ -365,9 +394,9 @@ impl<'p, 'w, 'c> RegistrationAttempt<'p, 'w, 'c> {
 
     fn accept(
         self,
-        reply: Payload<RegistrationReply>,
+        reply: Payload<WorkerReply>,
         overlays: &BTreeMap<PathBuf, Arc<str>>,
-    ) -> Result<RegistrationObservation, AttemptError> {
+    ) -> Result<WorkerObservation, AttemptError> {
         self.work.checkpoint()?;
         if reply.len() > self.reply_limit.get() as usize {
             self.work
@@ -376,7 +405,7 @@ impl<'p, 'w, 'c> RegistrationAttempt<'p, 'w, 'c> {
         }
         self.work.charge(reply.len())?;
         let decoded = reply.decode().and_then(|reply| {
-            if self.identity != reply.identity {
+            if self.identity != reply.identity || !reply.status.matches_stage(self.identity.stage) {
                 return Err(AttemptError::IdentityMismatch);
             }
             if reply.charged > self.grant.get() {
@@ -392,42 +421,121 @@ impl<'p, 'w, 'c> RegistrationAttempt<'p, 'w, 'c> {
             }
         };
         self.work.charge(reply.charged as usize)?;
-        if let RegistrationStatus::Stopped(reason) = &reply.status {
+        if let WorkerStatus::Stopped(reason) = &reply.status {
             return Err(AttemptError::Stopped((*reason).into()));
         }
         self.frozen.revalidate(overlays, self.work)?;
         let observation = match reply.status {
-            RegistrationStatus::Registered => RegistrationObservation::Registered,
-            RegistrationStatus::BlockedBySource(diagnostic) => {
+            WorkerStatus::Registered => WorkerObservation::Registered,
+            WorkerStatus::RegistrationBlocked(diagnostic) => {
                 match diagnostic.restore(|id| {
                     self.work.charge(1).ok()?;
                     self.sources.source(id)
                 }) {
-                    Ok(diagnostic) => RegistrationObservation::BlockedBySource(diagnostic),
-                    Err(_) => {
-                        RegistrationObservation::Deferred(DeferredReason::DiagnosticUnavailable)
-                    }
+                    Ok(diagnostic) => WorkerObservation::RegistrationBlocked(diagnostic),
+                    Err(_) => WorkerObservation::Deferred(DeferredReason::DiagnosticUnavailable),
                 }
             }
-            RegistrationStatus::Deferred(reason) => RegistrationObservation::Deferred(reason),
-            RegistrationStatus::Stopped(reason) => {
-                return Err(AttemptError::Stopped(reason.into()))
-            }
+            WorkerStatus::FrontendFinished(values) => self.restore_frontend(values, false)?,
+            WorkerStatus::FrontendBlocked(values) => self.restore_frontend(values, true)?,
+            WorkerStatus::Deferred(reason) => WorkerObservation::Deferred(reason),
+            WorkerStatus::Stopped(reason) => return Err(AttemptError::Stopped(reason.into())),
         };
         self.work.checkpoint()?;
         Ok(observation)
     }
+
+    fn restore_frontend(
+        &self,
+        values: Vec<WireDiagnostic>,
+        blocked: bool,
+    ) -> Result<WorkerObservation, AttemptError> {
+        let mut diagnostics = Vec::new();
+        for value in values {
+            self.work.charge(1)?;
+            match value.restore(|id| {
+                self.work.charge(1).ok()?;
+                self.sources.source(id)
+            }) {
+                Ok(diagnostic) => diagnostics.push(diagnostic),
+                Err(_) => {
+                    self.work.checkpoint()?;
+                    return Ok(WorkerObservation::Deferred(
+                        DeferredReason::DiagnosticUnavailable,
+                    ));
+                }
+            }
+        }
+        if blocked != diagnostics.iter().any(|d| d.severity() == Severity::Error) {
+            return Ok(WorkerObservation::Deferred(
+                DeferredReason::DiagnosticUnavailable,
+            ));
+        }
+        Ok(if blocked {
+            WorkerObservation::FrontendBlocked(diagnostics)
+        } else {
+            WorkerObservation::FrontendFinished(diagnostics)
+        })
+    }
 }
 
-// Consume exactly one typed request. No disk/project discovery, external
-// commands, selected-test transformation, syntax or later compiler stages.
-fn register_once(
-    request: Payload<RegistrationRequest>,
+// Charge visits and variable-sized fields before projecting the collection;
+// explicit source comparisons also charge exact bytes in SourceTable::id.
+// The serialized reply remains subject to the separate parent-owned frame cap.
+fn project_frontend(
+    diagnostics: Vec<Diagnostic>,
+    blocked: bool,
+    sources: &SourceTable,
+    work: &WorkControl<'_>,
+) -> Result<WorkerStatus, WorkStopped> {
+    let mut values = Vec::new();
+    for diagnostic in diagnostics {
+        for text in [
+            diagnostic.code().id(),
+            diagnostic.message(),
+            diagnostic.repair(),
+        ] {
+            work.charge(1usize.saturating_add(text.len()))?;
+        }
+        if let Some(label) = diagnostic.primary_label() {
+            work.charge(1usize.saturating_add(label.len()))?;
+        }
+        for label in diagnostic.labels() {
+            work.charge(1usize.saturating_add(label.message().len()))?;
+        }
+        for note in diagnostic.notes() {
+            work.charge(1usize.saturating_add(note.len()))?;
+        }
+        for edit in diagnostic.edits() {
+            work.charge(1usize.saturating_add(edit.replacement().len()))?;
+        }
+        match WireDiagnostic::project(&diagnostic, |file| sources.id(file, work)) {
+            Ok(value) => values.push(value),
+            Err(_) => {
+                work.checkpoint()?;
+                return Ok(WorkerStatus::Deferred(
+                    DeferredReason::DiagnosticUnavailable,
+                ));
+            }
+        }
+    }
+    work.checkpoint()?;
+    Ok(if blocked {
+        WorkerStatus::FrontendBlocked(values)
+    } else {
+        WorkerStatus::FrontendFinished(values)
+    })
+}
+
+// Consume exactly one typed original-only request. No project discovery,
+// external commands, selected-test transformation or later compiler stages.
+fn run_once(
+    request: Payload<WorkerRequest>,
     expected: Identity,
     cancelled: &AtomicBool,
     deadline: Instant,
-) -> Result<Payload<RegistrationReply>, AttemptError> {
-    let RegistrationRequest {
+) -> Result<Payload<WorkerReply>, AttemptError> {
+    let WorkerRequest {
         identity,
         grant,
         reply_limit,
@@ -444,25 +552,39 @@ fn register_once(
         return Err(AttemptError::InvalidGrant);
     }
     let work = WorkControl::editor(cancelled, deadline, grant.get() as usize);
-    let compute = || -> Result<RegistrationStatus, WorkStopped> {
+    let compute = || -> Result<WorkerStatus, WorkStopped> {
         let sources = SourceTable::new(&bundle, &work)?;
         let frozen = match FrozenProject::from_bundle(bundle, &work) {
             Ok(frozen) => frozen,
             Err(FrozenBundleError::Stopped(reason)) => return Err(reason),
-            Err(_) => return Ok(RegistrationStatus::Deferred(DeferredReason::FrozenInput)),
+            Err(_) => return Ok(WorkerStatus::Deferred(DeferredReason::FrozenInput)),
         };
-        let status = match register_frozen_worker_original(&frozen, &work) {
-            WorkerOriginalRegistration::Registered => RegistrationStatus::Registered,
-            WorkerOriginalRegistration::BlockedBySource(diagnostic) => {
-                match WireDiagnostic::project(&diagnostic, |file| sources.id(file, &work)) {
-                    Ok(value) => RegistrationStatus::BlockedBySource(value),
-                    Err(_) => RegistrationStatus::Deferred(DeferredReason::DiagnosticUnavailable),
+        let status = match identity.stage {
+            Stage::RegisterOriginal => match register_frozen_worker_original(&frozen, &work) {
+                WorkerOriginalRegistration::Registered => WorkerStatus::Registered,
+                WorkerOriginalRegistration::BlockedBySource(diagnostic) => {
+                    match WireDiagnostic::project(&diagnostic, |file| sources.id(file, &work)) {
+                        Ok(value) => WorkerStatus::RegistrationBlocked(value),
+                        Err(_) => WorkerStatus::Deferred(DeferredReason::DiagnosticUnavailable),
+                    }
                 }
-            }
-            WorkerOriginalRegistration::DeferredUncontrolledWork => {
-                RegistrationStatus::Deferred(DeferredReason::UncontrolledRegistration)
-            }
-            WorkerOriginalRegistration::Stopped(reason) => return Err(reason),
+                WorkerOriginalRegistration::DeferredUncontrolledWork => {
+                    WorkerStatus::Deferred(DeferredReason::UncontrolledWork)
+                }
+                WorkerOriginalRegistration::Stopped(reason) => return Err(reason),
+            },
+            Stage::CheckOriginalFrontend => match check_frozen_worker_original(&frozen, &work) {
+                WorkerOriginalFrontend::Finished(diagnostics) => {
+                    project_frontend(diagnostics, false, &sources, &work)?
+                }
+                WorkerOriginalFrontend::BlockedBySource(diagnostics) => {
+                    project_frontend(diagnostics, true, &sources, &work)?
+                }
+                WorkerOriginalFrontend::DeferredUncontrolledWork => {
+                    WorkerStatus::Deferred(DeferredReason::UncontrolledWork)
+                }
+                WorkerOriginalFrontend::Stopped(reason) => return Err(reason),
+            },
         };
         work.checkpoint()?;
         Ok(status)
@@ -472,10 +594,10 @@ fn register_once(
             work.checkpoint()?;
             Ok(status)
         })
-        .unwrap_or_else(|reason| RegistrationStatus::Stopped(reason.into()));
+        .unwrap_or_else(|reason| WorkerStatus::Stopped(reason.into()));
     let remaining = work.remaining_allowance().unwrap() as u32;
     Payload::encode(
-        &RegistrationReply {
+        &WorkerReply {
             identity,
             charged: grant.get() - remaining,
             status,
@@ -484,26 +606,26 @@ fn register_once(
     )
 }
 
-// The production constructor never substitutes in-process registration for
+// The production constructor never substitutes in-process computation for
 // an unavailable child. Unit tests of capture/projection explicitly select
 // the existing typed seam; actual process admission is tested over stdio.
-pub(crate) struct RegistrationClient {
-    backend: RegistrationBackend,
+pub(crate) struct WorkerClient {
+    backend: WorkerBackend,
 }
 
-enum RegistrationBackend {
+enum WorkerBackend {
     Process(Executable),
     Unavailable,
     #[cfg(test)]
     InProcess,
 }
 
-impl RegistrationClient {
+impl WorkerClient {
     pub(crate) fn new() -> Self {
         Self {
             backend: match Executable::current() {
-                Ok(executable) => RegistrationBackend::Process(executable),
-                Err(_) => RegistrationBackend::Unavailable,
+                Ok(executable) => WorkerBackend::Process(executable),
+                Err(_) => WorkerBackend::Unavailable,
             },
         }
     }
@@ -511,31 +633,32 @@ impl RegistrationClient {
     #[cfg(test)]
     pub(crate) fn in_process() -> Self {
         Self {
-            backend: RegistrationBackend::InProcess,
+            backend: WorkerBackend::InProcess,
         }
     }
 
-    pub(crate) fn register(
+    pub(crate) fn run(
         &self,
         frozen: &FrozenProject,
         overlays: &BTreeMap<PathBuf, Arc<str>>,
         work: &WorkControl<'_>,
         generation: u64,
+        stage: Stage,
         capture_units: usize,
-    ) -> Result<RegistrationObservation, AttemptError> {
+    ) -> Result<WorkerObservation, AttemptError> {
         let build = match &self.backend {
-            RegistrationBackend::Process(executable) => executable.identity(),
+            WorkerBackend::Process(executable) => executable.identity(),
             #[cfg(test)]
-            RegistrationBackend::InProcess => BuildIdentity([7; 32]),
-            RegistrationBackend::Unavailable => return Err(AttemptError::ProcessUnavailable),
+            WorkerBackend::InProcess => BuildIdentity([7; 32]),
+            WorkerBackend::Unavailable => return Err(AttemptError::ProcessUnavailable),
         };
         let (attempt, request) =
-            RegistrationAttempt::prepare(frozen, work, build, JobId(generation), capture_units)?;
+            WorkerAttempt::prepare(frozen, work, build, JobId(generation), stage, capture_units)?;
         let remaining = work
             .remaining_time()
             .ok_or(AttemptError::UncontrolledWork)?;
         let reply = match &self.backend {
-            RegistrationBackend::Process(executable) => executable.exchange(
+            WorkerBackend::Process(executable) => executable.exchange(
                 attempt.identity,
                 remaining,
                 request,
@@ -543,13 +666,13 @@ impl RegistrationClient {
                 work,
             ),
             #[cfg(test)]
-            RegistrationBackend::InProcess => register_once(
+            WorkerBackend::InProcess => run_once(
                 request,
                 attempt.identity,
                 &AtomicBool::new(false),
                 Instant::now() + remaining,
             ),
-            RegistrationBackend::Unavailable => Err(AttemptError::ProcessUnavailable),
+            WorkerBackend::Unavailable => Err(AttemptError::ProcessUnavailable),
         };
         let reply = match reply {
             Ok(reply) => reply,
