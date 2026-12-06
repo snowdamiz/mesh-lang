@@ -868,8 +868,10 @@ pub(crate) fn parse_let_binding(p: &mut Parser) {
 
     // Parse the pattern: identifier, tuple, wildcard, etc.
     if super::patterns::at_destructuring_pattern(p) {
-        // Tuple or struct pattern: let (a, b) = expr, let Point { x, y } = p
+        // After a destructuring pattern, `::` still introduces a cons pattern.
         super::patterns::parse_pattern(p);
+    } else if super::patterns::at_binding_pattern(p, false) {
+        super::patterns::parse_param_pattern(p);
     } else if p.at(SyntaxKind::IDENT) {
         let name = p.open();
         p.advance(); // identifier
@@ -1702,7 +1704,7 @@ fn parse_for_in_expr(p: &mut Parser) -> MarkClosed {
 
     // Parse binding: a single IDENT (NAME), {k, v} (DESTRUCTURE_BINDING), or
     // a tuple or struct pattern.
-    if super::patterns::at_destructuring_pattern(p) {
+    if super::patterns::at_binding_pattern(p, true) {
         super::patterns::parse_pattern(p);
     } else if p.at(SyntaxKind::L_BRACE) {
         // A map entry: `{key, value}`, exactly two names (the first is always
