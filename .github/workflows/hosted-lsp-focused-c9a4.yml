@@ -1,0 +1,53 @@
+name: Hosted focused ordinary LSP build preparation
+
+on:
+  push:
+    branches: [audit/ci-lsp-build-focused-6edf-r2]
+
+permissions:
+  contents: read
+
+jobs:
+  focused:
+    name: Exact ordinary LSP owner and stdio tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    # Repin this one commit/tree pair after successor source review. Add its
+    # exact ordinary frontend stdio test name here (empty at registration-only).
+    env:
+      LSP_SOURCE_REF: eb88fbd2ebe4f5b5d0856fb09f3a9e0386c1849a
+      LSP_SOURCE_TREE: 8038a6e9689705600a8ddebf9d2d57d3c63b67a1
+      LSP_FRONTEND_E2E: ""
+    steps:
+      - name: Checkout carrier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+          path: carrier
+      - name: Checkout exact reviewed source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.LSP_SOURCE_REF }}
+          persist-credentials: false
+          fetch-depth: 1
+          path: source
+      - name: Build once and run exact focused tests
+        run: python3 -B carrier/scripts/ci-lsp-focused-c9a4.py
+      - name: Seal focused receipts
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/lsp-focused-receipt"
+          cd "$RUNNER_TEMP/lsp-focused-receipt"
+          printf 'carrier=%s\nsource=%s\nsource_tree=%s\nrun=%s\nattempt=%s\njob=%s\n' "$GITHUB_SHA" "$LSP_SOURCE_REF" "$LSP_SOURCE_TREE" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB" > run.txt
+          find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+      - name: Retain focused ordinary evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: focused-lsp-build-6edf-r2-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/lsp-focused-receipt/
+          if-no-files-found: error
+          retention-days: 30
