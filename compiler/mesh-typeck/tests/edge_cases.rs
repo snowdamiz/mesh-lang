@@ -2456,6 +2456,23 @@ end
     );
 }
 
+#[test]
+fn qualified_constructor_closure_parameters_are_typechecked() {
+    let source = include_str!("../../../tests/e2e/qualified_constructor_closure_parameters.mpl");
+    let parsed = mesh_parser::parse(source);
+    assert!(parsed.ok(), "{:?}", parsed.errors());
+    assert_clean(source);
+
+    let module = "pub type Shape do\n  Circle(Int)\n  Empty\nend\n";
+    let source = "import Shapes\nfn main() do\n  let f = fn Shapes.Circle(r) -> r | Shapes.Empty -> 0 end\n  f(Shapes.Circle(2))\nend\n";
+    let parsed = mesh_parser::parse(source);
+    assert!(parsed.ok(), "{:?}", parsed.errors());
+    assert_eq!(
+        errors_importing("Shapes", module, source),
+        Vec::<String>::new()
+    );
+}
+
 /// A struct pattern may name the struct through an alias; an alias of a
 /// type that is no struct names no struct.
 #[test]
