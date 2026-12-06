@@ -63,6 +63,29 @@ fn run_built(built: &Build) -> String {
     String::from_utf8_lossy(&output.stdout).to_string()
 }
 
+#[test]
+fn pending_apply_after_does_not_run_at_idle_shutdown() {
+    let built = build(
+        r#"
+fn main() do
+  Timer.apply_after(1000, fn () -> println("unexpected_callback") end)
+  println("main_returning")
+end
+"#,
+        false,
+    );
+    assert!(built.ok, "build failed:\n{}", built.stderr);
+    let child = Command::new(built.dir.path().join("project/project"))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("run binary");
+    let output = artifacts::wait_with_timeout(child, std::time::Duration::from_secs(5))
+        .expect("idle program should exit");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "main_returning\n");
+}
+
 /// Build and run, also returning the compiler's stderr (warnings).
 fn run_with_build_stderr(source: &str) -> (String, String) {
     let built = build(source, false);

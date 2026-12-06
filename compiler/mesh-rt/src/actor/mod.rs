@@ -1251,7 +1251,9 @@ pub extern "C" fn mesh_timer_apply_after(ms: i64, fn_ptr: *const u8, env_ptr: *c
 extern "C-unwind" fn timer_apply_entry(args: *const u8) {
     let word = |index: usize| unsafe { (args.add(8 * index) as *const u64).read_unaligned() };
     let (fn_ptr, env_ptr, ms) = (word(0), word(1), word(2));
-    mesh_timer_sleep(ms as i64);
+    if !wait_for_apply_timer(ms) {
+        return;
+    }
     // A null environment marks a plain function, which takes none.
     unsafe {
         if env_ptr == 0 {
@@ -1263,6 +1265,30 @@ extern "C-unwind" fn timer_apply_entry(args: *const u8) {
             function(env_ptr as *const u8);
         }
     }
+}
+
+/// Unlike an ordinary actor sleep, a pending apply-after wait is cancelled
+/// when the scheduler wakes idle actors to finish shutdown.
+fn wait_for_apply_timer(ms: u64) -> bool {
+    if ms == 0 {
+        return true;
+    }
+    let (pid, me) = running_process();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    let mut process = me.lock();
+    process.pending_apply_timer = true;
+    while std::time::Instant::now() < deadline {
+        process.set_live_state(ProcessState::Waiting);
+        drop(process);
+        wake_at(pid, deadline);
+        stack::yield_current();
+        process = me.lock();
+        if !process.pending_apply_timer {
+            return false;
+        }
+    }
+    process.pending_apply_timer = false;
+    true
 }
 
 /// `mesh_timer_send_after` for a message that references heap values.

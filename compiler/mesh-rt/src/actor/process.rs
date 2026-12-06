@@ -286,6 +286,9 @@ pub struct Process {
     /// Deadline of the receive this actor is parked in, checked under the process lock.
     pub(super) receive_deadline: Option<std::time::Instant>,
 
+    /// Pending apply-after wait, cleared by the deadline or an idle shutdown wake.
+    pub(super) pending_apply_timer: bool,
+
     /// Scheduling priority.
     pub priority: Priority,
 
@@ -428,6 +431,7 @@ impl Process {
             pid,
             state: ProcessState::Ready,
             receive_deadline: None,
+            pending_apply_timer: false,
             priority,
             placement,
             reductions: DEFAULT_REDUCTIONS,
