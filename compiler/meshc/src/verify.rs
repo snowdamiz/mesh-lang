@@ -550,13 +550,8 @@ fn parse_law_files(
             let display = portable_path(path).reported_as(Code::PathNotFound, reporter)?;
             let full = project_dir.join(path);
             let text = mesh_pkg::project::read_file(&full).reported(reporter)?;
-            let parsed = if mesh_parser::logic::is_logic_file(&text) {
-                mesh_parser::logic::parse(&text).map(Parsed::Logic)
-            } else {
-                mesh_parser::law::parse(&text).map(Parsed::Laws)
-            };
             let file = SourceFile::new(full, text);
-            let parsed = parsed.map_err(|error| reporter.fail(error.to_diagnostic(&file)))?;
+            let parsed = parse_law_source(&file).reported(reporter)?;
             Ok(LawSource {
                 path: display,
                 file,
@@ -564,6 +559,20 @@ fn parse_law_files(
             })
         })
         .collect()
+}
+
+fn parse_law_source(file: &SourceFile) -> Result<Parsed, Diagnostic> {
+    let text = file.text().expect("law source text");
+    let parsed = if mesh_parser::logic::is_logic_file(text) {
+        mesh_parser::logic::parse(text).map(Parsed::Logic)
+    } else {
+        mesh_parser::law::parse(text).map(Parsed::Laws)
+    };
+    parsed.map_err(|error| error.to_diagnostic(file))
+}
+
+pub(crate) fn law_syntax_diagnostics(file: &SourceFile) -> Vec<Diagnostic> {
+    parse_law_source(file).err().into_iter().collect()
 }
 
 fn named_proof_requirements(

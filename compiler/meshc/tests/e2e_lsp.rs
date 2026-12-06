@@ -853,3 +853,226 @@ fn lsp_json_rpc_override_entry_flow() {
         session.failure_context("exit")
     );
 }
+
+#[test]
+fn lsp_build_declaration_diagnostics_follow_overlay() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let manifest = package_manifest("declaration-diagnostics", "main.mpl");
+    let main = "@export(\"editor_echo\")\npub fn first(request :: Bytes) -> Bytes ! String do\n  Ok(request)\nend\nfn main() do nil end\n";
+    let helper = "@export(\"editor_other\")\npub fn second(request :: Bytes) -> Bytes ! String do\n  Ok(request)\nend\n";
+    let duplicate = helper.replace("editor_other", "editor_echo");
+    write_file(&root.join("mesh.toml"), &manifest).unwrap();
+    write_file(&root.join("main.mpl"), main).unwrap();
+    write_file(&root.join("helper.mpl"), &duplicate).unwrap();
+    let build = Command::new(meshc_bin())
+        .args(["build", "--json"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(!build.status.success());
+    let cli: Value = serde_json::from_slice(&build.stderr).unwrap();
+    assert_eq!(cli["code"], "E0108");
+    write_file(&root.join("helper.mpl"), helper).unwrap();
+
+    let main_uri = file_uri(&root.join("main.mpl"));
+    let helper_uri = file_uri(&root.join("helper.mpl"));
+    let mut session = LspSession::new(
+        &root,
+        artifact_dir("build-declaration-overlay"),
+        "declarations",
+    );
+    session.request(
+        "initialize",
+        json!({"processId": null, "rootUri": file_uri(&root), "capabilities": {}}),
+    );
+    session.notify("initialized", json!({}));
+    session.notify("textDocument/didOpen", json!({"textDocument": {"uri": main_uri, "languageId": "mesh", "version": 1, "text": main}}));
+    assert!(session
+        .wait_for_diagnostics(&main_uri, "clean entry")
+        .is_empty());
+    session.notify("textDocument/didOpen", json!({"textDocument": {"uri": helper_uri, "languageId": "mesh", "version": 1, "text": helper}}));
+    assert!(session
+        .wait_for_diagnostics(&helper_uri, "clean helper")
+        .is_empty());
+    session.notify("textDocument/didChange", json!({"textDocument": {"uri": helper_uri, "version": 2}, "contentChanges": [{"text": duplicate}]}));
+    let diagnostics = session.wait_for_diagnostics(&main_uri, "unsaved duplicate");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    let editor = &diagnostics[0];
+    assert_eq!(editor["code"], cli["code"]);
+    assert!(editor["message"]
+        .as_str()
+        .unwrap()
+        .starts_with(cli["message"].as_str().unwrap()));
+    assert_eq!(editor["range"]["start"], json!({"line": 0, "character": 0}));
+    assert_eq!(
+        editor["relatedInformation"][0]["location"]["uri"],
+        helper_uri
+    );
+    session.notify("textDocument/didChange", json!({"textDocument": {"uri": helper_uri, "version": 3}, "contentChanges": [{"text": helper}]}));
+    assert!(session
+        .wait_for_diagnostics(&main_uri, "restored declaration")
+        .is_empty());
+    assert_eq!(fs::read_to_string(root.join("helper.mpl")).unwrap(), helper);
+    // Several ordinary typing updates may supersede a preparation scan. The
+    // final generation must publish the clean text, not a stale duplicate.
+    for version in 4..=9 {
+        let text = if version % 2 == 0 {
+            duplicate.as_str()
+        } else {
+            helper
+        };
+        session.notify("textDocument/didChange", json!({"textDocument": {"uri": helper_uri, "version": version}, "contentChanges": [{"text": text}]}));
+    }
+    let latest = session.recv_matching("latest overlay version", |m| {
+        m["method"] == "textDocument/publishDiagnostics"
+            && m["params"]["uri"] == helper_uri
+            && m["params"]["version"] == 9
+    });
+    assert_eq!(latest["params"]["diagnostics"], json!([]));
+    let hover = session.request(
+        "textDocument/hover",
+        json!({"textDocument": {"uri": helper_uri}, "position": {"line": 2, "character": 5}}),
+    );
+    assert!(hover["result"].is_object(), "{hover:?}");
+    session.notify(
+        "textDocument/didClose",
+        json!({"textDocument": {"uri": helper_uri}}),
+    );
+    // Close the overlay and let a saved, closed module change. The current
+    // project owner must recheck from disk when the watcher reports it.
+    session.recv_matching("entry after helper close", |m| {
+        m["method"] == "textDocument/publishDiagnostics"
+            && m["params"]["uri"] == main_uri
+            && m["params"]["diagnostics"] == json!([])
+    });
+    write_file(&root.join("helper.mpl"), &duplicate).unwrap();
+    session.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes": [{"uri": helper_uri, "type": 2}]}),
+    );
+    let saved = session.recv_matching("saved closed module collision", |m| {
+        m["method"] == "textDocument/publishDiagnostics"
+            && m["params"]["uri"] == main_uri
+            && m["params"]["diagnostics"]
+                .as_array()
+                .is_some_and(|ds| ds.iter().any(|d| d["code"] == "E0108"))
+    });
+    assert_eq!(saved["params"]["diagnostics"][0]["code"], "E0108");
+    write_file(&root.join("helper.mpl"), helper).unwrap();
+    session.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes": [{"uri": helper_uri, "type": 2}]}),
+    );
+    assert!(session
+        .wait_for_diagnostics(&main_uri, "saved repair")
+        .is_empty());
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 3);
+}
+
+#[test]
+fn lsp_law_only_open_reports_incomplete_coverage_without_mesh_queries() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    write_file(
+        &root.join("mesh.toml"),
+        &package_manifest("editor-law-syntax", "main.mpl"),
+    )
+    .unwrap();
+    write_file(&root.join("main.mpl"), "fn main() do nil end\n").unwrap();
+    let path = root.join("identity.law");
+    let uri = file_uri(&path);
+    let source = "logic\ntheorem reflexive(n :: Nat) do n == n end\nproof reflexive do refl end\n";
+    let mut session = LspSession::new(&root, artifact_dir("law-only-syntax"), "law-only");
+    session.request(
+        "initialize",
+        json!({"processId": null, "rootUri": file_uri(&root), "capabilities": {}}),
+    );
+    session.notify("initialized", json!({}));
+    session.notify("textDocument/didOpen", json!({"textDocument": {"uri": uri, "languageId": "mesh-law", "version": 1, "text": source}}));
+    assert!(session.wait_for_diagnostics(&uri, "law grammar").is_empty());
+    let notice = session.recv_matching("law coverage notice", |m| {
+        m["method"] == "window/logMessage"
+            && m["params"]["message"].as_str().is_some_and(|text| {
+                text.contains("Standalone law discovery, binding and native verification not run")
+            })
+    });
+    assert!(notice["params"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Written law syntax checked"));
+    let hover = session.request(
+        "textDocument/hover",
+        json!({"textDocument": {"uri": uri}, "position": {"line": 1, "character": 8}}),
+    );
+    assert!(hover["result"].is_null());
+    let format = session.request(
+        "textDocument/formatting",
+        json!({"textDocument": {"uri": uri}, "options": {"tabSize": 2, "insertSpaces": true}}),
+    );
+    assert!(format["result"].is_null());
+    assert!(!path.exists());
+}
+
+#[test]
+fn lsp_test_declaration_diagnostics_use_written_source() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    write_file(
+        &root.join("mesh.toml"),
+        &package_manifest("editor-test-declarations", "main.mpl"),
+    )
+    .unwrap();
+    write_file(&root.join("main.mpl"), "fn main() do nil end\n").unwrap();
+    let helper = "@export(\"editor_echo\")\npub fn first(request :: Bytes) -> Bytes ! String do\n  Ok(request)\nend\n";
+    write_file(&root.join("helper.mpl"), helper).unwrap();
+    let test = "describe(\"math\") do\n  test(\"identity\") do\n    assert(true)\n  end\nend\n\n@export(\"editor_echo\")\npub fn second(request :: Bytes) -> Bytes ! String do\n  Ok(request)\nend\n";
+    let test_path = root.join("example.test.mpl");
+    write_file(&test_path, test).unwrap();
+    let uri = file_uri(&test_path);
+    let helper_uri = file_uri(&root.join("helper.mpl"));
+    let mut session = LspSession::new(
+        &root,
+        artifact_dir("test-declaration-map"),
+        "test-declarations",
+    );
+    session.request(
+        "initialize",
+        json!({"processId": null, "rootUri": file_uri(&root), "capabilities": {}}),
+    );
+    session.notify("initialized", json!({}));
+    session.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": uri, "languageId": "mesh", "version": 1, "text": test}}),
+    );
+    let message = session.recv_matching("test declaration collision", |m| {
+        m["method"] == "textDocument/publishDiagnostics"
+            && m["params"]["diagnostics"]
+                .as_array()
+                .is_some_and(|ds| ds.iter().any(|d| d["code"] == "E0108"))
+    });
+    let diagnostic = message["params"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "E0108")
+        .unwrap();
+    let expected = json!({"line": 6, "character": 0});
+    // The declaration order may place either copy first. Whichever label
+    // points to the generated entry must be relocated to the written test.
+    if message["params"]["uri"] == uri {
+        assert_eq!(diagnostic["range"]["start"], expected);
+        assert_eq!(
+            diagnostic["relatedInformation"][0]["location"]["uri"],
+            helper_uri
+        );
+    } else {
+        assert_eq!(message["params"]["uri"], helper_uri);
+        assert_eq!(diagnostic["relatedInformation"][0]["location"]["uri"], uri);
+        assert_eq!(
+            diagnostic["relatedInformation"][0]["location"]["range"]["start"],
+            expected
+        );
+    }
+    assert_eq!(fs::read_to_string(&test_path).unwrap(), test);
+}

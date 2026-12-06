@@ -20,8 +20,12 @@ pub mod server;
 pub mod signature_help;
 mod syntax;
 
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 use tower_lsp::jsonrpc::{Request, Response};
@@ -30,13 +34,63 @@ use tower_service::Service;
 
 use server::MeshBackend;
 
+/// Read-only, source diagnostic preparation provided by the compiler host.
+/// The editor cannot ask it to emit artifacts or run a command.
+pub trait SourceValidator: Send + Sync {
+    fn prepare(
+        &self,
+        analysis: &mesh_pkg::frontend::Analysis,
+        work: &SourceWork,
+    ) -> ValidationOutcome;
+    fn law_syntax(
+        &self,
+        file: &mesh_diagnostics::SourceFile,
+        work: &SourceWork,
+    ) -> ValidationOutcome;
+}
+
+/// Control for the additional bounded source scans. It deliberately does
+/// not change the frontend's or the CLI verifier's existing limits.
+pub struct SourceWork<'a> {
+    cancelled: &'a AtomicBool,
+    deadline: Instant,
+}
+
+impl<'a> SourceWork<'a> {
+    pub(crate) fn new(cancelled: &'a AtomicBool) -> Self {
+        Self {
+            cancelled,
+            deadline: Instant::now() + Duration::from_millis(750),
+        }
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed) || Instant::now() >= self.deadline
+    }
+}
+
+pub struct ValidationOutcome {
+    pub diagnostics: Vec<mesh_diagnostics::Diagnostic>,
+    /// Information about what was not checked, not a compiler diagnostic.
+    pub incomplete: &'static str,
+}
+
 /// Run the Mesh LSP server on stdin/stdout.
 ///
 /// This is the main entry point called by `meshc lsp`. It runs until the
 /// client says `exit` or closes stdin. The caller should not wait for the
 /// runtime's stdin read, which cannot be cancelled.
 pub async fn run_server() {
-    let (service, socket) = LspService::new(MeshBackend::new);
+    run(None).await;
+}
+
+pub async fn run_server_with_validator(validator: &'static dyn SourceValidator) {
+    run(Some(validator)).await;
+}
+
+async fn run(validator: Option<&'static dyn SourceValidator>) {
+    let (service, socket) =
+        LspService::new(|client| MeshBackend::with_validator(client, validator));
     let exited = Arc::new(Notify::new());
     let service = ExitWatch {
         service,

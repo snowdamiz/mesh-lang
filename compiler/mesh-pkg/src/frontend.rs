@@ -114,6 +114,17 @@ pub struct Analysis {
     /// A checked `.test.mpl` file as written, parsed. Its module is the
     /// program `meshc test` generates from it.
     pub test_file: Option<(mesh_parser::Parse, SourceFile)>,
+    /// Relocates diagnostics about the generated test entry to its written file.
+    pub test_map: Option<mesh_diagnostics::SourceMap>,
+}
+
+impl Analysis {
+    pub fn relocate_test_diagnostic(&self, diagnostic: Diagnostic) -> Diagnostic {
+        match (&self.test_file, &self.test_map) {
+            (Some((_, written)), Some(map)) => diagnostic.relocated(written.path(), written, map),
+            _ => diagnostic,
+        }
+    }
 }
 
 impl Frontend {
@@ -417,6 +428,7 @@ fn analyze(loaded: Loaded, options: &CheckOptions<'_>) -> Frontend {
             files,
             clustered_execution_plan,
             test_file,
+            test_map,
         }),
     }
 }

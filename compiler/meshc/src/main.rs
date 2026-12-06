@@ -38,6 +38,7 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod cluster;
+mod editor_diagnostics;
 mod explain;
 mod guide;
 mod library_bindings;
@@ -603,7 +604,9 @@ fn dispatch(cli: Cli, reporter: &mut Reporter) -> Result<(), Failed> {
             let rt = tokio::runtime::Runtime::new()
                 .map_err(|e| Diagnostic::internal(format!("Failed to create tokio runtime: {e}")))
                 .reported(reporter)?;
-            rt.block_on(mesh_lsp::run_server());
+            rt.block_on(mesh_lsp::run_server_with_validator(
+                &editor_diagnostics::Validator,
+            ));
             // Its stdin read cannot be cancelled: do not wait for it.
             rt.shutdown_background();
             Ok(())
@@ -1075,22 +1078,17 @@ pub(crate) fn prepare_project_build(
 
     // `@cluster` and `HTTP.clustered` without a count take the manifest's
     // `[cluster].default_replicas`.
-    let default_replicas = manifest
-        .as_ref()
-        .and_then(|manifest| manifest.autonomous_cluster.as_ref())
-        .map_or(mesh_pkg::DEFAULT_CLUSTER_REPLICATION_COUNT, |cluster| {
-            cluster.default_replicas
-        });
+    let default_replicas = default_cluster_replicas(manifest.as_ref());
     for entry in &mut clustered_execution_plan {
         if entry.replication_count.source == mesh_pkg::ClusteredReplicationCountSource::Default {
             entry.replication_count.value = default_replicas;
         }
     }
-    let clustered_route_handler_plan =
-        mesh_codegen::prepare_clustered_route_handler_plan(checked.typeck.iter(), default_replicas)
-            .reported(reporter)?;
-    let library_exports =
-        collect_library_exports(&project.module_parses, &files).reported(reporter)?;
+    let BuildDeclarations {
+        clustered_route_handler_plan,
+        library_exports,
+    } = prepare_build_declarations(&project, &checked, &files, default_replicas)
+        .reported(reporter)?;
     let entry_logic = test_entries
         .map(|test| test.proofs(&project, &checked, reporter))
         .transpose()?
@@ -1268,6 +1266,38 @@ fn lower_checked_modules(
         mir_modules.push(lowered.module);
     }
     Ok(mir_modules)
+}
+
+fn default_cluster_replicas(manifest: Option<&mesh_pkg::Manifest>) -> u32 {
+    manifest
+        .and_then(|manifest| manifest.autonomous_cluster.as_ref())
+        .map_or(mesh_pkg::DEFAULT_CLUSTER_REPLICATION_COUNT, |cluster| {
+            cluster.default_replicas
+        })
+}
+
+struct BuildDeclarations {
+    clustered_route_handler_plan: Vec<mesh_codegen::DeclaredHandlerPlanEntry>,
+    library_exports: Vec<mesh_codegen::LibraryExport>,
+}
+
+/// Source-only declaration preparation, shared with the editor. This does
+/// not lower MIR, select a proof backend, or acquire emission capabilities.
+fn prepare_build_declarations(
+    project: &mesh_pkg::project::ProjectData,
+    checked: &mesh_pkg::project::CheckedProject,
+    files: &[SourceFile],
+    default_replicas: u32,
+) -> Result<BuildDeclarations, Diagnostic> {
+    let clustered_route_handler_plan = mesh_codegen::prepare_clustered_route_handler_plan(
+        checked.typeck.iter(),
+        default_replicas,
+    )?;
+    let library_exports = collect_library_exports(&project.module_parses, files)?;
+    Ok(BuildDeclarations {
+        clustered_route_handler_plan,
+        library_exports,
+    })
 }
 
 /// `files` holds each module's file by module id, the index of its parse.

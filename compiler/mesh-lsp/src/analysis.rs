@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use rowan::TextRange;
 use tower_lsp::lsp_types::{self, Position, Range, Url};
@@ -18,6 +19,8 @@ use mesh_pkg::frontend::{self, CheckOptions, Frontend, Target};
 use mesh_pkg::manifest::DEFAULT_ENTRYPOINT;
 use mesh_typeck::ty::Ty;
 use mesh_typeck::TypeckResult;
+
+use crate::{SourceValidator, SourceWork, ValidationOutcome};
 
 /// The result of analyzing a Mesh document.
 pub struct AnalysisResult {
@@ -38,6 +41,7 @@ pub struct AnalysisResult {
     pub loaded: bool,
     /// The project's entry file path when a project analysis loaded it.
     pub entry: Option<PathBuf>,
+    pub(crate) preparation: Option<ValidationOutcome>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -45,9 +49,13 @@ pub(crate) enum ProjectRole {
     Project,
     TestHelper,
     TestFile,
+    Law,
 }
 
 pub(crate) fn project_role(root: &Path, path: &Path) -> ProjectRole {
+    if is_law(path) {
+        return ProjectRole::Law;
+    }
     let Ok(relative) = path.strip_prefix(root) else {
         return ProjectRole::Project;
     };
@@ -62,6 +70,10 @@ pub(crate) fn project_role(root: &Path, path: &Path) -> ProjectRole {
     } else {
         ProjectRole::Project
     }
+}
+
+pub(crate) fn is_law(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "law")
 }
 
 impl AnalysisResult {
@@ -98,10 +110,37 @@ pub fn analyze_document(
     source: &str,
     open_documents: &[(String, String)],
 ) -> AnalysisResult {
+    analyze_document_with_validator(uri, source, open_documents, None, &AtomicBool::new(false))
+}
+
+pub(crate) fn analyze_document_with_validator(
+    uri: &str,
+    source: &str,
+    open_documents: &[(String, String)],
+    validator: Option<&dyn SourceValidator>,
+    cancelled: &AtomicBool,
+) -> AnalysisResult {
     let path = canonical_file_path(uri);
     if let Some(path) = &path {
+        if is_law(path) {
+            let file = SourceFile::new(path, source);
+            let preparation =
+                validator.map(|validator| validator.law_syntax(&file, &SourceWork::new(cancelled)));
+            // Law documents have their own grammar and no Mesh query state.
+            let parse = mesh_parser::parse("");
+            let typeck = mesh_typeck::check(&parse);
+            return AnalysisResult {
+                diagnostics: vec![],
+                file,
+                parse,
+                typeck,
+                loaded: true,
+                entry: None,
+                preparation,
+            };
+        }
         if let Some(root) = find_project_root(path) {
-            return analyze_in_project(&root, path, source, open_documents);
+            return analyze_in_project(&root, path, source, open_documents, validator, cancelled);
         }
     }
     // A buffer that is not a file is named as a lone file is built.
@@ -113,9 +152,9 @@ pub fn analyze_document(
     let checked = check_and_lint(target, &CheckOptions::cli());
     // A lone file's module is named by its file name.
     let module = Path::new(path.file_name().unwrap_or(DEFAULT_ENTRYPOINT.as_ref()));
-    module_analysis(checked, None, module).unwrap_or_else(|(diagnostics, loaded, entry)| {
-        analysis_alone(diagnostics, &path, source, loaded, entry)
-    })
+    module_analysis(checked, None, module, validator, cancelled).unwrap_or_else(
+        |(diagnostics, loaded, entry)| analysis_alone(diagnostics, &path, source, loaded, entry),
+    )
 }
 
 fn analyze_in_project(
@@ -123,6 +162,8 @@ fn analyze_in_project(
     path: &Path,
     source: &str,
     open_documents: &[(String, String)],
+    validator: Option<&dyn SourceValidator>,
+    cancelled: &AtomicBool,
 ) -> AnalysisResult {
     let mut overlays = HashMap::new();
     for (open_uri, open_source) in open_documents {
@@ -150,7 +191,13 @@ fn analyze_in_project(
     };
     let checked = check_and_lint(target, &options);
     let entry_root = (role != ProjectRole::TestFile).then_some(root);
-    module_analysis(checked, entry_root, relative).unwrap_or_else(
+    module_analysis(
+        checked,
+        entry_root,
+        relative,
+        if role == ProjectRole::TestHelper { None } else { validator },
+        cancelled,
+    ).unwrap_or_else(
         |(mut diagnostics, loaded, entry)| {
             if loaded {
                 diagnostics.insert(
@@ -193,7 +240,10 @@ fn module_analysis(
     checked: Frontend,
     entry_root: Option<&Path>,
     relative: &Path,
+    validator: Option<&dyn SourceValidator>,
+    cancelled: &AtomicBool,
 ) -> Result<AnalysisResult, (Vec<Diagnostic>, bool, Option<PathBuf>)> {
+    let has_errors = checked.has_errors();
     let Frontend {
         diagnostics,
         analysis,
@@ -216,6 +266,11 @@ fn module_analysis(
     else {
         return Err((diagnostics, true, entry));
     };
+    let preparation = if has_errors {
+        None
+    } else {
+        validator.map(|validator| validator.prepare(&analysis, &SourceWork::new(cancelled)))
+    };
     Ok(AnalysisResult {
         diagnostics,
         file: analysis.files.swap_remove(idx),
@@ -223,6 +278,7 @@ fn module_analysis(
         typeck: analysis.checked.typeck.swap_remove(idx),
         loaded: true,
         entry,
+        preparation,
     })
 }
 
@@ -244,6 +300,7 @@ fn analysis_alone(
         typeck,
         loaded,
         entry,
+        preparation: None,
     }
 }
 

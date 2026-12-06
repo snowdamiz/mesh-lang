@@ -1082,6 +1082,16 @@ The server takes full-document updates. It checks unsaved edits in their
 installed packages. It checks standalone files individually and lints files
 that parse.
 
+For small, successfully type-checked sources, the compiler also runs the
+source-only build declaration checks for clustered route counts and duplicate
+`@export` symbols. The language-server log reports the incomplete coverage:
+MIR lowering, artifact entry checks, and native mathematical proof checking
+are not performed by this editor path. The `.law` document selector enables
+written law syntax diagnostics only, not project law discovery, binding, or
+verification. Run `meshc build`, `meshc test`, and `meshc verify` explicitly
+for the remaining diagnostics. The editor does not emit artifacts, invoke
+external checkers, or execute user code.
+
 The server publishes diagnostics to the files they concern. Editing one
 file can refresh or clear diagnostics in others. Diagnostics
 include `help:` for the repair, `note:` for notes, `code_description` linking

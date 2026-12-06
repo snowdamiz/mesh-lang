@@ -121,9 +121,12 @@ async function startClient(meshcPath: string) {
   };
 
   const clientOptions: LanguageClientOptions = {
-    documentSelector: [{ scheme: "file", language: "mesh" }],
+    documentSelector: [
+      { scheme: "file", language: "mesh" },
+      { scheme: "file", language: "mesh-law" },
+    ],
     synchronize: {
-      fileEvents: workspace.createFileSystemWatcher("**/*.mpl"),
+      fileEvents: workspace.createFileSystemWatcher("**/{*.mpl,*.law,mesh.toml}"),
     },
   };
 

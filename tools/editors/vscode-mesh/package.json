@@ -36,7 +36,8 @@
     "Programming Languages"
   ],
   "activationEvents": [
-    "onLanguage:mesh"
+    "onLanguage:mesh",
+    "onLanguage:mesh-law"
   ],
   "main": "./out/extension.js",
   "contributes": {
