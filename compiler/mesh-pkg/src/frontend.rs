@@ -225,6 +225,38 @@ impl From<WorkStopped> for FrozenCheckError {
     }
 }
 
+/// Terminal outcome of the worker's original-entry file registration only.
+/// Registration neither checks source syntax nor completes project preparation.
+#[derive(Debug, PartialEq)]
+pub enum WorkerOriginalRegistration {
+    Registered,
+    BlockedBySource(Diagnostic),
+    DeferredUncontrolledWork,
+    Stopped(WorkStopped),
+}
+
+/// Explicit registration-only worker policy. Unlike the offline frozen check,
+/// this entry requires a controlled work allowance and cannot enter the parser,
+/// graph linker, lock parser, or selected-test preprocessing.
+pub fn register_frozen_worker_original(
+    frozen: &FrozenProject,
+    work: &WorkControl<'_>,
+) -> WorkerOriginalRegistration {
+    if work.remaining_allowance().is_none() {
+        return WorkerOriginalRegistration::DeferredUncontrolledWork;
+    }
+    if let Err(reason) = work.checkpoint() {
+        return WorkerOriginalRegistration::Stopped(reason);
+    }
+    match register_frozen_modules(frozen, &frozen.modules()[frozen.root()], None, work) {
+        Ok(_) => WorkerOriginalRegistration::Registered,
+        Err(DiscoveryError::Rule(diagnostic)) => {
+            WorkerOriginalRegistration::BlockedBySource(diagnostic)
+        }
+        Err(DiscoveryError::Stopped(reason)) => WorkerOriginalRegistration::Stopped(reason),
+    }
+}
+
 /// Check the ordinary frontend against only the immutable captured inputs.
 /// The disk frontend and this path share file registration, parsing, linking,
 /// contextual owner selection, test transformation and semantic analysis.
@@ -278,39 +310,16 @@ pub fn check_frozen(
         }
     }
     let entry_file = frozen.entry().map(|entry| root.join(entry));
-    let read = |path: &Path| {
-        let source = frozen
-            .input(path)
-            .expect("registered paths belong to the frozen input table");
-        let text = match (&prepared_test, &entry_file) {
-            (Some(test), Some(entry)) if path == entry => test.program.text.as_str(),
-            _ => source.text(),
-        };
-        work.charge(text.len())?;
-        Ok(text.to_owned())
-    };
-    let mut registered = RegisteredModules::default();
-    let result = (|| {
-        let root_files =
-            test.map_or_else(|| frozen.modules()[root].as_slice(), |test| test.modules());
-        registered.register_package(root, None, root_files, frozen.entry(), work, &read)?;
-        for (package, files) in frozen.modules() {
-            work.charge(1)?;
-            if package != root {
-                registered.register_package(root, Some(package), files, None, work, &read)?;
-            }
-        }
-        Ok(())
-    })();
-    match result {
-        Ok(()) => {}
+    let entry_override = prepared_test
+        .as_ref()
+        .zip(entry_file.as_deref())
+        .map(|(test, entry)| (entry, test.program.text.as_str()));
+    let root_files = test.map_or_else(|| frozen.modules()[root].as_slice(), |test| test.modules());
+    let registered = match register_frozen_modules(frozen, root_files, entry_override, work) {
+        Ok(registered) => registered,
         Err(DiscoveryError::Stopped(reason)) => return Err(reason.into()),
-        Err(DiscoveryError::Rule(diagnostic)) => {
-            work.checkpoint()?;
-            return Ok(load_failure(diagnostic));
-        }
-    }
-    work.checkpoint()?;
+        Err(DiscoveryError::Rule(diagnostic)) => return Ok(load_failure(diagnostic)),
+    };
     if work.remaining_allowance().is_some() {
         return Err(FrozenCheckError::Deferred(FrozenStage::ParseAndLink));
     }
@@ -342,6 +351,43 @@ pub fn check_frozen(
         loaded = finish_test(loaded, test);
     }
     Ok(analyze(loaded, &options))
+}
+
+fn register_frozen_modules(
+    frozen: &FrozenProject,
+    root_files: &[PathBuf],
+    entry_override: Option<(&Path, &str)>,
+    work: &WorkControl<'_>,
+) -> Result<RegisteredModules, DiscoveryError<Diagnostic>> {
+    let root = frozen.root();
+    let read = |path: &Path| {
+        let source = frozen
+            .input(path)
+            .expect("registered paths belong to the frozen input table");
+        let text = match entry_override {
+            Some((entry, text)) if path == entry => text,
+            _ => source.text(),
+        };
+        work.charge(text.len())?;
+        Ok(text.to_owned())
+    };
+    let mut registered = RegisteredModules::default();
+    let result = (|| {
+        registered.register_package(root, None, root_files, frozen.entry(), work, &read)?;
+        for (package, files) in frozen.modules() {
+            work.charge(1)?;
+            if package != root {
+                registered.register_package(root, Some(package), files, None, work, &read)?;
+            }
+        }
+        Ok(registered)
+    })();
+    // As in the current editor, a stop supersedes even a registration rule
+    // failure before either can become a terminal outcome.
+    if !matches!(&result, Err(DiscoveryError::Stopped(_))) {
+        work.checkpoint()?;
+    }
+    result
 }
 
 fn load_failure(diagnostic: Diagnostic) -> Frontend {

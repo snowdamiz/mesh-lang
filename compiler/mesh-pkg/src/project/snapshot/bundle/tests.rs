@@ -1,6 +1,10 @@
 use super::*;
-use crate::frontend::{check_frozen, FrozenCheckError, FrozenStage, FrozenTarget};
+use crate::frontend::{
+    check_frozen, register_frozen_worker_original, FrozenCheckError, FrozenStage, FrozenTarget,
+    WorkerOriginalRegistration,
+};
 use crate::project::RegisteredModules;
+use mesh_diagnostics::Code;
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -70,6 +74,163 @@ fn registration(project: &FrozenProject, work: &WorkControl<'_>) -> Registration
             )
         })
         .collect()
+}
+
+fn worker_registration_fixture(dependency_file: &str) -> FrozenProject {
+    let workspace = PathBuf::from(if cfg!(windows) {
+        r"C:\frozen-registration"
+    } else {
+        "/frozen-registration"
+    });
+    let root = workspace.join("app");
+    let dep = workspace.join("dep");
+    let app = SourcePackageIdentity {
+        name: "demo".into(),
+        version: "0.1.0".into(),
+    };
+    let manifest = format!("{MANIFEST}[dependencies]\ndep = {{ path = \"../dep\" }}\n");
+    let files = BTreeMap::from([
+        (root.join("mesh.toml"), (manifest.as_str(), false)),
+        (root.join("mesh.lock"), (LOCK, false)),
+        (root.join("flags.mpl"), (MODULE, false)),
+        (root.join("main.mpl"), (MAIN, false)),
+        (root.join("tests/support.mpl"), (MODULE, false)),
+        (root.join("tests/one.test.mpl"), (TEST, false)),
+        (
+            dep.join("mesh.toml"),
+            ("[package]\nname = \"dep\"\nversion = \"0.1.0\"\n", false),
+        ),
+        (dep.join(dependency_file), (EDITED, true)),
+    ]);
+    let mut sources = Vec::new();
+    let mut membership = Vec::new();
+    for (path, (text, open)) in files {
+        membership.push((path.clone(), FrozenBundleSourceId(sources.len() as u32)));
+        sources.push(FrozenBundleSource {
+            canonical_path: path,
+            text: text.into(),
+            open,
+        });
+    }
+    let originals = ["flags.mpl", "main.mpl"].map(PathBuf::from).to_vec();
+    let bundle = FrozenBundle {
+        root: root.clone(),
+        packages: vec![
+            BundlePackage {
+                root,
+                identity: app.clone(),
+                modules: originals.clone(),
+            },
+            BundlePackage {
+                root: dep.clone(),
+                identity: SourcePackageIdentity {
+                    name: "dep".into(),
+                    version: "0.1.0".into(),
+                },
+                modules: vec![PathBuf::from(dependency_file)],
+            },
+        ],
+        sources,
+        membership,
+        direct_edges: vec![(
+            dep,
+            vec![Some(DirectPathEdge {
+                key: "dep".into(),
+                path: "../dep".into(),
+                parent: app,
+            })],
+        )],
+        law_roots: vec![PathBuf::from(".")],
+        law_paths: vec![],
+        virtual_laws: vec![],
+        entry: Some(PathBuf::from("main.mpl")),
+        pending: vec![],
+        test: Some(BundleTest {
+            path: PathBuf::from("tests/one.test.mpl"),
+            modules: [originals, vec![PathBuf::from("tests/support.mpl")]].concat(),
+        }),
+    };
+    let cancelled = AtomicBool::new(false);
+    FrozenProject::from_bundle(bundle, &bounded(&cancelled, 512 * 1024)).unwrap()
+}
+
+#[test]
+fn worker_original_registration_is_terminal_and_metered_without_admitting_parser() {
+    let frozen = worker_registration_fixture("helper.mpl");
+    let cancelled = AtomicBool::new(false);
+    // Three original module visits and exact source bytes, plus two package
+    // visits. Neither the selected test/helper nor the saved lock is read.
+    let units = 5 + MODULE.len() + MAIN.len() + EDITED.len();
+    let work = bounded(&cancelled, units);
+    assert_eq!(
+        register_frozen_worker_original(&frozen, &work),
+        WorkerOriginalRegistration::Registered
+    );
+    assert_eq!(work.remaining_allowance(), Some(0));
+
+    let editor = bounded(&cancelled, units);
+    assert!(matches!(
+        check_frozen(&frozen, FrozenTarget::Original, &editor),
+        Err(FrozenCheckError::Deferred(FrozenStage::ParseAndLink))
+    ));
+    assert_eq!(editor.remaining_allowance(), Some(0));
+    assert!(matches!(
+        check_frozen(&frozen, FrozenTarget::SelectedTest, &editor),
+        Err(FrozenCheckError::Deferred(FrozenStage::TestPreprocessing))
+    ));
+    assert_eq!(
+        register_frozen_worker_original(&frozen, &WorkControl::cli()),
+        WorkerOriginalRegistration::DeferredUncontrolledWork
+    );
+
+    let short = bounded(&cancelled, units - 1);
+    assert_eq!(
+        register_frozen_worker_original(&frozen, &short),
+        WorkerOriginalRegistration::Stopped(WorkStopped::Allowance)
+    );
+    assert_eq!(short.checkpoint(), Err(WorkStopped::Allowance));
+    let expired = WorkControl::editor(&cancelled, Instant::now(), units);
+    assert_eq!(
+        register_frozen_worker_original(&frozen, &expired),
+        WorkerOriginalRegistration::Stopped(WorkStopped::Deadline)
+    );
+    cancelled.store(true, Ordering::Release);
+    let stopped = bounded(&cancelled, units);
+    assert_eq!(
+        register_frozen_worker_original(&frozen, &stopped),
+        WorkerOriginalRegistration::Stopped(WorkStopped::Cancelled)
+    );
+}
+
+#[test]
+fn worker_original_registration_preserves_ordinary_ambiguous_module_diagnostic() {
+    let frozen = worker_registration_fixture("flags.mpl");
+    let cancelled = AtomicBool::new(false);
+    let units = 5 + MODULE.len() + MAIN.len() + EDITED.len();
+    let work = bounded(&cancelled, units);
+    let WorkerOriginalRegistration::BlockedBySource(diagnostic) =
+        register_frozen_worker_original(&frozen, &work)
+    else {
+        panic!("duplicate module must block registration");
+    };
+    let path = frozen.dependency_roots().next().unwrap().join("flags.mpl");
+    assert_eq!(diagnostic.code(), Code::ModuleUnreadable);
+    assert_eq!(diagnostic.file().unwrap().path(), path);
+    assert_eq!(diagnostic.file().unwrap().text(), None);
+    assert_eq!(
+        diagnostic.message(),
+        format!(
+            "Ambiguous module `Flags`: 'flags.mpl' and '{}'",
+            path.display()
+        )
+    );
+    assert_eq!(work.remaining_allowance(), Some(0));
+
+    let editor = bounded(&cancelled, units);
+    let frontend = check_frozen(&frozen, FrozenTarget::Original, &editor).unwrap();
+    assert!(frontend.analysis.is_none());
+    assert_eq!(frontend.diagnostics, [diagnostic]);
+    assert_eq!(editor.remaining_allowance(), Some(0));
 }
 
 #[test]
