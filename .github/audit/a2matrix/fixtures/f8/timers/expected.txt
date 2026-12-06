@@ -1,0 +1,6 @@
+sleep_ok=true
+42 17 23 true 77 true
+send_after=ping-3:true
+registered=0
+plain_fn=from_plain_fn
+done

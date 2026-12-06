@@ -1,0 +1,2 @@
+from Policy import half
+law half(n :: Int) -> Int do n / 2 end

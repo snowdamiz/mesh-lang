@@ -1,0 +1,6 @@
+sync_src:ok
+rename_replace:ok
+dest:new-data-é|src_exists:false
+rename_fresh:ok|b:fresh|a_exists:false
+missing_rename:err|dest_preserved:new-data-é
+missing_sync:err

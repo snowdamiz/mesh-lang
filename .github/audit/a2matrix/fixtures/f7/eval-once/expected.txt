@@ -1,0 +1,11 @@
+eval 1
+eval 2
+2
+eval -3
+3
+float 1.5
+float 0.5
+0.5
+float 2.0
+float 3.0
+8.0

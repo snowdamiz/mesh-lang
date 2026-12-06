@@ -1,0 +1,5 @@
+blank
+Pale:true
+Deep(7):true
+true
+false

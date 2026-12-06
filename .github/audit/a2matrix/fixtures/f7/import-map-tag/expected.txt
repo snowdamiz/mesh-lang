@@ -1,0 +1,8 @@
+explicit reached
+ok:8
+combinator reached
+ok:8
+unavailable
+unavailable
+bad input
+bad input

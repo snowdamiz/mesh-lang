@@ -1,0 +1,8 @@
+None|false|case=arm8-n|match=arm8-n|ren=arm8-n|clause=arm8-n|clos=arm8-n|fall=none|oras=n
+None|true|case=arm7-n-g|match=arm7-n-g|ren=arm7-n-g|clause=arm7-n-g|clos=arm7-n-g|fall=none|oras=or-empty-g-None
+Some(None)|false|case=arm6-sn|match=arm6-sn|ren=arm6-sn|clause=arm6-sn|clos=arm6-sn|fall=spec-sn|oras=sn
+Some(None)|true|case=arm5-sn-g|match=arm5-sn-g|ren=arm5-sn-g|clause=arm5-sn-g|clos=arm5-sn-g|fall=wide-some-g|oras=or-empty-g-Some(None)
+Some(Some(false))|false|case=arm4-ssb-false|match=arm4-ssb-false|ren=arm4-ssb-false|clause=arm4-ssb-false|clos=arm4-ssb-false|fall=spec-ssf|oras=val-false
+Some(Some(false))|true|case=arm3-ssb-g-false|match=arm3-ssb-g-false|ren=arm3-ssb-g-false|clause=arm3-ssb-g-false|clos=arm3-ssb-g-false|fall=wide-some-g|oras=val-false
+Some(Some(true))|false|case=arm2-sst-ng|match=arm2-sst-ng|ren=arm2-sst-ng|clause=arm2-sst-ng|clos=arm2-sst-ng|fall=spec-sst|oras=val-true
+Some(Some(true))|true|case=arm1-sst-g|match=arm1-sst-g|ren=arm1-sst-g|clause=arm1-sst-g|clos=arm1-sst-g|fall=wide-some-g|oras=as-inner-Some(true)

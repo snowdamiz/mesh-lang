@@ -1,0 +1,8 @@
+fifo_status=0,0
+fifo_depth=2,16,0
+fifo_out=10,20
+fifo_after=0,0
+latest_depth=1,8,2
+latest_out=z
+latest_after=0,0,2
+done

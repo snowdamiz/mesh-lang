@@ -1,0 +1,6 @@
+false
+true
+take-and
+false
+take-or
+true

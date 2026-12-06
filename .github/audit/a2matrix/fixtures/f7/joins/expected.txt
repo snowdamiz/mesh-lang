@@ -1,0 +1,9 @@
+if 1 one
+indirect 1 one
+closure 1 one
+if 2 two
+indirect 2 two
+closure 2 two
+case 0 0
+case 3 9
+case -2 4

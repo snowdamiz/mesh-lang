@@ -1,0 +1,115 @@
+name: Audit A2 remaining family supplemental qualification
+
+on:
+  push:
+    branches:
+      - audit/hosted-a2-matrix-carrier-bff5
+
+permissions:
+  contents: read
+
+jobs:
+  ordinary:
+    name: F${{ matrix.family }} PR ${{ matrix.pr }} ordinary exact pins
+    if: github.repository == 'snowdamiz/mesh-lang'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - family: 2
+            pr: 109
+            candidate: 18ef5772a4cc9b9270b229c26812514a8bde14fa
+          - family: 3
+            pr: 114
+            candidate: 54672029911d0b04a88bd0cc135bfbde08fcdade
+          - family: 4
+            pr: 117
+            candidate: a18a650ad12b6145b5a9ed26426a45facce91f80
+          - family: 5
+            pr: 120
+            candidate: 554198c31cfdef669fb0257b17535ce4a023eb66
+          - family: 7
+            pr: 122
+            candidate: ff2cad45361d67ab966d1f7335a664b6970ef589
+          - family: 9
+            pr: 123
+            candidate: fb42a9b7393ceb0e3ee6cc9ff36f0b7394be3723
+          - family: 8
+            pr: 124
+            candidate: b86fba135c98c9f40fabed18ddec15a3bca887d0
+          - family: 10
+            pr: 125
+            candidate: 03de28c4f57750397d2b7c036eab10da172f627e
+
+    env:
+      AUDIT_FAMILY: ${{ matrix.family }}
+      AUDIT_CANDIDATE: ${{ matrix.candidate }}
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_TERM_COLOR: never
+
+    steps:
+      - name: Checkout the exact carrier recipe
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: carrier
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout exact base
+        uses: actions/checkout@v7
+        with:
+          ref: bff5fc60ada7400c46da8dc996a519f8d8e90e94
+          path: parent
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Checkout exact reviewed family candidate
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.candidate }}
+          path: candidate
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Install pinned LLVM 21.1.8
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/LLVM-21.1.8-Linux-X64.tar.xz"
+          curl --fail --silent --show-error --location --retry 3 --retry-all-errors \
+            https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/LLVM-21.1.8-Linux-X64.tar.xz \
+            --output "$archive"
+          printf '%s  %s\n' b3b7f2801d15d50736acea3c73982994d025b01c2f035b91ae3b49d1b575732b "$archive" | sha256sum -c -
+          sha256sum "$archive" > "$RUNNER_TEMP/a2matrix-llvm-sha256.txt"
+          mkdir "$RUNNER_TEMP/a2matrix-llvm"
+          tar -xJf "$archive" --strip-components=1 -C "$RUNNER_TEMP/a2matrix-llvm"
+          rm "$archive"
+          echo "LLVM_SYS_211_PREFIX=$RUNNER_TEMP/a2matrix-llvm" >> "$GITHUB_ENV"
+
+      - name: Install pinned Rust 1.99.0 (repository performance toolchain)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.99.0'
+          targets: x86_64-unknown-linux-gnu
+          components: rustfmt
+
+      - name: Exact checker-free locked ordinary gates
+        shell: bash
+        run: python3 -B carrier/.github/audit/a2matrix/qualify.py
+
+      - name: Upload exact family command and identity evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: a2-f${{ matrix.family }}-pr${{ matrix.pr }}-${{ matrix.candidate }}-over-bff5-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/a2matrix-evidence/
+          if-no-files-found: warn
+          retention-days: 14

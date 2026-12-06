@@ -1,0 +1,7 @@
+0:Ok(crlf)|len=4
+1:Ok(lf)|len=2
+2:Ok()|len=0
+3:Ok(café)|len=4
+4:Ok(last)|len=4
+5:Err(end of input)
+total=5

@@ -1,0 +1,7 @@
+init:010203:sz=3
+patch:010903:sz=3
+gap:0109030005:sz=5
+bad_trunc_off1:err:invalid binary file write|still:0109030005
+bad_trunc_empty:err:invalid binary file range|still:0109030005
+trunc0:aabb:sz=2
+empty_via_write:sz=0

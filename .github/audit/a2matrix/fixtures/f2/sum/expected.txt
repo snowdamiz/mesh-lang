@@ -1,0 +1,28 @@
+Blank|false|case=blank|clause=blank|wrap=blank
+Blank|true|case=blank-g|clause=blank-g|wrap=blank-g
+Single(Zero)|false|case=s-zero|clause=s-zero|wrap=s-zero
+Single(Zero)|true|case=zero-or-fnone-g|clause=zero-or-fnone-g|wrap=zero-or-fnone-g
+Single(One(0))|false|case=s-one-zero|clause=s-one-zero|wrap=s-one-zero
+Single(One(0))|true|case=s-one-zero|clause=s-one-zero|wrap=s-one-zero
+Single(One(5))|false|case=s-one-other:5|clause=s-one-other:5|wrap=s-one-other:5
+Single(One(5))|true|case=s-one-pos-g:5|clause=s-one-pos-g:5|wrap=s-one-pos-g:5
+Single(Two(false, "a"))|false|case=s-two:false:a|clause=s-two:false:a|wrap=s-two:false:a
+Single(Two(false, "a"))|true|case=s-two:false:a|clause=s-two:false:a|wrap=s-two:false:a
+Single(Two(true, "b"))|false|case=s-two:true:b|clause=s-two:true:b|wrap=s-two:true:b
+Single(Two(true, "b"))|true|case=s-two-tg:b|clause=s-two-tg:b|wrap=s-two-tg:b
+Tagged(false, None)|false|case=t-none:false|clause=t-none:false|wrap=t-none:false
+Tagged(false, None)|true|case=zero-or-fnone-g|clause=zero-or-fnone-g|wrap=zero-or-fnone-g
+Tagged(true, None)|false|case=t-none:true|clause=t-none:true|wrap=t-none:true
+Tagged(true, None)|true|case=t-none:true|clause=t-none:true|wrap=t-none:true
+Tagged(false, Some(Zero))|false|case=t-some:false:Z|clause=t-some:false:Z|wrap=t-some:false:Z
+Tagged(false, Some(Zero))|true|case=t-some:false:Z|clause=t-some:false:Z|wrap=t-some:false:Z
+Tagged(true, Some(Zero))|false|case=t-some:true:Z|clause=t-some:true:Z|wrap=t-some:true:Z
+Tagged(true, Some(Zero))|true|case=t-some:true:Z|clause=t-some:true:Z|wrap=t-some:true:Z
+Tagged(false, Some(One(0)))|false|case=t-some:false:O(0)|clause=t-some:false:O(0)|wrap=t-some:false:O(0)
+Tagged(false, Some(One(0)))|true|case=t-one-ag:false:0|clause=t-one-ag:false:0|wrap=t-one-ag:false:0
+Tagged(true, Some(One(5)))|false|case=t-one-ag:true:5|clause=t-one-ag:true:5|wrap=t-one-ag:true:5
+Tagged(true, Some(One(5)))|true|case=t-one-ag:true:5|clause=t-one-ag:true:5|wrap=t-one-ag:true:5
+Tagged(false, Some(Two(false, "a")))|false|case=t-some:false:T(false,a)|clause=t-some:false:T(false,a)|wrap=t-some:false:T(false,a)
+Tagged(false, Some(Two(false, "a")))|true|case=t-some:false:T(false,a)|clause=t-some:false:T(false,a)|wrap=t-some:false:T(false,a)
+Tagged(true, Some(Two(true, "b")))|false|case=t-some:true:T(true,b)|clause=t-some:true:T(true,b)|wrap=t-some:true:T(true,b)
+Tagged(true, Some(Two(true, "b")))|true|case=t-two-bg:b:T(true,b)|clause=t-two-bg:b:T(true,b)|wrap=t-two-bg:b:T(true,b)

@@ -1,0 +1,18 @@
+30
+14
+-5
+6
+zero
+one
+other
+red
+green
+blue
+21
+30
+20
+5
+Hello, Mesh!
+The answer is 42
+4
+logic works

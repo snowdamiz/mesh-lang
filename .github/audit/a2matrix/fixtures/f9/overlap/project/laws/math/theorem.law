@@ -1,0 +1,3 @@
+logic
+theorem reflexive(n :: Nat) do n == n end
+proof reflexive do refl end

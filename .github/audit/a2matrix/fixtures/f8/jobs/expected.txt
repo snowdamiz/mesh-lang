@@ -1,0 +1,4 @@
+first=ok:1
+second=ok:2
+map=ok:10,ok:20,ok:30
+empty_len=0
