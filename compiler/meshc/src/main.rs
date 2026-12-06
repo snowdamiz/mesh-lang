@@ -48,6 +48,7 @@ mod plaintext_report;
 mod proof;
 mod proof_gates;
 mod skills;
+mod source_lowering;
 mod test_runner;
 mod verify;
 mod verify_native;
@@ -1142,32 +1143,17 @@ fn lower_checked_modules(
         typeck: all_typeck,
         exports: all_exports,
     } = checked;
-    let inferred_export_names: HashSet<String> = all_exports
-        .iter()
-        .filter_map(|exports_opt| exports_opt.as_ref())
-        .flat_map(|exports| {
-            exports.functions.iter().filter_map(|(name, scheme)| {
-                if has_runtime_type_variables(&scheme.ty) {
-                    Some(name.clone())
-                } else {
-                    None
-                }
-            })
-        })
-        .collect();
-    let mut inferred_fn_usage_types = collect_inferred_fn_usage_types(
+    let work = WorkControl::cli();
+    let mut inferred_fn_usage_types = source_lowering::collect_initial_usage_types(
         &project.module_parses,
         all_typeck,
         all_exports,
-        &inferred_export_names,
-    );
-    if let Some(verification) = &verification {
-        for (name, types) in &verification.requested {
-            for ty in types {
-                push_usage_type(&mut inferred_fn_usage_types, name, ty);
-            }
-        }
-    }
+        verification
+            .as_ref()
+            .map(|verification| &verification.requested),
+        &work,
+    )
+    .expect("CLI work cannot stop");
 
     // A module is checked before the modules that come later, so its trait
     // registry lacks their impls (it has its own and the earlier modules').
@@ -1385,61 +1371,13 @@ fn runtime_lib_override_from_env(
 }
 
 fn has_runtime_type_variables(ty: &Ty) -> bool {
-    matches!(ty, Ty::Var(_)) || ty.parts().any(has_runtime_type_variables)
-}
-
-fn is_concrete_fn_ty(ty: &Ty) -> bool {
-    matches!(ty, Ty::Fun(..)) && !has_runtime_type_variables(ty)
+    source_lowering::has_runtime_type_variables(ty, &WorkControl::cli())
+        .expect("CLI work cannot stop")
 }
 
 fn push_usage_type(map: &mut HashMap<String, Vec<Ty>>, name: &str, ty: &Ty) {
-    if !is_concrete_fn_ty(ty) {
-        return;
-    }
-    let entry = map.entry(name.to_string()).or_default();
-    if !entry.contains(ty) {
-        entry.push(ty.clone());
-    }
-}
-
-fn collect_inferred_fn_usage_types(
-    parses: &[mesh_parser::Parse],
-    typecks: &[mesh_typeck::TypeckResult],
-    exports: &[Option<mesh_typeck::ExportedSymbols>],
-    candidate_names: &HashSet<String>,
-) -> HashMap<String, Vec<Ty>> {
-    let mut usage = HashMap::new();
-    if candidate_names.is_empty() {
-        return usage;
-    }
-
-    for ((parse, typeck), module_exports) in parses.iter().zip(typecks).zip(exports) {
-        for node in parse.syntax().descendants() {
-            let range = node.text_range();
-            let Some(reference) = typeck.function_references.get(&range) else {
-                continue;
-            };
-            if matches!(reference, mesh_typeck::FunctionReference::TestAssertion(_)) {
-                continue;
-            }
-            let name = reference.name();
-            if !candidate_names.contains(name) {
-                continue;
-            }
-            if matches!(reference, mesh_typeck::FunctionReference::Defined(_))
-                && !module_exports
-                    .as_ref()
-                    .is_some_and(|exports| exports.functions.contains_key(name))
-            {
-                continue;
-            }
-            if let Some(ty) = typeck.types.get(&range) {
-                push_usage_type(&mut usage, name, ty);
-            }
-        }
-    }
-
-    usage
+    source_lowering::push_usage_type(map, name, ty, &WorkControl::cli())
+        .expect("CLI work cannot stop");
 }
 
 // ── Deps subcommand ──────────────────────────────────────────────────
