@@ -284,10 +284,15 @@ pub extern "C-unwind" fn mesh_channel_recv(handle: i64, timeout_nanos: i64) -> *
         Some((pid, _)) => Waiter::Actor(pid),
         None => Waiter::Thread(std::thread::current()),
     };
-    let set_state = |state: ProcessState| {
+    let set_waiting = |waiting: bool| {
         if let Some((pid, scheduler)) = actor {
             if let Some(process) = scheduler.get_process(pid) {
-                process.lock().set_live_state(state);
+                let mut process = process.lock();
+                if waiting {
+                    process.set_waiting_for_work();
+                } else {
+                    process.set_live_state(ProcessState::Ready);
+                }
             }
         }
     };
@@ -297,19 +302,19 @@ pub extern "C-unwind" fn mesh_channel_recv(handle: i64, timeout_nanos: i64) -> *
     loop {
         // Waiting before looking: a value sent from here on finds the actor
         // Waiting (or already registered) and wakes it.
-        set_state(ProcessState::Waiting);
+        set_waiting(true);
         {
             let mut channels = channels().lock();
             let Some(channel) = channels.get_mut(&(handle as u64)) else {
                 drop(channels);
-                set_state(ProcessState::Ready);
+                set_waiting(false);
                 return err_result("unknown channel");
             };
             let popped = channel.pop();
             if popped.is_some() || Instant::now() >= deadline {
                 channel.waiters.retain(|waiter| !waiter.is(&me));
                 drop(channels);
-                set_state(ProcessState::Ready);
+                set_waiting(false);
                 return popped.map_or_else(|| err_result("channel empty"), received);
             }
             if !channel.waiters.iter().any(|waiter| waiter.is(&me)) {

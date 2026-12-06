@@ -98,10 +98,81 @@ fn a_piped_session_evaluates_defines_and_answers_commands() {
 }
 
 #[test]
+fn unit_results_do_not_print_an_extra_line() {
+    let home = tempfile::tempdir().unwrap();
+    let (stdout, stderr) = repl(
+        "println(\"hello\")\n1 + 2\ntrue\n1.5\n\"()\"\n(1, \"x\")\n:quit\n",
+        home.path(),
+    );
+    let (_, transcript) = stdout.split_once('\n').expect("REPL banner");
+    let lines: Vec<_> = transcript
+        .lines()
+        .map(|line| line.strip_prefix("mesh> ").unwrap_or(line))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "hello",
+            "3 :: Int",
+            "true :: Bool",
+            "1.5 :: Float",
+            "\"()\" :: String",
+            "(1, \"x\") :: (Int, String)",
+            "Goodbye!",
+        ]
+    );
+    assert!(stderr.is_empty(), "{stderr}");
+}
+
+#[test]
 fn end_of_input_ends_the_session() {
     let home = tempfile::tempdir().unwrap();
     let (stdout, _) = repl("fn unfinished() do\n  1\n", home.path());
     assert!(stdout.ends_with("Goodbye!\n"), "{stdout}");
+}
+
+#[test]
+fn defining_main_does_not_end_expression_evaluation() {
+    let home = tempfile::tempdir().unwrap();
+    let (stdout, stderr) = repl(
+        "fn main() do\n  println(\"DIRECT_MAIN_BODY\")\nend\n1+2\nSome(6)\n:quit\n",
+        home.path(),
+    );
+    for expected in ["Defined: main", "3 :: Int", "Some(6) :: Option<Int>"] {
+        assert!(
+            stdout.contains(expected),
+            "{expected:?} in:\n{stdout}\n{stderr}"
+        );
+    }
+    assert!(!stdout.contains("DIRECT_MAIN_BODY"), "{stdout}");
+    assert!(stderr.is_empty(), "{stderr}");
+}
+
+#[test]
+fn loading_main_keeps_definitions_without_running_main() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("defs.mpl"),
+        "fn quad(n :: Int) -> Int do n * 4 end\nfn main() do println(\"LOAD_MAIN_BODY\") end\n",
+    )
+    .unwrap();
+    let (stdout, stderr) = repl(
+        ":load defs.mpl\nquad(3)\n1+2\nSome(6)\n:quit\n",
+        home.path(),
+    );
+    for expected in [
+        "Loaded 'defs.mpl'",
+        "12 :: Int",
+        "3 :: Int",
+        "Some(6) :: Option<Int>",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "{expected:?} in:\n{stdout}\n{stderr}"
+        );
+    }
+    assert!(!stdout.contains("LOAD_MAIN_BODY"), "{stdout}");
+    assert!(stderr.is_empty(), "{stderr}");
 }
 
 #[test]

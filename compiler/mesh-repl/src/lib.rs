@@ -68,7 +68,7 @@ pub fn is_command(input: &str) -> bool {
 /// - `:quit` or `:q` -- exit the REPL
 /// - `:clear` -- clear the screen
 /// - `:reset` -- reset session state (clear definitions and history)
-/// - `:load <file>` -- load and evaluate a file
+/// - `:load <file>` -- type-check a file and load its definitions without executing it
 pub fn process_command(cmd: &str, session: &mut ReplSession) -> CommandResult {
     let trimmed = cmd.trim();
 
@@ -163,7 +163,7 @@ pub fn format_result(result: &EvalResult) -> String {
     if result.ty == "Definition" {
         // Definition results are already formatted
         result.value.clone()
-    } else if result.ty == "Unit" || result.value.is_empty() {
+    } else if matches!(result.ty.as_str(), "Unit" | "()") || result.value.is_empty() {
         // Unit type doesn't need display
         String::new()
     } else {
@@ -184,7 +184,7 @@ Commands:
   :quit, :q          Exit the REPL
   :clear             Clear the screen
   :reset             Reset session (clear all definitions and history)
-  :load <file>       Load and evaluate a Mesh source file
+  :load <file>       Type-check and load definitions without executing the file
 
 Tips:
   - Expressions are evaluated and results shown as: value :: Type
@@ -722,6 +722,15 @@ mod tests {
         let result = EvalResult {
             value: "()".to_string(),
             ty: "Unit".to_string(),
+        };
+        assert_eq!(format_result(&result), "");
+    }
+
+    #[test]
+    fn test_format_result_empty_tuple_type_is_unit() {
+        let result = EvalResult {
+            value: "()".to_string(),
+            ty: "()".to_string(),
         };
         assert_eq!(format_result(&result), "");
     }

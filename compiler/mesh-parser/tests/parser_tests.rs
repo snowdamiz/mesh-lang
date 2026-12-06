@@ -100,6 +100,43 @@ fn precedence_chain() {
     assert_snapshot!(parse_and_debug("1 + 2 * 3 - 4 / 2"));
 }
 
+#[test]
+fn adjacent_precedence_groups_even_without_a_well_typed_expression() {
+    for (source, outer_op, left, inner_op, inner_left, inner_right) in [
+        ("1<2..3", "<", "1", "..", "2", "3"),
+        ("1..2<>3", "..", "1", "<>", "2", "3"),
+        (r#""a"<>2+3"#, "<>", r#""a""#, "+", "2", "3"),
+    ] {
+        let parsed = parse_expr(source);
+        assert!(parsed.ok(), "{source}: {:?}", parsed.errors());
+        let outer = parsed
+            .syntax()
+            .children()
+            .find_map(BinaryExpr::cast)
+            .expect("outer binary expression");
+        assert_eq!(outer.op().unwrap().text(), outer_op, "{source}");
+        assert_eq!(
+            outer.lhs().unwrap().syntax().text().to_string(),
+            left,
+            "{source}"
+        );
+        let Expr::BinaryExpr(inner) = outer.rhs().expect("right-hand expression") else {
+            panic!("{source}: expected nested binary expression on the right");
+        };
+        assert_eq!(inner.op().unwrap().text(), inner_op, "{source}");
+        assert_eq!(
+            inner.lhs().unwrap().syntax().text().to_string(),
+            inner_left,
+            "{source}"
+        );
+        assert_eq!(
+            inner.rhs().unwrap().syntax().text().to_string(),
+            inner_right,
+            "{source}"
+        );
+    }
+}
+
 // ── Unary Prefix ───────────────────────────────────────────────────────
 
 #[test]
@@ -3512,6 +3549,36 @@ fn fn_pattern_params_take_a_type_annotation() {
 }
 
 #[test]
+fn atom_literal_parameter_patterns() {
+    for source in [
+        "fn f(:other) = 2\nfn f(:ready :: Atom) = 1\nfn f(_) = 0",
+        "fn f() do fn :other -> 2 | :ready :: Atom -> 1 | _ -> 0 end end",
+        "fn f() do fn (:other) -> 2 | (:ready :: Atom) -> 1 | (_) -> 0 end end",
+    ] {
+        let parsed = parse(source);
+        assert!(parsed.ok(), "{source}: {:?}", parsed.errors());
+        let params: Vec<_> = parsed
+            .syntax()
+            .descendants()
+            .filter_map(Param::cast)
+            .collect();
+        assert_eq!(params.len(), 3, "{source}");
+        for (param, atom, annotated) in
+            [(&params[0], ":other", false), (&params[1], ":ready", true)]
+        {
+            let Some(Pattern::Literal(literal)) = param.pattern() else {
+                panic!("expected atom literal pattern: {source}");
+            };
+            let token = literal.token().unwrap();
+            assert_eq!(token.kind(), SyntaxKind::ATOM_LITERAL);
+            assert_eq!(token.text(), atom);
+            assert_eq!(param.type_annotation().is_some(), annotated);
+        }
+        assert!(matches!(params[2].pattern(), Some(Pattern::Wildcard(_))));
+    }
+}
+
+#[test]
 fn identifier_headed_parameter_patterns() {
     for (parameter, expected_pattern, annotated) in [
         ("x as y", Some(SyntaxKind::AS_PAT), false),
@@ -3559,6 +3626,58 @@ fn identifier_headed_parameter_patterns() {
     for (clause, kind) in clauses.iter().zip([SyntaxKind::OR_PAT, SyntaxKind::AS_PAT]) {
         let param = clause.param_list().unwrap().params().next().unwrap();
         assert_eq!(param.pattern().unwrap().syntax().kind(), kind);
+    }
+}
+
+#[test]
+fn qualified_constructor_closure_parameters() {
+    for (parameter, variant, fields) in [("Option.Some(n)", "Some", 1), ("Option.None", "None", 0)]
+    {
+        for source in [
+            format!("fn f({parameter}) = 0"),
+            format!("fn f() do fn ({parameter}) -> 0 end end"),
+            format!("fn f() do fn {parameter} -> 0 end end"),
+            format!("fn f() do fn _ -> 1 | {parameter} -> 0 end end"),
+        ] {
+            let parsed = parse(&source);
+            assert!(parsed.ok(), "{source}: {:?}", parsed.errors());
+            let ctor = parsed
+                .syntax()
+                .descendants()
+                .find_map(ConstructorPat::cast)
+                .unwrap();
+            assert_eq!(ctor.type_name().unwrap().text(), "Option");
+            assert_eq!(ctor.variant_name().unwrap().text(), variant);
+            assert_eq!(ctor.fields().count(), fields);
+        }
+    }
+
+    let source = "fn Shapes.Circle(r) when r > 0 -> r |> double() | Shapes.Circle(r) as whole -> r | Shapes.Empty | Shapes.Other -> 0 end";
+    let parsed = parse_expr(source);
+    assert!(parsed.ok(), "{:?}", parsed.errors());
+    let closure = parsed
+        .syntax()
+        .descendants()
+        .find_map(ClosureExpr::cast)
+        .unwrap();
+    assert!(closure
+        .body()
+        .unwrap()
+        .syntax()
+        .descendants()
+        .any(|node| node.kind() == SyntaxKind::PIPE_EXPR));
+    let clauses: Vec<_> = closure.clauses().collect();
+    assert_eq!(clauses.len(), 2);
+    for (clause, kind) in clauses.iter().zip([SyntaxKind::AS_PAT, SyntaxKind::OR_PAT]) {
+        let param = clause.param_list().unwrap().params().next().unwrap();
+        assert_eq!(param.pattern().unwrap().syntax().kind(), kind);
+    }
+
+    for source in [
+        "fn option.Some(n) -> n end",
+        "fn _ -> 0 | option.None -> 1 end",
+    ] {
+        assert!(!parse_expr(source).ok(), "{source}");
     }
 }
 
@@ -4084,6 +4203,64 @@ fn match_arm_body_on_following_lines() {
   None -> 0
 end"
     ));
+}
+
+#[test]
+fn adjacent_case_arms_require_a_newline_or_semicolon() {
+    for (source, next_arm) in [
+        ("case true do true -> 1 false -> 0 end", "false"),
+        ("match true do true -> (1) false -> 0 end", "false"),
+        ("f(case true do true -> 1 false -> 0 end)", "false"),
+        ("case true do true when true -> 1 false -> 0 end", "false"),
+        ("case true do true -> do 1 end false -> 0 end", "false"),
+        (
+            "case true do true -> case 1 do 1 -> 1 end false -> 0 end",
+            "false",
+        ),
+        ("case true do true -> do\n  1\nend false -> 0 end", "false"),
+        ("case 0 do 0 -> 0; 1 -> 1 _ -> 2 end", "_"),
+    ] {
+        let parsed = parse_expr(source);
+        let [error] = parsed.errors() else {
+            panic!("{source}: {:?}", parsed.errors());
+        };
+        assert_eq!(error.code.id(), "P0001", "{source}");
+        assert_eq!(error.message, "expected a newline or `;` between case arms");
+        let start = source.rfind(next_arm).unwrap();
+        assert_eq!(error.span.start as usize, start, "{source}");
+        assert_eq!(error.span.end as usize, start + next_arm.len(), "{source}");
+    }
+}
+
+#[test]
+fn case_arm_separators_preserve_documented_body_forms() {
+    for source in [
+        "case true do true -> 1\nfalse -> 0 end",
+        "match true do true -> 1; false -> 0 end",
+        "case true do true -> 1 # comment\nfalse -> 0 end",
+        "f(case true do true -> (1)\nfalse -> 0 end)",
+        "case true do true when true -> 1; false -> 0 end",
+        "case true do true -> do 1 end; false -> 0 end",
+        "case true do true -> do\n  1\nend\nfalse -> 0 end",
+        "case true do true ->\n  let n = 1\n  n\nfalse -> 0 end",
+        "f(match true do true ->\n  let n = 1\n  n; false -> 0 end)",
+        "case true do true\nfalse -> false end",
+        "case true do true; false -> false end",
+        "case true do true when true; false -> false end",
+        "case true do true -> 1;\n\nfalse -> 0; end",
+    ] {
+        let parsed = parse_expr(source);
+        assert!(parsed.ok(), "{source}: {:?}", parsed.errors());
+        assert_eq!(
+            parsed
+                .syntax()
+                .descendants()
+                .filter_map(MatchArm::cast)
+                .count(),
+            2,
+            "{source}"
+        );
+    }
 }
 
 #[test]

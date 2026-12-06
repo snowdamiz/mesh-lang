@@ -2764,8 +2764,10 @@ fn private_laws_bind_the_checked_module_with_a_custom_entrypoint() {
     );
     fails(&list(root), "is private");
     fs::remove_file(root.join("laws/root.law")).unwrap();
+    write(root, "lib/helper.mpl", "fn retry() -> Bool do true end\n");
     for (import, diagnostic) in [
-        ("from Main import retry", "E0035"),
+        ("from Main import retry", "E0031"),
+        ("from Lib.Helper import retry", "E0035"),
         ("from Main import private retry", "P0001"),
     ] {
         write(
@@ -2779,6 +2781,7 @@ fn private_laws_bind_the_checked_module_with_a_custom_entrypoint() {
         );
     }
 
+    fs::remove_file(root.join("lib/helper.mpl")).unwrap();
     write(root, "lib/start.mpl", "fn main() do nil end\n");
     write(root, "mesh.toml", &format!("{MANIFEST}entrypoint = \"lib/start.mpl\"\n[dependencies]\nother = {{ path = \"deps/other\" }}\n"));
     write(

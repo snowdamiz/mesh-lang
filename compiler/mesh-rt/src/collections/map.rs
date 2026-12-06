@@ -366,6 +366,16 @@ pub extern "C-unwind" fn mesh_map_merge_by(
     key_hash: *mut u8,
 ) -> *mut u8 {
     unsafe {
+        // An empty map may not yet carry its concrete string-key tag.
+        // Only adopt the right map when it supplies that missing tag;
+        // immutable maps can share the existing value and index.
+        let (left, _, left_size) = table::state::<2>(a);
+        if left_size == 0 && table::tag(left) != KEY_TYPE_STR {
+            let (right, _, right_size) = table::state::<2>(b);
+            if right_size != 0 && table::tag(right) == KEY_TYPE_STR {
+                return b;
+            }
+        }
         let keys = keys(a, key_eq, key_hash);
         let (entries, len) = entries(b);
         let mut result = a;

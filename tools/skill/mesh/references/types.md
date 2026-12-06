@@ -6,7 +6,7 @@
 | --- | --- |
 | `Int`, `Float` | Signed 64-bit integer and double-precision float. Integer literals support decimal, `0x`, `0b`, and `0o` forms and digit separators. An exponent makes a literal a `Float`. |
 | `Bool`, `String` | `true` or `false`, and immutable UTF-8 text. |
-| `()` | Unit. Both `()` and `nil` denote the unit value. |
+| `()` / `Unit` | Unit. Both `()` and `nil` denote the unit value. |
 | `Atom`, `Regex` | Named constant such as `:ok`, and regular expression such as `~r/^[a-z]+$/i`. |
 | `Bytes`, `Json` | Binary data and structured JSON. See [strings](strings.md). |
 | `(A, B)`, `Fun(A, B) -> R` | Tuple and function types. Tuples have no `.0` syntax; use destructuring or `Tuple.first`, `Tuple.second`, and `Tuple.nth`. |
@@ -23,6 +23,8 @@ Numeric conversions include `Float.from(42)` and `Float.to_int(3.5)`. Text parsi
 Parameter types, return types, and local types can be inferred. An annotation such as `let port :: Int = 8080` documents or constrains the inferred type. The compiler can generalize functions and closure literals, so `let id = fn x -> x end` can be called at both `Int` and `String`. A binding that holds a call result, such as `let f = make_identity()`, has one type shared by all its uses.
 
 Generic parameters go after the name, as in `fn identity<T>(x :: T) -> T = x`. `where T: Display` constrains a type parameter to values implementing the interface. See [traits](traits.md).
+
+Non-indexed generic types and aliases such as `List` and `Pair` can omit all type arguments in an annotation, as in `xs :: List` or `p :: Pair`. The compiler infers the omitted arguments. If you supply type arguments, give the declared number (E0085).
 
 `type UserId = Int` and `type Pair<A, B> = (A, B)` are transparent aliases. An alias and its underlying type are interchangeable. Export an alias with `pub type` for use in other modules.
 

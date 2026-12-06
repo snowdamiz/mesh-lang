@@ -141,6 +141,345 @@ fn test_where_clause_unsatisfied() {
     );
 }
 
+#[test]
+fn declared_bounds_follow_compound_signature_types() {
+    let prelude = r#"
+interface Label do
+  fn label(self) -> String
+end
+impl Label for String do
+  fn label(self) -> String = self
+end
+impl Label for Bool do
+  fn label(self) -> String = "bool"
+end
+fn count<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)
+fn nested<T>(x :: (Int, Option<List<T>>)) -> Int where T: Label = 7
+fn direct<T>(x :: T) -> Int where T: Label = 1
+fn empty<T>() -> List<T> where T: Label = []
+fn forward<T>(xs :: List<T>) -> Int where T: Label = count(xs)
+fn apply(f, x) = f(x)
+"#;
+    for (body, call) in [
+        ("count([1])", "count([1])"),
+        ("nested((1, Some([1])))", "nested((1, Some([1])))"),
+        ("direct(1)", "direct(1)"),
+        ("let xs :: List<Int> = empty()", "empty()"),
+        ("forward([1])", "forward([1])"),
+        ("apply(count, [1])", "count"),
+        ("count([\"ok\"])\n  count([1])", "count([1])"),
+    ] {
+        let source = format!("{prelude}fn main() do\n  {body}\nend\n");
+        let result = check_source(&source);
+        assert_eq!(result.errors.len(), 1, "{body}: {:?}", result.errors);
+        let error = &result.errors[0];
+        assert!(
+            matches!(error, TypeError::TraitNotSatisfied { ty, trait_name, .. }
+                if *ty == Ty::int() && trait_name == "Label"),
+            "{body}: {error:?}"
+        );
+        let span = error.span().expect("call span");
+        assert_eq!(
+            &source[u32::from(span.start()) as usize..u32::from(span.end()) as usize],
+            call,
+            "{body}"
+        );
+        assert!(u32::from(span.start()) as usize >= prelude.len(), "{body}");
+    }
+    let bad_forward = format!("{prelude}fn unbounded<T>(xs :: List<T>) -> Int = count(xs)");
+    assert_has_error(
+        &check_source(&bad_forward),
+        |e| {
+            matches!(e, TypeError::UnboundedTypeParam { param, trait_name, .. }
+            if param == "T" && trait_name == "Label")
+        },
+        "nested call must require the bound of its caller",
+    );
+    let good = format!(
+        "{prelude}fn main() do\n  count([\"a\"])\n  count([true])\n  nested((1, Some([\"a\"])))\n  direct(true)\n  let xs :: List<String> = empty()\n  forward(xs)\n  apply(count, [true])\nend"
+    );
+    let result = check_source(&good);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+}
+
+#[test]
+fn inferred_callers_keep_declared_bounds_inside_parameter_types() {
+    let prelude = r#"
+interface Label do
+  fn label(self) -> String
+end
+impl Label for String do
+  fn label(self) -> String = self
+end
+fn count<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)
+fn relay(xs) = count(xs)
+"#;
+    let bad = format!("{prelude}fn main() do relay([1]) end");
+    let result = check_source(&bad);
+    assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+    let error = &result.errors[0];
+    assert!(
+        matches!(error, TypeError::TraitNotSatisfied { ty, trait_name, .. }
+        if *ty == Ty::int() && trait_name == "Label"),
+        "{error:?}"
+    );
+    let span = error.span().expect("call span");
+    assert_eq!(
+        &bad[u32::from(span.start()) as usize..u32::from(span.end()) as usize],
+        "relay([1])"
+    );
+    let good = format!("{prelude}fn main() do relay([\"ok\"]) end");
+    let result = check_source(&good);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+}
+
+const SIGNATURE_LABEL: &str = r#"
+interface Label do
+  fn label(self) -> String
+end
+impl Label for String do
+  fn label(self) -> String = self
+end
+impl Label for Bool do
+  fn label(self) -> String = "bool"
+end
+fn label_check<T>(x :: T) -> Int where T: Label = 1
+fn count<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)
+fn empty<T>() -> List<T> where T: Label = []
+"#;
+
+fn assert_signature_bound_case(
+    defs: &str,
+    good: &str,
+    bad: &str,
+    call: &str,
+    ty: Ty,
+    trait_name: &str,
+) {
+    let prelude = format!("{SIGNATURE_LABEL}{defs}\n");
+    let source = |body| format!("{prelude}fn main() do\n  {body}\nend\n");
+    let valid = check_source(&source(good));
+    assert!(valid.errors.is_empty(), "{good}: {:?}", valid.errors);
+    let invalid = source(bad);
+    let result = check_source(&invalid);
+    assert_eq!(result.errors.len(), 1, "{bad}: {:?}", result.errors);
+    let error = &result.errors[0];
+    assert!(
+        matches!(error, TypeError::TraitNotSatisfied { ty: actual, trait_name: actual_trait, .. }
+            if *actual == ty && actual_trait == trait_name),
+        "{bad}: {error:?}"
+    );
+    let span = error.span().expect("call span");
+    let start = u32::from(span.start()) as usize;
+    let end = u32::from(span.end()) as usize;
+    assert!(start >= prelude.len(), "{bad}: {error:?}");
+    assert_eq!(&invalid[start..end], call, "{bad}");
+}
+
+#[test]
+fn inferred_tuple_bounds_follow_element_roles() {
+    assert_signature_bound_case(
+        "fn double_first(p) do let a = Tuple.first(p)\n a + a end",
+        "double_first((1, \"hello\"))",
+        "double_first((\"hello\", 1))",
+        "double_first((\"hello\", 1))",
+        Ty::string(),
+        "Add",
+    );
+    let defs = r#"
+fn first_label(p) = label_check(Tuple.first(p))
+fn second_label(p) = label_check(Tuple.second(p))
+fn nth_label(p) = label_check(Tuple.nth(p, 1))
+fn nested(p) = first_label(Tuple.second(p))
+fn extend_row(p) do
+  let third = Tuple.nth(p, 2)
+  second_label(p)
+end
+"#;
+    for (good, bad) in [
+        ("first_label((\"ok\", 1))", "first_label((1, \"ok\"))"),
+        ("second_label((1, \"ok\"))", "second_label((\"ok\", 1))"),
+        (
+            "second_label((1, \"ok\", 1))",
+            "second_label((1, 1, \"ok\"))",
+        ),
+        ("nth_label((1, \"ok\", 1))", "nth_label((1, 1, \"ok\"))"),
+        ("nested((1, (\"ok\", 1)))", "nested((1, (1, \"ok\")))"),
+        ("extend_row((1, \"ok\", 1))", "extend_row((1, 1, \"ok\"))"),
+    ] {
+        assert_signature_bound_case(defs, good, bad, bad, Ty::int(), "Label");
+    }
+}
+
+#[test]
+fn inferred_result_and_returned_callable_bounds_survive() {
+    let defs = r#"
+fn relay() = empty()
+fn relay2() = relay()
+fn declared_result<T>() -> List<T> where T: Label = relay2()
+fn early(flag) do
+  if flag do
+    return relay()
+  end
+  []
+end
+fn make_counter() = fn xs -> count(xs) end
+fn make_named() = count
+"#;
+    for (good, bad, call) in [
+        (
+            "let xs :: List<String> = relay()",
+            "let xs :: List<Int> = relay()",
+            "relay()",
+        ),
+        (
+            "let xs :: List<Bool> = relay2()",
+            "let xs :: List<Int> = relay2()",
+            "relay2()",
+        ),
+        (
+            "let xs :: List<String> = declared_result()",
+            "let xs :: List<Int> = declared_result()",
+            "declared_result()",
+        ),
+        (
+            "let xs :: List<String> = early(true)",
+            "let xs :: List<Int> = early(true)",
+            "early(true)",
+        ),
+        (
+            "let f = make_counter()\n f([\"ok\"])",
+            "let f = make_counter()\n f([1])",
+            "make_counter()",
+        ),
+        (
+            "make_counter()([true])",
+            "make_counter()([1])",
+            "make_counter()",
+        ),
+        (
+            "let f = make_named()\n f([true])",
+            "let f = make_named()\n f([1])",
+            "make_named()",
+        ),
+    ] {
+        assert_signature_bound_case(defs, good, bad, call, Ty::int(), "Label");
+    }
+    let good = format!("{SIGNATURE_LABEL}{defs}fn main() do\n let a :: List<String> = relay2()\n let b :: List<Bool> = relay2()\n let f = count\n f([\"ok\"])\n f([true])\nend");
+    let result = check_source(&good);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let wrong = format!(
+        "{SIGNATURE_LABEL}{defs}fn main() do\n let x :: String = make_counter()([\"ok\"])\nend"
+    );
+    let result = check_source(&wrong);
+    assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+    assert!(matches!(result.errors[0], TypeError::Mismatch { .. }));
+}
+
+#[test]
+fn later_clause_annotations_publish_declared_bounds() {
+    let defs = r#"
+fn count_nonempty<T>([]) -> Int where T: Label = 0
+fn count_nonempty(xs :: List<T>) = List.length(xs)
+fn relay_clause(xs) = count_nonempty(xs)
+"#;
+    for (good, bad, call) in [
+        (
+            "count_nonempty([\"a\"])\n count_nonempty([true])",
+            "count_nonempty([1])",
+            "count_nonempty([1])",
+        ),
+        (
+            "let xs :: List<String> = []\n count_nonempty(xs)",
+            "let xs :: List<Int> = []\n count_nonempty(xs)",
+            "count_nonempty(xs)",
+        ),
+        (
+            "relay_clause([true])",
+            "relay_clause([1])",
+            "relay_clause([1])",
+        ),
+    ] {
+        assert_signature_bound_case(defs, good, bad, call, Ty::int(), "Label");
+    }
+    let repeated = defs.replace("fn count_nonempty(xs", "fn count_nonempty<T>(xs");
+    assert_signature_bound_case(
+        &repeated,
+        "count_nonempty([true])",
+        "count_nonempty([1])",
+        "count_nonempty([1])",
+        Ty::int(),
+        "Label",
+    );
+    let warning = check_source(&format!(
+        "{SIGNATURE_LABEL}{repeated}fn main() do count_nonempty([true]) end"
+    ));
+    assert!(warning.warnings.iter().any(|w| matches!(w, TypeError::NonFirstClauseAnnotation { what, .. } if what == "generic parameters")));
+    let bad = format!(
+        "{SIGNATURE_LABEL}{defs}fn unbounded<T>(xs :: List<T>) -> Int = count_nonempty(xs)"
+    );
+    let result = check_source(&bad);
+    assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+    assert!(
+        matches!(&result.errors[0], TypeError::UnboundedTypeParam { param, trait_name, .. } if param == "T" && trait_name == "Label")
+    );
+}
+
+#[test]
+fn final_signature_bounds_preserve_polymorphic_function_values_and_other_roles() {
+    let defs = r#"
+fn repeated<T, U>(x :: List<T>, y :: T, z :: U) -> T where T: Label = y
+fn second<A, B>(x :: (A, B)) -> Int where B: Label = 1
+fn empty_relay() = empty()
+fn via<T>(xs :: List<T>) -> Int where T: Label = count(xs)
+"#;
+    for (good, bad, call) in [
+        (
+            "repeated([\"ok\"], \"yes\", 1)",
+            "repeated([1], 1, \"yes\")",
+            "repeated([1], 1, \"yes\")",
+        ),
+        (
+            "second((1, \"ok\"))",
+            "second((\"ok\", 1))",
+            "second((\"ok\", 1))",
+        ),
+        (
+            "let f = count\n f([\"ok\"])\n f([true])",
+            "let f = count\n f([\"ok\"])\n f([1])",
+            "count",
+        ),
+        ("[\"ok\"] |> via", "[1] |> via", "via"),
+        (
+            "let xs :: List<Bool> = empty_relay()",
+            "let xs :: List<Int> = empty_relay()",
+            "empty_relay()",
+        ),
+    ] {
+        assert_signature_bound_case(defs, good, bad, call, Ty::int(), "Label");
+    }
+    let source = format!("{SIGNATURE_LABEL}{defs}fn unbounded<T>() -> List<T> = empty_relay()");
+    let result = check_source(&source);
+    assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+    assert!(
+        matches!(&result.errors[0], TypeError::UnboundedTypeParam { param, trait_name, .. } if param == "T" && trait_name == "Label")
+    );
+
+    let source = format!(
+        "{SIGNATURE_LABEL}fn early_concrete(flag) do\n  if flag do return empty() end\n  [1]\nend"
+    );
+    let result = check_source(&source);
+    assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+    assert!(
+        matches!(&result.errors[0], TypeError::TraitNotSatisfied { ty, trait_name, .. } if *ty == Ty::int() && trait_name == "Label")
+    );
+    let span = result.errors[0].span().unwrap();
+    assert_eq!(
+        &source[u32::from(span.start()) as usize..u32::from(span.end()) as usize],
+        "empty()"
+    );
+}
+
 /// 7. Multiple constraints on same type param.
 #[test]
 fn test_multiple_where_constraints() {
@@ -296,6 +635,116 @@ fn a_parameters_inferred_bounds_hold_for_every_call_form() {
         "{prelude}fn main() do\n  println(1 |> show_eq())\n  println(2 |2> pair(\"a\"))\nend\n"
     );
     assert!(check_source(&fine).errors.is_empty());
+}
+
+#[test]
+fn signature_bounds_follow_the_resolved_lexical_binding() {
+    let defs = SIGNATURE_LABEL.replace("fn count<T>", "pub fn count<T>");
+    for (shadow, body) in [
+        ("let count = fn x -> x end", "count(1)"),
+        ("let count = fn x -> x end", "let f = count\n f(1)"),
+        ("let count = fn xs -> List.length(xs) end", "count([1])"),
+        ("let (count, _) = (fn x -> x end, 0)", "count(1)"),
+    ] {
+        let src = format!("{defs}{shadow}\nfn main() do {body} end\n");
+        let parsed = mesh_parser::parse(&src);
+        let result = mesh_typeck::check(&parsed);
+        assert!(result.errors.is_empty(), "{shadow}: {:?}", result.errors);
+        // The public function's signature is independent of its lexical shadow.
+        let exports = mesh_typeck::collect_exports(&parsed, &result);
+        assert!(exports.function_constraints.contains_key("count"));
+    }
+    assert_signature_bound_case(
+        "",
+        "let count = fn x -> x end\n count(1)",
+        "count([1])",
+        "count([1])",
+        Ty::int(),
+        "Label",
+    );
+}
+
+#[test]
+fn signature_bounds_follow_the_resolved_import_binding() {
+    let mut imports = ImportContext::empty();
+    let bounded = mesh_parser::parse(&format!(
+        "{SIGNATURE_LABEL}pub fn length<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)\npub fn worker<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)"
+    ));
+    let unbounded = mesh_parser::parse(
+        "pub fn length(x :: Int) -> Int = x\npub fn worker(x :: Int) -> Int = x",
+    );
+    for (path, module) in [("One.Bounds", &bounded), ("Two.Bounds", &unbounded)] {
+        let result = mesh_typeck::check(module);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        imports.module_exports.insert(
+            path.into(),
+            ModuleExports::new(path.into(), &mesh_typeck::collect_exports(module, &result)),
+        );
+    }
+    for source in [
+        "from One.Bounds import length\nfrom String import length\nfn main() do length(\"hi\") end",
+        "from One.Bounds import length\nfrom Two.Bounds import length\nfn main() do length(1) end",
+        "import One.Bounds\nimport Two.Bounds\nfn main() do Bounds.length(1) end",
+        "from One.Bounds import length\nlet length = fn x -> x end\nfn main() do length(1) end",
+        "from One.Bounds import worker\nactor worker(n :: Int) do n end\nfn main() do worker(1) end",
+        "from One.Bounds import length\nfn length(xs) = List.length(xs)\nfn main() do length([1]) end",
+        "import One.Bounds\nfrom One.Bounds import length\nfn length(x :: Int) -> Int = x\nfn main() do length(1)\n Bounds.length([\"ok\"]) end",
+        "from Two.Bounds import length\nfrom One.Bounds import length\nfn main() do length([\"ok\"]) end",
+        "import Two.Bounds\nimport One.Bounds\nfn main() do Bounds.length([\"ok\"]) end",
+    ] {
+        // The import itself carries its exported trait registry in a project;
+        // these synthetically supplied modules only exercise name resolution.
+        let source = format!("{SIGNATURE_LABEL}{source}");
+        let result = mesh_typeck::check_with_imports(&mesh_parser::parse(&source), &imports);
+        assert!(result.errors.is_empty(), "{source}: {:?}", result.errors);
+    }
+    for (prefix, call) in [
+        (
+            "import One.Bounds\nfrom One.Bounds import length\nfrom String import length",
+            "Bounds.length([1])",
+        ),
+        (
+            "from Two.Bounds import length\nfrom One.Bounds import length",
+            "length([1])",
+        ),
+        ("import Two.Bounds\nimport One.Bounds", "Bounds.length([1])"),
+    ] {
+        let source = format!("{SIGNATURE_LABEL}{prefix}\nfn main() do {call} end");
+        let result = mesh_typeck::check_with_imports(&mesh_parser::parse(&source), &imports);
+        assert_eq!(result.errors.len(), 1, "{source}: {:?}", result.errors);
+        let error = &result.errors[0];
+        assert!(
+            matches!(error, TypeError::TraitNotSatisfied { ty, trait_name, .. }
+            if *ty == Ty::int() && trait_name == "Label"),
+            "{error:?}"
+        );
+        let span = error.span().expect("call span");
+        let start = u32::from(span.start()) as usize;
+        let end = u32::from(span.end()) as usize;
+        assert_eq!(&source[start..end], call);
+    }
+}
+
+#[test]
+fn signature_annotation_generics_stay_in_their_inline_module() {
+    let valid = r#"
+module Bounds do
+  pub fn count_nonempty<T>([]) -> Int where T: Label = 0
+  fn count_nonempty(xs :: List<T>) = List.length(xs)
+end
+"#;
+    let source = format!("{SIGNATURE_LABEL}{valid}");
+    let result = check_source(&source);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let invalid = format!(
+        "{SIGNATURE_LABEL}{}",
+        valid.replace("List<T>", "List<Misspelled>")
+    );
+    let result = check_source(&invalid);
+    assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+    assert!(
+        matches!(&result.errors[0], TypeError::UnknownType { name, .. } if name == "Misspelled")
+    );
 }
 
 /// An imported function requires of its callers' arguments what it would
@@ -679,4 +1128,207 @@ fn a_default_method_without_a_name_is_checked() {
         "{:?}",
         result.errors
     );
+}
+
+const EXPORT_LABEL: &str = r#"
+interface Label do
+  fn label(self) -> String
+end
+impl Label for String do
+  fn label(self) -> String = self
+end
+"#;
+
+#[test]
+fn exported_overload_metadata_follows_the_current_declaration() {
+    let overloads = "pub fn foo<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)\npub fn foo(a :: Int, b :: Int) -> Int = a + b\n";
+    for (replacement, arg, expected) in [
+        (
+            "pub fn foo__1(xs :: List<Int>) -> Int = List.length(xs)",
+            "[1]",
+            Ty::list(Ty::int()),
+        ),
+        ("pub fn foo__1(x :: Int) -> Int = x", "1", Ty::int()),
+    ] {
+        let source = format!("{EXPORT_LABEL}{overloads}{replacement}\n");
+        let parse = mesh_parser::parse(&source);
+        assert!(parse.errors().is_empty(), "{:?}", parse.errors());
+        let result = mesh_typeck::check(&parse);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        let exports = mesh_typeck::collect_exports(&parse, &result);
+        assert_eq!(
+            exports.functions["foo__1"].ty,
+            Ty::fun(vec![expected], Ty::int())
+        );
+        assert!(!exports.function_constraints.contains_key("foo__1"));
+        assert_eq!(
+            exports.function_ownership["foo__1"],
+            [mesh_parser::ast::item::ParamOwnership::Move]
+        );
+        let local = format!("{source}fn main() do foo__1({arg})\n foo({arg}) end");
+        let result = check_source(&local);
+        assert!(result.errors.is_empty(), "{local}: {:?}", result.errors);
+
+        let mut imports = ImportContext::empty();
+        imports.module_exports.insert(
+            "Bounds".into(),
+            ModuleExports::new("Bounds".into(), &exports),
+        );
+        for (import, name) in [
+            ("from Bounds import foo__1", "foo__1"),
+            ("from Bounds import foo", "foo"),
+            ("import Bounds", "Bounds.foo"),
+        ] {
+            let source = format!("{EXPORT_LABEL}{import}\nfn main() do {name}({arg}) end");
+            let result = mesh_typeck::check_with_imports(&mesh_parser::parse(&source), &imports);
+            assert!(result.errors.is_empty(), "{source}: {:?}", result.errors);
+        }
+    }
+
+    // Reversing the declarations must replace the export with the bounded
+    // scheme, not drop the bound for all colliding names.
+    let source = format!(
+        "{EXPORT_LABEL}pub fn foo__1(xs :: List<Int>) -> Int = List.length(xs)\n{overloads}"
+    );
+    let parse = mesh_parser::parse(&source);
+    let result = mesh_typeck::check(&parse);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let exports = mesh_typeck::collect_exports(&parse, &result);
+    assert!(exports.function_constraints.contains_key("foo__1"));
+    let mut imports = ImportContext::empty();
+    imports.module_exports.insert(
+        "Bounds".into(),
+        ModuleExports::new("Bounds".into(), &exports),
+    );
+    for (import, name) in [
+        ("from Bounds import foo__1", "foo__1"),
+        ("from Bounds import foo", "foo"),
+        ("import Bounds", "Bounds.foo"),
+    ] {
+        let source = format!("{EXPORT_LABEL}{import}\nfn main() do {name}([\"ok\"]) end");
+        let result = mesh_typeck::check_with_imports(&mesh_parser::parse(&source), &imports);
+        assert!(result.errors.is_empty(), "{source}: {:?}", result.errors);
+        let source = source.replace("[\"ok\"]", "[1]");
+        let result = mesh_typeck::check_with_imports(&mesh_parser::parse(&source), &imports);
+        let [error] = &result.errors[..] else {
+            panic!("{source}: {:?}", result.errors)
+        };
+        assert!(
+            matches!(error, TypeError::TraitNotSatisfied { ty, trait_name, .. }
+            if *ty == Ty::int() && trait_name == "Label"),
+            "{error:?}"
+        );
+        let span = error.span().unwrap();
+        assert_eq!(
+            &source[u32::from(span.start()) as usize..u32::from(span.end()) as usize],
+            format!("{name}([1])")
+        );
+    }
+}
+
+#[test]
+fn exported_metadata_replacement_preserves_duplicate_diagnostics_and_current_bounds() {
+    let concat = mesh_parser::parse("pub fn count(x, y) = x <> y");
+    let original = mesh_typeck::check(&concat);
+    assert!(original.errors.is_empty(), "{:?}", original.errors);
+    let original = mesh_typeck::collect_exports(&concat, &original);
+    assert!(original.function_constraints.contains_key("count"));
+
+    for (defs, call, rejected) in [
+        (
+            "pub fn count<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)\nfn sep() = 0\npub fn count(xs :: List<Int>) -> Int = List.length(xs)",
+            "count([1])",
+            None,
+        ),
+        (
+            "pub fn count<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)\nfn sep() = 0\npub fn count(x :: Int) -> Int = x",
+            "count(1)",
+            None,
+        ),
+        (
+            "pub fn count<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)\nfn sep() = 0\npub fn count<T>(x :: T) -> Int where T: Display = 1",
+            "count(1)",
+            Some(("count(Box { n: 1 })", "Display")),
+        ),
+        (
+            "pub fn count<T>(x :: T) -> Bytes!String where T: Label = Ok(Bytes.empty())\n@export(\"c_count\")\npub fn count(request :: Bytes) -> Bytes!String do Ok(request) end",
+            "count(Bytes.empty())",
+            None,
+        ),
+        (
+            "pub fn count(x, y) = x <> y\nfn sep() = 0\npub fn count(x :: Int, y :: Int) -> Int = x + y",
+            "count(1, 2)",
+            None,
+        ),
+    ] {
+        let parse = mesh_parser::parse(&format!("{EXPORT_LABEL}{defs}"));
+        assert!(parse.errors().is_empty(), "{:?}", parse.errors());
+        let result = mesh_typeck::check(&parse);
+        assert!(matches!(&result.errors[..], [TypeError::NonConsecutiveClauses { .. }]), "{defs}: {:?}", result.errors);
+        let exports = mesh_typeck::collect_exports(&parse, &result);
+        assert_eq!(exports.function_constraints.contains_key("count"), rejected.is_some(), "{defs}");
+        let mut imports = ImportContext::empty();
+        imports.module_exports.insert("Bounds".into(), ModuleExports::new("Bounds".into(), &exports));
+        let check = |call| {
+            mesh_typeck::check_with_imports(&mesh_parser::parse(&format!("{EXPORT_LABEL}from Bounds import count\nstruct Box do n :: Int end\nfn main() do {call} end")), &imports)
+        };
+        let result = check(call);
+        assert!(result.errors.is_empty(), "{defs}: {:?}", result.errors);
+        if let Some((call, trait_name)) = rejected {
+            let result = check(call);
+            assert!(matches!(&result.errors[..], [TypeError::TraitNotSatisfied { ty, trait_name: actual, .. }]
+                if ty.to_string() == "Box" && actual == trait_name), "{:?}", result.errors);
+        }
+    }
+}
+
+#[test]
+fn proof_value_exports_have_only_their_own_metadata() {
+    let proof = r#"
+logic do
+  pub theorem two() do Nat.succ(1) == 2 end
+  proof two do refl end
+  pub theorem add_zero(n :: Nat) do n + 0 == n end
+  proof add_zero do refl end
+  theorem private_two() do 2 == 2 end
+  proof private_two do refl end
+end
+"#;
+    let source = format!("{EXPORT_LABEL}{proof}pub fn bounded<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)");
+    let parse = mesh_parser::parse(&source);
+    let result = mesh_typeck::check(&parse);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let exports = mesh_typeck::collect_exports(&parse, &result);
+    assert!(exports.function_constraints.contains_key("bounded"));
+    assert!(!exports.functions.contains_key("private_two"));
+    for name in ["two", "add_zero"] {
+        assert_eq!(exports.functions[name].ty, result.proof_values[name]);
+        assert!(!exports.function_constraints.contains_key(name));
+        assert!(!exports.function_ownership.contains_key(name));
+    }
+    let mut imports = ImportContext::empty();
+    imports.module_exports.insert(
+        "Equalities".into(),
+        ModuleExports::new("Equalities".into(), &exports),
+    );
+    let source = "from Equalities import two\nimport Equalities\nfn use_two() -> Proof<NatEq<2, 2>> = two\nfn use_add() -> Proof<NatEq<4, 4>> = Equalities.add_zero(4)\nfn shadow(two :: Int) -> Int = two";
+    let result = mesh_typeck::check_with_imports(&mesh_parser::parse(source), &imports);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+
+    // The existing duplicate-value rule prevents a theorem from taking the
+    // place of an ordinary function in the module's scope.
+    let source = format!(
+        "{EXPORT_LABEL}{proof}pub fn two<T>(xs :: List<T>) -> Int where T: Label = List.length(xs)"
+    );
+    let parse = mesh_parser::parse(&source);
+    let result = mesh_typeck::check(&parse);
+    assert!(
+        matches!(&result.errors[..], [TypeError::DuplicateDefinition { name, .. }] if name == "two"),
+        "{:?}",
+        result.errors
+    );
+    let exports = mesh_typeck::collect_exports(&parse, &result);
+    assert!(exports.function_constraints.contains_key("two"));
+    assert!(exports.function_ownership.contains_key("two"));
+    assert!(!result.proof_values.contains_key("two"));
 }

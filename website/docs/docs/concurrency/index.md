@@ -128,6 +128,8 @@ Actors process mailbox messages one at a time. `receive` waits for the next mess
 
 Pipe the PID with `pid |> send(message)` or the message with `message |2> send(pid)`.
 
+Inside an actor body, postfix `?` unwraps `Some` or `Ok` and continues. On `None` or `Err`, it ends the actor normally without running later statements.
+
 To continue receiving messages, call the actor again with its updated state. An arm that does not call it again ends the actor:
 
 ```mesh

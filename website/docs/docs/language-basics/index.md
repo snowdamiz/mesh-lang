@@ -120,7 +120,7 @@ Core types and their values:
 | `Json` | A typed JSON value | `json { status: "ok" }` |
 | `Atom` | A symbolic value | `:ok`, `:not_found` |
 | `Regex` | A compiled regular expression | `~r/[a-z]+/i` |
-| `()` | Unit, the absence of a useful value | `()`, `nil` |
+| `()` / `Unit` | Unit, the absence of a useful value | `()`, `nil` |
 | `(A, B)` | Tuple | `(1, "one")` |
 | `List<T>` | Immutable sequence | `[1, 2, 3]` |
 | `Map<K, V>` | Immutable key-value collection | `%{"a" => 1}` |
@@ -136,7 +136,7 @@ For full-width protocol fields, use `U64`, `U128`, or `I128`. Their modules cons
 
 ### Numeric Literals
 
-Integers use decimal, hexadecimal, binary, or octal notation. Underscores are ignored:
+Integers use decimal, hexadecimal, binary, or octal notation. Underscores within the digit run after the first digit or radix prefix are ignored, including in `1__2`, `1_`, and `0x_ff`. At least one valid digit is required (`0x_` is E0072):
 
 ```mesh
 let decimal = 1_000_000
@@ -148,7 +148,7 @@ let scientific = 1.25e3
 
 Uppercase prefixes `0X`, `0B`, and `0O` also work. An exponent (`1e3`) makes a literal a `Float`.
 
-The compiler rejects malformed literals (`0x`, `1e`), names invalid digits (`2` in `0b102`), and rejects overflow (`1e999`). Integers must fit `Int`. The largest is `9223372036854775807` in any radix, so `0xffffffffffffffff` is invalid. You can write the minimum directly as `-9223372036854775808`.
+The compiler rejects malformed literals (`0x`, `1e`), names invalid digits (`2` in `0b102`), and rejects non-finite float overflow (`1e999`). Float literals can underflow to `0.0` under IEEE 754 rounding, as in `1e-999`. Integers must fit `Int`. The largest is `9223372036854775807` in any radix, so `0xffffffffffffffff` is invalid. You can write the minimum by applying unary `-` directly to the magnitude of 2^63 in any radix, as in `-9223372036854775808` or `-0x8000000000000000`. A parenthesized positive magnitude such as `-(0x8000000000000000)` is out of range (E0072).
 
 ### Unit and `nil`
 
@@ -259,7 +259,7 @@ Mesh trims heredocs as follows:
 
 - The newline right after the opening `"""` is dropped.
 - Mesh drops a final line containing only the closing delimiter's indentation, including its newline.
-- The compiler removes the closing delimiter's indentation from each line and keeps deeper indentation. Above, the body is `{"id": 42, "name": "Alice"}`.
+- The compiler removes up to the closing delimiter's leading space/tab count from each content line, counting each space or tab as one character. Lines with less indentation lose all of their leading spaces and tabs; deeper indentation is kept. Above, the body is `{"id": 42, "name": "Alice"}`.
 - Escapes are processed and checked as in ordinary strings.
 - A Windows line ending (`\r\n`) in the source becomes `\n`.
 - In a run of more than three quotes, the last three close the heredoc, so it can end with a quote: `"""say "hi""""` is `say "hi"`.
@@ -295,7 +295,7 @@ end
 
 ### Operators and Precedence
 
-Operators, from lowest to highest precedence:
+Operators, from lowest to highest precedence (binary infix operators are left-associative):
 
 | Group | Operators |
 |-------|-----------|
@@ -311,7 +311,7 @@ Operators, from lowest to highest precedence:
 | Prefix | `-`, `not`, `!` |
 | Postfix | calls, field access, `?` |
 
-`<>` and `++` both join two strings or two lists of the same type. `a..b` builds a `Range`. Use parentheses to make grouping explicit.
+`<>` and `++` both join two strings or two lists of the same type. `a..b` builds a `Range`. Comparisons do not chain mathematically: `1 < 2 < 3` groups as `(1 < 2) < 3`, which is a type error. Write `1 < 2 and 2 < 3` instead. Use parentheses to make grouping explicit.
 
 ### Integer and Float Arithmetic
 
@@ -327,6 +327,29 @@ Operators, from lowest to highest precedence:
   return overflow as an error instead.
 
 `Float` follows IEEE 754. `0.0 / 0.0` is NaN, `1.0 / 0.0` is infinity, and NaN is unequal to every value, including itself. `Float.to_int`, `Math.floor`, `Math.ceil`, and `Math.round` saturate to the nearest `Int` limit for out-of-range inputs and return `0` for NaN.
+
+**Float comparison.** The operators `==`, `!=`, `<`, `<=`, `>`, and `>=`
+on two `Float` values retain IEEE semantics: signed zeros are equal, and
+all four relational operators return false if either operand is NaN.
+
+In contrast, `compare(a, b)`, `a.compare(b)`, and `Ord.compare(a, b)` use
+IEEE 754 total ordering. From least to greatest, values are ordered as
+negative NaNs, negative infinity, negative finite values, `-0.0`, `0.0`,
+positive finite values, positive infinity, and positive NaNs. NaNs of
+each sign are ordered by their signaling/quiet bit and payload (ascending
+for positive NaNs, descending for negative NaNs).
+`compare(a, b) == Equal` means the binary64 encodings are identical.
+`lt(a, b)`, `a.lt(b)`, and `Ord.lt(a, b)` test whether `a` precedes `b`
+in this total order.
+
+This is a compatibility change: previously direct `compare` collapsed
+NaNs and signed zeros, and qualified `Ord.compare` disagreed on NaNs.
+For example, `compare(-0.0, 0.0)` now returns `Less`, even though
+`-0.0 == 0.0` is true. A NaN compares `Equal` to itself, even though it
+is not equal to itself under `==`. Use `compare` rather than raw Float
+relational operators when an algorithm needs total ordering. Equality
+and hashing are unchanged. [Derived and generic ordering](/docs/type-system/#built-in-traits)
+uses the same total comparison for Float fields.
 
 ## Functions
 
@@ -431,7 +454,7 @@ fn main() do
 end
 ```
 
-The first matching clause runs. Clauses for the same name and arity must be consecutive, with a catch-all last.
+The first matching clause runs. Clauses for the same name and arity must be consecutive. An unguarded catch-all before later clauses of a named function is an error (E0022). Other shadowed clauses, such as duplicate specific clauses, warn (W0001).
 
 Parameters accept any [pattern](#pattern-forms). Clauses also support `do...end` bodies:
 
@@ -530,7 +553,7 @@ Closures capture surrounding variables. A closure bound with `let` is polymorphi
 - Arrow: `fn x -> x * 2 end`
 - Block: `fn x do ... end`
 - No arguments: `fn -> 42 end` or `fn do ... end`
-- Multiple clauses: `fn 0 -> "zero" | n -> "non-zero" end`
+- Multiple clauses: `fn 0 -> "zero" | n -> "non-zero" end`. Unlike a named function, a multi-clause closure with an unguarded catch-all before later clauses reports W0001 for the unreachable clauses.
 - Tuple destructuring: `fn ((key, value)) -> "#{key}=#{value}" end`, for pairs from `Map.to_list`. By contrast, `fn (key, value) -> ... end` takes two parameters.
 
 ```mesh
@@ -612,9 +635,9 @@ fn main() do
 end
 ```
 
-`_` matches anything. Use one arm per line or separate arms with `;`: `case x do 0 -> "zero"; _ -> "other" end`.
+`_` matches anything. Adjacent `case` or `match` arms must be separated by a newline or `;`: `case x do 0 -> "zero"; _ -> "other" end`. If an older compiler accepted arms on the same line without a separator, insert a newline or `;` before each following arm.
 
-The compiler rejects non-exhaustive matches and warns about redundant arms. Guarded arms do not count toward exhaustiveness. For sum types, E0012 names missing variants. Match each variant explicitly to catch future additions, or use `_` to cover them too.
+The compiler rejects non-exhaustive matches and warns about redundant arms. Guarded arms do not count toward exhaustiveness. E0012 reports representative missing patterns and may use `_` to summarize uncovered subfields. W0001 reports unreachable whole arms, not duplicate alternatives inside a single or-pattern. Match each variant explicitly to catch future additions, or use `_` to cover them too.
 
 ### Arm Bodies
 
@@ -647,7 +670,7 @@ Supported patterns:
 | `42`, `-1`, `"ok"`, `:ok`, `true`, `nil` | Literal pattern |
 | `(left, right)` | Tuple pattern |
 | `Point { x: 0, y }`, `Geo.Point { x }` | Struct pattern: `field: pattern` matches a field, a field alone binds it, and fields left out match anything |
-| `Some(value)`, `Result.Ok(value)`, `None` | Constructor pattern; an uppercase name is always a constructor, and an unknown one is an error |
+| `Some(value)`, `Result.Ok(value)`, `None` | Constructor pattern; an uppercase name is always a constructor, and an unknown one is an error. In a case or match arm with `->`, a bare payload-bearing constructor such as `Some` ignores all payload fields. |
 | `head :: tail` | Match a non-empty list as its head and tail |
 | `[]`, `[first, second]` | Match a list of exactly that length, element by element |
 | `left \| right` | Or-pattern; both sides must bind the same names |
@@ -734,7 +757,7 @@ end
 
 ### Guards
 
-In `case`, `match`, `receive`, function clauses, and multi-clause closures, `when` adds any `Bool` expression. It may use names bound by the pattern, such as `n when n * 2 > limit` or `s when String.length(s) > 3`.
+In `case`, `match`, `receive`, function clauses, and multi-clause closures, `when` adds any `Bool` expression. It may use names bound by the pattern, such as `n when n * 2 > limit` or `s when String.length(s) > 3`. In a `case` or `match` arm with an or-pattern, alternatives are tried left to right. The guard runs for each matching alternative; if it is false, later alternatives are tried before the next arm.
 
 ```mesh
 case score do
@@ -1074,7 +1097,9 @@ end
 
 After a pipe, `?` applies to the entire call. `x |> step1()?` is `(x |> step1())?`. Chain calls as `x |> step1()? |> step2()?`.
 
-The enclosing function must return the same kind of container (`Result` or `Option`). `main` returns Unit, so handle errors there with `case`. Using `?` on a `Result` in a function or closure without a declared return type infers `Result`, so other returns must also be `Ok(...)` or `Err(...)`.
+The enclosing function or closure must return the same kind of container (`Result` or `Option`). `main` returns Unit, so handle errors there with `case`. Using `?` on a `Result` in a function or closure without a declared return type infers `Result`, so other returns must also be `Ok(...)` or `Err(...)`.
+
+Inside an actor body, `?` unwraps `Some` or `Ok` and continues. On `None` or `Err`, it ends the actor normally without running later statements.
 
 For a different enclosing error type, Mesh converts the error through a matching `From<SourceError>` implementation. See [From/Into Conversion](/docs/type-system/#from-into-conversion).
 
@@ -1119,7 +1144,7 @@ fn error_length(r :: Int!String) -> Int!Int do
 end
 ```
 
-Pattern-only arms support bindings, nested constructors (`Some(Ok(value))`), literals (`Ok(true)`), nullary constructors (`None`), and guards. Patterns such as `_` or bare `Ok` do not identify a whole value and require `->`.
+Pattern-only arms support bindings, nested constructors (`Some(Ok(value))`), literals (`Ok(true)`), nullary constructors (`None`), and guards. Patterns such as `_` or a bare payload-bearing constructor (such as `Ok`) do not identify a whole value and require `->` (E0056).
 
 ### Panics
 
@@ -1138,13 +1163,22 @@ fn main() do
 end
 ```
 
-A source file is a module named by its path. Mesh converts each directory and the file name to PascalCase and joins them with dots. The entry file, `main.mpl`, is unnamed.
+A source file is a module named by its path. Mesh converts each directory and the file name to PascalCase and joins them with dots. The root entry file, `main.mpl`, is unnamed in ordinary source imports.
 
 ```text
 main.mpl                  entry point
 geo/shapes.mpl            Geo.Shapes
 lib/linear_algebra.mpl    Lib.LinearAlgebra
+lib/main.mpl              Lib.Main
+main/helpers.mpl          Main.Helpers
 ```
+
+Neither `import Main` nor `from Main import name` can import the root entry
+file, even if the declarations are public and the imports form no cycle
+(`E0031`). A named module with `Main` as part of its path is still importable.
+If existing code imported definitions from the root entry file, move those
+definitions into a named module (for example, `shared.mpl`) and import that
+module from both the entry file and other callers.
 
 `import` exposes a module under its last path segment. Qualified names work in type annotations, struct literals, constructors and patterns, and `impl` headers (`impl Shapes.Describe for Shapes.Point`):
 
@@ -1185,9 +1219,13 @@ from Geometry import (
 )
 ```
 
-Glob imports are not supported. Private names cannot be imported.
+Both `import Module` and `from Module import name` also make the module's public structs, sum types and their variants, and type aliases available by their unqualified names, even when the selective import does not list those types.
 
-Public function names, plus all struct, sum type, interface, actor, service, and supervisor names (even private), are project-wide. Conflicts report both definitions. Identical structs or sum types in different modules are allowed.
+Glob imports are not supported. Private names cannot be imported. A selective import of a private function reports E0035. A qualified call to a private function reports E0074 because private functions are not exported.
+
+Public interfaces from other project modules can be used without an import. Mesh adds an implicit dependency on the interface's module so it can check that module first. If the dependency would create a cycle, Mesh skips the edge. An `impl` whose interface is then unavailable reports E0071 at the interface name. Move the interface to a module that does not depend on the implementing module, or remove the reverse dependency. Cycles made of explicit imports report M0201 instead.
+
+Public function base names, plus all struct, sum type, interface, actor, service, and supervisor names (even private), are project-wide. A public function can be overloaded by arity in its own module, but another module cannot declare a public function with the same base name, even at a different arity. Conflicts report both definitions. Identical structs or sum types in different modules are allowed.
 
 Declare an explicit module with `module...do...end` and export names with `pub`:
 
@@ -1284,7 +1322,7 @@ end
 
 ### Method-Call Syntax
 
-Call `String`, `List`, `Map`, `Set`, and `Range` functions as methods. `value.fn(args)` means `Module.fn(value, args)`:
+Call `String`, `Int`, `Float`, `Bytes`, `List`, `Map`, `Set`, and `Range` functions as methods. `value.fn(args)` means `Module.fn(value, args)`:
 
 ```mesh
 fn main() do

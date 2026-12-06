@@ -4,7 +4,7 @@
 
 An actor has its own heap and mailbox. `spawn(actor_name, args...)` requires a named actor (not a function value or closure), runs it concurrently, and returns a `Pid<T>`, where `T` is the mailbox's message type. Give the spawned PID an explicit type if the receive arms and typed send sites leave the type ambiguous. Inside an actor, `self()` returns its own PID. Calling `self()` or `receive` outside an `actor` block is a compile error. Pass `self()` in a message when the receiver needs a reply address. [Spawning actors](https://meshlang.dev/docs/concurrency/#spawning-actors)
 
-`receive` waits for the next message. Its arms support patterns and `when` guards and must cover the message type (E0012). An optional `after milliseconds -> value` arm runs if the wait times out. The actor exits when its body returns. Tail-call the actor with updated arguments to keep receiving.
+`receive` waits for the next message. Its arms support patterns and `when` guards and must cover the message type (E0012). An optional `after milliseconds -> value` arm runs if the wait times out. The actor exits when its body returns. Inside an actor body, postfix `?` continues on `Some` or `Ok` and ends the actor normally on `None` or `Err`. Tail-call the actor with updated arguments to keep receiving.
 
 ```mesh
 type CountCommand do
