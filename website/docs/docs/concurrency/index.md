@@ -117,7 +117,7 @@ Actors process mailbox messages one at a time. `receive` waits for the next mess
 
 | Code | Meaning |
 | --- | --- |
-| 0 | Enqueued locally or written to the remote connection |
+| 0 | Enqueued locally (does not guarantee handler execution) or written to the remote connection |
 | 1 | Missing target |
 | 2 | Full mailbox |
 | 3 | Message exceeds mailbox byte limit |
@@ -220,7 +220,7 @@ end
 ```
 
 - `link(pid)` links actors bidirectionally. An abnormal exit ends both; a normal exit removes the link. Only supervisors observe exit signals, not actor `receive` arms.
-- `Process.monitor(pid, message)` sends the caller `message`, one of its own messages, when the watched process ends for any reason or immediately if absent. The monitor is one-way and returns a reference.
+- `Process.monitor(pid, message)` sends the caller `message`, one of its own messages, when the watched process ends for any reason or immediately if absent. The monitor is one-way and returns a reference. A monitor notification does not guarantee that the PID has already left the local process table. A concurrent send can still return status `0` before the PID is removed.
 - `Process.demonitor(reference)` removes a monitor before delivery. Returns `0` on success or `1` for an unknown reference.
 
 ```mesh
@@ -834,7 +834,7 @@ Overflow policies are:
 
 `Channel.recv` uses nanoseconds. Use `Duration.millis` or `Duration.seconds` for explicit units and overflow checks.
 
-Each value costs eight bytes plus referenced data (strings, lists, or structs, for example). Mesh copies it from the sender's heap to the queue and then to the receiver, so actors can share channels. `bounded_bytes` bounds the total. Any policy rejects a value larger than the byte capacity with `Err("value exceeds the channel byte capacity")`. `try_send` returns `Ok(0)` on acceptance or may return `Err("channel busy")` rather than wait for the registry lock. `recv` yields its worker until a value arrives or the timeout expires.
+Each value costs eight bytes plus referenced heap data, such as runtime-constructed strings, lists, or structs. Static string literals are shared read-only data and count only the eight-byte header. Mesh copies runtime-owned data from the sender's heap to the queue and then to the receiver, so actors can share channels. `bounded_bytes` bounds the total. Any policy rejects a value larger than the byte capacity with `Err("value exceeds the channel byte capacity")`. `try_send` returns `Ok(0)` on acceptance or may return `Err("channel busy")` rather than wait for the registry lock. `recv` yields its worker until a value arrives or the timeout expires.
 
 ## Process Names and Shutdown
 
