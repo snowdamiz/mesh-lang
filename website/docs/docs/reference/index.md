@@ -258,8 +258,9 @@ Supported patterns are:
 
 Both sides of an or-pattern must bind the same names. W0001 reports unreachable
 whole arms, not duplicate alternatives inside a single or-pattern. `let` and
-`for` require patterns that match every value: names, `_`, and tuples or structs
-of those patterns.
+`for` require patterns that match every value: names that do not start with
+an uppercase code point, `_`, and tuples or structs of those patterns. A name
+starting with an uppercase code point denotes a constructor in a pattern.
 
 An arm body is an expression, a `-> do ... end` block, or indented statements
 on the following lines. `return` is an expression, so

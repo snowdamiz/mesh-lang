@@ -893,7 +893,7 @@ fn place(error: &TypeError, d: Diagnostic, file: &SourceFile) -> Diagnostic {
         TypeError::InvalidLetPattern { span, .. } => d
             .at(span_of(*span), "this pattern")
             .with_repair(
-                "use only lowercase names, `_`, and tuple and struct patterns; use `case` for refutable patterns",
+                "use names that do not start with an uppercase letter, `_`, and tuple and struct patterns; use `case` for refutable patterns",
             ),
 
         TypeError::DuplicateField { span, .. } => d
