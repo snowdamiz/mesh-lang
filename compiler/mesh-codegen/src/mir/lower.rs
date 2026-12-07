@@ -128,6 +128,7 @@ fn builtin_trait_redirect(mangled: String) -> String {
         "Display__to_string__Int" | "Debug__inspect__Int" => "mesh_int_to_string".to_string(),
         "Display__to_string__Float" | "Debug__inspect__Float" => "mesh_float_to_string".to_string(),
         "Display__to_string__Bool" | "Debug__inspect__Bool" => "mesh_bool_to_string".to_string(),
+        "Debug__inspect__Atom" => "Debug__inspect__String".to_string(),
         "Hash__hash__Int" => "mesh_hash_int".to_string(),
         "Hash__hash__Float" => "mesh_hash_float".to_string(),
         "Hash__hash__Bool" => "mesh_hash_bool".to_string(),
