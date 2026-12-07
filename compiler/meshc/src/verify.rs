@@ -44,8 +44,7 @@ pub(crate) use logic::EntryLogic;
 #[derive(Clone, Copy)]
 pub(crate) enum OwnerManifestSource<'a> {
     Disk,
-    // Private frozen-source diagnostic computation, not editor admission.
-    #[cfg_attr(not(test), allow(dead_code))]
+    // Captured owner metadata for private frozen-source computation.
     Frozen(&'a mesh_pkg::project::snapshot::FrozenProject),
 }
 
@@ -117,41 +116,27 @@ pub(crate) fn lower_for_build(
     let inventory = proofs
         .inventory(package)
         .reported_as(Code::LawBindingUnresolved, reporter)?;
-    let sources = source_ids(project);
-    let source_id = |parse: &mesh_parser::Parse| sources.get(&std::ptr::from_ref(parse)).copied();
     if inventory.is_empty()
         && !checked.typeck.iter().any(|module| {
             !module.proof_values.is_empty() || module.types.values().any(Ty::contains_proof)
         })
     {
+        let sources = source_ids(project);
+        let source_id =
+            |parse: &mesh_parser::Parse| sources.get(&std::ptr::from_ref(parse)).copied();
         return crate::lower_checked_modules(project, checked, source_id, files, None, reporter)
             .reported(reporter);
     }
 
-    let mut lowering = proofs.verification_lowering();
-    let modules = crate::lower_checked_modules(
-        project,
-        checked,
-        source_id,
-        files,
-        Some(&mut lowering),
-        reporter,
-    )
-    .reported(reporter)?;
+    let (modules, lowering) =
+        lower_embedded_build(&proofs, project, checked, files, |diagnostic| {
+            reporter.emit(diagnostic)
+        })
+        .reported(reporter)?;
     if inventory.is_empty() {
         return Ok(modules);
     }
-    let backend = match std::env::var("MESH_VERIFY_BUILD_BACKEND") {
-        Ok(value) if value == "native" => Backend::Native,
-        Ok(value) if value == "reference" => Backend::Reference,
-        Err(std::env::VarError::NotPresent) => Backend::Native,
-        _ => {
-            return Err(reporter.fail(Diagnostic::new(
-                Code::InvalidArguments,
-                "MESH_VERIFY_BUILD_BACKEND must be `reference` or `native`",
-            )))
-        }
-    };
+    let backend = build_backend_from_env().reported(reporter)?;
     for group in inventory {
         let result = match backend {
             Backend::Reference => group.program.verify(
@@ -164,19 +149,15 @@ pub(crate) fn lower_for_build(
                     verdict: false,
                 },
             ),
-            Backend::Native => (|| {
-                let deadline = verify_native::deadline_for(30_000)?;
-                verify_native::remaining(deadline)?;
-                group.program.native_selected_evidence(
-                    project,
-                    checked,
-                    &modules,
-                    &lowering.signatures,
-                    package,
-                )?;
-                verify_native::remaining(deadline)?;
-                Ok(())
-            })(),
+            Backend::Native => check_native_build_group(
+                group.program,
+                project,
+                checked,
+                &modules,
+                &lowering,
+                package,
+                verify_native::deadline_for(30_000),
+            ),
         };
         result
             .map_err(|failure| {
@@ -216,6 +197,151 @@ pub(crate) fn lower_for_build(
         .reported(reporter)?;
     }
     Ok(modules)
+}
+
+fn lower_embedded_build(
+    proofs: &logic::PackagePrograms,
+    project: &ProjectData,
+    checked: &mut CheckedProject,
+    files: &[SourceFile],
+    emit: impl FnMut(Diagnostic),
+) -> Result<(Vec<MirModule>, crate::VerificationLowering), Diagnostic> {
+    let sources = source_ids(project);
+    let source_id = |parse: &mesh_parser::Parse| sources.get(&std::ptr::from_ref(parse)).copied();
+    let mut lowering = proofs.verification_lowering();
+    let modules = crate::source_lowering::lower_checked_modules(
+        project,
+        checked,
+        source_id,
+        files,
+        Some(&mut lowering),
+        emit,
+    )?;
+    Ok((modules, lowering))
+}
+
+fn check_native_build_group(
+    program: &logic::Program,
+    project: &ProjectData,
+    checked: &CheckedProject,
+    modules: &[MirModule],
+    lowering: &crate::VerificationLowering,
+    package: &str,
+    deadline: Result<std::time::Instant, verify_solver::EncodingError>,
+) -> Result<(), logic::ProofFailure> {
+    let deadline = deadline?;
+    verify_native::remaining(deadline)?;
+    program.native_selected_evidence(project, checked, modules, &lowering.signatures, package)?;
+    verify_native::remaining(deadline)?;
+    Ok(())
+}
+
+fn build_backend_from_env() -> Result<Backend, Diagnostic> {
+    match std::env::var("MESH_VERIFY_BUILD_BACKEND") {
+        Ok(value) if value == "native" => Ok(Backend::Native),
+        Ok(value) if value == "reference" => Ok(Backend::Reference),
+        Err(std::env::VarError::NotPresent) => Ok(Backend::Native),
+        _ => Err(Diagnostic::new(
+            Code::InvalidArguments,
+            "MESH_VERIFY_BUILD_BACKEND must be `reference` or `native`",
+        )),
+    }
+}
+
+/// Only the applicable native build-group timeout is carried into the child.
+/// Reference and invalid options do not authorize a native substitute.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum EmbeddedBuildConfig {
+    Native { timeout_ms: u32 },
+    Deferred,
+}
+
+impl EmbeddedBuildConfig {
+    pub(crate) fn from_parent() -> Self {
+        if !matches!(build_backend_from_env(), Ok(Backend::Native)) {
+            return Self::Deferred;
+        }
+        match crate::verify_process::timeout_ms(30_000) {
+            Ok(timeout_ms) => Self::Native { timeout_ms },
+            Err(_) => Self::Deferred,
+        }
+    }
+}
+
+pub(crate) enum EmbeddedBuildError {
+    DeferredScope,
+    DeferredConfiguration,
+    Diagnostic(Diagnostic),
+    Stopped(WorkStopped),
+}
+
+/// Diagnostic-only subset of ordinary original build computation: a closed,
+/// root-only first-order embedded inventory, never a test or imported model.
+/// The caller owns the unchanged isolated lifetime and has excluded Proof
+/// values/types and unsupported original preparation shapes.
+pub(crate) fn diagnose_frozen_embedded_build(
+    frozen: &FrozenProject,
+    project: &ProjectData,
+    checked: &mut CheckedProject,
+    files: &[SourceFile],
+    config: EmbeddedBuildConfig,
+    work: &WorkControl<'_>,
+    emit: impl FnMut(Diagnostic),
+) -> Result<(), EmbeddedBuildError> {
+    let checkpoint = || work.checkpoint().map_err(EmbeddedBuildError::Stopped);
+    checkpoint()?;
+    let package = frozen
+        .manifest(frozen.root())
+        .ok_or(EmbeddedBuildError::DeferredScope)?
+        .package
+        .name
+        .as_str();
+    let mut proofs = logic::PackagePrograms::default();
+    // Binding/inventory failures before scope is established remain deferred.
+    let bound = proofs.add_project_blocks(project, checked, files);
+    checkpoint()?;
+    bound.map_err(|_| EmbeddedBuildError::DeferredScope)?;
+    if proofs
+        .programs()
+        .any(|program| !program.is_closed_first_order())
+    {
+        return Err(EmbeddedBuildError::DeferredScope);
+    }
+    let inventory = proofs
+        .inventory_with_manifest_source(package, OwnerManifestSource::Frozen(frozen))
+        .map_err(|_| EmbeddedBuildError::DeferredScope)?;
+    // No dependency group, empty inventory, or displaced entry is admitted.
+    let [group] = inventory.as_slice() else {
+        return Err(EmbeddedBuildError::DeferredScope);
+    };
+    if !std::ptr::eq(group.program, &proofs.root) {
+        return Err(EmbeddedBuildError::DeferredScope);
+    }
+    let EmbeddedBuildConfig::Native { timeout_ms } = config else {
+        return Err(EmbeddedBuildError::DeferredConfiguration);
+    };
+    checkpoint()?;
+    let lowered = lower_embedded_build(&proofs, project, checked, files, emit);
+    checkpoint()?;
+    let (modules, lowering) = lowered.map_err(EmbeddedBuildError::Diagnostic)?;
+    let result = check_native_build_group(
+        group.program,
+        project,
+        checked,
+        &modules,
+        &lowering,
+        package,
+        Ok(verify_native::deadline_from_ms(timeout_ms)),
+    );
+    checkpoint()?;
+    result.map_err(|failure| {
+        EmbeddedBuildError::Diagnostic(law_diagnostic(
+            failure.code,
+            failure.reason,
+            failure.location.as_ref(),
+            &project_sources(project, files),
+        ))
+    })
 }
 
 const INVENTORY_VERSION: u32 = 1;

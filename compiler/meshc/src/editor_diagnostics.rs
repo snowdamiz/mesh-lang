@@ -2,7 +2,7 @@
 //!
 //! The existing declaration scans and written law grammar stay on the
 //! foundation path. Deep jobs admit the isolated frozen original frontend
-//! and its narrow ordinary proof-free source-preparation continuation.
+//! and its restricted ordinary source-preparation and embedded native diagnostic continuations.
 //! A single captured open selected-test frontend and narrow ordinary source
 //! preparation may report independently, as may ordinary standalone native
 //! law diagnostics. Full test preparation, other proof modes and emission stay held.
@@ -265,6 +265,18 @@ impl DeepValidator for Validator {
                         diagnostics,
                         "Deep diagnostics incomplete: frozen original-entry frontend checked and ordinary proof-free executable source preparation blocked by source diagnostics; inputs revalidated. Selected-test preparation, native proof checks and emission/link not run.",
                     ),
+                    PreparationOutcome::EmbeddedNativeChecked(diagnostics) => (
+                        diagnostics,
+                        "Deep diagnostics incomplete: frozen original-entry frontend and ordinary closed embedded native build diagnostics checked and inputs revalidated; remaining source preparation, selected-test preparation and emission/link not run."),
+                    PreparationOutcome::EmbeddedNativeBlocked(diagnostics) => (
+                        diagnostics,
+                        "Deep diagnostics incomplete: frozen original-entry frontend checked and ordinary embedded native build diagnostic stage blocked; inputs revalidated. Remaining source preparation, selected-test preparation and emission/link not run."),
+                    PreparationOutcome::Deferred(crate::proof_free_preparation::DeferredReason::EmbeddedNativeConfiguration) => (
+                        Vec::new(),
+                        "Deep diagnostics incomplete: frozen original-entry frontend checked and inputs revalidated; embedded native diagnostics deferred for reference or invalid build verification configuration."),
+                    PreparationOutcome::Deferred(crate::proof_free_preparation::DeferredReason::EmbeddedNativeScope) => (
+                        Vec::new(),
+                        "Deep diagnostics incomplete: frozen original-entry frontend checked and inputs revalidated; embedded native diagnostics deferred before the ordinary closed root inventory was established."),
                     PreparationOutcome::Deferred(_) => (Vec::new(), frontend_coverage(&frozen, false)),
                     PreparationOutcome::DiagnosticUnavailable => (
                         Vec::new(),
@@ -298,7 +310,7 @@ impl DeepValidator for Validator {
                                 "Deep diagnostics incomplete: frozen selected-test frontend and ordinary proof-free executable source preparation checked and inputs revalidated; original findings retained independently. Native proof checks, emission/link and test execution not run."),
                             PreparationOutcome::Blocked(diagnostics) => (diagnostics,
                                 "Deep diagnostics incomplete: frozen selected-test frontend checked and ordinary proof-free executable source preparation blocked by source diagnostics; inputs revalidated and original findings retained independently. Native proof checks, emission/link and test execution not run."),
-                            PreparationOutcome::Deferred(_) => (Vec::new(),
+                            PreparationOutcome::Deferred(_) | PreparationOutcome::EmbeddedNativeChecked(_) | PreparationOutcome::EmbeddedNativeBlocked(_) => (Vec::new(),
                                 "Deep diagnostics incomplete: frozen selected-test frontend checked and inputs revalidated; original findings retained independently. Selected-test build preparation, MIR and native proof checks not run."),
                             PreparationOutcome::DiagnosticUnavailable => (Vec::new(),
                                 "Deep diagnostics incomplete: frozen selected-test frontend checked and inputs revalidated; original findings retained independently. Ordinary selected-test source-preparation diagnostics unavailable. Native proof checks, emission/link and test execution not run."),

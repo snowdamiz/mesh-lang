@@ -321,7 +321,18 @@ struct LspSession {
 
 impl LspSession {
     fn new(cwd: &Path, artifacts: PathBuf, session_label: &str) -> Self {
-        let mut child = Command::new(meshc_bin())
+        Self::new_configured(cwd, artifacts, session_label, |_| {})
+    }
+
+    fn new_configured(
+        cwd: &Path,
+        artifacts: PathBuf,
+        session_label: &str,
+        configure: impl FnOnce(&mut Command),
+    ) -> Self {
+        let mut command = Command::new(meshc_bin());
+        configure(&mut command);
+        let mut child = command
             .current_dir(cwd)
             .arg("lsp")
             .stdin(Stdio::piped())
@@ -2249,6 +2260,60 @@ fn lsp_ordinary_native_law_worker_completes_and_reports_binding() {
     assert_eq!(fs::read_dir(&root).unwrap().count(), files.len());
     for (path, text) in files {
         assert_eq!(fs::read_to_string(root.join(path)).unwrap(), text);
+    }
+}
+
+#[test]
+fn lsp_ordinary_embedded_native_worker_checks_closed_reflexivity() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let manifest = package_manifest("embedded-native-worker", "main.mpl");
+    let main = "fn main() do nil end\nlogic do\n  theorem identity() do 1 == 1 end\n  proof identity do refl end\nend\n";
+    let files = [("mesh.toml", manifest.as_str()), ("main.mpl", main)];
+    for (path, source) in files {
+        write_file(&root.join(path), source).unwrap();
+    }
+    let uri = file_uri(&root.join("main.mpl"));
+    let mut session = LspSession::new_configured(
+        &root,
+        artifact_dir("embedded-native-worker"),
+        "embedded-native-worker",
+        |command| {
+            command
+                .env("MESH_VERIFY_BUILD_BACKEND", "native")
+                .env_remove("MESH_VERIFY_TIMEOUT_MS");
+        },
+    );
+    session.request("initialize", json!({"capabilities": {}}));
+    session.notify("initialized", json!({}));
+    session.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": uri, "languageId": "mesh", "version": 1, "text": main}}),
+    );
+    assert!(session
+        .diagnostics_at(&uri, Some(1), "ordinary embedded frontend")
+        .is_empty());
+    let notice = session.recv_matching("embedded native diagnostic terminal notice", |message| {
+        message["method"] == "window/logMessage"
+            && message["params"]["message"]
+                .as_str()
+                .is_some_and(|text| text.contains(" (deep generation "))
+    });
+    let text = notice["params"]["message"].as_str().unwrap();
+    let (reported_root, rest) = text.split_once(" (deep generation ").unwrap();
+    let (_, coverage) = rest.split_once("): ").unwrap();
+    assert_eq!(Path::new(reported_root), root);
+    assert_eq!(coverage, "Deep diagnostics incomplete: frozen original-entry frontend and ordinary closed embedded native build diagnostics checked and inputs revalidated; remaining source preparation, selected-test preparation and emission/link not run.");
+    assert_eq!(
+        session.request_without_params("shutdown")["result"],
+        Value::Null
+    );
+    assert!(session.exits_within(Duration::from_secs(5)));
+    assert!(session.child.try_wait().unwrap().unwrap().success());
+    assert!(session.stderr_output().is_empty());
+    assert_eq!(fs::read_dir(&root).unwrap().count(), files.len());
+    for (path, source) in files {
+        assert_eq!(fs::read_to_string(root.join(path)).unwrap(), source);
     }
 }
 
