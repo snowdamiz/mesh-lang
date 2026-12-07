@@ -1178,6 +1178,7 @@ impl<'ctx> CodeGen<'ctx> {
             "mesh_node_start" => self.codegen_node_start(args)?,
             "mesh_panic_str_at" => self.codegen_panic_str(&args[0], at)?,
             "mesh_node_monitor" | "mesh_process_monitor" => self.codegen_monitor(args, name)?,
+            "mesh_timer_send_after" => self.codegen_timer_send_after(args)?,
             "mesh_node_connect" | "mesh_global_whereis" | "mesh_global_unregister" => {
                 self.codegen_node_string_call(args, name)?
             }
@@ -1512,11 +1513,6 @@ impl<'ctx> CodeGen<'ctx> {
                     &arg_vals,
                     "shaped",
                 ));
-            }
-            // Timer.send_after(pid, ms, msg) -> mesh_timer_send_after(pid, ms, msg_ptr, msg_size)
-            // The 3rd arg (msg) needs message serialization like codegen_actor_send.
-            if name == "mesh_timer_send_after" {
-                return self.codegen_timer_send_after(args, &arg_vals);
             }
         }
 
@@ -2760,16 +2756,23 @@ impl<'ctx> CodeGen<'ctx> {
     fn codegen_timer_send_after(
         &mut self,
         args: &[MirExpr],
-        evaluated: &[BasicMetadataValueEnum<'ctx>],
     ) -> Result<BasicValueEnum<'ctx>, Diagnostic> {
-        // The caller has already evaluated the arguments. Evaluating them
-        // again here ran the message expression, and its side effects, twice.
-        let value = |index: usize| {
-            BasicValueEnum::try_from(evaluated[index]).expect("an argument is a value")
+        let [pid, delay, message] = args else {
+            return Err(Diagnostic::internal(
+                "Timer.send_after expects three arguments",
+            ));
         };
-        let (pid_val, ms_val, msg_val) = (value(0), value(1), value(2));
+        let pid_val = self.codegen_expr(pid)?;
+        let ms_val = self.codegen_expr(delay)?;
+        let msg_val = self.codegen_expr(message)?;
+        let word_ty = self.llvm_type(&MirType::Int);
+        if pid_val.get_type() != word_ty || ms_val.get_type() != word_ty {
+            return Err(Diagnostic::internal(
+                "Timer.send_after expects a PID and integer delay",
+            ));
+        }
         let (pid_val, ms_val) = (pid_val.into_int_value(), ms_val.into_int_value());
-        let (msg_ptr, msg_size, shape_table) = self.message_bytes(&args[2], msg_val)?;
+        let (msg_ptr, msg_size, shape_table) = self.message_bytes(message, msg_val)?;
 
         // Call mesh_timer_send_after[_shaped](pid, ms, msg_ptr, msg_size[, shape])
         let mut call_args: Vec<BasicMetadataValueEnum<'ctx>> = vec![
