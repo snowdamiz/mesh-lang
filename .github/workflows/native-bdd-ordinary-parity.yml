@@ -1,0 +1,348 @@
+name: Native BDD ordinary mathematical parity (#101)
+
+on:
+  push:
+    branches:
+      - audit/ci-native-bdd-parity-07fd
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: Approved exact refreshed source commit (full SHA)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  ordinary-parity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      EXPECTED_SHA: ab1711dcb026492c559baa27b5c3cb70008ebaf2
+      EXPECTED_TREE: c33526779eb30d19be0a7d317ead15a32c742089
+      BASELINE_SHA: 79e4c6e8985deb680aff63eb2e2b3d1288d77df9
+      RUSTUP_TOOLCHAIN: '1.99.0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - name: Validate dispatch and initialize receipt
+        shell: bash
+        env:
+          REQUESTED_SHA: ${{ inputs.candidate_sha }}
+        run: |
+          set -euo pipefail
+          receipt="$RUNNER_TEMP/mesh-parity-receipt"
+          mkdir "$receipt"
+          echo "RECEIPT_DIR=$receipt" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/mesh-parity-target" >> "$GITHUB_ENV"
+          log="$receipt/dispatch.log"
+          exec 3>&1
+          trap 'rc=$?; cat "$log" >&3; exit "$rc"' EXIT
+          {
+            printf 'run=%s attempt=%s job=%s workflow_sha=%s workflow_ref=%s\n' \
+              "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB" "$GITHUB_WORKFLOW_SHA" "$GITHUB_WORKFLOW_REF"
+            case "$GITHUB_EVENT_NAME" in
+              workflow_dispatch) ;;
+              push)
+                test "$GITHUB_REF" = refs/heads/audit/ci-native-bdd-parity-07fd
+                REQUESTED_SHA="$EXPECTED_SHA"
+                ;;
+              *) exit 2 ;;
+            esac
+            printf 'event=%s requested=%s expected=%s tree=%s\n' "$GITHUB_EVENT_NAME" "$REQUESTED_SHA" "$EXPECTED_SHA" "$EXPECTED_TREE"
+            printf 'runner_os=%s runner_arch=%s image_os=%s image_version=%s\n' \
+              "$RUNNER_OS" "$RUNNER_ARCH" "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+            test "$REQUESTED_SHA" = "$EXPECTED_SHA"
+            test "$RUNNER_OS" = Linux
+            test "$RUNNER_ARCH" = X64
+          } > "$log" 2>&1
+
+      - name: Checkout the approved source, not the workflow or a PR merge ref
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.EXPECTED_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify source and frozen inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RECEIPT_DIR/source.log"
+          exec 3>&1
+          trap 'rc=$?; cat "$log" >&3; exit "$rc"' EXIT
+          {
+            test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+            test "$(git rev-parse HEAD^{tree})" = "$EXPECTED_TREE"
+            test -z "$(git status --porcelain=v1 --untracked-files=all)"
+            git cat-file -e "$BASELINE_SHA^{commit}"
+            git merge-base --is-ancestor "$BASELINE_SHA" HEAD
+            git show -s --format='%H %T %P' HEAD
+            sha256sum -c <<'EOF'
+          a1ab14bc83be0fc5e1d5a27e21ee0b35407f79d49c7170c7b2b5528781a87dd9  scripts/native-verification-parity.py
+          d7bdb9507b6758083bb9f859a211edbe319ff1c58f7a704825f30d0e72d16ee6  scripts/native-verification-baseline.py
+          972eab4b7a23da17080cb199b9ab41eb6978adfd217dc33434f31ca2d4266c1a  docs/native-verification/baseline-summary.json
+          3f239d720ac33f772827fa7af0b506a8704bb1bf42f6f46b5a660bef18f2ed17  docs/native-verification/baseline-receipt.json.gz
+          9d22ff3ba000fa951e0747307c37762b7a22b1dec7cee1ce8d06edeb52765df3  Cargo.lock
+          EOF
+            raw_sha=$(gzip -dc docs/native-verification/baseline-receipt.json.gz | sha256sum | cut -d' ' -f1)
+            printf 'uncompressed M0 receipt sha256=%s\n' "$raw_sha"
+            test "$raw_sha" = 0b26f00acb96f92ee40a6dad295884d6b03d6e0e7660c1a95ac7f9915d00638e
+          } > "$log" 2>&1
+
+      - name: Install the pinned official reference distributions
+        shell: bash
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          log="$RECEIPT_DIR/reference-tools.log"
+          exec 3>&1
+          trap 'rc=$?; cat "$log" >&3; exit "$rc"' EXIT
+          {
+            cd "$RUNNER_TEMP"
+            z3_archive=z3-4.15.7-x64-glibc-2.39.zip
+            curl -fsSL --retry 2 "https://github.com/Z3Prover/z3/releases/download/z3-4.15.7/$z3_archive" -o "$z3_archive"
+            printf '%s  %s\n' '4436ab6381f0b9c68075a267ab13a5f3ad25f7c25f7626dec959c76805c9f2cb' "$z3_archive" | sha256sum --check
+            unzip -q "$z3_archive"
+            z3="$RUNNER_TEMP/${z3_archive%.zip}/bin/z3"
+            lean_archive=lean-4.36.0-linux.tar.zst
+            curl -fsSL --retry 2 "https://github.com/leanprover/lean4/releases/download/v4.36.0/$lean_archive" -o "$lean_archive"
+            printf '%s  %s\n' '2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb' "$lean_archive" | sha256sum --check
+            tar --zstd -xf "$lean_archive"
+            lean="$RUNNER_TEMP/${lean_archive%.tar.zst}/bin/lean"
+            prefix=$("$lean" --print-prefix)
+            test "$prefix" = "$RUNNER_TEMP/${lean_archive%.tar.zst}"
+            for tool in "$z3" "$lean" "$prefix/bin/leanexport" "$prefix/bin/con-leche"; do
+              test -x "$tool"
+              sha256sum "$tool"
+            done
+            "$z3" --version
+            "$lean" --version
+            "$lean" --version | grep -F 'commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9'
+            printf 'MESH_VERIFY_Z3=%s\nMESH_VERIFY_LEAN=%s\n' "$z3" "$lean" >> "$GITHUB_ENV"
+          } > "$log" 2>&1
+
+      - name: Install Rust and LLVM for a fresh locked debug build
+        shell: bash
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          log="$RECEIPT_DIR/build-tools.log"
+          exec 3>&1
+          trap 'rc=$?; cat "$log" >&3; exit "$rc"' EXIT
+          {
+            rustup toolchain install 1.99.0 --profile minimal --component rustfmt --target x86_64-unknown-linux-gnu
+            rustc -Vv
+            rustc -Vv | grep -Fx 'commit-hash: b940084d7eb6a299eb4bfeb8e34901bc051e7ac4'
+            rustc -Vv | grep -Fx 'host: x86_64-unknown-linux-gnu'
+            cargo -V
+            archive="$RUNNER_TEMP/LLVM-21.1.8-Linux-X64.tar.xz"
+            curl -fsSL --retry 3 --retry-all-errors \
+              https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/LLVM-21.1.8-Linux-X64.tar.xz -o "$archive"
+            printf '%s  %s\n' 'b3b7f2801d15d50736acea3c73982994d025b01c2f035b91ae3b49d1b575732b' "$archive" | sha256sum --check
+            prefix="$RUNNER_TEMP/mesh-parity-llvm"
+            mkdir "$prefix"
+            tar xf "$archive" --strip-components=1 -C "$prefix"
+            test "$("$prefix/bin/llvm-config" --version)" = 21.1.8
+            "$prefix/bin/clang" --version
+            "$prefix/bin/ld.lld" --version
+            sha256sum "$prefix/bin/llvm-config" "$prefix/bin/clang" "$prefix/bin/ld.lld"
+            echo "LLVM_SYS_211_PREFIX=$prefix" >> "$GITHUB_ENV"
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=$GITHUB_WORKSPACE/scripts/ci-x86_64-linux-gnu-clang" >> "$GITHUB_ENV"
+            echo "$prefix/bin" >> "$GITHUB_PATH"
+          } > "$log" 2>&1
+
+      - name: Check source formatting and syntax/type compilation
+        shell: bash
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          log="$RECEIPT_DIR/syntax-type.log"
+          exec 3>&1
+          trap 'rc=$?; cat "$log" >&3; exit "$rc"' EXIT
+          {
+            test ! -e "$CARGO_TARGET_DIR"
+            cargo fmt --all -- --check
+            cargo check --locked -p mesh-lexer -p mesh-parser -p mesh-typeck
+          } > "$log" 2>&1
+
+      - name: Build the exact candidate compiler
+        shell: bash
+        timeout-minutes: 50
+        run: |
+          set -euo pipefail
+          log="$RECEIPT_DIR/build.log"
+          exec 3>&1
+          trap 'rc=$?; cat "$log" >&3; exit "$rc"' EXIT
+          {
+            for key in CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG CARGO_INCREMENTAL \
+              CARGO_TARGET_DIR CARGO_BUILD_TARGET CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER \
+              CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS RUSTFLAGS RUSTUP_TOOLCHAIN LLVM_SYS_211_PREFIX; do
+              printf '%s=%q\n' "$key" "${!key-}"
+            done
+            sha256sum scripts/ci-x86_64-linux-gnu-clang
+            printf '%s\n' 'cargo build --locked -p meshc --bin meshc'
+            cargo build --locked -p meshc --bin meshc
+            meshc="$CARGO_TARGET_DIR/debug/meshc"
+            sha256sum "$meshc"
+            version=$("$meshc" --version)
+            printf '%s\n' "$version"
+            [[ "$version" == *" (git $EXPECTED_SHA)" ]]
+            test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+            test "$(git rev-parse HEAD^{tree})" = "$EXPECTED_TREE"
+            test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          } > "$log" 2>&1
+
+      - name: Measure only the fixed ordinary mathematical selection
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RECEIPT_DIR/machine-before.log"
+          exec 3>&1
+          trap 'rc=$?; cat "$log" >&3; exit "$rc"' EXIT
+          {
+            uname -a
+            cat /etc/os-release
+            lscpu
+            grep -E '^(Cpus_allowed_list|Mems_allowed_list):' /proc/self/status
+            grep '^MemTotal:' /proc/meminfo
+            cat /proc/loadavg
+            df -h "$RUNNER_TEMP"
+            python3 --version
+            rustc -Vv
+            cargo -V
+            llvm-config --version
+          } > "$log" 2>&1
+          fixtures=(
+            scalar.retry scalar.retry-list scalar.retry-falsified
+            scalar.integer scalar.integer-falsified
+            scalar.division-unsupported scalar.recursion-unsupported scalar.effect-unsupported
+            proof.flags verdict.flags proof.propositions verdict.propositions
+            proof.packets verdict.packets proof.indexed verdict.indexed
+            proof.vector verdict.vector proof.evidence verdict.evidence
+            proof.trees verdict.trees proof.sort verdict.sort
+          )
+          printf '%s\n' "${fixtures[@]}" > "$RECEIPT_DIR/selection.txt"
+          args=()
+          for fixture in "${fixtures[@]}"; do args+=(--fixture "$fixture"); done
+          set +e
+          python3 -B scripts/native-verification-parity.py \
+            --repo "$GITHUB_WORKSPACE" \
+            --meshc "$CARGO_TARGET_DIR/debug/meshc" \
+            --z3 "$MESH_VERIFY_Z3" --lean "$MESH_VERIFY_LEAN" \
+            --build-command 'CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 cargo build --locked -p meshc --bin meshc' \
+            --build-profile debug --repeats 10 --timeout 120 \
+            "${args[@]}" --output "$RECEIPT_DIR/parity.json" 2>&1 | tee "$RECEIPT_DIR/parity.log"
+          statuses=("${PIPESTATUS[@]}")
+          set -e
+          printf '%s\n' "${statuses[0]}" > "$RECEIPT_DIR/parity.exit"
+          cat /proc/loadavg > "$RECEIPT_DIR/load-after.txt"
+          test "${statuses[1]}" -eq 0
+          exit "${statuses[0]}"
+
+      - name: Classify actual semantic and frozen-budget evidence separately
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/mesh-parity-receipt"
+          python3 -B - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          root = Path(os.environ["RUNNER_TEMP"]) / "mesh-parity-receipt"
+          result = {
+              "ordinary_parity": "not_measured",
+              "selected_performance": "not_measured",
+              "full_official_gate": "held_scope",
+              "build_comparability": "held",
+              "build_comparability_reason": (
+                  "Official LLVM archive and cargo build are not the frozen M0 "
+                  "Ubuntu native-object package and cargo test provenance; "
+                  "runner load comparability also requires independent review."
+              ),
+          }
+          raw = root / "parity.json"
+          exit_path = root / "parity.exit"
+          result["harness_exit"] = int(exit_path.read_text()) if exit_path.exists() else None
+          if raw.exists():
+              result["raw_sha256"] = hashlib.sha256(raw.read_bytes()).hexdigest()
+              r = json.loads(raw.read_text())
+              selected = (root / "selection.txt").read_text().splitlines()
+              fixtures = r["fixtures"]
+              lanes = [f[b] for f in fixtures for b in ("reference", "native")]
+              samples = [s for lane in lanes for s in lane["samples"]]
+              checks = [
+                  result["harness_exit"] in (0, 1),
+                  r["schema_version"] == 1,
+                  r["baseline_revision"] == os.environ["BASELINE_SHA"],
+                  r["candidate_source"]["head"] == os.environ["EXPECTED_SHA"],
+                  r["candidate_source"]["head_tree"] == os.environ["EXPECTED_TREE"],
+                  r["candidate_source"]["git_status"] == "",
+                  r["source_unchanged_during_run"] is True,
+                  r["tool_binaries_unchanged_during_run"] is True,
+                  r["harness_sha256"] == "a1ab14bc83be0fc5e1d5a27e21ee0b35407f79d49c7170c7b2b5528781a87dd9",
+                  r["scope"] == "selected-fixtures",
+                  len(selected) == len(set(selected)) == len(fixtures) == 24,
+                  {f["fixture_id"] for f in fixtures} == set(selected),
+                  r["parameters"]["repeats"] == 10,
+                  r["parameters"]["outer_timeout_seconds"] == 120,
+                  r["parameters"]["parallelism"] == 1,
+                  len(samples) == 528,
+                  all(len(lane["samples"]) == 11 for lane in lanes),
+                  r["fixture_expectations_met"] is True,
+                  all(f["comparison"]["status_and_identity_expectations_met"] is True for f in fixtures),
+                  all(lane["passed"] is True and lane["stable_artifacts"] is True for lane in lanes),
+                  all(not s["errors"] and s["harness_timeout"] is False for s in samples),
+              ]
+              result["ordinary_parity"] = "pass" if all(checks) else "fail"
+              result["actual_samples"] = len(samples)
+              result["budget_environment_matches"] = r["budget_environment_matches"]
+              result["applicable_budget_checks"] = r["applicable_budget_checks"]
+              result["applicable_budgets_met"] = r["applicable_budgets_met"]
+              # No result from this recipe can establish independently comparable
+              # M0 build/load provenance. Preserve the official comparisons as-is.
+              if all(checks):
+                  result["selected_performance"] = "held_environment"
+              matches = r["budget_environment_matches"]
+              expected = {
+                  "machine", "cpu", "cpu_affinity_count", "build_profile",
+                  "z3_sha256", "lean_sha256", "leanexport_sha256", "con-leche_sha256",
+              }
+              result["budget_receipt_consistent"] = (
+                  set(matches) == expected
+                  and all(type(value) is bool for value in matches.values())
+                  and (
+                      not all(checks)
+                      or (
+                          r["applicable_budget_checks"] == 224
+                          and type(r["applicable_budgets_met"]) is bool
+                          if all(matches.values())
+                          else r["applicable_budget_checks"] == 0
+                          and r["applicable_budgets_met"] is None
+                      )
+                  )
+              )
+          output = json.dumps(result, indent=2, sort_keys=True) + "\n"
+          (root / "disposition.json").write_text(output)
+          print(output)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write("### Restricted ordinary parity disposition\n\n")
+              summary.write("```json\n" + output + "```\n")
+          # Do not override a failed or incomplete harness; a semantic failure
+          # is also a failing step even if the harness unexpectedly returned 0.
+          if result["ordinary_parity"] != "pass" or not result.get("budget_receipt_consistent"):
+              raise SystemExit(1)
+          PY
+
+      - name: Retain receipts even on failure
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-bdd-ordinary-parity-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/mesh-parity-receipt
+          if-no-files-found: error
