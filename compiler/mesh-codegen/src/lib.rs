@@ -584,7 +584,7 @@ pub fn merge_mir_modules_with_work(
         merge_module(module)?;
     }
 
-    // Imported grouped spawns must certify the same callbacks as local spawns.
+    // Resolve declared callbacks for imported grouped spawns and supervised children.
     let mut actors = std::collections::HashMap::new();
     let mut has_callback = false;
     for actor in &merged.actors {
@@ -622,6 +622,20 @@ pub fn merge_mir_modules_with_work(
                             Box::new(mir::MirType::Unit),
                         ),
                     )));
+                }
+            }
+            if let mir::MirExpr::SupervisorStart { children, .. } = expr {
+                for child in children {
+                    work.charge(1)?;
+                    if child.terminate_callback.is_none() {
+                        child.terminate_callback = child
+                            .actor_entry
+                            .as_deref()
+                            .and_then(|name| actors.get(name))
+                            .copied()
+                            .flatten()
+                            .cloned();
+                    }
                 }
             }
             for child in expr.children_mut_with_work(work)? {
@@ -692,6 +706,93 @@ mod tests {
                 Some(name)
             })
             .unwrap_or_else(|| panic!("missing registry key for {symbol}"))
+    }
+
+    #[test]
+    fn supervisor_retains_declared_cleanup_callbacks() {
+        let source = r##"
+actor first() do
+  println("first")
+terminate do
+  println("first cleanup")
+end
+end
+
+actor second(value :: Int) do
+  println("#{value}")
+terminate do
+  println("second cleanup")
+end
+end
+
+actor plain() do
+  println("plain")
+end
+
+supervisor Sup do
+  strategy: one_for_one
+  child one do
+    start: fn -> spawn(first) end
+    restart: temporary
+    shutdown: 5000
+  end
+  child two do
+    start: fn -> spawn(second, 2) end
+    restart: transient
+    shutdown: 5000
+  end
+  child three do
+    start: fn -> spawn(plain) end
+    restart: temporary
+    shutdown: 5000
+  end
+end
+
+fn main() do
+  spawn(Sup)
+end
+"##;
+        let parse = mesh_parser::parse(source);
+        assert!(parse.ok(), "{:?}", parse.errors());
+        let typeck = mesh_typeck::check(&parse);
+        assert!(typeck.errors.is_empty(), "{:?}", typeck.errors);
+        let mir = lower_to_mir_module(&parse, &typeck).unwrap();
+        let supervisor = mir.functions.iter().find(|f| f.name == "Sup").unwrap();
+        let MirExpr::SupervisorStart { children, .. } = &supervisor.body else {
+            panic!("expected supervisor configuration");
+        };
+        let callbacks: Vec<_> = children
+            .iter()
+            .map(|child| {
+                (
+                    child.actor_entry.as_deref(),
+                    child.terminate_callback.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            callbacks,
+            [
+                (Some("first"), Some("__terminate.first")),
+                (Some("second"), Some("__terminate.second")),
+                (Some("plain"), None),
+            ]
+        );
+        for callback in ["__terminate.first", "__terminate.second"] {
+            assert!(mir.functions.iter().any(|f| f.name == callback));
+        }
+
+        let context = Context::create();
+        let mut codegen = CodeGen::new(&context, "supervised_cleanup", 0, None).unwrap();
+        codegen.compile(&mir).unwrap();
+        let ir = codegen.get_llvm_ir();
+        for callback in ["__terminate.first", "__terminate.second"] {
+            assert!(
+                ir.lines()
+                    .any(|line| line.contains("ptrtoint") && line.contains(callback)),
+                "missing supervisor config callback for {callback}"
+            );
+        }
     }
 
     #[test]

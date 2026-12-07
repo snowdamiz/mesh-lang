@@ -1106,6 +1106,10 @@ pub struct MirChildSpec {
     pub id: String,
     /// Name of the start function (actor entry function).
     pub start_fn: String,
+    /// Declared actor entry, used to resolve imported cleanup callbacks.
+    pub actor_entry: Option<String>,
+    /// The actor's declared cleanup callback, if any.
+    pub terminate_callback: Option<String>,
     /// Restart type: 0=permanent, 1=transient, 2=temporary.
     pub restart_type: u8,
     /// Shutdown timeout in milliseconds (0 = brutal_kill).

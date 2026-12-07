@@ -220,6 +220,9 @@ fn collect_function_refs(
                 for child in children {
                     work.charge(1)?;
                     refs.push(child.start_fn.clone());
+                    if let Some(callback) = &child.terminate_callback {
+                        refs.push(callback.clone());
+                    }
                 }
             }
             MirExpr::ForInIterator {

@@ -14411,13 +14411,21 @@ impl<'a> Lowerer<'a> {
                 }
                 _ => 0,
             });
-            let Some(start_fn) = self.supervisor_child_entry(&name, &child_id, &block) else {
+            let Some((start_fn, actor_entry)) =
+                self.supervisor_child_entry(&name, &child_id, &block)
+            else {
                 continue;
             };
 
+            let terminate_callback = actor_entry
+                .as_ref()
+                .filter(|actor| self.actor_terminate_callbacks.contains(*actor))
+                .map(|actor| self.actor_terminate_symbol(actor));
             children.push(MirChildSpec {
                 id: child_id,
                 start_fn,
+                actor_entry,
+                terminate_callback,
                 restart_type,
                 shutdown_ms,
                 child_type: 0, // worker
@@ -14456,7 +14464,7 @@ impl<'a> Lowerer<'a> {
         supervisor: &str,
         child: &str,
         block: &Block,
-    ) -> Option<String> {
+    ) -> Option<(String, Option<String>)> {
         let body = match block.syntax().children().find_map(Expr::cast) {
             Some(Expr::ClosureExpr(start)) => start.body(),
             _ => None,
@@ -14490,6 +14498,23 @@ impl<'a> Lowerer<'a> {
             self.diagnostics.push(error);
             return None;
         }
+        let actor = spawn
+            .arg_list()
+            .and_then(|list| list.args().next())
+            .expect("the type checker gives spawn its function");
+        let actor_entry = if matches!(
+            self.function_references.get(&actor.syntax().text_range()),
+            Some(FunctionReference::Supervisor(_))
+        ) {
+            None
+        } else {
+            Some(
+                self.lower_callee(&actor)
+                    .var_name()
+                    .expect("the type checker spawns an actor by its name (E0089)")
+                    .to_owned(),
+            )
+        };
         let entry = format!("__supervisor_{supervisor}_{child}");
         let outer = self.supervised_spawn.replace(spawn.syntax().text_range());
         self.push_scope();
@@ -14502,7 +14527,7 @@ impl<'a> Lowerer<'a> {
             MirType::Unit,
             body,
         );
-        Some(entry)
+        Some((entry, actor_entry))
     }
 
     /// `spawn(actor, args...)` ending a supervisor child's start: the actor's

@@ -1563,6 +1563,7 @@ extern "C-unwind" fn supervisor_entry(args: *const u8) {
 ///   - u8: shutdown_type (0=BrutalKill, 1=Timeout)
 ///   - u64 LE: shutdown_timeout_ms (only meaningful if shutdown_type=1)
 ///   - u8: child_type (0=Worker, 1=Supervisor)
+///   - u64 LE: terminate callback pointer (0 if absent)
 ///
 /// Returns the supervisor PID as `u64`. The compiler writes the config, so a
 /// malformed one is a bug: it panics.
@@ -1989,9 +1990,16 @@ fn parse_supervisor_config(data: &[u8]) -> supervisor::SupervisorConfig {
             let shutdown = [ShutdownType::BrutalKill, ShutdownType::Timeout(timeout)][shutdown_tag];
             let tag = config.u8();
             let child_type = [ChildType::Worker, ChildType::Supervisor][tag & 0x7f];
+            let callback = config.u64() as *const u8;
+            let terminate_callback = if callback.is_null() {
+                None
+            } else {
+                Some(unsafe { std::mem::transmute::<*const u8, TerminateCallback>(callback) })
+            };
             child_spec::ChildSpec {
                 id,
                 start_fn,
+                terminate_callback,
                 start_args_ptr,
                 start_args_size,
                 restart_type,
@@ -3362,6 +3370,7 @@ mod tests {
             config.extend_from_slice(&[0, 0]);
             config.extend_from_slice(&0u64.to_le_bytes());
             config.push(0);
+            config.extend_from_slice(&0u64.to_le_bytes());
         }
         config
     }

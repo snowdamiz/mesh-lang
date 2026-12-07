@@ -5,7 +5,7 @@
 //! These types are used by the supervisor runtime (`supervisor.rs`) to manage
 //! child actor lifecycles.
 
-use super::process::ProcessId;
+use super::process::{ProcessId, TerminateCallback};
 
 // ---------------------------------------------------------------------------
 // Strategy
@@ -98,6 +98,8 @@ pub struct ChildSpec {
     pub id: String,
     /// Function pointer to the spawn function (extern "C" fn(*const u8)).
     pub start_fn: *const u8,
+    /// Cleanup callback declared by the child actor.
+    pub terminate_callback: Option<TerminateCallback>,
     /// Pointer to serialized initial arguments for the start function.
     pub start_args_ptr: *const u8,
     /// Size of the arguments in bytes.
@@ -187,6 +189,7 @@ mod tests {
         let spec = ChildSpec {
             id: "worker1".to_string(),
             start_fn: std::ptr::null(),
+            terminate_callback: None,
             start_args_ptr: std::ptr::null(),
             start_args_size: 0,
             restart_type: RestartType::Permanent,
@@ -205,6 +208,7 @@ mod tests {
         let spec = ChildSpec {
             id: "worker1".to_string(),
             start_fn: std::ptr::null(),
+            terminate_callback: None,
             start_args_ptr: std::ptr::null(),
             start_args_size: 0,
             restart_type: RestartType::Transient,

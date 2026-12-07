@@ -16,12 +16,23 @@ fn compile_mesh(source: &str) -> (tempfile::TempDir, PathBuf) {
 }
 
 fn compile_at_level(source: &str, level: &str) -> (tempfile::TempDir, PathBuf) {
+    compile_project_at_level(source, &[], level)
+}
+
+fn compile_project_at_level(
+    source: &str,
+    modules: &[(&str, &str)],
+    level: &str,
+) -> (tempfile::TempDir, PathBuf) {
     let temp_dir = tempfile::tempdir().expect("failed to create temp dir");
     let project_dir = temp_dir.path().join("project");
     std::fs::create_dir_all(&project_dir).expect("failed to create project dir");
 
     let main_mesh = project_dir.join("main.mpl");
     std::fs::write(&main_mesh, source).expect("failed to write main.mpl");
+    for (name, module) in modules {
+        std::fs::write(project_dir.join(name), module).expect("failed to write module");
+    }
 
     // Build with meshc
     let meshc = find_meshc();
@@ -165,6 +176,86 @@ fn supervisor_restart_limit() {
         "Expected 'restart limit test started' in output, got: {}",
         stdout
     );
+}
+
+/// Ordinary supervised children use their declared cleanup on normal return.
+#[test]
+fn supervised_children_run_declared_cleanup_on_normal_return() {
+    let workers = r#"
+actor imported_worker(label :: String) do
+  println(label)
+terminate do
+  println("imported cleanup")
+end
+end
+"#;
+    let main = r#"
+from Workers import imported_worker
+
+actor local_worker() do
+  println("local work")
+terminate do
+  println("local cleanup")
+end
+end
+
+actor plain_worker(value :: Int) do
+  println("plain work #{value}")
+end
+
+supervisor Sup do
+  strategy: one_for_one
+  child local do
+    start: fn -> spawn(local_worker) end
+    restart: temporary
+    shutdown: 5000
+  end
+  child imported do
+    start: fn -> spawn(imported_worker, "imported work") end
+    restart: transient
+    shutdown: 5000
+  end
+  child plain do
+    start: fn -> spawn(plain_worker, 42) end
+    restart: temporary
+    shutdown: 5000
+  end
+end
+
+fn main() do
+  let _ = spawn(Sup)
+  Timer.sleep(500)
+end
+"#;
+    for level in ["0", "2"] {
+        let (_temp, binary) = compile_project_at_level(main, &[("workers.mpl", workers)], level);
+        let stdout = run_with_timeout(&binary, 10);
+        let lines: Vec<_> = stdout.lines().collect();
+        for expected in [
+            "local work",
+            "local cleanup",
+            "imported work",
+            "imported cleanup",
+            "plain work 42",
+        ] {
+            assert_eq!(
+                lines.iter().filter(|&&line| line == expected).count(),
+                1,
+                "O{level}: {expected}: {stdout}"
+            );
+        }
+        for (work, cleanup) in [
+            ("local work", "local cleanup"),
+            ("imported work", "imported cleanup"),
+        ] {
+            assert!(
+                lines.iter().position(|&line| line == work)
+                    < lines.iter().position(|&line| line == cleanup),
+                "O{level}: {stdout}"
+            );
+        }
+        assert_eq!(lines.len(), 5, "O{level}: {stdout}");
+    }
 }
 
 /// A permanent child that panics after yielding must be restarted by its
