@@ -10,7 +10,7 @@ use crate::scalar::{Model, ModelError, Sort, Value};
 use crate::scalar_certificate::{
     self, BddNode, Certificate, CertificateError, FALSE, MAX_BDD_NODES, TRUE,
 };
-use crate::scalar_circuit::{Circuit, CircuitError, Gate};
+use crate::scalar_circuit::{Circuit, CircuitError, CircuitProfile, Gate};
 use mesh_common::work_control::{WorkControl, WorkStopped};
 use std::collections::HashMap;
 use std::fmt;
@@ -342,16 +342,34 @@ pub fn decide(model: &Model) -> std::result::Result<Decision, DecisionError> {
     decide_with_work(model, &WorkControl::cli())
 }
 
+pub fn decide_for_profile(
+    model: &Model,
+    profile: CircuitProfile,
+) -> std::result::Result<Decision, DecisionError> {
+    decide_for_profile_with_work(model, profile, &WorkControl::cli())
+}
+
 /// Run the same scalar decision with additional cooperative caller limits.
 /// A stopped decision establishes neither equivalence nor a counterexample.
 pub fn decide_with_work(
     model: &Model,
     work: &WorkControl<'_>,
 ) -> std::result::Result<Decision, DecisionError> {
-    let circuit = Circuit::build_with_work(model, work).map_err(|error| match error {
-        CircuitError::Stopped(stop) => DecisionError::Stopped(stop),
-        other => DecisionError::Circuit(other),
-    })?;
+    decide_for_profile_with_work(model, CircuitProfile::V3, work)
+}
+
+fn decide_for_profile_with_work(
+    model: &Model,
+    profile: CircuitProfile,
+    work: &WorkControl<'_>,
+) -> std::result::Result<Decision, DecisionError> {
+    let circuit =
+        Circuit::build_for_profile_with_work(model, profile, work).map_err(
+            |error| match error {
+                CircuitError::Stopped(stop) => DecisionError::Stopped(stop),
+                other => DecisionError::Circuit(other),
+            },
+        )?;
     let mut search = Search::new(MAX_SEARCH_STEPS, MAX_BDD_NODES, work);
     let mut gate_roots = Vec::new();
     gate_roots
@@ -404,10 +422,12 @@ pub fn decide_with_work(
     drop(search.memo);
     drop(search.frames);
     drop(search.results);
-    scalar_certificate::check_with_work(model, &cert, work).map_err(|error| match error {
-        CertificateError::Stopped(stop) => DecisionError::Stopped(stop),
-        other => DecisionError::Certificate(other),
-    })?;
+    scalar_certificate::check_for_profile_with_work(model, &cert, profile, work).map_err(
+        |error| match error {
+            CertificateError::Stopped(stop) => DecisionError::Stopped(stop),
+            other => DecisionError::Certificate(other),
+        },
+    )?;
     work.checkpoint()?;
     Ok(Decision::Equivalent(cert))
 }

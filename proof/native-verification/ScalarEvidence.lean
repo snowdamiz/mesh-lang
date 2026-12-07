@@ -497,6 +497,28 @@ theorem Expr.fallback_sound (allow : Expr w → Bool) (terms degree : Nat)
 
 end ModularPolynomial
 
+-- Scalar profile V3: the low two wires are zero, and higher wires copy
+-- source bit i-2. This proves the word identity for every width, including 64.
+theorem negativeThree_shift_bits (x : BitVec w) (i : Nat) (h : i < w) :
+    (x <<< (2 : Nat)).getLsbD i = (!decide (i < 2) && x.getLsbD (i - 2)) := by
+  rw [BitVec.getLsbD_shiftLeft]
+  simp only [h, decide_true, Bool.true_and]
+
+theorem negativeThree_mul (x : BitVec w) :
+    x - (x <<< (2 : Nat)) = x * -(3#w) := by
+  have hfour : (4#w : BitVec w) = 3#w + 1#w :=
+    (BitVec.ofNat_add_ofNat 3 1).symm
+  have hneg : (1#w : BitVec w) - 4#w = -(3#w) := by
+    have hsub : (4#w : BitVec w) - 1#w = 3#w := by
+      rw [hfour, BitVec.add_sub_cancel]
+    rw [← hsub, BitVec.neg_sub, BitVec.add_comm, ← BitVec.sub_eq_add_neg]
+  rw [BitVec.shiftLeft_eq_mul_twoPow]
+  have hpow : BitVec.twoPow w 2 = 4#w := by
+    apply BitVec.eq_of_toNat_eq
+    simp [BitVec.toNat_twoPow]
+  rw [hpow, ← hneg, BitVec.mul_sub, BitVec.mul_one]
+
+
 #print axioms cofactor_ordered
 #print axioms Shannon.sound
 #print axioms Gate.checked_sound
@@ -506,6 +528,8 @@ end ModularPolynomial
 #print axioms wordDisagreement_false
 #print axioms Circuit.word_equivalent
 #print axioms fullAdder_digit
+#print axioms negativeThree_shift_bits
+#print axioms negativeThree_mul
 #print axioms ModularPolynomial.eval_insertTerm
 #print axioms ModularPolynomial.eval_add
 #print axioms ModularPolynomial.eval_mul

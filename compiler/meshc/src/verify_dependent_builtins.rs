@@ -7,7 +7,6 @@ use mesh_verify_core::dependent::{
     InductiveFamily, Limits, Node, Primitive,
 };
 use mesh_verify_core::{
-    replay::EVIDENCE_VERSION,
     scalar::{Model, MODEL_VERSION},
     scalar_certificate::{BddNode, Certificate, MAX_BDD_NODES, MAX_GATE_ROOTS},
 };
@@ -1746,6 +1745,8 @@ fn int_le(a: Expr, b: Expr, result: bool) -> Result<Expr> {
 // The small model is canonical JSON; the large certificate is a packed
 // sequence of (var, low, high) u32 triples followed by u32 gate roots.
 // There is no padding, optional field, compression or trailing data.
+// Dependent profile V2 embeds scalar V2 evidence, independent of standalone issuance.
+const LIBRARY_SCALAR_EVIDENCE_VERSION: u32 = 2;
 const LIBRARY_SCALAR_MAGIC: &[u8; 8] = b"MESHSB01";
 const LIBRARY_SCALAR_HEADER_BYTES: usize = 28;
 const MAX_LIBRARY_SCALAR_BYTES: usize = 4 * 1024 * 1024;
@@ -1783,7 +1784,7 @@ fn decode_scalar_evidence(bytes: &[u8]) -> Result<StoredScalarEvidence> {
         .get(..LIBRARY_SCALAR_HEADER_BYTES)
         .ok_or_else(|| invalid.clone())?;
     if &header[..8] != LIBRARY_SCALAR_MAGIC
-        || scalar_word(&header[8..12]) != EVIDENCE_VERSION
+        || scalar_word(&header[8..12]) != LIBRARY_SCALAR_EVIDENCE_VERSION
         || scalar_word(&header[12..16]) != MODEL_VERSION
     {
         return Err(invalid);
@@ -2091,7 +2092,7 @@ mod tests {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(LIBRARY_SCALAR_MAGIC);
         for word in [
-            EVIDENCE_VERSION,
+            LIBRARY_SCALAR_EVIDENCE_VERSION,
             MODEL_VERSION,
             model.len() as u32,
             certificate.nodes.len() as u32,
@@ -2117,8 +2118,11 @@ mod tests {
 
         let proposition = (fixture.proposition)()?;
         let model = scalar_obligation(&proposition)?;
-        let Decision::Equivalent(certificate) =
-            scalar_decision::decide(&model).map_err(|_| CheckError::InvalidScalarCertificate)?
+        let Decision::Equivalent(certificate) = scalar_decision::decide_for_profile(
+            &model,
+            mesh_verify_core::scalar_circuit::CircuitProfile::V2,
+        )
+        .map_err(|_| CheckError::InvalidScalarCertificate)?
         else {
             return Err(CheckError::InvalidScalarCertificate);
         };
@@ -2166,7 +2170,7 @@ mod tests {
     fn signed_scalar_loader_rejects_stale_and_malformed_data() -> Result<()> {
         for (offset, wrong_version) in [
             (0, 0), // magic/transport version
-            (8, EVIDENCE_VERSION - 1),
+            (8, LIBRARY_SCALAR_EVIDENCE_VERSION - 1),
             (12, MODEL_VERSION - 1),
         ] {
             let mut stale = INT_LE_REVERSAL_BYTES.to_vec();

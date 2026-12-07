@@ -182,9 +182,12 @@ pub(crate) fn replay_error(error: impl std::fmt::Display) -> EncodingError {
 
 pub(crate) fn check_independent(artifact: &NativeArtifact) -> Result<(), EncodingError> {
     match artifact {
-        NativeArtifact::Scalar(artifact) => {
-            scalar_independent::check(&artifact.model, &artifact.certificate).map_err(replay_error)
-        }
+        NativeArtifact::Scalar(artifact) => scalar_independent::check_for_profile(
+            &artifact.model,
+            &artifact.certificate,
+            artifact.circuit_profile().map_err(replay_error)?,
+        )
+        .map_err(replay_error),
         NativeArtifact::Proof(artifact) => check_independent_proof(&artifact.declarations),
         NativeArtifact::List(artifact) => {
             check_independent_list(&artifact.definitions, &artifact.goal, &artifact.evidence)

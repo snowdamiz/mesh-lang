@@ -5,7 +5,7 @@
 //! gate's Boolean relation by synchronized Shannon decomposition.
 
 use crate::scalar::Model;
-use crate::scalar_circuit::{Circuit, CircuitError, Gate, MAX_GATES};
+use crate::scalar_circuit::{Circuit, CircuitError, CircuitProfile, Gate, MAX_GATES};
 use mesh_common::work_control::{WorkControl, WorkStopped};
 use serde::{de, Deserialize, Deserializer, Serialize};
 use std::{collections::HashSet, fmt, marker::PhantomData};
@@ -367,18 +367,38 @@ pub fn check(model: &Model, cert: &Certificate) -> Result<(), CertificateError> 
     check_with_work(model, cert, &WorkControl::cli())
 }
 
+pub fn check_for_profile(
+    model: &Model,
+    cert: &Certificate,
+    profile: CircuitProfile,
+) -> Result<(), CertificateError> {
+    check_for_profile_with_work(model, cert, profile, &WorkControl::cli())
+}
+
 pub(crate) fn check_with_work(
     model: &Model,
     cert: &Certificate,
     work: &WorkControl<'_>,
 ) -> Result<(), CertificateError> {
+    check_for_profile_with_work(model, cert, CircuitProfile::V3, work)
+}
+
+pub(crate) fn check_for_profile_with_work(
+    model: &Model,
+    cert: &Certificate,
+    profile: CircuitProfile,
+    work: &WorkControl<'_>,
+) -> Result<(), CertificateError> {
     work.checkpoint()?;
     limit("BDD nodes", cert.nodes.len(), MAX_BDD_NODES)?;
     limit("gate roots", cert.gate_roots.len(), MAX_GATE_ROOTS)?;
-    let circuit = Circuit::build_with_work(model, work).map_err(|error| match error {
-        CircuitError::Stopped(stop) => CertificateError::Stopped(stop),
-        other => CertificateError::Circuit(other),
-    })?;
+    let circuit =
+        Circuit::build_for_profile_with_work(model, profile, work).map_err(
+            |error| match error {
+                CircuitError::Stopped(stop) => CertificateError::Stopped(stop),
+                other => CertificateError::Circuit(other),
+            },
+        )?;
     check_circuit(&circuit, cert, &mut Fuel(MAX_CHECK_STEPS, work))?;
     work.checkpoint()?;
     Ok(())

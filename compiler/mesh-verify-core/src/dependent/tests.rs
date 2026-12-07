@@ -2324,9 +2324,11 @@ fn scalar_budget() -> Budget {
 }
 
 fn scalar_cert(env: &CheckedEnv, proposition: &Expr) -> Arc<scalar_certificate::Certificate> {
-    use crate::scalar_decision::{decide, Decision};
+    use crate::scalar_decision::{decide_for_profile, Decision};
     let model = env.scalar_obligation(proposition, &mut budget()).unwrap();
-    let Decision::Equivalent(certificate) = decide(&model).unwrap() else {
+    let Decision::Equivalent(certificate) =
+        decide_for_profile(&model, crate::scalar_circuit::CircuitProfile::V2).unwrap()
+    else {
         panic!("expected a scalar tautology");
     };
     Arc::new(certificate)
@@ -3279,7 +3281,10 @@ fn scalar_reconstruction_resource_error_is_not_invalid_evidence() {
         .scalar_obligation(&proposition, &mut budget())
         .unwrap();
     assert!(matches!(
-        crate::scalar_circuit::Circuit::build(&model),
+        crate::scalar_circuit::Circuit::build_for_profile(
+            &model,
+            crate::scalar_circuit::CircuitProfile::V2
+        ),
         Err(crate::scalar_circuit::CircuitError::LimitExceeded {
             resource: "gates",
             ..
