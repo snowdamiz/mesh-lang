@@ -1092,8 +1092,12 @@ For small, successfully type-checked sources, the compiler also runs
 source-only build declaration checks for clustered route counts and duplicate
 `@export` symbols. A bounded diagnostic worker checks captured project inputs
 in a separate process. The worker can check the original project frontend and
-ordinary proof-free executable preparation before emission. If exactly one
-root-owned test file is open and captured, the worker can check that test's
+ordinary proof-free executable preparation before emission. With the
+native build backend, the worker can also check supported closed,
+first-order embedded theorems in the original project. Imported,
+dependent, and other unsupported embedded proof forms remain deferred.
+If exactly one root-owned test file is open and captured, the worker can
+check that test's
 frontend without replacing original project diagnostics. The worker can
 also check ordinary proof-free test preparation for a default entrypoint.
 Tests with support fragments, nondefault entrypoints, or other unsupported
