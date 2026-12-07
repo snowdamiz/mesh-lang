@@ -536,7 +536,7 @@ catalog! {
     InvalidLetPattern = E0054 "invalid-let-pattern" Error {
         title: "invalid destructuring pattern",
         summary: "A `let` pattern could fail to match, or uses a form `let` cannot bind.",
-        repair: "Bind only lowercase names, `_`, tuples, and struct patterns in `let`; match a value that may not fit with `case`.",
+        repair: "Bind names that do not start with an uppercase letter, `_`, tuples, and struct patterns in `let`; match a value that may not fit with `case`.",
         topic: "pattern-matching",
         example: (
             "fn main() do\n  let (1, b) = (1, 2)\n  println(\"#{b}\")\nend\n",

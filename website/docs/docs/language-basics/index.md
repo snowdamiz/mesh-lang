@@ -672,11 +672,11 @@ Supported patterns:
 | Pattern | Meaning |
 |---------|---------|
 | `_` | Match anything without binding it |
-| `name` | Match anything and bind it (a lowercase name) |
+| `name` | Match anything and bind it (an identifier that does not start with an uppercase code point, for example `name`, `四季`, or `_private`) |
 | `42`, `-1`, `"ok"`, `:ok`, `true`, `nil` | Literal pattern |
 | `(left, right)` | Tuple pattern |
 | `Point { x: 0, y }`, `Geo.Point { x }` | Struct pattern: `field: pattern` matches a field, a field alone binds it, and fields left out match anything |
-| `Some(value)`, `Result.Ok(value)`, `None` | Constructor pattern; an uppercase name is always a constructor, and an unknown one is an error. In a case or match arm with `->`, a bare payload-bearing constructor such as `Some` ignores all payload fields. |
+| `Some(value)`, `Result.Ok(value)`, `None` | Constructor pattern; a name starting with an uppercase code point is always a constructor, and an unknown one is an error. In a case or match arm with `->`, a bare payload-bearing constructor such as `Some` ignores all payload fields. |
 | `head :: tail` | Match a non-empty list as its head and tail |
 | `[]`, `[first, second]` | Match a list of exactly that length, element by element |
 | `left \| right` | Or-pattern; both sides must bind the same names |
