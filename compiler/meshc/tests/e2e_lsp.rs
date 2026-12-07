@@ -1996,6 +1996,9 @@ fn lsp_selected_test_worker_reports_written_source_independently() {
     let saved =
         "from Tests.Helpers import count\n\ntest(\"count\") do\n  assert_eq(count(), 1)\nend\n";
     let written = "from Tests.Helpers import count\n\ntest(\"count\") do\n  assert_eq(count(), \"one\")\nend\n";
+    let collision = format!(
+        "{saved}\n@export(\"echo_bytes\")\npub fn first(request :: Bytes) -> Bytes ! String do\n  Ok(request)\nend\n@export(\"echo_bytes\")\npub fn second(request :: Bytes) -> Bytes ! String do\n  Ok(request)\nend\n"
+    );
     let files = [
         ("mesh.toml", manifest.as_str()),
         ("main.mpl", main),
@@ -2039,7 +2042,7 @@ fn lsp_selected_test_worker_reports_written_source_independently() {
     session.request("initialize", json!({"capabilities": {}}));
     session.notify("initialized", json!({}));
     let mut generation = 0;
-    let mut terminal = |session: &mut LspSession, state: &str| {
+    let mut terminal = |session: &mut LspSession, expected_coverage: &str| {
         let notice = session.recv_matching("selected frontend terminal notice", |message| {
             message["method"] == "window/logMessage"
                 && message["params"]["message"]
@@ -2053,7 +2056,7 @@ fn lsp_selected_test_worker_reports_written_source_independently() {
         assert_eq!(Path::new(reported_root), root);
         assert!(current > generation);
         generation = current;
-        assert_eq!(coverage, format!("Deep diagnostics incomplete: frozen selected-test frontend {state} and inputs revalidated; original findings retained independently. Selected-test build preparation, MIR and native proof checks not run."));
+        assert_eq!(coverage, expected_coverage);
     };
     let last = |session: &mut LspSession, target: &str, version: Option<i32>| {
         let mut result = None;
@@ -2076,7 +2079,7 @@ fn lsp_selected_test_worker_reports_written_source_independently() {
         "textDocument/didOpen",
         json!({"textDocument": {"uri": uri, "languageId": "mesh", "version": 1, "text": written}}),
     );
-    terminal(&mut session, "blocked by source diagnostics");
+    terminal(&mut session, "Deep diagnostics incomplete: frozen selected-test frontend blocked by source diagnostics and inputs revalidated; original findings retained independently. Selected-test build preparation, MIR and native proof checks not run.");
     let diagnostics = last(&mut session, &uri, Some(1));
     assert_eq!(a2_codes(&diagnostics), [finding.code().id()]);
     assert_eq!(diagnostics[0]["range"], range);
@@ -2087,8 +2090,41 @@ fn lsp_selected_test_worker_reports_written_source_independently() {
         "textDocument/didChange",
         json!({"textDocument": {"uri": uri, "version": 2}, "contentChanges": [{"text": saved}]}),
     );
-    terminal(&mut session, "checked");
+    let prepared = "Deep diagnostics incomplete: frozen selected-test frontend and ordinary proof-free executable source preparation checked and inputs revalidated; original findings retained independently. Native proof checks, emission/link and test execution not run.";
+    terminal(&mut session, prepared);
     assert!(last(&mut session, &uri, Some(2)).is_empty());
+    assert_eq!(last(&mut session, &main_uri, None), original);
+
+    // Both exported functions are individually valid, but their shared symbol
+    // is diagnosed by the pre-emission declaration owner. The test header
+    // transformation changes generated offsets before both declarations.
+    session.notify(
+        "textDocument/didChange",
+        json!({"textDocument": {"uri": uri, "version": 3}, "contentChanges": [{"text": collision}]}),
+    );
+    terminal(&mut session, "Deep diagnostics incomplete: frozen selected-test frontend checked and ordinary proof-free executable source preparation blocked by source diagnostics; inputs revalidated and original findings retained independently. Native proof checks, emission/link and test execution not run.");
+    let diagnostics = last(&mut session, &uri, Some(3));
+    assert_eq!(a2_codes(&diagnostics), ["E0108"]);
+    assert_eq!(
+        diagnostics[0]["range"]["start"],
+        json!({"line": 10, "character": 0})
+    );
+    assert_eq!(
+        diagnostics[0]["relatedInformation"][0]["location"]["uri"],
+        uri
+    );
+    assert_eq!(
+        diagnostics[0]["relatedInformation"][0]["location"]["range"]["start"],
+        json!({"line": 6, "character": 0})
+    );
+    assert_eq!(last(&mut session, &main_uri, None), original);
+
+    session.notify(
+        "textDocument/didChange",
+        json!({"textDocument": {"uri": uri, "version": 4}, "contentChanges": [{"text": saved}]}),
+    );
+    terminal(&mut session, prepared);
+    assert!(last(&mut session, &uri, Some(4)).is_empty());
     assert_eq!(last(&mut session, &main_uri, None), original);
     assert_eq!(
         session.request_without_params("shutdown")["result"],

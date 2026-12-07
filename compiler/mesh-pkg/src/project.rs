@@ -161,16 +161,28 @@ pub(crate) fn discover_test_view_with_work(
     root: &Path,
     selected: &Path,
     work: &WorkControl<'_>,
-) -> Result<(Vec<PathBuf>, bool), DiscoveryError<Diagnostic>> {
-    let mut found = false;
-    let files = discover_frontend_files(root, true, Some((selected, &mut found)), work)?;
-    Ok((files, found))
+) -> Result<Option<(Vec<PathBuf>, bool)>, DiscoveryError<Diagnostic>> {
+    let mut selection = TestViewDiscovery {
+        path: selected,
+        found: false,
+        has_support_fragments: false,
+    };
+    let files = discover_frontend_files(root, true, Some(&mut selection), work)?;
+    Ok(selection
+        .found
+        .then_some((files, selection.has_support_fragments)))
+}
+
+struct TestViewDiscovery<'a> {
+    path: &'a Path,
+    found: bool,
+    has_support_fragments: bool,
 }
 
 fn discover_frontend_files(
     root: &Path,
     include_test_helpers: bool,
-    mut selected_test: Option<(&Path, &mut bool)>,
+    mut selected_test: Option<&mut TestViewDiscovery<'_>>,
     work: &WorkControl<'_>,
 ) -> Result<Vec<PathBuf>, DiscoveryError<Diagnostic>> {
     let mut files = Vec::new();
@@ -194,7 +206,7 @@ fn discover_recursive(
     dir: &Path,
     files: &mut Vec<PathBuf>,
     include_test_helpers: bool,
-    selected_test: &mut Option<(&Path, &mut bool)>,
+    selected_test: &mut Option<&mut TestViewDiscovery<'_>>,
     work: &WorkControl<'_>,
 ) -> Result<(), DiscoveryError<Diagnostic>> {
     work.charge(1)?;
@@ -252,14 +264,17 @@ fn discover_recursive(
         {
             // Test DSL files and support fragments belong only to `meshc test`.
             if name_str.ends_with(".test.mpl") {
-                if let Some((selected, found)) = selected_test {
-                    if entry_path.strip_prefix(root).ok() == Some(*selected) {
-                        **found = true;
+                if let Some(selection) = selected_test {
+                    if entry_path.strip_prefix(root).ok() == Some(selection.path) {
+                        selection.found = true;
                     }
                 }
                 continue;
             }
             if name_str.ends_with(".test-support.mpl") {
+                if let Some(selection) = selected_test {
+                    selection.has_support_fragments = true;
+                }
                 continue;
             }
             // Store path relative to root

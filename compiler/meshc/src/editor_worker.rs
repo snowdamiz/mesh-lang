@@ -1,6 +1,6 @@
 //! Private one-shot original-project diagnostics. The parent owns
 //! revalidation and publication; ordinary proof-free preparation and the
-//! independently captured selected-test frontend and ordinary standalone native
+//! independently captured ordinary selected-test preparation and standalone native
 //! laws are diagnostic-only continuations.
 
 mod process;
@@ -13,9 +13,8 @@ use mesh_diagnostics::{
     Code, Diagnostic, Severity, SourceFile,
 };
 use mesh_pkg::frontend::{
-    check_frozen_worker_original, check_frozen_worker_selected_test,
-    register_frozen_worker_original, WorkerOriginalFrontend, WorkerOriginalRegistration,
-    WorkerSelectedTestFrontend,
+    check_frozen_worker_original, register_frozen_worker_original, WorkerOriginalFrontend,
+    WorkerOriginalRegistration,
 };
 use mesh_pkg::project::snapshot::{CaptureError, FrozenBundle, FrozenBundleError, FrozenProject};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -29,10 +28,10 @@ use std::{
     time::Instant,
 };
 
-use crate::proof_free_preparation::{self, OriginalObservation, Status};
+use crate::proof_free_preparation::{self, OriginalObservation, SelectedObservation, Status};
 use crate::verify::{diagnose_frozen_worker_original_laws, FrozenLawCollectError, FrozenLawStage};
 
-const PROTOCOL: u32 = 5;
+const PROTOCOL: u32 = 6;
 // The existing scheduler's whole-job allowance, not a new admission budget.
 const MAX_GRANT: usize = 512 * 1024;
 
@@ -50,7 +49,7 @@ pub(crate) enum Stage {
     RegisterOriginal,
     CheckOriginalFrontend,
     CheckOriginalAndPrepareOrdinary,
-    CheckOriginalAndSelectedFrontend,
+    CheckOriginalAndSelectedOrdinary,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,7 +73,7 @@ struct WorkerReply {
     identity: Identity,
     charged: u32,
     status: WorkerStatus,
-    selected: Option<SelectedFrontendOutcome<WireDiagnostic>>,
+    selected: Option<SelectedTestOutcome<WireDiagnostic>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     native_laws: Option<NativeLawOutcome<WireDiagnostic>>,
 }
@@ -97,9 +96,12 @@ enum WorkerStatus {
 /// Independent diagnostic-only result for the test membership in the request.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum SelectedFrontendOutcome<D> {
-    Finished(Vec<D>),
+pub(crate) enum SelectedTestOutcome<D> {
     Blocked(Vec<D>),
+    Preparation {
+        frontend: Vec<D>,
+        preparation: PreparationOutcome<D>,
+    },
     Deferred(DeferredReason),
 }
 
@@ -113,7 +115,7 @@ pub(crate) enum NativeLawOutcome<D> {
     Deferred(DeferredReason),
 }
 
-/// Stage terminal only, never overall PrepareProject completion. A deferred
+/// Stage terminal only, never overall project or test completion. A deferred
 /// continuation carries no diagnostics and cannot erase frontend findings.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -145,7 +147,7 @@ impl Stage {
     fn admits_native_laws(self, frozen: &FrozenProject) -> bool {
         matches!(
             self,
-            Self::CheckOriginalAndPrepareOrdinary | Self::CheckOriginalAndSelectedFrontend
+            Self::CheckOriginalAndPrepareOrdinary | Self::CheckOriginalAndSelectedOrdinary
         ) && !frozen.laws().paths.is_empty()
             && frozen.pending().is_empty()
     }
@@ -168,11 +170,11 @@ impl WorkerStatus {
                 stage,
                 Stage::CheckOriginalFrontend
                     | Stage::CheckOriginalAndPrepareOrdinary
-                    | Stage::CheckOriginalAndSelectedFrontend
+                    | Stage::CheckOriginalAndSelectedOrdinary
             ),
             Self::OriginalPreparation { .. } => matches!(
                 stage,
-                Stage::CheckOriginalAndPrepareOrdinary | Stage::CheckOriginalAndSelectedFrontend
+                Stage::CheckOriginalAndPrepareOrdinary | Stage::CheckOriginalAndSelectedOrdinary
             ),
             Self::Deferred(_) | Self::Stopped(_) => true,
         }
@@ -357,7 +359,7 @@ pub(crate) enum WorkerObservation {
 #[derive(Debug, PartialEq)]
 pub(crate) struct WorkerResult {
     pub(crate) original: WorkerObservation,
-    pub(crate) selected: Option<SelectedFrontendOutcome<Diagnostic>>,
+    pub(crate) selected: Option<SelectedTestOutcome<Diagnostic>>,
     pub(crate) native_laws: Option<NativeLawOutcome<Diagnostic>>,
 }
 
@@ -424,7 +426,7 @@ impl<'p, 'w, 'c> WorkerAttempt<'p, 'w, 'c> {
         if work.remaining_allowance().is_none() {
             return Err(AttemptError::UncontrolledWork);
         }
-        if (stage == Stage::CheckOriginalAndSelectedFrontend) != frozen.test().is_some() {
+        if (stage == Stage::CheckOriginalAndSelectedOrdinary) != frozen.test().is_some() {
             return Err(AttemptError::FrozenInput);
         }
         let bundle = frozen.to_bundle(work)?;
@@ -495,7 +497,7 @@ impl<'p, 'w, 'c> WorkerAttempt<'p, 'w, 'c> {
             if self.identity != reply.identity || !reply.status.matches_stage(self.identity.stage) {
                 return Err(AttemptError::IdentityMismatch);
             }
-            let expects_selected = self.identity.stage == Stage::CheckOriginalAndSelectedFrontend;
+            let expects_selected = self.identity.stage == Stage::CheckOriginalAndSelectedOrdinary;
             if reply.selected.is_some() && !expects_selected
                 || expects_selected
                     && reply.selected.is_none()
@@ -599,16 +601,22 @@ impl<'p, 'w, 'c> WorkerAttempt<'p, 'w, 'c> {
 
     fn restore_selected(
         &self,
-        outcome: SelectedFrontendOutcome<WireDiagnostic>,
-    ) -> Result<SelectedFrontendOutcome<Diagnostic>, AttemptError> {
-        use SelectedFrontendOutcome::*;
+        outcome: SelectedTestOutcome<WireDiagnostic>,
+    ) -> Result<SelectedTestOutcome<Diagnostic>, AttemptError> {
+        use SelectedTestOutcome::*;
         Ok(match outcome {
-            Finished(values) => match self.restore_diagnostics(values, false)? {
-                Some(diagnostics) => Finished(diagnostics),
-                None => Deferred(DeferredReason::DiagnosticUnavailable),
-            },
             Blocked(values) => match self.restore_diagnostics(values, true)? {
                 Some(diagnostics) => Blocked(diagnostics),
+                None => Deferred(DeferredReason::DiagnosticUnavailable),
+            },
+            Preparation {
+                frontend,
+                preparation,
+            } => match self.restore_diagnostics(frontend, false)? {
+                Some(frontend) => Preparation {
+                    frontend,
+                    preparation: self.restore_preparation(preparation)?,
+                },
                 None => Deferred(DeferredReason::DiagnosticUnavailable),
             },
             Deferred(reason) => Deferred(reason),
@@ -748,16 +756,7 @@ fn project_original(
                     DeferredReason::DiagnosticUnavailable,
                 ));
             };
-            let preparation = match preparation.status {
-                Status::Deferred(reason) => PreparationOutcome::Deferred(reason),
-                status => match project_diagnostics(preparation.diagnostics, sources, work)? {
-                    Some(values) if status == Status::BlockedBySource => {
-                        PreparationOutcome::Blocked(values)
-                    }
-                    Some(values) => PreparationOutcome::Prepared(values),
-                    None => PreparationOutcome::DiagnosticUnavailable,
-                },
-            };
+            let preparation = project_preparation(preparation, sources, work)?;
             WorkerStatus::OriginalPreparation {
                 frontend,
                 preparation,
@@ -766,32 +765,48 @@ fn project_original(
     })
 }
 
-fn project_selected(
-    observation: WorkerSelectedTestFrontend,
+fn project_preparation(
+    preparation: proof_free_preparation::Observation,
     sources: &SourceTable,
     work: &WorkControl<'_>,
-) -> Result<SelectedFrontendOutcome<WireDiagnostic>, WorkStopped> {
-    use SelectedFrontendOutcome::*;
-    Ok(match observation {
-        WorkerSelectedTestFrontend::Finished(diagnostics) => {
-            match project_diagnostics(diagnostics, sources, work)? {
-                Some(values) => Finished(values),
-                None => Deferred(DeferredReason::DiagnosticUnavailable),
+) -> Result<PreparationOutcome<WireDiagnostic>, WorkStopped> {
+    Ok(match preparation.status {
+        Status::Deferred(reason) => PreparationOutcome::Deferred(reason),
+        status => match project_diagnostics(preparation.diagnostics, sources, work)? {
+            Some(values) if status == Status::BlockedBySource => {
+                PreparationOutcome::Blocked(values)
             }
-        }
-        WorkerSelectedTestFrontend::BlockedBySource(diagnostics) => {
+            Some(values) => PreparationOutcome::Prepared(values),
+            None => PreparationOutcome::DiagnosticUnavailable,
+        },
+    })
+}
+
+fn project_selected(
+    observation: SelectedObservation,
+    sources: &SourceTable,
+    work: &WorkControl<'_>,
+) -> Result<SelectedTestOutcome<WireDiagnostic>, WorkStopped> {
+    use SelectedTestOutcome::*;
+    Ok(match observation {
+        SelectedObservation::FrontendFinished {
+            diagnostics,
+            preparation,
+        } => match project_diagnostics(diagnostics, sources, work)? {
+            Some(frontend) => Preparation {
+                frontend,
+                preparation: project_preparation(preparation, sources, work)?,
+            },
+            None => Deferred(DeferredReason::DiagnosticUnavailable),
+        },
+        SelectedObservation::FrontendBlocked(diagnostics) => {
             match project_diagnostics(diagnostics, sources, work)? {
                 Some(values) => Blocked(values),
                 None => Deferred(DeferredReason::DiagnosticUnavailable),
             }
         }
-        WorkerSelectedTestFrontend::DeferredUncontrolledWork => {
-            Deferred(DeferredReason::UncontrolledWork)
-        }
-        WorkerSelectedTestFrontend::DeferredTestNotCaptured => {
-            Deferred(DeferredReason::FrozenInput)
-        }
-        WorkerSelectedTestFrontend::Stopped(reason) => return Err(reason),
+        SelectedObservation::FrontendUncontrolled => Deferred(DeferredReason::UncontrolledWork),
+        SelectedObservation::TestNotCaptured => Deferred(DeferredReason::FrozenInput),
     })
 }
 
@@ -907,7 +922,7 @@ fn run_once(
                 ))
             }
         };
-        if (identity.stage == Stage::CheckOriginalAndSelectedFrontend) != frozen.test().is_some() {
+        if (identity.stage == Stage::CheckOriginalAndSelectedOrdinary) != frozen.test().is_some() {
             return Ok((
                 WorkerStatus::Deferred(DeferredReason::FrozenInput),
                 None,
@@ -940,7 +955,7 @@ fn run_once(
                 }
                 WorkerOriginalFrontend::Stopped(reason) => return Err(reason),
             },
-            Stage::CheckOriginalAndPrepareOrdinary | Stage::CheckOriginalAndSelectedFrontend => {
+            Stage::CheckOriginalAndPrepareOrdinary | Stage::CheckOriginalAndSelectedOrdinary => {
                 project_original(
                     proof_free_preparation::prepare_original(&frozen, &work)?,
                     &sources,
@@ -948,9 +963,9 @@ fn run_once(
                 )?
             }
         };
-        let selected = if identity.stage == Stage::CheckOriginalAndSelectedFrontend {
+        let selected = if identity.stage == Stage::CheckOriginalAndSelectedOrdinary {
             Some(project_selected(
-                check_frozen_worker_selected_test(&frozen, &work),
+                proof_free_preparation::prepare_selected(&frozen, &work)?,
                 &sources,
                 &work,
             )?)
@@ -1002,15 +1017,37 @@ fn run_once(
                     return Ok(payload);
                 }
             }
+            if let Some(SelectedTestOutcome::Preparation { preparation, .. }) = &mut reply.selected
+            {
+                if matches!(
+                    preparation,
+                    PreparationOutcome::Prepared(_) | PreparationOutcome::Blocked(_)
+                ) {
+                    // If only the extra preparation findings do not fit, keep
+                    // both frontend groups under the same charged reply limit.
+                    match work.charge(limit) {
+                        Ok(()) => *preparation = PreparationOutcome::DiagnosticUnavailable,
+                        Err(reason) => {
+                            reply.status = WorkerStatus::Stopped(reason.into());
+                            reply.selected = None;
+                            reply.native_laws = None;
+                        }
+                    }
+                    reply.charged = grant.get() - work.remaining_allowance().unwrap() as u32;
+                    if let Ok(payload) = Payload::encode(&reply, limit) {
+                        return Ok(payload);
+                    }
+                }
+            }
             if matches!(
                 reply.selected,
-                Some(SelectedFrontendOutcome::Finished(_) | SelectedFrontendOutcome::Blocked(_))
+                Some(SelectedTestOutcome::Blocked(_) | SelectedTestOutcome::Preparation { .. })
             ) {
                 // Selected projection must not crowd out the original result.
                 // A stopped job still has no publication eligibility.
                 match work.charge(limit) {
                     Ok(()) => {
-                        reply.selected = Some(SelectedFrontendOutcome::Deferred(
+                        reply.selected = Some(SelectedTestOutcome::Deferred(
                             DeferredReason::DiagnosticUnavailable,
                         ))
                     }

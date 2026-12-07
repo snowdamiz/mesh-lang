@@ -47,6 +47,7 @@ struct BundlePackage {
 struct BundleTest {
     path: PathBuf,
     modules: Vec<PathBuf>,
+    has_support_fragments: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -161,9 +162,11 @@ impl FrozenProject {
             .test
             .as_ref()
             .map(|test| {
+                work.charge(1)?;
                 Ok::<_, FrozenBundleError>(BundleTest {
                     path: copy_path(&test.path, work)?,
                     modules: copy_paths(&test.modules, work)?,
+                    has_support_fragments: test.has_support_fragments,
                 })
             })
             .transpose()?;
@@ -339,6 +342,7 @@ impl FrozenProject {
         }
         let test = test
             .map(|test| {
+                work.charge(1)?;
                 relative(&test.path, work)?;
                 relative_paths(&test.modules, work)?;
                 if !test
@@ -361,6 +365,7 @@ impl FrozenProject {
                 Ok(FrozenTest {
                     path: test.path,
                     modules: test.modules,
+                    has_support_fragments: test.has_support_fragments,
                 })
             })
             .transpose()?;

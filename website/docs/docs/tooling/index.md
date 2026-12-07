@@ -1094,7 +1094,10 @@ source-only build declaration checks for clustered route counts and duplicate
 in a separate process. The worker can check the original project frontend and
 ordinary proof-free executable preparation before emission. If exactly one
 root-owned test file is open and captured, the worker can check that test's
-frontend without replacing original project diagnostics.
+frontend without replacing original project diagnostics. The worker can
+also check ordinary proof-free test preparation for a default entrypoint.
+Tests with support fragments, nondefault entrypoints, or other unsupported
+inputs remain partially checked.
 
 VS Code attaches the server to `.law` files using language ID `mesh-law`,
 including unsaved buffers. The server checks written law syntax. The worker

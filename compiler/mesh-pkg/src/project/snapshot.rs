@@ -281,6 +281,7 @@ pub struct FrozenProject {
 pub struct FrozenTest {
     path: PathBuf,
     modules: Vec<PathBuf>,
+    has_support_fragments: bool,
 }
 
 impl FrozenTest {
@@ -289,6 +290,11 @@ impl FrozenTest {
     }
     pub fn modules(&self) -> &[PathBuf] {
         &self.modules
+    }
+    /// The same selected discovery walk encountered support fragments, which
+    /// the TestFile frontend does not merge. Revalidation compares this flag.
+    pub fn has_support_fragments(&self) -> bool {
+        self.has_support_fragments
     }
 }
 
@@ -374,10 +380,11 @@ impl FrozenProject {
         }
 
         let test = if let Some(selected) = selected_test {
-            let (test_modules, found) = super::discover_test_view_with_work(&root, selected, work)?;
-            if !found {
+            let Some((test_modules, has_support_fragments)) =
+                super::discover_test_view_with_work(&root, selected, work)?
+            else {
                 return Err(CaptureError::Deferred("selected saved TestFile membership"));
-            }
+            };
             for path in &test_modules {
                 work.charge(1)?;
                 let absolute = root.join(path);
@@ -390,6 +397,7 @@ impl FrozenProject {
             Some(FrozenTest {
                 path: selected.to_path_buf(),
                 modules: test_modules,
+                has_support_fragments,
             })
         } else {
             None

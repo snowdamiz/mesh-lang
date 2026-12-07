@@ -1,4 +1,4 @@
-//! Original-project source preparation for the isolated diagnostic child.
+//! Ordinary original and selected-test source preparation for the isolated child.
 //! This owner has no transport, publication, proof or emission entry point.
 
 use std::collections::HashMap;
@@ -7,7 +7,10 @@ use mesh_codegen::mir::MirSourceId;
 use mesh_common::work_control::{WorkControl, WorkStopped};
 use mesh_diagnostics::Diagnostic;
 use mesh_parser::SyntaxKind;
-use mesh_pkg::frontend::{self, Analysis, WorkerOriginalAnalysisError};
+use mesh_pkg::frontend::{
+    self, Analysis, WorkerOriginalAnalysisError, WorkerSelectedTestAnalysisError,
+};
+use mesh_pkg::manifest::DEFAULT_ENTRYPOINT;
 use mesh_pkg::project::snapshot::FrozenProject;
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +28,7 @@ pub(crate) enum DeferredReason {
     AmbiguousArtifactIntent,
     StandaloneLawInputs,
     SelectedTest,
+    SelectedTestStaging,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -49,6 +53,16 @@ pub(crate) struct Observation {
 pub(crate) enum OriginalObservation {
     FrontendBlocked(Vec<Diagnostic>),
     FrontendUncontrolled,
+    FrontendFinished {
+        diagnostics: Vec<Diagnostic>,
+        preparation: Observation,
+    },
+}
+
+pub(crate) enum SelectedObservation {
+    FrontendBlocked(Vec<Diagnostic>),
+    FrontendUncontrolled,
+    TestNotCaptured,
     FrontendFinished {
         diagnostics: Vec<Diagnostic>,
         preparation: Observation,
@@ -119,16 +133,123 @@ fn prepare_with_intent(
         return Ok(OriginalObservation::FrontendBlocked(frontend.diagnostics));
     }
     let preparation = observe(work, |diagnostics| {
-        let analysis = frontend
+        let mut analysis = frontend
             .analysis
             .ok_or(DeferredReason::AnalysisUnavailable)?;
         let artifact = artifact_intent(&analysis)?;
-        prepare_checked(analysis, artifact, work, diagnostics)
+        prepare_checked(&mut analysis, artifact, work, diagnostics)
     })?;
     Ok(OriginalObservation::FrontendFinished {
         diagnostics: frontend.diagnostics,
         preparation,
     })
+}
+
+/// The selected frontend has already relocated its findings. Retain its
+/// generated analysis for preparation and relocate only the new diagnostics.
+pub(crate) fn prepare_selected(
+    frozen: &FrozenProject,
+    work: &WorkControl<'_>,
+) -> Result<SelectedObservation, WorkStopped> {
+    let frontend = match frontend::analyze_frozen_worker_selected_test(frozen, work) {
+        Ok(frontend) => frontend,
+        Err(WorkerSelectedTestAnalysisError::DeferredUncontrolledWork) => {
+            return Ok(SelectedObservation::FrontendUncontrolled);
+        }
+        Err(WorkerSelectedTestAnalysisError::DeferredTestNotCaptured) => {
+            return Ok(SelectedObservation::TestNotCaptured);
+        }
+        Err(WorkerSelectedTestAnalysisError::Stopped(reason)) => return Err(reason),
+    };
+    if frontend.has_errors() {
+        work.checkpoint()?;
+        return Ok(SelectedObservation::FrontendBlocked(frontend.diagnostics));
+    }
+    let mut analysis = frontend.analysis;
+    let mut preparation = observe(work, |diagnostics| {
+        let analysis = analysis
+            .as_mut()
+            .ok_or(DeferredReason::AnalysisUnavailable)?;
+        ordinary_selected(frozen, analysis, work)?;
+        prepare_checked(analysis, BuildArtifact::Executable, work, diagnostics)
+    })?;
+    if let Some(analysis) = analysis {
+        preparation.diagnostics = preparation
+            .diagnostics
+            .into_iter()
+            .map(|diagnostic| {
+                work.charge(1)?;
+                Ok(analysis.relocate_test_diagnostic(diagnostic))
+            })
+            .collect::<Result<_, WorkStopped>>()?;
+    }
+    work.checkpoint()?;
+    Ok(SelectedObservation::FrontendFinished {
+        diagnostics: frontend.diagnostics,
+        preparation,
+    })
+}
+
+/// The in-memory selected view agrees with ordinary CLI staging only in
+/// this subset: the synthetic entry replaces the default entry, no support
+/// fragments need merging, and no captured test/module is under a staging-
+/// excluded target directory. The other shapes keep frontend-only coverage.
+fn ordinary_selected(
+    frozen: &FrozenProject,
+    analysis: &Analysis,
+    work: &WorkControl<'_>,
+) -> Result<(), Incomplete> {
+    if !frozen.pending().is_empty() {
+        return Err(DeferredReason::PendingMembership.into());
+    }
+    if !frozen.laws().paths.is_empty() {
+        return Err(DeferredReason::StandaloneLawInputs.into());
+    }
+    let test = frozen.test().ok_or(DeferredReason::AnalysisUnavailable)?;
+    let entry = frozen
+        .entry()
+        .filter(|path| *path == std::path::Path::new(DEFAULT_ENTRYPOINT))
+        .ok_or(DeferredReason::SelectedTestStaging)?;
+    if test.has_support_fragments() {
+        return Err(DeferredReason::SelectedTestStaging.into());
+    }
+    for path in std::iter::once(test.path()).chain(test.modules().iter().map(|p| p.as_path())) {
+        work.charge(1)?;
+        if path.components().any(|part| part.as_os_str() == "target") {
+            return Err(DeferredReason::SelectedTestStaging.into());
+        }
+    }
+    // The replaced source is absent from selected parses. Conservatively
+    // exclude written logic/Proof markers there as well; do not attempt
+    // displaced-entry semantics in this diagnostic stage.
+    let displaced = frozen
+        .input(&frozen.root().join(entry))
+        .ok_or(DeferredReason::AnalysisUnavailable)?;
+    work.charge(displaced.text().len())?;
+    if displaced.text().contains("logic") || displaced.text().contains("Proof") {
+        return Err(DeferredReason::EmbeddedProofOrProofSource.into());
+    }
+    let id = analysis
+        .test_entry
+        .ok_or(DeferredReason::AnalysisUnavailable)?;
+    let module = analysis.project.graph.get(id);
+    if !module.is_entry || module.path != test.path() || analysis.test_map.is_none() {
+        return Err(DeferredReason::AnalysisUnavailable.into());
+    }
+    let (_, written) = analysis
+        .test_file
+        .as_ref()
+        .ok_or(DeferredReason::AnalysisUnavailable)?;
+    let written = written.text().ok_or(DeferredReason::AnalysisUnavailable)?;
+    let generated = &analysis.project.module_sources[id.0 as usize];
+    work.charge(written.len())?;
+    if written == generated.as_str() {
+        // No transformed test harness; do not infer executable intent for a
+        // pass-through TestFile from its suffix alone.
+        return Err(DeferredReason::SelectedTestStaging.into());
+    }
+    work.checkpoint()?;
+    Ok(())
 }
 
 /// The saved manifest has an entrypoint, but no artifact kind. Admit only
@@ -251,7 +372,7 @@ fn observe(
 }
 
 fn prepare_checked(
-    analysis: Analysis,
+    analysis: &mut Analysis,
     artifact: BuildArtifact,
     work: &WorkControl<'_>,
     diagnostics: &mut Vec<Diagnostic>,
@@ -260,16 +381,23 @@ fn prepare_checked(
         manifest,
         entry,
         project,
-        mut checked,
-        mut clustered_execution_plan,
+        checked,
+        clustered_execution_plan,
         files,
+        test_entry,
         ..
     } = analysis;
-    let entry_relative_path = entry.ok_or(DeferredReason::AnalysisUnavailable)?;
+    let entry_relative_path = match *test_entry {
+        Some(id) => &project.graph.get(id).path,
+        None => entry.as_ref().ok_or(DeferredReason::AnalysisUnavailable)?,
+    };
     let entry_mir_idx = project
         .compilation_order
         .iter()
-        .position(|id| project.graph.get(*id).is_entry)
+        .position(|id| match *test_entry {
+            Some(test_entry) => *id == test_entry,
+            None => project.graph.get(*id).is_entry,
+        })
         .ok_or(DeferredReason::AnalysisUnavailable)?;
 
     // Conservatively establish the empty-inventory ordinary branch without
@@ -316,11 +444,11 @@ fn prepare_checked(
 
     // The CLI's declaration checks precede embedded inventory/lowering.
     let replicas = crate::default_cluster_replicas(manifest.as_ref());
-    crate::apply_default_cluster_replicas(&mut clustered_execution_plan, replicas);
+    crate::apply_default_cluster_replicas(clustered_execution_plan, replicas);
     let BuildDeclarations {
         clustered_route_handler_plan,
         library_exports,
-    } = crate::prepare_build_declarations(&project, &checked, &files, replicas)?;
+    } = crate::prepare_build_declarations(project, checked, files, replicas)?;
     work.checkpoint()?;
 
     let mut sources = HashMap::new();
@@ -330,10 +458,10 @@ fn prepare_checked(
     }
     let source_id = |parse: &mesh_parser::Parse| sources.get(&std::ptr::from_ref(parse)).copied();
     let mir_modules = source_lowering::lower_checked_modules(
-        &project,
-        &mut checked,
+        project,
+        checked,
         source_id,
-        &files,
+        files,
         None,
         |diagnostic| diagnostics.push(diagnostic),
     )?;
@@ -341,7 +469,7 @@ fn prepare_checked(
     let mut merged = mir_preparation::merge(
         mir_modules,
         entry_mir_idx,
-        &clustered_execution_plan,
+        clustered_execution_plan,
         &clustered_route_handler_plan,
         &library_exports,
         work,
@@ -351,18 +479,18 @@ fn prepare_checked(
         mir_preparation::check_artifact_entry(
             artifact,
             &merged,
-            &entry_relative_path,
+            entry_relative_path,
             &library_exports,
-            &files,
+            files,
             work,
         )?;
     }
     let handler_plan = crate::prepare_declared_handler_plan(
-        &clustered_execution_plan,
+        clustered_execution_plan,
         &clustered_route_handler_plan,
     );
     let _startup = mesh_codegen::prepare_startup_work_registrations(&handler_plan);
-    mesh_codegen::prepare_declared_runtime_handlers(&mut merged, &handler_plan, &files)?;
+    mesh_codegen::prepare_declared_runtime_handlers(&mut merged, &handler_plan, files)?;
     work.checkpoint()?;
     if artifact != BuildArtifact::Executable {
         // Like CLI library codegen, check the library export requirement
@@ -370,9 +498,9 @@ fn prepare_checked(
         mir_preparation::check_artifact_entry(
             artifact,
             &merged,
-            &entry_relative_path,
+            entry_relative_path,
             &library_exports,
-            &files,
+            files,
             work,
         )?;
     }

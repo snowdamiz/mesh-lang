@@ -152,6 +152,7 @@ fn worker_original_fixture(
         test: Some(BundleTest {
             path: PathBuf::from("tests/one.test.mpl"),
             modules: [originals, vec![PathBuf::from("tests/support.mpl")]].concat(),
+            has_support_fragments: false,
         }),
     };
     let cancelled = AtomicBool::new(false);
