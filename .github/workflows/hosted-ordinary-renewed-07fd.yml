@@ -1,0 +1,59 @@
+name: Hosted renewed ordinary focused checks
+
+on:
+  push:
+    branches: [audit/ci-ordinary-renewed-07fd]
+
+permissions:
+  contents: read
+
+jobs:
+  focused:
+    name: Exact 07fd ${{ matrix.lane }} named checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: ordinary
+            source_ref: audit/ci-input-positive-07fd
+            minutes: 120
+          - lane: scalar
+            source_ref: audit/ci-input-native-bdd-07fd
+            minutes: 30
+    env:
+      FOCUSED_LANE: ${{ matrix.lane }}
+    steps:
+      - name: Checkout carrier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+          path: carrier
+      - name: Checkout fixed named source ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: refs/heads/${{ matrix.source_ref }}
+          persist-credentials: false
+          fetch-depth: 1
+          path: source
+      - name: Run exact named checks
+        run: python3 -B carrier/scripts/ci-ordinary-renewed-07fd.py
+      - name: Seal receipts
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ordinary-renewed-receipt"
+          cd "$RUNNER_TEMP/ordinary-renewed-receipt"
+          printf 'carrier=%s\nrun=%s\nattempt=%s\njob=%s\nlane=%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB" "$FOCUSED_LANE" > run.txt
+          find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+      - name: Retain focused evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ordinary-renewed-07fd-${{ matrix.lane }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ordinary-renewed-receipt/
+          if-no-files-found: error
+          retention-days: 30
