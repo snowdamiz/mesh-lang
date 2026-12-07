@@ -8,13 +8,47 @@
 use rowan::TextRange;
 use rustc_hash::FxHashMap;
 
-use crate::ty::Scheme;
+use crate::ty::{Scheme, Ty};
 use crate::{FunctionReference, TestAssertion};
+
+/// Identity of a function's signature and its sidecar. A definition is
+/// identified by its declaration, an import by the exporting module and
+/// exported symbol (not the name it happens to have in this scope).
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) enum FunctionConstraintKey {
+    Definition(TextRange),
+    Import { module_path: String, export: String },
+}
 
 pub(crate) struct Binding {
     pub scheme: Scheme,
     pub function: Option<FunctionReference>,
     pub let_definition: Option<TextRange>,
+    pub constraint_key: Option<FunctionConstraintKey>,
+}
+
+impl Binding {
+    pub(crate) fn plain(scheme: Scheme) -> Self {
+        Self {
+            scheme,
+            function: None,
+            let_definition: None,
+            constraint_key: None,
+        }
+    }
+
+    pub(crate) fn imported(
+        scheme: Scheme,
+        name: &str,
+        constraint_key: Option<FunctionConstraintKey>,
+    ) -> Self {
+        Self {
+            scheme,
+            function: Some(FunctionReference::Imported(name.to_string())),
+            let_definition: None,
+            constraint_key,
+        }
+    }
 }
 
 /// A type environment: a stack of scopes mapping names to type schemes.
@@ -62,9 +96,22 @@ impl TypeEnv {
         );
     }
 
-    pub(crate) fn insert_function_definition(&mut self, name: String, scheme: Scheme) {
+    pub(crate) fn insert_function_definition(
+        &mut self,
+        name: String,
+        scheme: Scheme,
+        declaration: TextRange,
+    ) {
         let function = (self.depth() == 1).then(|| FunctionReference::Defined(name.clone()));
-        self.insert_binding(name, scheme, function, None);
+        self.insert_entry(
+            name,
+            Binding {
+                scheme,
+                function,
+                let_definition: None,
+                constraint_key: Some(FunctionConstraintKey::Definition(declaration)),
+            },
+        );
     }
 
     pub(crate) fn insert_binding(
@@ -74,17 +121,22 @@ impl TypeEnv {
         function: Option<FunctionReference>,
         let_definition: Option<TextRange>,
     ) {
+        self.insert_entry(
+            name,
+            Binding {
+                scheme,
+                function,
+                let_definition,
+                constraint_key: None,
+            },
+        );
+    }
+
+    pub(crate) fn insert_entry(&mut self, name: String, binding: Binding) {
         self.scopes
             .last_mut()
             .expect("scope stack should never be empty")
-            .insert(
-                name,
-                Binding {
-                    scheme,
-                    function,
-                    let_definition,
-                },
-            );
+            .insert(name, binding);
     }
 
     /// Look up a name, searching from the innermost scope outward.
@@ -99,12 +151,25 @@ impl TypeEnv {
         self.scopes.iter().rev().find_map(|scope| scope.get(name))
     }
 
-    pub(crate) fn lookup_mut(&mut self, name: &str) -> Option<&mut Scheme> {
-        self.scopes
+    pub(crate) fn update_function_definition_scheme(
+        &mut self,
+        name: &str,
+        declaration: TextRange,
+        expected_ty: &Ty,
+        scheme: Scheme,
+    ) {
+        if let Some(binding) = self
+            .scopes
             .iter_mut()
             .rev()
             .find_map(|scope| scope.get_mut(name))
-            .map(|binding| &mut binding.scheme)
+            .filter(|binding| {
+                binding.constraint_key == Some(FunctionConstraintKey::Definition(declaration))
+                    && binding.scheme.ty == *expected_ty
+            })
+        {
+            binding.scheme = scheme;
+        }
     }
 
     /// Whether `name` is bound in a scope inside the global one (a local
@@ -201,6 +266,45 @@ mod tests {
         // After popping, outer x is visible again.
         let scheme = env.lookup("x").unwrap();
         assert_eq!(scheme.ty, Ty::int());
+    }
+
+    #[test]
+    fn recursive_scheme_update_respects_the_resolved_definition() {
+        let mut env = TypeEnv::new();
+        let definition = TextRange::new(0.into(), 10.into());
+        let other = TextRange::new(20.into(), 30.into());
+        let original = Ty::int();
+        let refined = Ty::fun(vec![Ty::int()], Ty::int());
+        env.insert_function_definition("f".into(), Scheme::mono(original.clone()), definition);
+        env.push_scope();
+        env.insert_function_definition("f".into(), Scheme::mono(original.clone()), other);
+        env.update_function_definition_scheme(
+            "f",
+            definition,
+            &original,
+            Scheme::mono(refined.clone()),
+        );
+        assert_eq!(env.lookup("f").unwrap().ty, original);
+        env.pop_scope();
+        assert_eq!(env.lookup("f").unwrap().ty, original);
+        env.update_function_definition_scheme(
+            "f",
+            definition,
+            &Ty::string(),
+            Scheme::mono(refined.clone()),
+        );
+        assert_eq!(env.lookup("f").unwrap().ty, original);
+        env.update_function_definition_scheme(
+            "f",
+            definition,
+            &original,
+            Scheme::mono(refined.clone()),
+        );
+        assert_eq!(env.lookup("f").unwrap().ty, refined);
+        assert_eq!(
+            env.binding("f").unwrap().constraint_key,
+            Some(FunctionConstraintKey::Definition(definition))
+        );
     }
 
     #[test]

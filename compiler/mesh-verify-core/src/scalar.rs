@@ -7,6 +7,7 @@
 //! Deserialization bounds the vectors but does not confer validity:
 //! consumers must validate before interpretation or evidence checking.
 
+use mesh_common::work_control::{WorkControl, WorkStopped};
 use serde::{de, Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -98,6 +99,7 @@ pub struct Model {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelError {
+    Stopped(WorkStopped),
     LimitExceeded {
         resource: &'static str,
         limit: usize,
@@ -126,9 +128,16 @@ pub enum ModelError {
     },
 }
 
+impl From<WorkStopped> for ModelError {
+    fn from(stop: WorkStopped) -> Self {
+        Self::Stopped(stop)
+    }
+}
+
 impl fmt::Display for ModelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Stopped(stop) => stop.fmt(f),
             Self::LimitExceeded {
                 resource,
                 limit,
@@ -265,11 +274,20 @@ impl Model {
     /// Runtime and auxiliary storage are linear in the bounded model size;
     /// even a maximum-length chain uses no recursive traversal.
     pub fn validate(&self) -> Result<Validated<'_>, ModelError> {
+        self.validate_with_work(&WorkControl::cli())
+    }
+
+    pub(crate) fn validate_with_work(
+        &self,
+        work: &WorkControl<'_>,
+    ) -> Result<Validated<'_>, ModelError> {
+        work.checkpoint()?;
         check_limit("inputs", self.inputs.len(), MAX_INPUTS)?;
         check_limit("nodes", self.nodes.len(), MAX_NODES)?;
 
         let mut sorts = Vec::with_capacity(self.nodes.len());
         for (index, node) in self.nodes.iter().enumerate() {
+            work.charge(1)?;
             let id = index as NodeId;
             // Only earlier nodes have entries in `sorts`. Self references,
             // forward references, cycles and nonexistent IDs all fail here.
@@ -331,6 +349,7 @@ impl Model {
         if actual != expected {
             return Err(ModelError::OutputSortMismatch { actual, expected });
         }
+        work.checkpoint()?;
         Ok(Validated {
             model: self,
             sorts,
@@ -342,7 +361,15 @@ impl Model {
     /// typed input, without a decision engine or a simplification pass.
     /// Arithmetic is modulo 2^64; comparisons use signed interpretation.
     pub fn evaluate(&self, inputs: &[Value]) -> Result<(Value, Value), ModelError> {
-        let validated = self.validate()?;
+        self.evaluate_with_work(inputs, &WorkControl::cli())
+    }
+
+    pub(crate) fn evaluate_with_work(
+        &self,
+        inputs: &[Value],
+        work: &WorkControl<'_>,
+    ) -> Result<(Value, Value), ModelError> {
+        let validated = self.validate_with_work(work)?;
         if inputs.len() != self.inputs.len() {
             return Err(ModelError::InputCount {
                 expected: self.inputs.len(),
@@ -350,6 +377,7 @@ impl Model {
             });
         }
         for (index, (&value, &expected)) in inputs.iter().zip(&self.inputs).enumerate() {
+            work.charge(1)?;
             if value.sort() != expected {
                 return Err(ModelError::InputSort {
                     index,
@@ -361,6 +389,7 @@ impl Model {
 
         let mut values = Vec::with_capacity(self.nodes.len());
         for (index, node) in self.nodes.iter().enumerate() {
+            work.charge(1)?;
             // Validation and the input checks guarantee that these positional
             // lookups exist. All admitted operations are total and effect-free,
             // so evaluating every node (including unselected arms) is sound.
@@ -389,6 +418,7 @@ impl Model {
                 .ok_or_else(|| invalid_node(id, "evaluation does not match validated sort"))?;
             values.push(value);
         }
+        work.checkpoint()?;
         Ok((values[self.actual as usize], values[self.expected as usize]))
     }
 

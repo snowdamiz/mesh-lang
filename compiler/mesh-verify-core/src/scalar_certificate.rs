@@ -6,6 +6,7 @@
 
 use crate::scalar::Model;
 use crate::scalar_circuit::{Circuit, CircuitError, CircuitProfile, Gate, MAX_GATES};
+use mesh_common::work_control::{WorkControl, WorkStopped};
 use serde::{de, Deserialize, Deserializer, Serialize};
 use std::{collections::HashSet, fmt, marker::PhantomData};
 
@@ -38,6 +39,7 @@ pub struct Certificate {
 
 #[derive(Debug)]
 pub enum CertificateError {
+    Stopped(WorkStopped),
     Circuit(CircuitError),
     LimitExceeded {
         resource: &'static str,
@@ -65,9 +67,16 @@ pub enum CertificateError {
     Disagreement,
 }
 
+impl From<WorkStopped> for CertificateError {
+    fn from(stop: WorkStopped) -> Self {
+        Self::Stopped(stop)
+    }
+}
+
 impl fmt::Display for CertificateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Stopped(stop) => stop.fmt(f),
             Self::Circuit(error) => write!(f, "cannot rebuild scalar circuit: {error}"),
             Self::LimitExceeded { resource, limit } => {
                 write!(f, "certificate {resource} limit exceeded ({limit})")
@@ -142,9 +151,10 @@ fn deserialize_roots<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u32>, D::Err
     deserialize_bounded::<D, u32, MAX_GATE_ROOTS>(d)
 }
 
-struct Fuel(usize);
-impl Fuel {
+struct Fuel<'a>(usize, &'a WorkControl<'a>);
+impl Fuel<'_> {
     fn step(&mut self) -> Result<(), CertificateError> {
+        self.1.charge(1)?;
         self.0 = self
             .0
             .checked_sub(1)
@@ -172,7 +182,7 @@ fn node(nodes: &[BddNode], id: u32) -> Option<&BddNode> {
 fn validate_nodes(
     nodes: &[BddNode],
     variables: usize,
-    fuel: &mut Fuel,
+    fuel: &mut Fuel<'_>,
 ) -> Result<(), CertificateError> {
     limit("BDD nodes", nodes.len(), MAX_BDD_NODES)?;
     for (index, n) in nodes.iter().enumerate() {
@@ -210,7 +220,7 @@ fn check_relation(
     relation: Relation,
     roots: [u32; 3],
     variables: usize,
-    fuel: &mut Fuel,
+    fuel: &mut Fuel<'_>,
 ) -> Result<bool, CertificateError> {
     let mut pending = Vec::new();
     pending
@@ -275,7 +285,7 @@ fn check_relation(
 fn check_circuit(
     circuit: &Circuit,
     cert: &Certificate,
-    fuel: &mut Fuel,
+    fuel: &mut Fuel<'_>,
 ) -> Result<(), CertificateError> {
     limit("gate roots", cert.gate_roots.len(), MAX_GATE_ROOTS)?;
     if cert.gate_roots.len() != circuit.gates.len() {
@@ -354,7 +364,7 @@ fn check_circuit(
 /// Circuit reconstruction and model validation have their own resource limits.
 /// The checker additionally limits BDD size, gate roots, and replay work.
 pub fn check(model: &Model, cert: &Certificate) -> Result<(), CertificateError> {
-    check_for_profile(model, cert, CircuitProfile::V3)
+    check_with_work(model, cert, &WorkControl::cli())
 }
 
 pub fn check_for_profile(
@@ -362,10 +372,36 @@ pub fn check_for_profile(
     cert: &Certificate,
     profile: CircuitProfile,
 ) -> Result<(), CertificateError> {
+    check_for_profile_with_work(model, cert, profile, &WorkControl::cli())
+}
+
+pub(crate) fn check_with_work(
+    model: &Model,
+    cert: &Certificate,
+    work: &WorkControl<'_>,
+) -> Result<(), CertificateError> {
+    check_for_profile_with_work(model, cert, CircuitProfile::V3, work)
+}
+
+pub(crate) fn check_for_profile_with_work(
+    model: &Model,
+    cert: &Certificate,
+    profile: CircuitProfile,
+    work: &WorkControl<'_>,
+) -> Result<(), CertificateError> {
+    work.checkpoint()?;
     limit("BDD nodes", cert.nodes.len(), MAX_BDD_NODES)?;
     limit("gate roots", cert.gate_roots.len(), MAX_GATE_ROOTS)?;
-    let circuit = Circuit::build_for_profile(model, profile).map_err(CertificateError::Circuit)?;
-    check_circuit(&circuit, cert, &mut Fuel(MAX_CHECK_STEPS))
+    let circuit =
+        Circuit::build_for_profile_with_work(model, profile, work).map_err(
+            |error| match error {
+                CircuitError::Stopped(stop) => CertificateError::Stopped(stop),
+                other => CertificateError::Circuit(other),
+            },
+        )?;
+    check_circuit(&circuit, cert, &mut Fuel(MAX_CHECK_STEPS, work))?;
+    work.checkpoint()?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -415,7 +451,12 @@ mod tests {
     #[test]
     fn handwritten_certificate_and_each_gate_checked() {
         let (circuit, cert) = fixture();
-        check_circuit(&circuit, &cert, &mut Fuel(MAX_CHECK_STEPS)).unwrap();
+        check_circuit(
+            &circuit,
+            &cert,
+            &mut Fuel(MAX_CHECK_STEPS, &WorkControl::cli()),
+        )
+        .unwrap();
         for gate in 0..cert.gate_roots.len() {
             let mut forged = cert.clone();
             forged.gate_roots[gate] = if cert.gate_roots[gate] == FALSE {
@@ -424,7 +465,7 @@ mod tests {
                 FALSE
             };
             assert!(matches!(
-                check_circuit(&circuit, &forged, &mut Fuel(MAX_CHECK_STEPS)),
+                check_circuit(&circuit, &forged, &mut Fuel(MAX_CHECK_STEPS, &WorkControl::cli())),
                 Err(CertificateError::GateRelation { gate: rejected }) if rejected == gate
             ));
         }
@@ -446,26 +487,42 @@ mod tests {
             let mut forged = cert.clone();
             forged.nodes.push(malformed);
             assert!(matches!(
-                check_circuit(&circuit, &forged, &mut Fuel(MAX_CHECK_STEPS)),
+                check_circuit(
+                    &circuit,
+                    &forged,
+                    &mut Fuel(MAX_CHECK_STEPS, &WorkControl::cli())
+                ),
                 Err(CertificateError::InvalidNode { id: 9, .. })
             ));
         }
         let mut forged = cert.clone();
         forged.gate_roots[1] = u32::MAX;
         assert!(matches!(
-            check_circuit(&circuit, &forged, &mut Fuel(MAX_CHECK_STEPS)),
+            check_circuit(
+                &circuit,
+                &forged,
+                &mut Fuel(MAX_CHECK_STEPS, &WorkControl::cli())
+            ),
             Err(CertificateError::InvalidRoot { gate: 1, .. })
         ));
         let mut forged = cert.clone();
         forged.gate_roots.pop();
         assert!(matches!(
-            check_circuit(&circuit, &forged, &mut Fuel(MAX_CHECK_STEPS)),
+            check_circuit(
+                &circuit,
+                &forged,
+                &mut Fuel(MAX_CHECK_STEPS, &WorkControl::cli())
+            ),
             Err(CertificateError::RootCount { .. })
         ));
         let mut forged = cert.clone();
         forged.gate_roots.push(FALSE);
         assert!(matches!(
-            check_circuit(&circuit, &forged, &mut Fuel(MAX_CHECK_STEPS)),
+            check_circuit(
+                &circuit,
+                &forged,
+                &mut Fuel(MAX_CHECK_STEPS, &WorkControl::cli())
+            ),
             Err(CertificateError::RootCount { .. })
         ));
     }
@@ -475,7 +532,11 @@ mod tests {
         let (mut circuit, cert) = fixture();
         circuit.disagreement = 6;
         assert!(matches!(
-            check_circuit(&circuit, &cert, &mut Fuel(MAX_CHECK_STEPS)),
+            check_circuit(
+                &circuit,
+                &cert,
+                &mut Fuel(MAX_CHECK_STEPS, &WorkControl::cli())
+            ),
             Err(CertificateError::Disagreement)
         ));
     }
@@ -534,7 +595,7 @@ mod tests {
             }
             id == TRUE
         };
-        validate_nodes(&nodes, 2, &mut Fuel(MAX_CHECK_STEPS)).unwrap();
+        validate_nodes(&nodes, 2, &mut Fuel(MAX_CHECK_STEPS, &WorkControl::cli())).unwrap();
         for relation in [Relation::Not, Relation::And, Relation::Xor] {
             for a in 0..end {
                 for b in 0..end {
@@ -555,7 +616,7 @@ mod tests {
                                 relation,
                                 [a, b, c],
                                 2,
-                                &mut Fuel(MAX_CHECK_STEPS)
+                                &mut Fuel(MAX_CHECK_STEPS, &WorkControl::cli())
                             )
                             .unwrap(),
                             expected
@@ -578,13 +639,18 @@ mod tests {
             nodes.push(bdd(var, not_a, TRUE));
             not_a = nodes.len() as u32 + 1;
         }
-        validate_nodes(&nodes, VARIABLES, &mut Fuel(MAX_CHECK_STEPS)).unwrap();
+        validate_nodes(
+            &nodes,
+            VARIABLES,
+            &mut Fuel(MAX_CHECK_STEPS, &WorkControl::cli()),
+        )
+        .unwrap();
         assert!(check_relation(
             &nodes,
             Relation::Not,
             [a, FALSE, not_a],
             VARIABLES,
-            &mut Fuel(MAX_CHECK_STEPS)
+            &mut Fuel(MAX_CHECK_STEPS, &WorkControl::cli())
         )
         .unwrap());
     }
@@ -592,13 +658,14 @@ mod tests {
     #[test]
     fn replay_size_and_work_limits_fail_closed() {
         let (circuit, cert) = fixture();
-        let mut fuel = Fuel(MAX_CHECK_STEPS);
+        let work = WorkControl::cli();
+        let mut fuel = Fuel(MAX_CHECK_STEPS, &work);
         check_circuit(&circuit, &cert, &mut fuel).unwrap();
         let required = MAX_CHECK_STEPS - fuel.0;
-        check_circuit(&circuit, &cert, &mut Fuel(required)).unwrap();
+        check_circuit(&circuit, &cert, &mut Fuel(required, &work)).unwrap();
         for steps in [0, required - 1] {
             assert!(matches!(
-                check_circuit(&circuit, &cert, &mut Fuel(steps)),
+                check_circuit(&circuit, &cert, &mut Fuel(steps, &work)),
                 Err(CertificateError::LimitExceeded {
                     resource: "checking steps",
                     ..
@@ -610,7 +677,11 @@ mod tests {
             .nodes
             .resize(MAX_BDD_NODES + 1, bdd(0, FALSE, TRUE));
         assert!(matches!(
-            check_circuit(&circuit, &oversized, &mut Fuel(MAX_CHECK_STEPS)),
+            check_circuit(
+                &circuit,
+                &oversized,
+                &mut Fuel(MAX_CHECK_STEPS, &WorkControl::cli())
+            ),
             Err(CertificateError::LimitExceeded {
                 resource: "BDD nodes",
                 ..
@@ -619,7 +690,11 @@ mod tests {
         let mut oversized = cert;
         oversized.gate_roots.resize(MAX_GATE_ROOTS + 1, FALSE);
         assert!(matches!(
-            check_circuit(&circuit, &oversized, &mut Fuel(MAX_CHECK_STEPS)),
+            check_circuit(
+                &circuit,
+                &oversized,
+                &mut Fuel(MAX_CHECK_STEPS, &WorkControl::cli())
+            ),
             Err(CertificateError::LimitExceeded {
                 resource: "gate roots",
                 ..

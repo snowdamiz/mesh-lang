@@ -3224,3 +3224,295 @@ fn native_verify_and_project_replay_preserve_full_inventory() {
         .status
         .success());
 }
+
+fn family9_build_and_run(root: &Path, expected: &[u8]) {
+    artifacts::ensure_mesh_rt_staticlib();
+    for opt in ["0", "2"] {
+        let binary = root.join(if cfg!(windows) {
+            format!("family9-o{opt}.exe")
+        } else {
+            format!("family9-o{opt}")
+        });
+        let built = run(cli(root)
+            .arg("build")
+            .arg(root)
+            .args(["--opt-level", opt, "--output"])
+            .arg(&binary)
+            .env("MESH_VERIFY_BUILD_BACKEND", "native"));
+        assert!(
+            built.status.success(),
+            "O{opt}: {}",
+            artifacts::command_output_text(&built)
+        );
+        let executed = Command::new(&binary).output().unwrap();
+        assert!(
+            executed.status.success(),
+            "O{opt}: {}",
+            artifacts::command_output_text(&executed)
+        );
+        assert_eq!(executed.stdout, expected, "O{opt}");
+    }
+}
+
+#[test]
+fn family9_list_induction_and_dependent_fixtures_execute_at_o0_and_o2() {
+    let flags = project();
+    write(flags.path(), "flags.mpl", FLAGS);
+    write(flags.path(), "laws/flags.law", FLAGS_LAW);
+    write(
+        flags.path(),
+        "main.mpl",
+        r#"from Flags import drop_false_prefix
+fn main() do
+  println("${List.length(drop_false_prefix([]))}")
+  println("${List.length(drop_false_prefix([false,false,true,false]))}")
+  println("${List.length(drop_false_prefix([false,false]))}")
+end
+"#,
+    );
+    let emit = flags.path().join(".issued");
+    let verified = report(
+        &run(verify(flags.path())
+            .arg("--verdict")
+            .arg("--emit-proof")
+            .arg(&emit)),
+        true,
+    );
+    let law = only_law(&verified);
+    assert_eq!(law["target"]["function"], "drop_false_prefix");
+    assert_eq!(law["status"], "verified", "{law}");
+    assert_eq!(law["backend"], "native", "{law}");
+    assert_eq!(law["assurance"], "native_second_checker", "{law}");
+    let paths: Vec<_> = fs::read_dir(emit)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(paths.len(), 1, "{paths:?}");
+    assert_native_replay_independent(flags.path(), &paths[0]);
+    family9_build_and_run(flags.path(), b"0\n2\n0\n");
+
+    for (files, count, expected) in [
+        (
+            &[
+                (
+                    "trees.mpl",
+                    include_str!("fixtures/proofs/native_generics/trees.mpl"),
+                ),
+                (
+                    "main.mpl",
+                    include_str!("fixtures/proofs/native_generics/main.mpl"),
+                ),
+                (
+                    "laws/parametric.law",
+                    include_str!("fixtures/proofs/native_generics/parametric.law"),
+                ),
+                (
+                    "laws/concrete.law",
+                    include_str!("fixtures/proofs/native_generics/concrete.law"),
+                ),
+            ][..],
+            4,
+            &b"2 3 4\n"[..],
+        ),
+        (
+            &[
+                (
+                    "vector.mpl",
+                    include_str!("fixtures/proofs/indexed_native/vector.mpl"),
+                ),
+                (
+                    "main.mpl",
+                    include_str!("fixtures/proofs/indexed_native/main.mpl"),
+                ),
+                (
+                    "laws/first.law",
+                    include_str!("fixtures/proofs/indexed_native/first.law"),
+                ),
+                (
+                    "laws/parametric.law",
+                    include_str!("fixtures/proofs/indexed_native/parametric.law"),
+                ),
+                (
+                    "laws/copy.law",
+                    include_str!("fixtures/proofs/indexed_native/copy.law"),
+                ),
+            ][..],
+            3,
+            &b"7 42 true 0\n"[..],
+        ),
+        (
+            &[
+                ("sort.mpl", include_str!("fixtures/proofs/sort/sort.mpl")),
+                ("main.mpl", include_str!("fixtures/proofs/sort/main.mpl")),
+                (
+                    "laws/requirements.law",
+                    include_str!("fixtures/proofs/sort/requirements.law"),
+                ),
+                (
+                    "laws/proofs.law",
+                    include_str!("fixtures/proofs/sort/proofs.law"),
+                ),
+            ][..],
+            10,
+            &include_bytes!("fixtures/proofs/sort/native.expected")[..],
+        ),
+    ] {
+        let dir = project();
+        for (path, source) in files {
+            write(dir.path(), path, source);
+        }
+        let verified = report(&run(verify(dir.path()).arg("--verdict")), true);
+        let laws = verified["laws"].as_array().unwrap();
+        assert_eq!(laws.len(), count, "{verified}");
+        for law in laws {
+            assert_eq!(law["status"], "verified", "{law}");
+            assert_eq!(law["backend"], "native", "{law}");
+            assert_eq!(law["assurance"], "native_second_checker", "{law}");
+        }
+        family9_build_and_run(dir.path(), expected);
+    }
+}
+
+#[test]
+fn family9_overlapping_law_roots_list_each_requirement_once() {
+    let dir = project();
+    let root = dir.path();
+    write(root, "laws/math/theorem.law", REFLEXIVITY);
+    let listed = report(&run(verify(root).arg("--list")), true);
+    let baseline = only_law(&listed);
+    assert_eq!(baseline["target"]["function"], "reflexive");
+
+    write(
+        root,
+        "mesh.toml",
+        &format!("{MANIFEST}[verify]\nlaw_roots = [\"laws\", \"laws/math\"]\n"),
+    );
+    let overlap = report(&run(verify(root).arg("--list")), true);
+    assert_eq!(overlap["law_roots"], json!(["laws", "laws/math"]));
+    assert_eq!(only_law(&overlap), baseline);
+    let result = report(&run(&mut verify(root)), true);
+    let law = only_law(&result);
+    checked(law);
+    assert_eq!(law["target"], baseline["target"]);
+    assert_eq!(law["requirement_digest"], baseline["requirement_digest"]);
+}
+
+#[test]
+fn family9_empty_inventory_and_unmodeled_division_are_reported() {
+    let dir = project();
+    let root = dir.path();
+    for list in [true, false] {
+        let mut command = verify(root);
+        if list {
+            command.arg("--list");
+        }
+        let output = run(&mut command);
+        assert_eq!(output.status.code(), Some(1));
+        diagnostic(&output, "V0002");
+    }
+
+    write(root, "policy.mpl", "pub fn half(n :: Int) -> Int = n / 2\n");
+    write(
+        root,
+        "laws/half.law",
+        "from Policy import half\nlaw half(n :: Int) -> Int do n / 2 end\n",
+    );
+    write(
+        root,
+        "main.mpl",
+        "from Policy import half\nfn main() do println(\"${half(8)}\") end\n",
+    );
+    let output = run(&mut verify(root));
+    let result = report(&output, false);
+    let law = only_law(&result);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(law["status"], "unverified", "{law}");
+    assert_eq!(law["backend"], "native", "{law}");
+    assert!(law.get("assurance").is_none(), "{law}");
+    assert!(law["unsupported_at"].is_object(), "{law}");
+    diagnostic(&output, "V0003");
+    family9_build_and_run(root, b"4\n");
+}
+
+#[test]
+fn family9_non_outer_list_match_is_an_ordinary_unsupported_verdict() {
+    let dir = project();
+    let root = dir.path();
+    write(
+        root,
+        "policy.mpl",
+        r#"fn reverse_acc(xs :: List<Int>, acc :: List<Int>) -> List<Int> do
+  if true do
+    case xs do
+      [] -> acc
+      head :: tail -> reverse_acc(tail, List.concat([head], acc))
+    end
+  else
+    acc
+  end
+end
+pub fn sample() -> List<Int> do
+  reverse_acc([1, 2], [])
+end
+"#,
+    );
+    write(
+        root,
+        "laws/sample.law",
+        "from Policy import sample\nlaw sample() -> List<Int> do [2, 1] end\nproof sample do refl end\n",
+    );
+    checked(only_law(&report(&run(&mut verify(root)), true)));
+    let output = run(verify(root).arg("--verdict"));
+    assert_eq!(output.status.code(), Some(1));
+    unverified(only_law(&report(&output, false)), "UnsupportedRecursion");
+    diagnostic(&output, "V0302");
+}
+
+#[test]
+fn family9_preservation_accepts_equivalent_proof_and_valid_addition() {
+    let dir = project();
+    let root = dir.path();
+    let theorem = r#"logic
+fn target_num() -> Nat do
+  7
+end
+theorem target_self_eq() do
+  target_num == target_num
+end
+"#;
+    write(
+        root,
+        "laws/spec.law",
+        &format!("{theorem}proof target_self_eq do refl end\n"),
+    );
+    let baseline = root.join(".baseline.json");
+    let listed = run(verify(root).arg("--list"));
+    let inventory = report(&listed, true);
+    assert_eq!(only_law(&inventory)["target"]["function"], "target_self_eq");
+    fs::write(&baseline, &listed.stdout).unwrap();
+
+    write(
+        root,
+        "laws/spec.law",
+        &format!("{theorem}proof target_self_eq do unfold target_num do refl end end\n"),
+    );
+    let preserve = || run(verify(root).arg("--preserve").arg(&baseline));
+    let refactored = report(&preserve(), true);
+    assert_eq!(refactored["preservation"]["preserved"], true);
+    let law = only_law(&refactored);
+    checked(law);
+    assert_eq!(
+        law["requirement_digest"],
+        only_law(&inventory)["requirement_digest"]
+    );
+
+    write(root, "laws/reflexive.law", REFLEXIVITY);
+    let added = report(&preserve(), true);
+    assert_eq!(added["preservation"]["preserved"], true);
+    let laws = added["laws"].as_array().unwrap();
+    assert_eq!(laws.len(), 2, "{added}");
+    for law in laws {
+        checked(law);
+    }
+    assert_eq!(fs::read(baseline).unwrap(), listed.stdout);
+}

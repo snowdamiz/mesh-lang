@@ -1,15 +1,20 @@
-use mesh_common::{module_graph::ModuleGraph, span::Span};
+use mesh_common::{
+    module_graph::ModuleGraph,
+    span::Span,
+    work_control::{WorkControl, WorkStopped},
+};
 use mesh_diagnostics::{Code, Diagnostic, SourceFile};
 use mesh_parser::ast::item::Item;
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use crate::autonomous::AutonomousClusterConfig;
 
 /// Represents a parsed mesh.toml manifest file.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Manifest {
     pub package: Package,
     #[serde(default)]
@@ -24,14 +29,14 @@ pub struct Manifest {
 }
 
 /// Optional package-relative directories for law discovery.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VerifyConfig {
     pub law_roots: Option<Vec<String>>,
 }
 
 /// Package metadata from the [package] section of mesh.toml.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Package {
     pub name: String,
     pub version: String,
@@ -447,7 +452,7 @@ fn normalize_native_path(path: &Path, extension: &str, label: &str) -> Result<Pa
 }
 
 /// Loaded identity from the manifest used to discover a source package.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SourcePackageIdentity {
     pub name: String,
     pub version: String,
@@ -464,11 +469,34 @@ impl From<&Manifest> for SourcePackageIdentity {
 
 /// An exact direct manifest edge; only relative path edges are eligible for
 /// contextual nominal binding. Ordinary dependency discovery is unchanged.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DirectPathEdge {
     pub key: String,
     pub path: String,
     pub parent: SourcePackageIdentity,
+}
+
+impl DirectPathEdge {
+    pub(crate) fn from_dependency(
+        manifest: &Manifest,
+        name: &str,
+        dependency: &Dependency,
+    ) -> Option<Self> {
+        match dependency {
+            Dependency::Path { path }
+                if !Path::new(path).components().any(|component| {
+                    matches!(component, Component::RootDir | Component::Prefix(_))
+                }) =>
+            {
+                Some(Self {
+                    key: name.to_owned(),
+                    path: path.clone(),
+                    parent: manifest.into(),
+                })
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -494,27 +522,60 @@ pub(crate) fn discover_source_dependencies(
     project_root: &Path,
 ) -> Result<SourceDependencyDiscovery, Diagnostic> {
     let manifest_path = project_root.join("mesh.toml");
-    let mut discovered = SourceDependencyDiscovery::default();
-    if manifest_path.is_file() {
-        collect_source_dependencies(
-            project_root,
-            project_root,
-            &Manifest::from_file(&manifest_path)?,
-            true,
-            &mut discovered,
-        )?;
+    if !manifest_path.is_file() {
+        return Ok(SourceDependencyDiscovery::default());
     }
+    discover_source_dependencies_from_manifest(
+        project_root,
+        &Manifest::from_file(&manifest_path)?,
+        &WorkControl::cli(),
+        &mut |path| {
+            Manifest::from_file(path)
+                .map(Arc::new)
+                .map_err(crate::project::DiscoveryError::from)
+        },
+    )
+    .map_err(crate::project::DiscoveryError::cli)
+}
+
+pub(crate) fn discover_source_dependencies_from_manifest<E>(
+    project_root: &Path,
+    manifest: &Manifest,
+    work: &WorkControl<'_>,
+    load_manifest: &mut impl FnMut(&Path) -> Result<Arc<Manifest>, E>,
+) -> Result<SourceDependencyDiscovery, E>
+where
+    E: From<WorkStopped> + From<Diagnostic>,
+{
+    let mut discovered = SourceDependencyDiscovery::default();
+    collect_source_dependencies(
+        project_root,
+        project_root,
+        manifest,
+        true,
+        &mut discovered,
+        work,
+        load_manifest,
+    )?;
+    work.checkpoint()?;
     Ok(discovered)
 }
 
-fn collect_source_dependencies(
+fn collect_source_dependencies<E>(
     project_root: &Path,
     package_root: &Path,
     manifest: &Manifest,
     direct: bool,
     discovered: &mut SourceDependencyDiscovery,
-) -> Result<(), Diagnostic> {
+    work: &WorkControl<'_>,
+    load_manifest: &mut impl FnMut(&Path) -> Result<Arc<Manifest>, E>,
+) -> Result<(), E>
+where
+    E: From<WorkStopped> + From<Diagnostic>,
+{
+    work.checkpoint()?;
     for (name, dependency) in &manifest.dependencies {
+        work.charge(64)?;
         let root = match dependency {
             Dependency::Path { path } => {
                 crate::resolver::resolve_path_dep(package_root, name, path)?
@@ -529,7 +590,8 @@ fn collect_source_dependencies(
                             checkout.display()
                         ),
                     )
-                    .with_repair("Run `meshc deps` to fetch the Git dependency."));
+                    .with_repair("Run `meshc deps` to fetch the Git dependency.")
+                    .into());
                 }
                 checkout.canonicalize().map_err(|error| {
                     Diagnostic::new(
@@ -545,20 +607,7 @@ fn collect_source_dependencies(
             Dependency::RegistryShorthand(_) | Dependency::Registry { .. } => continue,
         };
         if direct {
-            let edge = match dependency {
-                Dependency::Path { path }
-                    if !Path::new(path).components().any(|component| {
-                        matches!(component, Component::RootDir | Component::Prefix(_))
-                    }) =>
-                {
-                    Some(DirectPathEdge {
-                        key: name.clone(),
-                        path: path.clone(),
-                        parent: manifest.into(),
-                    })
-                }
-                _ => None,
-            };
+            let edge = DirectPathEdge::from_dependency(manifest, name, dependency);
             discovered
                 .direct_edges
                 .entry(root.clone())
@@ -568,11 +617,19 @@ fn collect_source_dependencies(
         if discovered.packages.contains_key(&root) {
             continue;
         }
-        let dependency_manifest = Manifest::from_file(&root.join("mesh.toml"))?;
+        let dependency_manifest = load_manifest(&root.join("mesh.toml"))?;
         discovered
             .packages
-            .insert(root.clone(), (&dependency_manifest).into());
-        collect_source_dependencies(project_root, &root, &dependency_manifest, false, discovered)?;
+            .insert(root.clone(), dependency_manifest.as_ref().into());
+        collect_source_dependencies(
+            project_root,
+            &root,
+            &dependency_manifest,
+            false,
+            discovered,
+            work,
+            load_manifest,
+        )?;
     }
     Ok(())
 }
@@ -711,7 +768,7 @@ impl Manifest {
         Ok((manifest, content))
     }
 
-    fn from_source(
+    pub(crate) fn from_source(
         path: &Path,
         content: &str,
         native_error_code: Code,

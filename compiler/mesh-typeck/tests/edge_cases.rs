@@ -146,6 +146,25 @@ end
     );
 }
 
+#[test]
+fn a_computed_closure_call_result_keeps_one_type() {
+    let source = r##"fn make_id<B>() -> Fun(B) -> B do fn b -> b end end
+fn main() do
+  let f = make_id()
+  println(f("s"))
+  println("#{f(3)}")
+end
+"##;
+    assert!(mesh_parser::parse(source).errors().is_empty());
+    assert_eq!(
+        located_errors(source),
+        [(
+            "type mismatch: expected `String`, found `Int`".to_string(),
+            "3".to_string(),
+        )]
+    );
+}
+
 /// What a method returns of an associated type is the receiver's, and so,
 /// at each call, is what a generic function returns of one: a call taken
 /// for another type, directly (`Container.first(box)`) or through the
@@ -2428,6 +2447,31 @@ end
 }
 
 #[test]
+fn atom_literal_parameter_patterns_are_typechecked() {
+    let source = include_str!("../../../tests/e2e/atom_parameter_patterns.mpl");
+    let parsed = mesh_parser::parse(source);
+    assert!(parsed.ok(), "{:?}", parsed.errors());
+    assert_clean(source);
+
+    for source in [
+        "fn f(:ready :: Int) = 1\nfn f(_) = 0",
+        "fn f() do fn :ready :: Int -> 1 | _ -> 0 end end",
+        "fn f() do fn (:ready :: Int) -> 1 | (_) -> 0 end end",
+    ] {
+        let parsed = mesh_parser::parse(source);
+        assert!(parsed.ok(), "{source}: {:?}", parsed.errors());
+        assert_eq!(
+            located_errors(source),
+            [(
+                "type mismatch: expected `Int`, found `Atom`".to_string(),
+                ":ready".to_string()
+            )],
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn identifier_headed_parameter_patterns_are_typechecked() {
     let source = r#"
 fn alias(x as y) -> Int = x + y
@@ -2453,6 +2497,23 @@ end
             "or-pattern binding mismatch: expected [x], found [y]".to_string(),
             "x | y".to_string()
         )]
+    );
+}
+
+#[test]
+fn qualified_constructor_closure_parameters_are_typechecked() {
+    let source = include_str!("../../../tests/e2e/qualified_constructor_closure_parameters.mpl");
+    let parsed = mesh_parser::parse(source);
+    assert!(parsed.ok(), "{:?}", parsed.errors());
+    assert_clean(source);
+
+    let module = "pub type Shape do\n  Circle(Int)\n  Empty\nend\n";
+    let source = "import Shapes\nfn main() do\n  let f = fn Shapes.Circle(r) -> r | Shapes.Empty -> 0 end\n  f(Shapes.Circle(2))\nend\n";
+    let parsed = mesh_parser::parse(source);
+    assert!(parsed.ok(), "{:?}", parsed.errors());
+    assert_eq!(
+        errors_importing("Shapes", module, source),
+        Vec::<String>::new()
     );
 }
 
@@ -2950,6 +3011,45 @@ end
         ),
         ["module `Store` has no function `nope`"]
     );
+}
+
+#[test]
+fn public_types_are_available_unqualified_after_either_import_form() {
+    let geo = r#"pub struct Point do
+  x :: Int
+  y :: Int
+end
+
+pub type Shape do
+  Dot
+  Line(Int)
+end
+
+pub type Distance = Int
+pub fn origin() -> Int = 0
+"#;
+    for import in ["import Geo", "from Geo import origin"] {
+        let source = format!(
+            r#"{import}
+
+fn measure(p :: Point, s :: Shape, d :: Distance) -> Int do
+  case s do
+    Dot -> p.x + d
+    Line(n) -> p.y + n + d
+  end
+end
+
+fn main() do
+  measure(Point {{ x: 2, y: 3 }}, Line(5), 4)
+end
+"#
+        );
+        assert_eq!(
+            errors_importing("Geo", geo, &source),
+            Vec::<String>::new(),
+            "{import}"
+        );
+    }
 }
 
 /// What an import cannot bring in: a name a module does not export or

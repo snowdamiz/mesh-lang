@@ -18,9 +18,13 @@ pub struct Client {
 
 impl Client {
     pub fn start() -> Client {
+        Self::start_with(MeshBackend::new)
+    }
+
+    pub fn start_with(init: impl FnOnce(tower_lsp::Client) -> MeshBackend) -> Client {
         let (client_out, server_in) = tokio::io::duplex(1 << 16);
         let (server_out, client_in) = tokio::io::duplex(1 << 16);
-        let (service, socket) = LspService::new(MeshBackend::new);
+        let (service, socket) = LspService::new(init);
         tokio::spawn(Server::new(server_in, server_out, socket).serve(service));
         Client {
             to_server: client_out,
@@ -57,11 +61,18 @@ impl Client {
     pub async fn request(&mut self, method: &str, params: Value) -> Value {
         self.next_id += 1;
         let id = self.next_id;
-        self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
-            .await;
+        let mut message = json!({"jsonrpc": "2.0", "id": id, "method": method});
+        if !params.is_null() {
+            message["params"] = params;
+        }
+        self.send(message).await;
         loop {
             let message = self.receive().await;
             if message["id"] == id {
+                assert!(
+                    message.get("error").is_none(),
+                    "request {method}: {message}"
+                );
                 return message["result"].clone();
             }
             self.notifications.push(message);
@@ -69,8 +80,11 @@ impl Client {
     }
 
     pub async fn notify(&mut self, method: &str, params: Value) {
-        self.send(json!({"jsonrpc": "2.0", "method": method, "params": params}))
-            .await;
+        let mut message = json!({"jsonrpc": "2.0", "method": method});
+        if !params.is_null() {
+            message["params"] = params;
+        }
+        self.send(message).await;
     }
 
     /// The next notification of `method`, waiting for it if need be.

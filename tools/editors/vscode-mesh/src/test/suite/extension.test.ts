@@ -285,20 +285,44 @@ export async function runSmokeSuite(): Promise<void> {
     const extension = vscode.extensions.getExtension<MeshExtensionApi>(extensionId);
     assert.ok(extension, `[activation] Missing extension ${extensionId}.`);
 
-    const lawDocument = await vscode.workspace.openTextDocument(
-      vscode.Uri.file(path.join(repoRoot, "compiler", "meshc", "tests", "fixtures", "proofs", "flags.law"))
-    );
-    assert.equal(lawDocument.languageId, "mesh-law", "standalone laws must use the Mesh law grammar");
+    // Start with a law-only editor: no .mpl document or manual activate()
+    // should be necessary for the client to deliver syntax diagnostics.
+    const lawPath = path.join(artifactDir, "syntax.law");
+    const brokenLaw = "from Helper import identity\nlaw identity(n :: Int) -> Int do n\n";
+    fs.writeFileSync(lawPath, brokenLaw);
+    const lawDocument = await vscode.workspace.openTextDocument(vscode.Uri.file(lawPath));
+    assert.equal(lawDocument.languageId, "mesh-law");
+    await vscode.window.showTextDocument(lawDocument, { preview: false });
+    await waitForCondition("law/automatic activation", () => extension.isActive, 15000);
+    await waitForCondition("law/syntax error", () =>
+      vscode.languages.getDiagnostics(lawDocument.uri).some(
+        (diagnostic) => diagnostic.code === "P0201"
+          || (typeof diagnostic.code === "object" && diagnostic.code.value === "P0201")
+      ), 15000);
+    const editor = vscode.window.activeTextEditor;
+    assert.ok(editor && editor.document.uri.toString() === lawDocument.uri.toString());
+    const repaired = await editor.edit((builder) => {
+      builder.insert(lawDocument.positionAt(lawDocument.getText().length), "end\n");
+    });
+    assert.ok(repaired, "[law/repair] Could not edit the law buffer.");
+    await waitForCondition("law/repair", () =>
+      vscode.languages.getDiagnostics(lawDocument.uri).length === 0, 15000);
+    const unsavedLaw = await vscode.workspace.openTextDocument({
+      language: "mesh-law",
+      content: brokenLaw,
+    });
+    await vscode.window.showTextDocument(unsavedLaw, { preview: false });
+    await waitForCondition("law/untitled syntax error", () =>
+      vscode.languages.getDiagnostics(unsavedLaw.uri).some(
+        (diagnostic) => diagnostic.code === "P0201"
+          || (typeof diagnostic.code === "object" && diagnostic.code.value === "P0201")
+      ), 15000);
+    const api = extension.exports;
+    assert.ok(api, "[activation] Missing extension exports after automatic activation.");
 
     log(`Using PostgreSQL Todo example root ${todoPostgresRoot}`);
     const healthDocument = await openDocument(todoHealthPath, "health");
 
-    log(`Waiting for extension activation via ${extensionId}`);
-    const api = await withTimeout(
-      "activation",
-      extension!.activate() as Thenable<MeshExtensionApi>,
-      15000
-    );
     assert.equal(
       api.resolvedMeshcPath,
       meshcPath,

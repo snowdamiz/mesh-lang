@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use mesh_common::span::Span;
+use mesh_common::work_control::{WorkControl, WorkStopped};
 use mesh_diagnostics::{Code, Diagnostic};
 use mesh_parser::ast::expr::{
     BinaryExpr, CallExpr, CaseExpr, ClosureExpr, Expr, FieldAccess, ForInExpr, IfExpr, JsonExpr,
@@ -318,6 +319,8 @@ struct Lowerer<'a> {
     ownership_signatures: HashMap<String, Vec<ParamOwnership>>,
     /// Entry function name, if found.
     entry_function: Option<String>,
+    /// Whether a source function named `main` is an application entry point.
+    application_entry: bool,
     /// Service module names (for field access resolution).
     /// Maps service name -> list of (method_name, generated_fn_name) pairs.
     service_modules: HashMap<String, Vec<(String, String)>>,
@@ -416,7 +419,6 @@ struct Lowerer<'a> {
     actors: Vec<super::MirActor>,
     /// Actors with terminate clauses, collected before lowering their callers.
     actor_terminate_callbacks: HashSet<String>,
-    supervisor_starters: HashSet<String>,
     /// While lowering a supervisor child's start: the `spawn` that ends it,
     /// which runs the spawned actor in place (`supervisor_child_entry`).
     supervised_spawn: Option<TextRange>,
@@ -812,6 +814,7 @@ impl<'a> Lowerer<'a> {
             known_functions: HashMap::new(),
             ownership_signatures,
             entry_function: None,
+            application_entry: true,
             service_modules: typeck
                 .imported_service_methods
                 .iter()
@@ -856,7 +859,6 @@ impl<'a> Lowerer<'a> {
             service_dispatch: HashMap::new(),
             actors: Vec::new(),
             actor_terminate_callbacks: HashSet::new(),
-            supervisor_starters: HashSet::new(),
         }
     }
 
@@ -1435,9 +1437,81 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// A bare name through grouping parens or a single-expression block,
+    /// never a qualified name or a computed callee.
+    fn bare_callee_name_ref(expr: &Expr) -> Option<NameRef> {
+        let mut current = expr.clone();
+        loop {
+            current = match current {
+                Expr::TupleExpr(tuple) => {
+                    let mut elements = tuple.elements();
+                    let first = elements.next()?;
+                    if elements.next().is_some() {
+                        return None;
+                    }
+                    first
+                }
+                Expr::Block(block) => {
+                    let mut children = block.syntax().children();
+                    let only = children.next()?;
+                    if children.next().is_some() {
+                        return None;
+                    }
+                    Expr::cast(only)?
+                }
+                Expr::NameRef(name_ref) => return Some(name_ref),
+                _ => return None,
+            };
+        }
+    }
+
+    /// Whether `expr` refers directly to a lexical local binding, so call
+    /// lowering preserves its identity rather than dispatching by name.
+    fn is_local_callee_expr(&self, expr: &Expr) -> bool {
+        let Some(name_ref) = Self::bare_callee_name_ref(expr) else {
+            return false;
+        };
+        if matches!(
+            self.function_references
+                .get(&name_ref.syntax().text_range()),
+            Some(mesh_typeck::FunctionReference::LawHelper(_))
+        ) {
+            return false;
+        }
+        name_ref
+            .text()
+            .is_some_and(|name| self.lookup_non_global_var(&name).is_some())
+    }
+
+    fn emit_callable_call(&self, callee: MirExpr, args: Vec<MirExpr>, ty: MirType) -> MirExpr {
+        match callee.ty() {
+            MirType::Closure(_, _) => MirExpr::ClosureCall {
+                source_span: None,
+                closure: Box::new(callee),
+                args,
+                ty,
+            },
+            _ => MirExpr::Call {
+                source_span: None,
+                func: Box::new(callee),
+                args,
+                ty,
+            },
+        }
+    }
+
     fn lower_callee(&mut self, callee: &Expr) -> MirExpr {
         let lowered = self.lower_expr(callee);
-        self.as_fn_item(lowered)
+        if self.is_local_callee_expr(callee) {
+            lowered
+        } else {
+            match lowered {
+                MirExpr::Var(name, MirType::Closure(params, ret)) => {
+                    MirExpr::Var(name, MirType::FnPtr(params, ret))
+                }
+                other => other,
+            }
+        }
     }
 
     /// The function the call at `call_range` runs: `callee`, or the arity
@@ -1447,13 +1521,16 @@ impl<'a> Lowerer<'a> {
             return self.lower_callee(callee);
         };
         let range = callee.syntax().text_range();
-        let ty = self.resolve_range(range);
+        let ty = match self.resolve_range(range) {
+            MirType::Closure(params, ret) => MirType::FnPtr(params, ret),
+            other => other,
+        };
         let base = match self.function_references.get(&range) {
             Some(mesh_typeck::FunctionReference::Defined(name)) => self.qualify_name(name),
             _ => target,
         };
         let symbol = self.lowered_fn_symbol_name(&base, range);
-        self.as_fn_item(MirExpr::Var(symbol, ty))
+        MirExpr::Var(symbol, ty)
     }
 
     /// A top-level fn's name: `name__N` when the module defines the name at
@@ -1625,11 +1702,15 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    fn is_string_map_key(key: &Ty) -> bool {
+        matches!(key, Ty::Con(tc) if matches!(tc.name.as_str(), "String" | "Atom"))
+    }
+
     /// The runtime key type tag of the map literal at `range`: 1 for String
-    /// keys, 0 (compared as words) for any other.
+    /// and Atom keys, 0 otherwise.
     fn infer_map_key_type(&self, range: TextRange) -> i64 {
         match self.types.get(&range).and_then(ty_head) {
-            Some(("Map", [key, ..])) if *key == Ty::string() => 1,
+            Some(("Map", [key, ..])) if Self::is_string_map_key(key) => 1,
             _ => 0,
         }
     }
@@ -1776,7 +1857,9 @@ impl<'a> Lowerer<'a> {
                 let (_, ty, _) = fns.iter().find(|(name, _, _)| *name == symbol)?;
                 Self::ty_contains_var(ty).then_some(symbol)?
             }
-            FunctionReference::LawHelper(_) | FunctionReference::TestAssertion(_) => return None,
+            FunctionReference::LawHelper(_)
+            | FunctionReference::TestAssertion(_)
+            | FunctionReference::Supervisor(_) => return None,
             mesh_typeck::FunctionReference::Imported(name) => {
                 self.types
                     .get(&range)
@@ -2040,7 +2123,6 @@ impl<'a> Lowerer<'a> {
                 }
                 Item::SupervisorDef(sup_def) => {
                     if let Some(name) = sup_def.name().and_then(|n| n.text()) {
-                        self.supervisor_starters.insert(name.clone());
                         // Supervisor definitions produce a function that returns Pid
                         let fn_ty = self.resolve_range(sup_def.syntax().text_range());
                         self.known_functions.insert(name.clone(), fn_ty.clone());
@@ -5357,14 +5439,13 @@ impl<'a> Lowerer<'a> {
             .cloned()
             .expect("the type checker types every function");
 
-        if original_name == "main" {
-            self.entry_function = Some("mesh_main".to_string());
-        }
-        let base_name = verification_function_symbol(
-            &self.module_name,
-            &original_name,
-            self.pub_functions.contains(&original_name),
-        );
+        let base_name = if self.application_entry && original_name == "main" {
+            let symbol = verification_function_symbol(&self.module_name, &original_name, false);
+            self.entry_function = Some(symbol.clone());
+            symbol
+        } else {
+            self.qualify_name(&original_name)
+        };
 
         if let Some(native) = fn_def.native_decl() {
             let (param_tys, return_ty) = fun_parts(&fn_ty_raw);
@@ -6403,6 +6484,41 @@ impl<'a> Lowerer<'a> {
     }
 
     // ── Compare generation ──────────────────────────────────────────
+
+    /// Primitive Float Ord uses total comparison, never the raw relational operators.
+    fn generate_ord_float(&mut self) {
+        let params = vec![
+            ("self".to_string(), MirType::Float),
+            ("other".to_string(), MirType::Float),
+        ];
+        let cmp = || {
+            Self::float_total_cmp_expr(
+                MirExpr::Var("self".to_string(), MirType::Float),
+                MirExpr::Var("other".to_string(), MirType::Float),
+            )
+        };
+        let lt = MirExpr::BinOp {
+            source_span: None,
+            op: BinOp::Lt,
+            lhs: Box::new(cmp()),
+            rhs: Box::new(MirExpr::IntLit(0, MirType::Int)),
+            ty: MirType::Bool,
+        };
+        for (name, ret, body) in [
+            ("Ord__lt__Float", MirType::Bool, lt),
+            (
+                "Ord__compare__Float",
+                MirType::SumType("Ordering".to_string()),
+                Self::ordering_from_cmp(cmp()),
+            ),
+        ] {
+            self.known_functions.insert(
+                name.to_string(),
+                MirType::FnPtr(vec![MirType::Float, MirType::Float], Box::new(ret.clone())),
+            );
+            self.push_helper_fn(name, params.clone(), ret, body);
+        }
+    }
 
     /// Generate a synthetic `Ord__compare__PrimitiveName` MIR function for primitives.
     /// Uses BinOp::Lt and BinOp::Eq directly instead of calling trait functions.
@@ -7908,6 +8024,7 @@ impl<'a> Lowerer<'a> {
             .function_parts()
             .map(|(params, ret)| (params.to_vec(), ret.clone()))
             .expect("the type checker gives a runtime function its callback");
+        let return_type = runtime_value_type(return_type);
         let is_closure = matches!(callback_ty, MirType::Closure(..));
 
         let adapter_name = self.generated_fn_name("uniform_callback");
@@ -8895,7 +9012,14 @@ impl<'a> Lowerer<'a> {
             })
             // A method, unlike a bare call, is its receiver's even when a
             // function has its name.
-            .or_else(|| self.trait_callee(method_name, &first_arg_ty))
+            .or_else(|| {
+                Self::trait_callee(
+                    self.trait_registry,
+                    method_name,
+                    receiver_source.as_ref(),
+                    &first_arg_ty,
+                )
+            })
             .unwrap_or_else(|| self.resolve_trait_callee(method_name, &first_arg_ty));
 
         // Apply the same post-dispatch optimizations as bare-name calls: a
@@ -8975,12 +9099,34 @@ impl<'a> Lowerer<'a> {
         Some(builtin_trait_redirect(mangled))
     }
 
-    /// The trait method `name` of `receiver`'s type: of the traits defining
-    /// it that the type implements, the first by name.
-    fn trait_callee(&self, name: &str, receiver: &MirType) -> Option<String> {
-        let mut traits = self
-            .trait_registry
-            .find_method_traits(name, &mir_type_to_ty(receiver));
+    /// Select an ordinary nominal receiver's impl by its checked source
+    /// identity, even when its MIR representation (e.g. Range's Ptr) does
+    /// not carry that identity. Other dispatch routes retain their fallback.
+    fn trait_callee(
+        registry: &TraitRegistry,
+        name: &str,
+        receiver_source: Option<&Ty>,
+        receiver: &MirType,
+    ) -> Option<String> {
+        if let Some(source) =
+            receiver_source.filter(|ty| matches!(ty, Ty::Con(con) if con.indexed_origin.is_none()))
+        {
+            let candidates = registry.impls_providing(name, source);
+            if let [(imp, _)] = candidates.as_slice() {
+                if &imp.impl_type == source
+                    && imp.trait_type_args.is_empty()
+                    && imp.methods.get(name).is_some_and(|sig| sig.has_self)
+                {
+                    return Some(builtin_trait_redirect(mangle_trait_method(
+                        &imp.trait_name,
+                        &[],
+                        name,
+                        &imp.impl_type_name,
+                    )));
+                }
+            }
+        }
+        let mut traits = registry.find_method_traits(name, &mir_type_to_ty(receiver));
         traits.sort();
         let trait_name = traits.first()?;
         let type_name = mir_type_to_impl_name(receiver);
@@ -8993,8 +9139,9 @@ impl<'a> Lowerer<'a> {
     /// `first_arg_ty` runs: the trait method of that type it names, or
     /// `name` itself.
     fn resolve_trait_callee(&mut self, name: &str, first_arg_ty: &MirType) -> String {
-        if !self.known_functions.contains_key(name) {
-            if let Some(callee) = self.trait_callee(name, first_arg_ty) {
+        if !self.known_functions.contains_key(name) && self.lookup_var(name).is_none() {
+            if let Some(callee) = Self::trait_callee(self.trait_registry, name, None, first_arg_ty)
+            {
                 return callee;
             }
 
@@ -9388,6 +9535,13 @@ impl<'a> Lowerer<'a> {
         }
 
         // Non-method-call path: normal function calls.
+        let is_local_callee = stdlib_method.is_none()
+            && !self
+                .overloaded_call_targets
+                .contains_key(&call.syntax().text_range())
+            && call
+                .callee()
+                .is_some_and(|callee| self.is_local_callee_expr(&callee));
         let callee = if let Some((module, fa)) = &stdlib_method {
             // The method's type: the receiver's, then the arguments', to
             // the call's.
@@ -9425,6 +9579,13 @@ impl<'a> Lowerer<'a> {
         // A tuple result is the pointer to its block, as `resolve_range`
         // types every tuple value.
         let ty = self.resolve_range(call.syntax().text_range());
+
+        // Preserve lexical local callables: never re-resolve a local binding
+        // through variant constructors, bare builtin/trait fallbacks, or
+        // top-level function tables of the same name.
+        if is_local_callee {
+            return self.emit_callable_call(callee, args, ty);
+        }
 
         // Check if this is a variant constructor call (e.g., Circle(5.0)).
         if let Some(name) = callee.var_name() {
@@ -9481,11 +9642,24 @@ impl<'a> Lowerer<'a> {
             args
         };
 
+        let is_bare_callee = stdlib_method.is_none()
+            && call
+                .callee()
+                .as_ref()
+                .and_then(Self::bare_callee_name_ref)
+                .is_some();
+
         // Static trait method dispatch: bare `default()` with zero arguments.
         // The type is the call's own, which the type checker fixes (E0064),
         // not a first argument's (Default::default has no self parameter).
         if let MirExpr::Var(ref name, _) = callee {
-            if name == "default" && args.is_empty() {
+            if is_bare_callee
+                && name == "default"
+                && args.is_empty()
+                && !self.known_functions.contains_key(name)
+                && self.lookup_var(name).is_none()
+                && !self.imported_functions.contains(name)
+            {
                 // Primitive defaults are literals; any other type's is its
                 // impl's function.
                 let mangled = format!("Default__default__{}", mir_type_to_impl_name(&ty));
@@ -9496,7 +9670,17 @@ impl<'a> Lowerer<'a> {
 
         // compare(a, b) dispatches on the operands' type, which the type
         // checker gives them (a generic body is lowered at concrete types).
-        if matches!(&callee, MirExpr::Var(name, _) if name == "compare") && args.len() == 2 {
+        if is_bare_callee
+            && matches!(
+                &callee,
+                MirExpr::Var(name, _)
+                    if name == "compare"
+                        && !self.known_functions.contains_key(name)
+                        && self.lookup_var(name).is_none()
+                        && !self.imported_functions.contains(name)
+            )
+            && args.len() == 2
+        {
             let source = call
                 .arg_list()
                 .and_then(|list| list.args().next())
@@ -9522,7 +9706,13 @@ impl<'a> Lowerer<'a> {
         // nominal impl, decides how it prints (a tuple, a collection, a PID,
         // an instantiated generic type), as `value.to_string()` does.
         if let MirExpr::Var(ref name, _) = callee {
-            if (name == "to_string" || name == "debug" || name == "inspect") && args.len() == 1 {
+            if is_bare_callee
+                && (name == "to_string" || name == "debug" || name == "inspect")
+                && args.len() == 1
+                && !self.known_functions.contains_key(name)
+                && self.lookup_var(name).is_none()
+                && !self.imported_functions.contains(name)
+            {
                 let source_ty = call
                     .args()
                     .first()
@@ -9580,7 +9770,11 @@ impl<'a> Lowerer<'a> {
             _ => callee,
         };
         let callee = if let MirExpr::Var(ref name, ref var_ty) = callee {
-            if !args.is_empty() && !is_user_module_fn {
+            if !args.is_empty()
+                && !is_user_module_fn
+                && !self.known_functions.contains_key(name)
+                && self.lookup_var(name).is_none()
+            {
                 let first_arg_ty = args[0].ty().clone();
                 let first_arg_source = call
                     .arg_list()
@@ -9755,6 +9949,13 @@ impl<'a> Lowerer<'a> {
                     Some(Expr::FieldAccess(fa)) => self.qualified_route(&fa),
                     _ => None,
                 };
+                let is_local_callee = route.is_none()
+                    && !self
+                        .overloaded_call_targets
+                        .contains_key(&call.syntax().text_range())
+                    && call
+                        .callee()
+                        .is_some_and(|callee| self.is_local_callee_expr(&callee));
                 let callee = match route {
                     Some(_) => None,
                     None => {
@@ -9782,13 +9983,11 @@ impl<'a> Lowerer<'a> {
                     );
                 }
                 let callee = callee.expect("a call without a route has its callee");
-                let args = self.apply_direct_resource_modes(&callee, args);
-                MirExpr::Call {
-                    source_span: None,
-                    ty,
-                    func: Box::new(callee),
-                    args,
+                if is_local_callee {
+                    return self.emit_callable_call(callee, args, ty);
                 }
+                let args = self.apply_direct_resource_modes(&callee, args);
+                self.emit_callable_call(callee, args, ty)
             }
             rhs_expr => {
                 // `x |> f`: `f(x)`.
@@ -9797,14 +9996,16 @@ impl<'a> Lowerer<'a> {
                         return self.lower_qualified_call(pipe_range, route, vec![lhs], lhs_ty);
                     }
                 }
+                let is_local_callee = !self
+                    .overloaded_call_targets
+                    .contains_key(&rhs_expr.syntax().text_range())
+                    && self.is_local_callee_expr(&rhs_expr);
                 let func = self.lower_call_target(rhs_expr.syntax().text_range(), &rhs_expr);
-                let args = self.apply_direct_resource_modes(&func, vec![lhs]);
-                MirExpr::Call {
-                    source_span: None,
-                    ty,
-                    func: Box::new(func),
-                    args,
+                if is_local_callee {
+                    return self.emit_callable_call(func, vec![lhs], ty);
                 }
+                let args = self.apply_direct_resource_modes(&func, vec![lhs]);
+                self.emit_callable_call(func, args, ty)
             }
         }
     }
@@ -10038,7 +10239,7 @@ impl<'a> Lowerer<'a> {
         // Map to runtime name
         let runtime_name = map_builtin_name(&prefixed);
         // Map keys that are not words or strings compare by the
-        // key type's Eq; String keys from a list or an iterator
+        // key type's Eq; String and Atom keys from a list or an iterator
         // make a string-keyed map.
         let table_op = runtime_name
             .strip_prefix("mesh_map_")
@@ -10063,7 +10264,7 @@ impl<'a> Lowerer<'a> {
                 .filter(|(name, _)| *name == type_name)
                 .and_then(|(_, args)| args.first().cloned());
             if let Some(key) = key {
-                let string = matches!(&key, Ty::Con(tc) if tc.name == "String");
+                let string = Self::is_string_map_key(&key);
                 let (params, ret) = (params.to_vec(), Box::new(ret.clone()));
                 if let Some(helper) =
                     self.resolve_table_by(collection, op, &params, &ret, &key, string)
@@ -12441,9 +12642,8 @@ impl<'a> Lowerer<'a> {
                 by_lt(self, f, lhs, rhs)
             }
             Ty::Con(tc) => match tc.name.as_str() {
-                "Int" | "Float" => {
-                    three_way(binop(BinOp::Lt, &lhs, &rhs), binop(BinOp::Gt, &lhs, &rhs))
-                }
+                "Int" => three_way(binop(BinOp::Lt, &lhs, &rhs), binop(BinOp::Gt, &lhs, &rhs)),
+                "Float" => Self::float_total_cmp_expr(lhs, rhs),
                 wide @ ("U64" | "U128" | "I128") => Self::wide_compare(wide, lhs, rhs),
                 "String" => Self::call_named(
                     "mesh_string_compare",
@@ -12713,11 +12913,24 @@ impl<'a> Lowerer<'a> {
         );
     }
 
+    fn float_total_cmp_expr(lhs: MirExpr, rhs: MirExpr) -> MirExpr {
+        Self::call_named(
+            "__mesh_float_total_cmp",
+            vec![MirType::Float, MirType::Float],
+            vec![lhs, rhs],
+            MirType::Int,
+        )
+    }
+
     /// `compare(a, b)` on two values of type `ty`, as an `Ordering`.
     fn compare_call(&mut self, ty: &Ty, args: Vec<MirExpr>) -> MirExpr {
         let f = self.cmp_fn(ty);
         let operand = self.binding_type(ty);
         let cmp = Self::call_named(&f, vec![operand.clone(), operand], args, MirType::Int);
+        Self::ordering_from_cmp(cmp)
+    }
+
+    fn ordering_from_cmp(cmp: MirExpr) -> MirExpr {
         let ordering_ty = MirType::SumType("Ordering".to_string());
         let ordering = |variant: &str| MirExpr::ConstructVariant {
             source_span: None,
@@ -12881,16 +13094,17 @@ impl<'a> Lowerer<'a> {
         name
     }
 
-    /// Whether a map or set with keys of type `key` compares them by the key
-    /// type's Eq: keys that are not words, nor strings in a map (a map's tag
-    /// can say its keys are strings; a set's cannot).
+    /// Whether a map or set needs the key type's Eq and Hash callbacks.
+    /// Int and Bool compare by their raw words; maps also tag string keys.
+    /// Float needs callbacks because signed zeros compare equal and NaN
+    /// compares unequal to itself.
     fn key_needs_eq(collection: &str, key: &Ty) -> bool {
-        let by_word = |name: &str| match name {
-            "Int" | "Bool" | "Float" => true,
+        let runtime_compares = |name: &str| match name {
+            "Int" | "Bool" => true,
             "String" | "Atom" => collection == "map",
             _ => false,
         };
-        !matches!(key, Ty::Var(_)) && !matches!(key, Ty::Con(tc) if by_word(&tc.name))
+        !matches!(key, Ty::Var(_)) && !matches!(key, Ty::Con(tc) if runtime_compares(&tc.name))
     }
 
     /// A typed wrapper for operation `op` of a map (`put`, `get`, ...) or set
@@ -14298,14 +14512,14 @@ impl<'a> Lowerer<'a> {
             .map(|list| list.args().collect::<Vec<_>>())
             .unwrap_or_default()
             .into_iter();
-        // The type checker spawns an actor by its name (E0089), and no
-        // module exports one to name it through.
         let actor = args
             .next()
-            .and_then(|actor| NameRef::cast(actor.syntax().clone()))
-            .expect("the type checker spawns an actor by its name");
+            .expect("the type checker gives spawn its function");
         let range = actor.syntax().text_range();
-        let actor = actor.text().expect("a name has its text");
+        let func = self.lower_callee(&actor);
+        let actor = func
+            .var_name()
+            .expect("the type checker spawns an actor by its name (E0089)");
         let (params, _) = fun_parts(
             self.get_ty(range)
                 .expect("the type checker types the spawned actor"),
@@ -14316,7 +14530,7 @@ impl<'a> Lowerer<'a> {
             .collect();
         // An actor with parameters runs as its body function.
         let callee = if params.is_empty() {
-            actor
+            actor.to_owned()
         } else {
             format!("__actor_{actor}_body")
         };
@@ -14982,7 +15196,11 @@ impl<'a> Lowerer<'a> {
             .expect("the type checker spawns an actor by its name (E0089)");
         // The starter already spawns the supervisor and returns its PID.
         // Scheduling the starter as an actor instead returns its launcher's PID.
-        if spawn.placement() == SpawnPlacement::Shared && self.supervisor_starters.contains(fn_name)
+        if spawn.placement() == SpawnPlacement::Shared
+            && matches!(
+                self.function_references.get(&actor.syntax().text_range()),
+                Some(FunctionReference::Supervisor(_))
+            )
         {
             return MirExpr::Call {
                 func,
@@ -16471,7 +16689,11 @@ impl TailCalls<'_> {
                 }
                 rewritten
             }
-            MirExpr::Let { body, .. } => {
+            MirExpr::Let { name, body, .. } => {
+                // A local binding of the function's own name shadows it in the continuation.
+                if name == self.name {
+                    return false;
+                }
                 // The body (continuation) of a let is in tail position; the value is NOT
                 self.rewrite(body)
             }
@@ -16609,29 +16831,68 @@ const INLINE_BUILTINS: &[&str] = &[
 /// `continue`, or a call that never returns) ends what uses it: the rest
 /// never runs, and codegen would put it after the block's end. Such an
 /// expression becomes a block of its operands up to that one.
-fn stop_at_never(expr: &mut MirExpr) {
-    for child in expr.children_mut() {
-        stop_at_never(child);
+fn stop_at_never(expr: &mut MirExpr, work: &WorkControl<'_>) -> Result<(), WorkStopped> {
+    work.charge(1)?;
+    for child in expr.children_mut_with_work(work)? {
+        stop_at_never(child, work)?;
     }
-    let mut operands = eager_operands(expr);
-    let Some(last) = operands.iter().position(|op| *op.ty() == MirType::Never) else {
-        return;
-    };
-    let run = operands
-        .drain(..=last)
-        .map(|op| std::mem::replace(op, MirExpr::Unit))
-        .collect();
-    *expr = MirExpr::Block(run, MirType::Never);
+    let mut operands = eager_operands(expr, work)?;
+    let mut last = None;
+    for (index, operand) in operands.iter().enumerate() {
+        work.charge(1)?;
+        // Shaped forwards the stored type to its enclosed value.
+        let mut value: &MirExpr = operand;
+        while let MirExpr::Shaped { value: inner, .. } = value {
+            work.charge(1)?;
+            value = inner;
+        }
+        if *value.ty() == MirType::Never {
+            last = Some(index);
+            break;
+        }
+    }
+    if let Some(last) = last {
+        let mut run = Vec::new();
+        for operand in operands.drain(..=last) {
+            work.charge(1)?;
+            run.push(std::mem::replace(operand, MirExpr::Unit));
+        }
+        *expr = MirExpr::Block(run, MirType::Never);
+    }
+    Ok(())
+}
+
+/// Work on owned functions only: a stop discards the partly rewritten result.
+fn normalize_never_operands(
+    mut functions: Vec<MirFunction>,
+    work: &WorkControl<'_>,
+) -> Result<Vec<MirFunction>, WorkStopped> {
+    work.checkpoint()?;
+    for function in &mut functions {
+        work.charge(1)?;
+        stop_at_never(&mut function.body, work)?;
+    }
+    work.checkpoint()?;
+    Ok(functions)
 }
 
 /// The operands `expr` evaluates, in order, before anything else it does.
-fn eager_operands(expr: &mut MirExpr) -> Vec<&mut MirExpr> {
+fn eager_operands<'a>(
+    expr: &'a mut MirExpr,
+    work: &WorkControl<'_>,
+) -> Result<Vec<&'a mut MirExpr>, WorkStopped> {
+    let mut operands = Vec::new();
+    let mut push = |operand: &'a mut MirExpr| {
+        work.charge(1)?;
+        operands.push(operand);
+        Ok::<_, WorkStopped>(())
+    };
     match expr {
         MirExpr::BinOp {
             op: BinOp::And | BinOp::Or,
             lhs,
             ..
-        } => vec![lhs],
+        } => push(lhs)?,
         MirExpr::BinOp { lhs, rhs, .. }
         | MirExpr::ActorSend {
             target: lhs,
@@ -16642,7 +16903,10 @@ fn eager_operands(expr: &mut MirExpr) -> Vec<&mut MirExpr> {
             start: lhs,
             end: rhs,
             ..
-        } => vec![lhs, rhs],
+        } => {
+            push(lhs)?;
+            push(rhs)?;
+        }
         MirExpr::UnaryOp { operand, .. }
         | MirExpr::FieldAccess {
             object: operand, ..
@@ -16675,28 +16939,52 @@ fn eager_operands(expr: &mut MirExpr) -> Vec<&mut MirExpr> {
         }
         | MirExpr::ForInIterator {
             iterator: operand, ..
-        } => vec![operand],
-        MirExpr::Call { func, args, .. }
-        | MirExpr::ClosureCall {
+        } => push(operand)?,
+        MirExpr::Call { func, args, .. } => {
+            // A bare non-Never callee name has no evaluation effects; an
+            // inline builtin is not a standalone function value.
+            if !matches!(func.as_ref(), MirExpr::Var(_, ty) if *ty != MirType::Never) {
+                push(func)?;
+            }
+            for arg in args {
+                push(arg)?;
+            }
+        }
+        MirExpr::ClosureCall {
             closure: func,
             args,
             ..
         }
         | MirExpr::ActorSpawn { func, args, .. } => {
-            std::iter::once(&mut **func).chain(args).collect()
+            push(func)?;
+            for arg in args {
+                push(arg)?;
+            }
         }
         MirExpr::StructUpdate {
             base, overrides, ..
-        } => std::iter::once(&mut **base)
-            .chain(overrides.iter_mut().map(|(_, value)| value))
-            .collect(),
-        MirExpr::StructLit { fields, .. } => fields.iter_mut().map(|(_, value)| value).collect(),
+        } => {
+            push(base)?;
+            for (_, value) in overrides {
+                push(value)?;
+            }
+        }
+        MirExpr::StructLit { fields, .. } => {
+            for (_, value) in fields {
+                push(value)?;
+            }
+        }
         MirExpr::ListLit { elements: args, .. }
         | MirExpr::ConstructVariant { fields: args, .. }
         | MirExpr::MakeClosure { captures: args, .. }
-        | MirExpr::TailCall { args, .. } => args.iter_mut().collect(),
-        _ => Vec::new(),
+        | MirExpr::TailCall { args, .. } => {
+            for arg in args {
+                push(arg)?;
+            }
+        }
+        _ => {}
     }
+    Ok(operands)
 }
 
 /// A builtin used as a value (`List.map(xs, Int.to_float)`, `let f =
@@ -16891,6 +17179,28 @@ pub fn lower_to_mir(
     )
 }
 
+/// Lower a REPL session, where every function is an ordinary definition.
+pub(crate) fn lower_repl_to_mir(
+    parse: &Parse,
+    typeck: &TypeckResult,
+) -> Result<MirModule, Diagnostic> {
+    lower_module_with_layout_context(
+        parse,
+        typeck,
+        "",
+        &HashSet::new(),
+        &HashMap::new(),
+        &[],
+        |_| None,
+        &[],
+        false,
+        None,
+        false,
+    )
+    .and_then(LoweredModule::without_errors)
+    .map(|lowered| lowered.module)
+}
+
 /// The raw MIR symbol for a checked top-level declaration. For overloads,
 /// `name` is the checked name with its arity suffix.
 pub fn verification_function_symbol(module_name: &str, name: &str, public: bool) -> String {
@@ -17056,6 +17366,7 @@ pub fn lower_contextual_law_to_mir_with_signatures(
         &[],
         true,
         Some(selected),
+        true,
     )
     .and_then(LoweredModule::without_errors)
     .map(|lowered| (lowered.module, lowered.signatures))
@@ -17169,6 +17480,7 @@ pub fn lower_module_with_diagnostics<'a>(
         files,
         collect_signatures,
         None,
+        true,
     )
 }
 
@@ -17183,6 +17495,7 @@ fn lower_module_with_layout_context<'a>(
     files: &'a [mesh_diagnostics::SourceFile],
     collect_signatures: bool,
     selected: Option<&TypeRegistry>,
+    application_entry: bool,
 ) -> Result<LoweredModule, Diagnostic> {
     if !collect_signatures
         && (!typeck.proof_values.is_empty() || typeck.types.values().any(Ty::contains_proof))
@@ -17214,6 +17527,7 @@ fn lower_module_with_layout_context<'a>(
         &layout_registry,
     );
     lowerer.lowered_signatures = collect_signatures.then(Vec::new);
+    lowerer.application_entry = application_entry;
     lowerer.source_file = source_id(parse);
     lowerer.files = files;
     for &(other_parse, other) in other_modules {
@@ -17375,11 +17689,10 @@ fn lower_module_with_layout_context<'a>(
         ],
     });
 
-    // Generate Ord__compare__ for built-in primitive types (Int, Float, String, Bool).
-    // These use BinOp::Lt and BinOp::Eq directly since primitives don't have
-    // generated Ord__lt__ / Eq__eq__ functions.
+    // Float Ord is a total order, distinct from raw Float relational operators.
+    lowerer.generate_ord_float();
+    // Other primitive compare helpers use the existing relational operators.
     lowerer.generate_compare_primitive("Int", MirType::Int);
-    lowerer.generate_compare_primitive("Float", MirType::Float);
     lowerer.generate_compare_primitive("String", MirType::String);
     lowerer.generate_compare_primitive("Bool", MirType::Bool);
 
@@ -17528,12 +17841,11 @@ fn lower_module_with_layout_context<'a>(
         lowerer.functions[index].body =
             lowerer.adapt_uniform_callback_call(body, TextRange::default());
     }
-    for function in &mut lowerer.functions {
-        stop_at_never(&mut function.body);
-    }
+    let functions = normalize_never_operands(lowerer.functions, &WorkControl::cli())
+        .expect("CLI work cannot stop");
 
     let mir = MirModule {
-        functions: lowerer.functions,
+        functions,
         native_functions: lowerer.native_functions,
         structs: lowerer.structs,
         sum_types: lowerer.sum_types,
@@ -17621,6 +17933,113 @@ mod tests {
     }
 
     #[test]
+    fn never_callee_variable_terminates_before_arguments() {
+        let mut expr = MirExpr::Call {
+            source_span: None,
+            func: Box::new(MirExpr::Var("f".into(), MirType::Never)),
+            args: vec![MirExpr::Call {
+                source_span: None,
+                func: Box::new(MirExpr::Var(
+                    "mark".into(),
+                    MirType::FnPtr(vec![], Box::new(MirType::Int)),
+                )),
+                args: vec![],
+                ty: MirType::Int,
+            }],
+            ty: MirType::Unit,
+        };
+
+        stop_at_never(&mut expr, &WorkControl::cli()).unwrap();
+
+        assert!(
+            matches!(&expr, MirExpr::Block(ops, MirType::Never)
+                if matches!(ops.as_slice(), [MirExpr::Var(name, MirType::Never)] if name == "f")),
+            "{expr:?}"
+        );
+    }
+
+    #[test]
+    fn never_callee_named_call_keeps_only_evaluated_arguments() {
+        for (name, arity) in [("ordinary_function", 3), ("mesh_math_max", 2)] {
+            let mut args = vec![
+                MirExpr::IntLit(1, MirType::Int),
+                MirExpr::Return(Box::new(MirExpr::IntLit(42, MirType::Int)), None),
+            ];
+            if arity == 3 {
+                args.push(MirExpr::IntLit(3, MirType::Int));
+            }
+            let mut expr = MirExpr::Call {
+                source_span: None,
+                func: Box::new(MirExpr::Var(
+                    name.into(),
+                    MirType::FnPtr(vec![MirType::Int; arity], Box::new(MirType::Int)),
+                )),
+                args,
+                ty: MirType::Int,
+            };
+
+            stop_at_never(&mut expr, &WorkControl::cli()).unwrap();
+
+            assert!(
+                matches!(&expr, MirExpr::Block(ops, MirType::Never)
+                    if matches!(ops.as_slice(), [MirExpr::IntLit(1, _), MirExpr::Return(_, _)])),
+                "{expr:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn never_callee_computed_call_keeps_evaluation_order() {
+        let mut expr = MirExpr::Call {
+            source_span: None,
+            func: Box::new(MirExpr::Call {
+                source_span: None,
+                func: Box::new(MirExpr::Var(
+                    "get_fn".into(),
+                    MirType::FnPtr(
+                        vec![],
+                        Box::new(MirType::FnPtr(vec![MirType::Int], Box::new(MirType::Int))),
+                    ),
+                )),
+                args: vec![],
+                ty: MirType::FnPtr(vec![MirType::Int], Box::new(MirType::Int)),
+            }),
+            args: vec![MirExpr::Return(
+                Box::new(MirExpr::IntLit(42, MirType::Int)),
+                None,
+            )],
+            ty: MirType::Int,
+        };
+
+        stop_at_never(&mut expr, &WorkControl::cli()).unwrap();
+
+        assert!(
+            matches!(&expr, MirExpr::Block(ops, MirType::Never)
+                if matches!(ops.as_slice(), [MirExpr::Call { func, .. }, MirExpr::Return(_, _)]
+                    if matches!(func.as_ref(), MirExpr::Var(name, _) if name == "get_fn"))),
+            "{expr:?}"
+        );
+
+        let mut expr = MirExpr::Call {
+            source_span: None,
+            func: Box::new(MirExpr::Return(
+                Box::new(MirExpr::IntLit(43, MirType::Int)),
+                None,
+            )),
+            args: vec![MirExpr::IntLit(1, MirType::Int)],
+            ty: MirType::Int,
+        };
+
+        stop_at_never(&mut expr, &WorkControl::cli()).unwrap();
+
+        assert!(
+            matches!(&expr, MirExpr::Block(ops, MirType::Never)
+                if matches!(ops.as_slice(), [MirExpr::Return(_, _)])),
+            "{expr:?}"
+        );
+    }
+
+    #[test]
     fn unresolved_trait_call_reports_internal_consistency_warning() {
         let parse = mesh_parser::parse("fn main() do nil end");
         let typeck = mesh_typeck::check(&parse);
@@ -17683,6 +18102,91 @@ mod tests {
         let empty_pub_fns = HashSet::new();
         lower_to_mir(&parse, &typeck, "", &empty_pub_fns, &HashMap::new())
             .expect("MIR lowering failed")
+    }
+
+    /// Run the existing source lowerer up to (but not including) its final
+    /// Never rewrite. No emitted code or runtime is used by these tests.
+    fn before_never_normalization() -> Vec<MirFunction> {
+        let parse = mesh_parser::parse(
+            r#"
+fn combine(a :: Int, b :: Int, c :: Int) -> Int = a + b + c
+fn finish() -> Int = combine(1, panic("stop"), 3)
+fn conditional(flag :: Bool) -> Bool = flag && panic("stop")
+"#,
+        );
+        assert!(parse.errors().is_empty(), "{:?}", parse.errors());
+        let typeck = mesh_typeck::check(&parse);
+        assert!(typeck.errors.is_empty(), "{:?}", typeck.errors);
+        let mut lowerer = Lowerer::new(
+            &typeck,
+            &parse,
+            "",
+            &HashSet::new(),
+            &HashMap::new(),
+            &typeck.type_registry,
+        );
+        lowerer.lower_source_file(parse.tree());
+        lowerer.functions
+    }
+
+    #[test]
+    fn cooperative_never_normalization_preserves_eager_and_conditional_order() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let functions = before_never_normalization();
+        let finish = functions.iter().find(|f| f.name == "finish").unwrap();
+        assert!(contains(&finish.body, |node| matches!(
+            node, MirExpr::Call { args, .. } if args.len() == 3 && *args[1].ty() == MirType::Never
+        )));
+
+        let cancelled = AtomicBool::new(false);
+        let work = WorkControl::editor(
+            &cancelled,
+            Instant::now() + Duration::from_secs(60),
+            100_000,
+        );
+        let functions = normalize_never_operands(functions, &work).unwrap();
+        let finish = functions.iter().find(|f| f.name == "finish").unwrap();
+        assert!(contains(&finish.body, |node| matches!(
+            node, MirExpr::Block(prefix, MirType::Never)
+                if prefix.len() == 2
+                    && matches!(prefix[0], MirExpr::IntLit(1, _))
+                    && *prefix[1].ty() == MirType::Never
+        )));
+        assert!(!contains(&finish.body, |node| matches!(
+            node,
+            MirExpr::IntLit(3, _)
+        )));
+        let conditional = functions.iter().find(|f| f.name == "conditional").unwrap();
+        assert!(contains(&conditional.body, |node| matches!(
+            node, MirExpr::BinOp { op: BinOp::And, rhs, .. } if *rhs.ty() == MirType::Never
+        )));
+        let cli =
+            normalize_never_operands(before_never_normalization(), &WorkControl::cli()).unwrap();
+        assert_eq!(format!("{functions:?}"), format!("{cli:?}"));
+    }
+
+    #[test]
+    fn cooperative_never_normalization_consumes_shared_work_inside_expression_walk() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+        const ALLOWANCE: usize = 100_000;
+
+        let cancelled = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let functions = before_never_normalization();
+        let work = WorkControl::editor(&cancelled, deadline, ALLOWANCE);
+        let normalized = normalize_never_operands(functions.clone(), &work).unwrap();
+        let used = ALLOWANCE - work.remaining_allowance().unwrap();
+        assert!(used > normalized.len() * 3);
+        let work = WorkControl::editor(&cancelled, deadline, used);
+        work.charge(1).unwrap();
+        assert!(matches!(
+            normalize_never_operands(functions, &work),
+            Err(WorkStopped::Allowance)
+        ));
+        assert_eq!(work.checkpoint(), Err(WorkStopped::Allowance));
     }
 
     #[test]
@@ -19622,14 +20126,14 @@ end
         assert_eq!(callees(&lower(&used)), ["__channel_try_send_String"]);
     }
 
-    /// Keys a map or set compares by their type's Eq: all but words (and a
-    /// map's strings, which its tag can say it holds), and not keys of a type
-    /// nothing fixed.
     #[test]
-    fn map_and_set_keys_need_their_types_eq_unless_words() {
+    fn map_and_set_keys_need_callbacks_except_runtime_compared_types() {
         let con = |name: &str| Ty::Con(TyCon::new(name));
-        for word in ["Int", "Bool", "Float"] {
-            assert!(!Lowerer::key_needs_eq("set", &con(word)), "{word}");
+        for collection in ["map", "set"] {
+            for word in ["Int", "Bool"] {
+                assert!(!Lowerer::key_needs_eq(collection, &con(word)), "{word}");
+            }
+            assert!(Lowerer::key_needs_eq(collection, &con("Float")));
         }
         for text in ["String", "Atom"] {
             assert!(!Lowerer::key_needs_eq("map", &con(text)), "{text}");
@@ -19641,6 +20145,52 @@ end
             "set",
             &Ty::Var(mesh_typeck::ty::TyVar(0))
         ));
+    }
+
+    #[test]
+    fn atom_map_literals_use_text_keys() {
+        for (key, tag) in [(":ready", 1), ("\"ready\"", 1), ("1", 0)] {
+            let mir = lower(&format!("fn main() do %{{{key} => 1}} end"));
+            let body = function_body(&mir, "mesh_main");
+            assert!(
+                contains(&body, |node| {
+                    matches!(node, MirExpr::Call { func, args, .. }
+                    if matches!(func.as_ref(), MirExpr::Var(name, _) if name == "mesh_map_new_typed")
+                        && matches!(args.as_slice(), [MirExpr::IntLit(actual, _)] if *actual == tag))
+                }),
+                "{key}: {body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn atom_map_builders_use_text_keys() {
+        for (expression, op) in [
+            ("Map.from_list([(:ready, 1)])", "from_list"),
+            ("Iter.from([(:ready, 1)]) |> Map.collect()", "collect"),
+        ] {
+            let mir = lower(&format!("fn main() do {expression} end"));
+            let body = function_body(&mir, "mesh_main");
+            let prefix = format!("__map_{op}_");
+            assert!(
+                calls_where(&body, |name| name.starts_with(&prefix)),
+                "{expression}"
+            );
+            let wrapper = mir
+                .functions
+                .iter()
+                .find(|function| function.name.starts_with(&prefix))
+                .unwrap();
+            assert!(
+                contains(&wrapper.body, |node| {
+                    matches!(node, MirExpr::Call { func, args, .. }
+                    if matches!(func.as_ref(), MirExpr::Var(name, _) if name == &format!("mesh_map_{op}_by"))
+                        && matches!(args.get(1), Some(MirExpr::IntLit(1, _))))
+                }),
+                "{expression}: {:?}",
+                wrapper.body
+            );
+        }
     }
 
     /// Every escape a string literal may hold is the character it names.
@@ -20864,6 +21414,78 @@ end
             "{:?}",
             main.body
         );
+    }
+
+    fn ordinary_receiver_registry() -> TraitRegistry {
+        use mesh_typeck::traits::{ImplDef, ImplMethodSig, TraitDef, TraitMethodSig};
+
+        let mut registry = TraitRegistry::new();
+        registry.register_trait(TraitDef {
+            name: "Measure".to_string(),
+            methods: vec![TraitMethodSig {
+                name: "measure".to_string(),
+                has_self: true,
+                param_count: 0,
+                return_type: Some(Ty::int()),
+                has_default_body: false,
+                param_types: Some(vec![]),
+            }],
+            associated_types: vec![],
+        });
+        for (ty, name) in [(Ty::range(), "Range"), (Ty::int(), "Int")] {
+            let problems = registry.register_impl(ImplDef {
+                trait_name: "Measure".to_string(),
+                trait_type_args: vec![],
+                impl_type: ty,
+                impl_type_name: name.to_string(),
+                methods: FxHashMap::from_iter([(
+                    "measure".to_string(),
+                    ImplMethodSig {
+                        has_self: true,
+                        param_count: 0,
+                        return_type: Some(Ty::int()),
+                        param_types: Some(vec![]),
+                    },
+                )]),
+                associated_types: FxHashMap::default(),
+            });
+            assert!(problems.is_empty(), "{problems:?}");
+        }
+        registry
+    }
+
+    #[test]
+    fn ordinary_range_receiver_uses_source_impl_identity() {
+        let registry = ordinary_receiver_registry();
+        let source = Ty::range();
+        let representation = MirType::Ptr;
+        assert_eq!(resolve_type(&source, &TypeRegistry::new()), representation);
+        assert_eq!(
+            Lowerer::trait_callee(&registry, "measure", Some(&source), &representation).as_deref(),
+            Some("Measure__measure__Range")
+        );
+        assert_eq!(
+            Lowerer::trait_callee(&registry, "measure", None, &representation),
+            None
+        );
+        let other_source = Ty::Con(TyCon::new("OtherCollection"));
+        assert_eq!(
+            Lowerer::trait_callee(&registry, "measure", Some(&other_source), &representation),
+            None
+        );
+    }
+
+    #[test]
+    fn ordinary_int_receiver_preserves_source_and_representation_dispatch() {
+        let registry = ordinary_receiver_registry();
+        let source = Ty::int();
+        for receiver_source in [Some(&source), None] {
+            assert_eq!(
+                Lowerer::trait_callee(&registry, "measure", receiver_source, &MirType::Int)
+                    .as_deref(),
+                Some("Measure__measure__Int")
+            );
+        }
     }
 
     /// Success Criterion 1: A Mesh program with interface, impl, struct, and trait
@@ -22097,6 +22719,51 @@ end
     }
 
     #[test]
+    fn grouped_default_dispatches_to_primitive_literal() {
+        let source = "fn main() -> Int do\n  (default)()\nend";
+        let parse = mesh_parser::parse(source);
+        assert!(parse.errors().is_empty(), "{:?}", parse.errors());
+        let typeck = mesh_typeck::check(&parse);
+        assert!(typeck.errors.is_empty(), "{:?}", typeck.errors);
+        let mir = lower(source);
+        let main = mir
+            .functions
+            .iter()
+            .find(|f| f.name == "mesh_main")
+            .unwrap();
+        assert!(
+            main.body
+                .descendants()
+                .iter()
+                .any(|expr| matches!(expr, MirExpr::IntLit(0, MirType::Int))),
+            "grouped default must use the Int literal: {:?}",
+            main.body
+        );
+        assert!(!has_call_to(&main.body, "default"), "{:?}", main.body);
+    }
+
+    #[test]
+    fn grouped_compare_dispatches_to_structural_ordering() {
+        let source = "fn main() -> Ordering do\n  (compare)([1, 2], [1, 3])\nend";
+        let parse = mesh_parser::parse(source);
+        assert!(parse.errors().is_empty(), "{:?}", parse.errors());
+        let typeck = mesh_typeck::check(&parse);
+        assert!(typeck.errors.is_empty(), "{:?}", typeck.errors);
+        let mir = lower(source);
+        let main = mir
+            .functions
+            .iter()
+            .find(|f| f.name == "mesh_main")
+            .unwrap();
+        assert!(
+            has_call_to(&main.body, "__cmp_List_of_Int_end"),
+            "grouped compare must call the structural comparator: {:?}",
+            main.body
+        );
+        assert!(!has_call_to(&main.body, "compare"), "{:?}", main.body);
+    }
+
+    #[test]
     fn default_float_short_circuits_to_literal() {
         let source = r#"
 fn main() do
@@ -23018,5 +23685,252 @@ end
             }
             other => panic!("Expected MirExpr::ForInRange, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn local_callable_preserves_lexical_identity_over_trait_and_global_dispatch() {
+        fn lower_checked(source: &str, pub_fns: &[&str]) -> MirModule {
+            let parse = mesh_parser::parse(source);
+            assert!(parse.errors().is_empty(), "{:?}", parse.errors());
+            let typeck = mesh_typeck::check(&parse);
+            assert!(
+                typeck.errors.is_empty(),
+                "expected clean typeck for:\n{source}\ngot: {:?}",
+                typeck.errors
+            );
+            let pub_set: HashSet<String> = pub_fns.iter().map(|s| (*s).to_string()).collect();
+            lower_to_mir(&parse, &typeck, "", &pub_set, &HashMap::new())
+                .expect("MIR lowering failed")
+        }
+
+        fn has_closure_call_var(expr: &MirExpr, expected: &str) -> bool {
+            expr.descendants().into_iter().any(|node| {
+                matches!(
+                    node,
+                    MirExpr::ClosureCall { closure, .. }
+                        if matches!(closure.as_ref(), MirExpr::Var(name, MirType::Closure(..)) if name == expected)
+                )
+            })
+        }
+
+        fn has_direct_call_var(expr: &MirExpr, expected: &str) -> bool {
+            expr.descendants().into_iter().any(|node| {
+                matches!(
+                    node,
+                    MirExpr::Call { func, .. }
+                        if matches!(func.as_ref(), MirExpr::Var(name, _) if name == expected)
+                )
+            })
+        }
+
+        fn has_var_name(expr: &MirExpr, expected: &str) -> bool {
+            expr.descendants()
+                .into_iter()
+                .any(|node| matches!(node, MirExpr::Var(name, _) if name == expected))
+        }
+
+        // Minimal F-FUN-2 reproducer: local closure named `add` must stay a local
+        // ClosureCall on `add`, matching the alpha-equivalent `inc` control, and
+        // never rewrite to `Add__add__Int`.
+        let add_mir = lower_checked(
+            "fn main() do\n  let add = fn n -> n + 1 end\n  println(\"#{add(1)}\")\nend\n",
+            &[],
+        );
+        let add_main = add_mir
+            .functions
+            .iter()
+            .find(|f| f.name == "mesh_main")
+            .expect("mesh_main");
+        assert!(
+            has_closure_call_var(&add_main.body, "add"),
+            "expected local ClosureCall on `add`, got: {:?}",
+            add_main.body
+        );
+        assert!(
+            !has_var_name(&add_main.body, "Add__add__Int"),
+            "local `add` must not rewrite to Add__add__Int: {:?}",
+            add_main.body
+        );
+
+        let inc_mir = lower_checked(
+            "fn main() do\n  let inc = fn n -> n + 1 end\n  println(\"#{inc(1)}\")\nend\n",
+            &[],
+        );
+        let inc_main = inc_mir
+            .functions
+            .iter()
+            .find(|f| f.name == "mesh_main")
+            .expect("mesh_main");
+        assert!(
+            has_closure_call_var(&inc_main.body, "inc"),
+            "expected local ClosureCall on `inc`, got: {:?}",
+            inc_main.body
+        );
+
+        // Capturing closure named `add` preserves lexical identity.
+        let cap_mir = lower_checked(
+            "fn main() do\n  let value = 10\n  let add = fn x -> x + value end\n  println(\"#{add(1)}\")\nend\n",
+            &[],
+        );
+        let cap_main = cap_mir
+            .functions
+            .iter()
+            .find(|f| f.name == "mesh_main")
+            .expect("mesh_main");
+        assert!(
+            has_closure_call_var(&cap_main.body, "add")
+                && !has_var_name(&cap_main.body, "Add__add__Int"),
+            "captured local `add` lost lexical identity: {:?}",
+            cap_main.body
+        );
+
+        // Local closure colliding with a user-defined interface method keeps its
+        // local ClosureCall while dot-method and qualified calls keep trait dispatch.
+        let trait_mir = lower_checked(
+            r##"
+interface Double do
+  fn double(self) -> Int
+end
+impl Double for Int do
+  fn double(self) -> Int do
+    self * 2
+  end
+end
+fn main() do
+  let double = fn n -> n + 100 end
+  println("#{double(5)} #{5.double()} #{Double.double(5)}")
+end
+"##,
+            &[],
+        );
+        let trait_main = trait_mir
+            .functions
+            .iter()
+            .find(|f| f.name == "mesh_main")
+            .expect("mesh_main");
+        assert!(
+            has_closure_call_var(&trait_main.body, "double"),
+            "bare local `double(5)` must stay a ClosureCall on `double`: {:?}",
+            trait_main.body
+        );
+        assert!(
+            has_direct_call_var(&trait_main.body, "Double__double__Int"),
+            "explicit method/interface calls must retain Double__double__Int dispatch: {:?}",
+            trait_main.body
+        );
+
+        // Bare builtin/trait special-cases (`default`, `compare`, `to_string`,
+        // `inspect`) must not intercept local bindings of those names.
+        let builtins_mir = lower_checked(
+            r##"
+fn main() do
+  let default = fn -> 42 end
+  let compare = fn (a :: Int, b :: Int) -> a + b end
+  let to_string = fn (s :: String) -> "local:" <> s end
+  let inspect = fn (xs :: List<Int>) -> "len=#{List.length(xs)}" end
+  println("#{default()} #{compare(10, 20)} #{to_string("hi")} #{inspect([1, 2])}")
+end
+"##,
+            &[],
+        );
+        let builtins_main = builtins_mir
+            .functions
+            .iter()
+            .find(|f| f.name == "mesh_main")
+            .expect("mesh_main");
+        for local_name in ["default", "compare", "to_string", "inspect"] {
+            assert!(
+                has_closure_call_var(&builtins_main.body, local_name),
+                "expected local ClosureCall on `{local_name}`, got: {:?}",
+                builtins_main.body
+            );
+        }
+
+        // Local closure and parameter shadowing a `pub fn` (direct call and pipe)
+        // must emit ClosureCall rather than a direct Call to the public symbol.
+        let shadow_mir = lower_checked(
+            r##"
+pub fn helper(x :: Int) -> Int = x + 1
+pub fn add(a :: Int, b :: Int) -> Int = a + b
+pub fn apply_add(add :: Fun(Int) -> Int, x :: Int) -> Int do
+  add(x)
+end
+fn main() do
+  let first = helper(5)
+  let helper = fn (x :: Int) -> x + 100 end
+  let second = helper(5)
+  let piped = 5 |> helper
+  println("#{first} #{second} #{piped} #{apply_add(fn n -> n + 2 end, 3)}")
+end
+"##,
+            &["helper", "add", "apply_add"],
+        );
+        let apply_fn = shadow_mir
+            .functions
+            .iter()
+            .find(|f| f.name == "apply_add")
+            .expect("apply_add");
+        assert!(
+            has_closure_call_var(&apply_fn.body, "add")
+                && !has_direct_call_var(&apply_fn.body, "add"),
+            "parameter `add` must lower to ClosureCall, not direct Call to pub fn `add`: {:?}",
+            apply_fn.body
+        );
+        let shadow_main = shadow_mir
+            .functions
+            .iter()
+            .find(|f| f.name == "mesh_main")
+            .expect("mesh_main");
+        let helper_closure_calls = shadow_main
+            .body
+            .descendants()
+            .into_iter()
+            .filter(|node| {
+                matches!(
+                    node,
+                    MirExpr::ClosureCall { closure, .. }
+                        if matches!(closure.as_ref(), MirExpr::Var(name, MirType::Closure(..)) if name == "helper")
+                )
+            })
+            .count();
+        assert_eq!(
+            helper_closure_calls, 2,
+            "expected both `helper(5)` and `5 |> helper` after `let helper` to be ClosureCalls: {:?}",
+            shadow_main.body
+        );
+        assert!(
+            has_direct_call_var(&shadow_main.body, "helper"),
+            "call to `helper(5)` before `let helper` must remain a direct call: {:?}",
+            shadow_main.body
+        );
+
+        // Direct second-caller unit check on `resolve_trait_callee`:
+        // local binding prevents fallback trait rewrite; unbound name still dispatches.
+        let parse = mesh_parser::parse("fn main() do nil end");
+        let typeck = mesh_typeck::check(&parse);
+        let mut lowerer = Lowerer::new(
+            &typeck,
+            &parse,
+            "",
+            &HashSet::new(),
+            &HashMap::new(),
+            &typeck.type_registry,
+        );
+        assert_eq!(
+            lowerer.resolve_trait_callee("add", &MirType::Int),
+            "Add__add__Int"
+        );
+        lowerer.push_scope();
+        lowerer.insert_var(
+            "add".to_string(),
+            MirType::Closure(vec![MirType::Int], Box::new(MirType::Int)),
+        );
+        assert_eq!(lowerer.resolve_trait_callee("add", &MirType::Int), "add");
+        assert!(
+            lowerer.diagnostics.is_empty(),
+            "local callable must not trigger internal consistency warnings: {:?}",
+            lowerer.diagnostics
+        );
+        lowerer.pop_scope();
     }
 }

@@ -5,6 +5,7 @@
 //! Gate IDs are topological positions, not hashes or BDD node IDs.
 
 use crate::scalar::{BinaryOp, Model, ModelError, Node, Sort, UnaryOp};
+use mesh_common::work_control::{WorkControl, WorkStopped};
 use std::collections::HashMap;
 use std::fmt;
 
@@ -53,6 +54,7 @@ pub struct Circuit {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CircuitError {
+    Stopped(WorkStopped),
     Model(ModelError),
     LimitExceeded {
         resource: &'static str,
@@ -62,9 +64,16 @@ pub enum CircuitError {
     InvalidTranslation,
 }
 
+impl From<WorkStopped> for CircuitError {
+    fn from(stop: WorkStopped) -> Self {
+        Self::Stopped(stop)
+    }
+}
+
 impl fmt::Display for CircuitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Stopped(stop) => stop.fmt(f),
             Self::Model(error) => write!(f, "invalid scalar model: {error}"),
             Self::LimitExceeded { resource, limit } => {
                 write!(f, "scalar circuit {resource} limit exceeded ({limit})")
@@ -117,20 +126,42 @@ fn limit(resource: &'static str, limit: usize) -> CircuitError {
 
 impl Circuit {
     pub fn build(model: &Model) -> Result<Self, CircuitError> {
-        Self::build_for_profile(model, CircuitProfile::V3)
+        Self::build_with_work(model, &WorkControl::cli())
     }
 
     pub fn build_for_profile(model: &Model, profile: CircuitProfile) -> Result<Self, CircuitError> {
-        Self::build_with_normalization(model, true, profile)
+        Self::build_for_profile_with_work(model, profile, &WorkControl::cli())
+    }
+
+    pub(crate) fn build_with_work(
+        model: &Model,
+        work: &WorkControl<'_>,
+    ) -> Result<Self, CircuitError> {
+        Self::build_for_profile_with_work(model, CircuitProfile::V3, work)
+    }
+
+    pub(crate) fn build_for_profile_with_work(
+        model: &Model,
+        profile: CircuitProfile,
+        work: &WorkControl<'_>,
+    ) -> Result<Self, CircuitError> {
+        Self::build_with_normalization(model, true, profile, work)
     }
 
     fn build_with_normalization(
         model: &Model,
         normalize: bool,
         profile: CircuitProfile,
+        work: &WorkControl<'_>,
     ) -> Result<Self, CircuitError> {
-        let validated = model.validate().map_err(CircuitError::Model)?;
+        let validated = model
+            .validate_with_work(work)
+            .map_err(|error| match error {
+                ModelError::Stopped(stop) => CircuitError::Stopped(stop),
+                other => CircuitError::Model(other),
+            })?;
         let bit_count = model.inputs.iter().try_fold(0usize, |total, sort| {
+            work.charge(1)?;
             let width = match sort {
                 Sort::Bool => 1,
                 Sort::Int => WIDTH,
@@ -141,15 +172,19 @@ impl Circuit {
                 .ok_or_else(|| limit("input bits", MAX_INPUT_BITS))
         })?;
 
-        let mut builder = Builder::new(MAX_GATES, MAX_BUILD_STEPS)?;
+        let mut builder = Builder::new(MAX_GATES, MAX_BUILD_STEPS, work)?;
         let mut input_bits = reserved(bit_count)?;
         let mut inputs = reserved(model.inputs.len())?;
-        inputs.extend(model.inputs.iter().copied().map(Bits::from_sort));
+        for sort in &model.inputs {
+            work.charge(1)?;
+            inputs.push(Bits::from_sort(*sort));
+        }
         // Bit-major variable ordering: low bits of every input, then the next
         // bits. Bool contributes only bit zero. Arithmetic carries can then
         // be processed in bit order by an ordered BDD.
         for bit in 0..WIDTH {
             for (input, value) in inputs.iter_mut().enumerate() {
+                work.charge(1)?;
                 let slot = match value {
                     Bits::Int(bits) => &mut bits[bit],
                     Bits::Bool(gate) if bit == 0 => gate,
@@ -167,9 +202,10 @@ impl Circuit {
         // Model validation established all references and sorts before any
         // indexing here. Translation mismatches still return an error.
         let mut normalizer = normalize
-            .then(|| Normalizer::new(model.nodes.len()))
+            .then(|| Normalizer::new(model.nodes.len(), work))
             .transpose()?;
         for (id, node) in model.nodes.iter().enumerate() {
+            work.charge(1)?;
             if let Some(normalizer) = &mut normalizer {
                 let sort = validated
                     .sort(id as u32)
@@ -213,6 +249,7 @@ impl Circuit {
         // translation above still processed the entire model; all operations
         // are total, so removing gates outside the disagreement cone is safe.
         let (gates, disagreement) = builder.finish(disagreement)?;
+        work.checkpoint()?;
         Ok(Self {
             input_bits,
             gates,
@@ -221,7 +258,8 @@ impl Circuit {
     }
 }
 
-struct Builder {
+struct Builder<'a> {
+    work: &'a WorkControl<'a>,
     gates: Vec<Gate>,
     unique: HashMap<Gate, GateId>,
     gate_limit: usize,
@@ -229,9 +267,14 @@ struct Builder {
     step_limit: usize,
 }
 
-impl Builder {
-    fn new(gate_limit: usize, step_limit: usize) -> Result<Self, CircuitError> {
+impl<'a> Builder<'a> {
+    fn new(
+        gate_limit: usize,
+        step_limit: usize,
+        work: &'a WorkControl<'a>,
+    ) -> Result<Self, CircuitError> {
         let mut builder = Self {
+            work,
             gates: Vec::new(),
             unique: HashMap::new(),
             gate_limit,
@@ -244,6 +287,7 @@ impl Builder {
     }
 
     fn charge(&mut self) -> Result<(), CircuitError> {
+        self.work.charge(1)?;
         self.steps_left = self
             .steps_left
             .checked_sub(1)
@@ -522,13 +566,18 @@ impl Builder {
     /// Keeping original relative order preserves topological references.
     fn finish(self, root: GateId) -> Result<(Vec<Gate>, GateId), CircuitError> {
         let Self {
-            mut gates, unique, ..
+            mut gates,
+            unique,
+            work,
+            ..
         } = self;
         drop(unique);
         let mut live = reserved(gates.len())?;
+        work.charge(gates.len())?;
         live.resize(gates.len(), false);
         live[root as usize] = true;
         for id in (0..gates.len()).rev() {
+            work.charge(1)?;
             if !live[id] {
                 continue;
             }
@@ -542,9 +591,11 @@ impl Builder {
             }
         }
         let mut remap = reserved(gates.len())?;
+        work.charge(gates.len())?;
         remap.resize(gates.len(), 0);
         let mut next = 0;
         for id in 0..gates.len() {
+            work.charge(1)?;
             if !live[id] {
                 continue;
             }
@@ -993,8 +1044,13 @@ mod tests {
             };
             crate::scalar_certificate::check(&model, &cert).unwrap();
             crate::scalar_independent::check(&model, &cert).unwrap();
-            let plain =
-                Circuit::build_with_normalization(&model, false, CircuitProfile::V3).unwrap();
+            let plain = Circuit::build_with_normalization(
+                &model,
+                false,
+                CircuitProfile::V3,
+                &WorkControl::cli(),
+            )
+            .unwrap();
             assert_ne!(plain.gates, circuit.gates);
             for (a, b) in integer_pairs().into_iter().step_by(13) {
                 let inputs = [Value::Int(a), Value::Int(b), Value::Int(a.wrapping_add(b))];
@@ -1168,8 +1224,13 @@ mod tests {
                 },
             };
             let circuit = Circuit::build(&model).unwrap();
-            let plain =
-                Circuit::build_with_normalization(&model, false, CircuitProfile::V3).unwrap();
+            let plain = Circuit::build_with_normalization(
+                &model,
+                false,
+                CircuitProfile::V3,
+                &WorkControl::cli(),
+            )
+            .unwrap();
             if iteration % 3 == 0 {
                 assert_eq!(circuit.gates, vec![Gate::Const(false)]);
             }
@@ -1214,7 +1275,13 @@ mod tests {
             nodes,
         };
         let circuit = Circuit::build(&model).unwrap();
-        let plain = Circuit::build_with_normalization(&model, false, CircuitProfile::V3).unwrap();
+        let plain = Circuit::build_with_normalization(
+            &model,
+            false,
+            CircuitProfile::V3,
+            &WorkControl::cli(),
+        )
+        .unwrap();
         assert_eq!(circuit, plain);
         for (a, _) in integer_pairs().into_iter().step_by(11) {
             check(&model, &circuit, &[Value::Int(a)]);
@@ -1237,17 +1304,18 @@ mod tests {
         );
 
         assert!(matches!(
-            Builder::new(1, 100),
+            Builder::new(1, 100, &WorkControl::cli()),
             Err(CircuitError::LimitExceeded {
                 resource: "gates",
                 limit: 1
             })
         ));
-        let mut builder = Builder::new(3, 100).unwrap();
+        let work = WorkControl::cli();
+        let mut builder = Builder::new(3, 100, &work).unwrap();
         let x = builder.intern(Gate::Input(0)).unwrap();
         assert_eq!(builder.intern(Gate::Input(0)), Ok(x));
         assert_eq!(builder.not(x), Err(limit("gates", 3)));
-        let mut builder = Builder::new(100, 3).unwrap();
+        let mut builder = Builder::new(100, 3, &work).unwrap();
         assert_eq!(builder.and(ZERO, ZERO), Ok(ZERO));
         assert_eq!(builder.and(ZERO, ZERO), Err(limit("build steps", 3)));
     }
