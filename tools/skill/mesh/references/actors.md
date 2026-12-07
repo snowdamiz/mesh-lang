@@ -4,7 +4,7 @@
 
 An actor has its own heap and mailbox. `spawn(actor_name, args...)` requires a named actor (not a function value or closure), runs it concurrently, and returns a `Pid<T>`, where `T` is the mailbox's message type. Give the spawned PID an explicit type if the receive arms and typed send sites leave the type ambiguous. Inside an actor, `self()` returns its own PID. Calling `self()` or `receive` outside an `actor` block is a compile error. Pass `self()` in a message when the receiver needs a reply address. [Spawning actors](https://meshlang.dev/docs/concurrency/#spawning-actors)
 
-`receive` waits for the next message. Its arms support patterns and `when` guards and must cover the message type (E0012). An optional `after milliseconds -> value` arm runs if the wait times out. The actor exits when its body returns. Tail-call the actor with updated arguments to keep receiving.
+`receive` waits for the next message. Its arms support patterns and `when` guards and must cover the message type (E0012). An optional `after milliseconds -> value` arm runs if the wait times out. The actor exits when its body returns. Inside an actor body, postfix `?` continues on `Some` or `Ok` and ends the actor normally on `None` or `Err`. Tail-call the actor with updated arguments to keep receiving.
 
 ```mesh
 type CountCommand do
@@ -27,7 +27,7 @@ fn main() do
 end
 ```
 
-`send(pid, message)` is asynchronous and returns an `Int`. A status of `0` means the message was enqueued locally or written to the remote connection. Codes `1`, `2`, and `3` mean missing PID, full mailbox, and message too large. Codes `4`, `5`, `6`, and `7` mean unavailable remote node, failed remote write, nontransferable value, and a remote send from a grouped actor. [Message passing](https://meshlang.dev/docs/concurrency/#message-passing)
+`send(pid, message)` is asynchronous and returns an `Int`. A status of `0` means the message was enqueued locally or written to the remote connection. Local enqueue does not guarantee handler execution. Codes `1`, `2`, and `3` mean missing PID, full mailbox, and message too large. Codes `4`, `5`, `6`, and `7` mean unavailable remote node, failed remote write, nontransferable value, and a remote send from a grouped actor. [Message passing](https://meshlang.dev/docs/concurrency/#message-passing)
 
 The scheduler yields at waits and reduction checkpoints. Use `spawn grouped(actor_name, args...)` for actors that exchange frequent messages on the same node. An actor spawned from inside a group joins its worker. Each actor keeps its own mailbox and heap. Grouped code forbids unaudited native calls, non-tail recursion, indirect calls, and loops inside `terminate`, and `Timer.send_after` silently drops remote sends from a grouped caller. [Grouped actors](https://meshlang.dev/docs/concurrency/#keep-communicating-actors-on-one-worker)
 
@@ -36,7 +36,7 @@ Affine resources (`SecretBytes`, `SecretMap`, `StorageKey`, `resource struct`) c
 ## Lifecycle and process names
 
 - `link(pid)` propagates abnormal exits in both directions. Normal and shutdown exits remove the link. Link exit signals are internal to the runtime and supervisors; Mesh has no source-level exit-trapping API.
-- `Process.monitor(pid, message)` must be called inside an `actor` block. It returns an `Int` monitor reference and sends the calling actor a message of its own mailbox type when the target exits for any reason. A missing target fires the monitor immediately. `Process.demonitor(ref)` removes an outstanding monitor owned by the caller. It returns `0` on success or `1` if the caller no longer holds the reference.
+- `Process.monitor(pid, message)` must be called inside an `actor` block. It returns an `Int` monitor reference and sends the calling actor a message of its own mailbox type when the target exits for any reason. A missing target fires the monitor immediately. When the notification arrives, the local PID may not yet have been removed from the process table, so a concurrent send can still return status `0`. `Process.demonitor(ref)` removes an outstanding monitor owned by the caller. It returns `0` on success or `1` if the caller no longer holds the reference.
 - A `terminate do ... end` block in an actor declaration provides a cleanup callback for spawned actors. It cannot capture actor parameters or receive an exit reason. See [child specifications](supervisors.md#child-specifications) for the current supervised-child limitation. [Links, monitors, and termination](https://meshlang.dev/docs/concurrency/#linking-and-monitoring)
 - `Process.register(name, pid)` registers a local name, rejects PID `0`, and returns `0` on success or `1` on failure. There is no `Process.unregister` Mesh API. `Process.whereis(name)` returns an untyped PID and uses PID `0` for an absent name. Keep a typed spawn site for the registered actor.
 - `Process.install_shutdown_signals()` turns `SIGINT` and `SIGTERM` into a process-wide shutdown request. `Process.request_shutdown()` sets the same flag, and `Process.shutdown_requested()` reads it. `Process.exit(status)` exits the native process. [Process names and shutdown](https://meshlang.dev/docs/concurrency/#process-names-and-shutdown)

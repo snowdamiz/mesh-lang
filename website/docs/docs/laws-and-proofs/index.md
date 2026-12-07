@@ -37,7 +37,7 @@ meshc build .
 meshc test .
 ```
 
-Run `meshc verify` explicitly for standalone `.law` files. The build and test proof gate checks embedded proofs only; a failed embedded check stops the build or test. Libraries need no executable entrypoint, and `--list` needs no checker. If overloaded functions have explicit result proofs, put each overload's law and proof in its own `.law` file.
+Run `meshc verify` explicitly for authoritative standalone law results. Editor diagnostics check written law syntax. A bounded project pass can also discover, bind, and check supported plain standalone laws with the native checker. The editor reports partial coverage, not a complete verification result. The build and test proof gate checks embedded proofs only; a failed embedded check stops the build or test. Libraries need no executable entrypoint, and `--list` needs no checker. If overloaded functions have explicit result proofs, put each overload's law and proof in its own `.law` file.
 
 For transition or proof forms supported only by the reference backend, select it explicitly:
 

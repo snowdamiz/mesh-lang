@@ -38,14 +38,19 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod cluster;
+mod editor_diagnostics;
+mod editor_worker;
 mod explain;
 mod guide;
 mod library_bindings;
 mod migrate;
+mod mir_preparation;
 mod plaintext_report;
 mod proof;
+mod proof_free_preparation;
 mod proof_gates;
 mod skills;
+mod source_lowering;
 mod test_runner;
 mod verify;
 mod verify_native;
@@ -54,7 +59,7 @@ mod verify_process;
 mod verify_proof;
 mod verify_solver;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process;
 
@@ -63,11 +68,12 @@ use clap::{Parser, Subcommand, ValueEnum};
 // Test programs link the archive; the compiler calls none of its entry points.
 use mesh_test_rt as _;
 
+use mesh_common::work_control::WorkControl;
 use mesh_parser::ast::AstNode;
 use mesh_pkg::frontend::{self, Analysis, CheckOptions, Target};
 use mesh_pkg::manifest::ClusteredExecutionMetadata;
 
-use mesh_diagnostics::{Code, Diagnostic, Failed, Format, Reporter, Severity, SourceFile};
+use mesh_diagnostics::{Code, Diagnostic, Failed, Format, Reporter, SourceFile};
 use mesh_typeck::ty::Ty;
 
 #[derive(Parser)]
@@ -473,6 +479,12 @@ fn main() {
 }
 
 fn run() {
+    if editor_worker::is_worker_invocation() {
+        if editor_worker::entry().is_err() {
+            process::exit(1);
+        }
+        return;
+    }
     let cli = Cli::parse_or_report();
     let mut reporter = Reporter::stderr(Format::for_cli(cli.json, cli.no_color));
     // Lint findings are warnings, which fail no build; failing on them is
@@ -603,7 +615,11 @@ fn dispatch(cli: Cli, reporter: &mut Reporter) -> Result<(), Failed> {
             let rt = tokio::runtime::Runtime::new()
                 .map_err(|e| Diagnostic::internal(format!("Failed to create tokio runtime: {e}")))
                 .reported(reporter)?;
-            rt.block_on(mesh_lsp::run_server());
+            let validator = std::sync::Arc::new(editor_diagnostics::Validator::new());
+            rt.block_on(mesh_lsp::run_server_with_validators(
+                validator.clone(),
+                validator,
+            ));
             // Its stdin read cannot be cancelled: do not wait for it.
             rt.shutdown_background();
             Ok(())
@@ -884,24 +900,18 @@ pub(crate) fn build_with_report(
     announce: bool,
 ) -> Result<(), Failed> {
     let mut prepared = prepare_project_build(dir, test_entries, reporter)?;
-    // Without an entry function codegen emits no C `main`, and the linker's
-    // "_main not found" is all the user would see.
-    if artifact == BuildArtifact::Executable && prepared.merged_mir.entry_function.is_none() {
-        let message = format!(
-            "{} has no `fn main()`: an executable starts there",
-            prepared.entry_relative_path.display()
-        );
-        let entry = prepared
-            .files
-            .iter()
-            .find(|file| file.path().ends_with(&prepared.entry_relative_path));
-        let error = match entry {
-            Some(file) => Diagnostic::in_file(Code::ArtifactEntryMissing, file, message),
-            None => Diagnostic::new(Code::ArtifactEntryMissing, message),
-        };
-        return Err(reporter.fail(error.with_repair(
-            "Define `fn main()` in the entrypoint, or build a library with `--artifact staticlib` or `--artifact cdylib` from `@export` functions.",
-        )));
+    // Preserve the native build's diagnostic ordering. Library export
+    // requirements are checked at the existing library codegen entry.
+    if artifact == BuildArtifact::Executable {
+        mir_preparation::check_artifact_entry(
+            artifact,
+            &prepared.merged_mir,
+            &prepared.entry_relative_path,
+            &prepared.library_exports,
+            &prepared.files,
+            &WorkControl::cli(),
+        )
+        .map_err(|error| reporter.fail(error.into_cli_diagnostic()))?;
     }
     let declared_handler_plan = prepare_declared_handler_plan(
         &prepared.clustered_execution_plan,
@@ -1075,22 +1085,13 @@ pub(crate) fn prepare_project_build(
 
     // `@cluster` and `HTTP.clustered` without a count take the manifest's
     // `[cluster].default_replicas`.
-    let default_replicas = manifest
-        .as_ref()
-        .and_then(|manifest| manifest.autonomous_cluster.as_ref())
-        .map_or(mesh_pkg::DEFAULT_CLUSTER_REPLICATION_COUNT, |cluster| {
-            cluster.default_replicas
-        });
-    for entry in &mut clustered_execution_plan {
-        if entry.replication_count.source == mesh_pkg::ClusteredReplicationCountSource::Default {
-            entry.replication_count.value = default_replicas;
-        }
-    }
-    let clustered_route_handler_plan =
-        mesh_codegen::prepare_clustered_route_handler_plan(checked.typeck.iter(), default_replicas)
-            .reported(reporter)?;
-    let library_exports =
-        collect_library_exports(&project.module_parses, &files).reported(reporter)?;
+    let default_replicas = default_cluster_replicas(manifest.as_ref());
+    apply_default_cluster_replicas(&mut clustered_execution_plan, default_replicas);
+    let BuildDeclarations {
+        clustered_route_handler_plan,
+        library_exports,
+    } = prepare_build_declarations(&project, &checked, &files, default_replicas)
+        .reported(reporter)?;
     let entry_logic = test_entries
         .map(|test| test.proofs(&project, &checked, reporter))
         .transpose()?
@@ -1103,18 +1104,15 @@ pub(crate) fn prepare_project_build(
         .iter()
         .position(|id| project.graph.get(*id).is_entry)
         .expect("checked project has an entry module");
-    let declared_executable_symbols = clustered_execution_plan
-        .iter()
-        .map(|entry| entry.executable_symbol.clone())
-        .chain(
-            clustered_route_handler_plan
-                .iter()
-                .map(|entry| entry.executable_symbol.clone()),
-        )
-        .chain(library_exports.iter().map(|export| export.function.clone()))
-        .collect::<Vec<_>>();
-    let merged_mir =
-        mesh_codegen::merge_mir_modules(mir_modules, entry_mir_idx, &declared_executable_symbols);
+    let merged_mir = mir_preparation::merge(
+        mir_modules,
+        entry_mir_idx,
+        &clustered_execution_plan,
+        &clustered_route_handler_plan,
+        &library_exports,
+        &WorkControl::cli(),
+    )
+    .expect("CLI work cannot stop");
 
     Ok(PreparedBuild {
         merged_mir,
@@ -1134,140 +1132,67 @@ pub(crate) fn prepare_project_build(
     })
 }
 
-/// Lower checked modules in compilation order, before the native build prunes
-/// unreachable functions. Verification also needs unused function bodies.
-/// `files` holds each module's file by the `MirSourceId` that `source_id`
-/// assigns. Every diagnostic lowering reports is emitted, except the last
-/// error of a module, which is returned.
+/// Render the shared source-lowering diagnostics in their existing CLI order.
+/// The terminal error is returned for the caller to report.
 fn lower_checked_modules(
     project: &mesh_pkg::project::ProjectData,
     checked: &mut mesh_pkg::project::CheckedProject,
     source_id: impl Fn(&mesh_parser::Parse) -> Option<mesh_codegen::mir::MirSourceId>,
     files: &[SourceFile],
-    mut verification: Option<&mut VerificationLowering>,
+    verification: Option<&mut VerificationLowering>,
     reporter: &mut Reporter,
 ) -> Result<Vec<mesh_codegen::mir::MirModule>, Diagnostic> {
-    let mesh_pkg::project::CheckedProject {
-        typeck: all_typeck,
-        exports: all_exports,
-    } = checked;
-    let inferred_export_names: HashSet<String> = all_exports
-        .iter()
-        .filter_map(|exports_opt| exports_opt.as_ref())
-        .flat_map(|exports| {
-            exports.functions.iter().filter_map(|(name, scheme)| {
-                if has_runtime_type_variables(&scheme.ty) {
-                    Some(name.clone())
-                } else {
-                    None
-                }
-            })
+    source_lowering::lower_checked_modules(
+        project,
+        checked,
+        source_id,
+        files,
+        verification,
+        |diagnostic| reporter.emit(diagnostic),
+    )
+}
+
+fn default_cluster_replicas(manifest: Option<&mesh_pkg::Manifest>) -> u32 {
+    manifest
+        .and_then(|manifest| manifest.autonomous_cluster.as_ref())
+        .map_or(mesh_pkg::DEFAULT_CLUSTER_REPLICATION_COUNT, |cluster| {
+            cluster.default_replicas
         })
-        .collect();
-    let mut inferred_fn_usage_types = collect_inferred_fn_usage_types(
-        &project.module_parses,
-        all_typeck,
-        all_exports,
-        &inferred_export_names,
-    );
-    if let Some(verification) = &verification {
-        for (name, types) in &verification.requested {
-            for ty in types {
-                push_usage_type(&mut inferred_fn_usage_types, name, ty);
-            }
+}
+
+fn apply_default_cluster_replicas(
+    entries: &mut [ClusteredExecutionMetadata],
+    default_replicas: u32,
+) {
+    for entry in entries {
+        if entry.replication_count.source == mesh_pkg::ClusteredReplicationCountSource::Default {
+            entry.replication_count.value = default_replicas;
         }
     }
+}
 
-    // A module is checked before the modules that come later, so its trait
-    // registry lacks their impls (it has its own and the earlier modules').
-    // Lowering specializes its generic functions for the types those modules
-    // use them at (`show_it(Rect)`, `where T: Display`, with `Rect` declared
-    // later), so the later modules' impls are added for it. (Adding an impl
-    // twice would make a lookup see two.)
-    let order = &project.compilation_order;
-    for (position, &id) in order.iter().enumerate() {
-        let later_impls: Vec<_> = order[position + 1..]
-            .iter()
-            .filter_map(|later| all_exports[later.0 as usize].as_ref())
-            .flat_map(|exports| exports.trait_impls.iter().cloned())
-            .collect();
-        for impl_def in later_impls {
-            let _ = all_typeck[id.0 as usize]
-                .trait_registry
-                .register_impl(impl_def);
-        }
-    }
+struct BuildDeclarations {
+    clustered_route_handler_plan: Vec<mesh_codegen::DeclaredHandlerPlanEntry>,
+    library_exports: Vec<mesh_codegen::LibraryExport>,
+}
 
-    // Pub function names, for module-qualified naming (Phase 41).
-    let pub_fns_of = |idx: usize| -> HashSet<String> {
-        all_exports[idx]
-            .as_ref()
-            .map(|e| e.functions.keys().cloned().collect())
-            .unwrap_or_default()
-    };
-
-    // A generic function called from another module's generic function
-    // needs a specialization for each type that one is specialized at.
-    for &id in project.compilation_order.iter().rev() {
-        let idx = id.0 as usize;
-        let requests = mesh_codegen::imported_specializations(
-            &project.module_parses[idx],
-            &all_typeck[idx],
-            &project.graph.get(id).name,
-            &pub_fns_of(idx),
-            &inferred_fn_usage_types,
-        );
-        for (name, tys) in requests {
-            for ty in &tys {
-                push_usage_type(&mut inferred_fn_usage_types, &name, ty);
-            }
-        }
-    }
-
-    let mut mir_modules = Vec::new();
-    for &id in &project.compilation_order {
-        let idx = id.0 as usize;
-        let parse = &project.module_parses[idx];
-        let typeck = &all_typeck[idx];
-        let module_name = &project.graph.get(id).name;
-        let pub_fns = pub_fns_of(idx);
-
-        let other_modules: Vec<_> = project
-            .module_parses
-            .iter()
-            .zip(all_typeck.iter())
-            .enumerate()
-            .filter(|(other, _)| *other != idx)
-            .map(|(_, modules)| modules)
-            .collect();
-        let lowered = mesh_codegen::mir::lower::lower_module_with_diagnostics(
-            parse,
-            typeck,
-            module_name,
-            &pub_fns,
-            &inferred_fn_usage_types,
-            &other_modules,
-            &source_id,
-            files,
-            verification.is_some(),
-        )?;
-        let (mut errors, others): (Vec<_>, Vec<_>) = lowered
-            .diagnostics
-            .into_iter()
-            .partition(|diagnostic| diagnostic.severity() == Severity::Error);
-        let last_error = errors.pop();
-        for diagnostic in others.into_iter().chain(errors) {
-            reporter.emit(diagnostic);
-        }
-        if let Some(error) = last_error {
-            return Err(error);
-        }
-        if let Some(verification) = verification.as_deref_mut() {
-            verification.signatures.push(lowered.signatures);
-        }
-        mir_modules.push(lowered.module);
-    }
-    Ok(mir_modules)
+/// Source-only declaration preparation, shared with the editor. This does
+/// not lower MIR, select a proof backend, or acquire emission capabilities.
+fn prepare_build_declarations(
+    project: &mesh_pkg::project::ProjectData,
+    checked: &mesh_pkg::project::CheckedProject,
+    files: &[SourceFile],
+    default_replicas: u32,
+) -> Result<BuildDeclarations, Diagnostic> {
+    let clustered_route_handler_plan = mesh_codegen::prepare_clustered_route_handler_plan(
+        checked.typeck.iter(),
+        default_replicas,
+    )?;
+    let library_exports = collect_library_exports(&project.module_parses, files)?;
+    Ok(BuildDeclarations {
+        clustered_route_handler_plan,
+        library_exports,
+    })
 }
 
 /// `files` holds each module's file by module id, the index of its parse.
@@ -1362,61 +1287,13 @@ fn runtime_lib_override_from_env(
 }
 
 fn has_runtime_type_variables(ty: &Ty) -> bool {
-    matches!(ty, Ty::Var(_)) || ty.parts().any(has_runtime_type_variables)
-}
-
-fn is_concrete_fn_ty(ty: &Ty) -> bool {
-    matches!(ty, Ty::Fun(..)) && !has_runtime_type_variables(ty)
+    source_lowering::has_runtime_type_variables(ty, &WorkControl::cli())
+        .expect("CLI work cannot stop")
 }
 
 fn push_usage_type(map: &mut HashMap<String, Vec<Ty>>, name: &str, ty: &Ty) {
-    if !is_concrete_fn_ty(ty) {
-        return;
-    }
-    let entry = map.entry(name.to_string()).or_default();
-    if !entry.contains(ty) {
-        entry.push(ty.clone());
-    }
-}
-
-fn collect_inferred_fn_usage_types(
-    parses: &[mesh_parser::Parse],
-    typecks: &[mesh_typeck::TypeckResult],
-    exports: &[Option<mesh_typeck::ExportedSymbols>],
-    candidate_names: &HashSet<String>,
-) -> HashMap<String, Vec<Ty>> {
-    let mut usage = HashMap::new();
-    if candidate_names.is_empty() {
-        return usage;
-    }
-
-    for ((parse, typeck), module_exports) in parses.iter().zip(typecks).zip(exports) {
-        for node in parse.syntax().descendants() {
-            let range = node.text_range();
-            let Some(reference) = typeck.function_references.get(&range) else {
-                continue;
-            };
-            if matches!(reference, mesh_typeck::FunctionReference::TestAssertion(_)) {
-                continue;
-            }
-            let name = reference.name();
-            if !candidate_names.contains(name) {
-                continue;
-            }
-            if matches!(reference, mesh_typeck::FunctionReference::Defined(_))
-                && !module_exports
-                    .as_ref()
-                    .is_some_and(|exports| exports.functions.contains_key(name))
-            {
-                continue;
-            }
-            if let Some(ty) = typeck.types.get(&range) {
-                push_usage_type(&mut usage, name, ty);
-            }
-        }
-    }
-
-    usage
+    source_lowering::push_usage_type(map, name, ty, &WorkControl::cli())
+        .expect("CLI work cannot stop");
 }
 
 // ── Deps subcommand ──────────────────────────────────────────────────

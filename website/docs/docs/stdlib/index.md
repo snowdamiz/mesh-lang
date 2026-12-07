@@ -15,7 +15,8 @@ Some module functions also work as methods: `"mesh".length()` is
 ## Strings
 
 String offsets count Unicode code points, not bytes. Slices use zero-based
-positions and an exclusive end, clamped to the string's bounds.
+positions and an exclusive end, clamped to the string's bounds. If the start
+is at or after the end after clamping, the slice is empty.
 
 | Function | Returns | Description |
 |----------|---------|-------------|
@@ -30,10 +31,10 @@ positions and an exclusive end, clamped to the string's bounds.
 | `String.to_upper(text)` | `String` | Unicode uppercase conversion |
 | `String.to_lower(text)` | `String` | Unicode lowercase conversion |
 | `String.replace(text, from, to)` | `String` | Replace every occurrence |
-| `String.split(text, delimiter)` | `List<String>` | Split on a literal delimiter |
+| `String.split(text, delimiter)` | `List<String>` | Split on a literal delimiter; an empty delimiter splits at every code-point boundary, including leading and trailing empty strings |
 | `String.join(parts, separator)` | `String` | Join a list of strings |
 | `String.to_int(text)` | `Option<Int>` | Parse a signed integer after trimming |
-| `String.to_float(text)` | `Option<Float>` | Parse a float after trimming |
+| `String.to_float(text)` | `Option<Float>` | Parse a float after trimming; accepts `inf` and `NaN`, and overflowing text such as `1e999` yields infinity |
 | `String.from(value)` | `String` | Show any value with `Display`, as `"${value}"` would |
 | `String.collect(iterator)` | `String` | Consume a string-producing iterator |
 
@@ -88,14 +89,16 @@ end
 ```
 
 Byte functions do not decode UTF-8. Each call requests 1 byte to 64 KiB at
-a non-negative offset, ending within the first 16 MiB. Other ranges return
-`Err("invalid binary file range")`.
+a non-negative offset, ending within the first 16 MiB. Out-of-range requests
+return `Err("invalid binary file range")`, subject to the truncation check below.
 
 - `File.read_bytes` returns fewer bytes near the end of the file and empty
   `Bytes` at or past it.
 - `File.write_bytes` preserves later bytes and fills gaps past the end with zeros.
-  `truncate = true` empties the file first and requires offset `0`. To empty
-  a file without writing bytes, use `File.write(path, "")`.
+  For a valid write, `truncate = true` empties the file before writing. It
+  requires offset `0`. A nonzero offset, including a negative offset, returns
+  `Err("invalid binary file write")` before range validation without changing
+  the file. To empty a file without writing bytes, use `File.write(path, "")`.
 - `File.size` rejects non-regular files, including directories.
 
 ```mesh
@@ -166,7 +169,7 @@ new collections.
 |-----------|---------|
 | `List.new`, `List.length`, `List.append` | Create, count, and append |
 | `List.head`, `List.tail`, `List.get`, `List.last`, `List.nth` | Positional access |
-| `List.concat`, `List.reverse`, `List.take`, `List.drop` | Reshape a list |
+| `List.concat`, `List.reverse`, `List.take`, `List.drop` | Reshape a list; negative counts for `List.take` and `List.drop` clamp to zero |
 | `List.map`, `List.filter`, `List.reduce`, `List.flat_map`, `List.flatten` | Transform and fold |
 | `List.find`, `List.any`, `List.all`, `List.contains` | Search and predicates |
 | `List.sort` | Sort with a comparator returning a negative, zero, or positive `Int` |
@@ -191,9 +194,11 @@ absence is expected.
 | `Set.to_list`, `Set.from_list`, `Set.collect` | Convert sets to and from lists and iterators |
 
 `Map.get` panics for a missing key. Check `Map.has_key` when absence is expected.
+For duplicate keys in map literals, `Map.from_list`, and `Map.collect`, the last value wins.
 
 The newest version of a list, map, or set grows in place in amortized constant
-time; modifying an older version copies it. Maps and sets use a hash index.
+time; modifying an older version copies it. Maps and sets preserve insertion
+order for traversal and conversion and use a hash index for lookup.
 `Queue.push` and `Queue.pop` also take amortized constant time.
 
 ### Tuples, Ranges, and Queues
@@ -330,16 +335,20 @@ end
 | `BytesBuilder.finish(builder)` | `Result<Bytes, BinaryError>` | Consume the builder and return what it holds |
 
 Writes borrow the move-only builder and append nothing on failure. `finish`
-consumes it. `BinaryError` has four variants:
+consumes it. The shared `BinaryError` type has eight variants. The builder
+operations above can return only these four:
 
 - `InvalidLimit`: capacity outside 0 through 65,536.
 - `InvalidValue`: integer exceeds the field width.
 - `OutputTooLarge`: write exceeds capacity.
 - `InvalidLength`: builder no longer usable.
 
-The `mesh-binary` package declares these variants. Use
-`from Binary.Reader import BinaryError` to match them, or match `Err(_)`
-without the package. Its bounded, immutable `BinaryReader` uses canonical
+The other four variants are `InputTooLarge`, `UnexpectedEnd`,
+`VectorTooLarge`, and `TrailingBytes`. The `mesh-binary` package declares
+the shared type. Use `from Binary.Reader import BinaryError` to match the
+variants. An exhaustive match must cover all eight or include a wildcard,
+even when matching a builder error. Without the package, match `Err(_)`.
+The package's bounded, immutable `BinaryReader` uses canonical
 unsigned 32-bit big-endian vector lengths; `finish` rejects trailing bytes.
 
 ## Compression
@@ -550,7 +559,7 @@ end
 
 | Function | Returns | Description |
 |----------|---------|-------------|
-| `Math.abs(value)` | Same numeric type | Absolute value |
+| `Math.abs(value)` | Same numeric type | Absolute value; for `Int`, the minimum value wraps to itself (use `Checked.abs` to report overflow) |
 | `Math.min(left, right)` | Same numeric type | Smaller value |
 | `Math.max(left, right)` | Same numeric type | Larger value |
 | `Math.pi` | `Float` | π constant |
@@ -558,14 +567,18 @@ end
 | `Math.sqrt(value)` | `Float` | Square root |
 | `Math.floor(value)` | `Int` | Round down |
 | `Math.ceil(value)` | `Int` | Round up |
-| `Math.round(value)` | `Int` | Round to the nearest integer |
+| `Math.round(value)` | `Int` | Round to the nearest integer; halfway cases round away from zero. Out-of-range values saturate to `Int` limits; NaN returns zero |
 | `Int.to_float(value)` | `Float` | Convert an integer |
 | `Int.to_string(value)` | `String` | Decimal formatting |
 | `Float.to_int(value)` | `Int` | Convert a float to an integer |
 | `Float.to_string(value)` | `String` | Shortest text that reads back as the same value (`1.5`, `2.0`, `1.0e20`) |
 | `Float.from(value)` | `Float` | Convert an integer to a float |
 
-`Float.to_string` and string interpolation always show a finite `Float` with a decimal point. Magnitudes of at least `1e16` or below `1e-4` use exponent form, such as `1.0e20` and `1.5e-7`; `1e15` prints as `1000000000000000.0`. The special values print as `inf`, `-inf`, and `NaN`.
+For `Float`, `Math.min` and `Math.max` return the non-NaN operand when exactly one
+operand is NaN, and NaN when both are NaN. The sign of a zero result when the
+inputs are opposite signed zeros is target-dependent.
+
+`Float.to_string` and string interpolation always show a finite `Float` with a decimal point. Nonzero magnitudes of at least `1e16` or below `1e-4` use exponent form, such as `1.0e20` and `1.5e-7`; `1e15` prints as `1000000000000000.0`. Positive and negative zero print as `0.0` and `-0.0`, respectively. The special values print as `inf`, `-inf`, and `NaN`.
 
 ## Crypto
 

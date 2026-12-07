@@ -140,6 +140,9 @@ pub struct ModuleExports {
     /// Actors are always exported (no `pub` prefix in grammar, same as services).
     pub actor_defs: FxHashMap<String, Scheme>,
 
+    /// Public supervisor starters (name -> type scheme).
+    pub supervisor_defs: FxHashMap<String, Scheme>,
+
     /// Names of private (non-pub) items, for distinguishing "private" from "nonexistent" in errors.
     pub private_names: FxHashSet<String>,
 
@@ -179,6 +182,7 @@ impl ModuleExports {
             sum_type_defs: exports.sum_type_defs.clone(),
             service_defs: exports.service_defs.clone(),
             actor_defs: exports.actor_defs.clone(),
+            supervisor_defs: exports.supervisor_defs.clone(),
             private_names: exports.private_names.clone(),
             type_aliases: exports.type_aliases.clone(),
             resource_types: exports.resource_types.clone(),
@@ -202,6 +206,7 @@ impl ModuleExports {
             .functions
             .values_mut()
             .chain(module.actor_defs.values_mut())
+            .chain(module.supervisor_defs.values_mut())
             .chain(
                 module
                     .service_defs
@@ -238,8 +243,32 @@ impl ModuleExports {
         for def in module.type_aliases.values_mut() {
             name_origin(&mut def.aliased_type);
         }
+        for (name, constraints) in &module.function_constraints {
+            assert!(
+                module
+                    .functions
+                    .get(name)
+                    .is_some_and(|scheme| constraints.matches_exported_signature(&scheme.ty)),
+                "constraints for exported function `{name}` do not match its signature"
+            );
+        }
+        for (name, ownership) in &module.function_ownership {
+            assert!(
+                module.functions.get(name).is_some_and(|scheme| matches!(&scheme.ty, Ty::Fun(params, _) if params.len() == ownership.len())),
+                "ownership for exported function `{name}` does not match its signature"
+            );
+        }
         module
     }
+}
+
+/// The declared name and source range of an ordinary exported function,
+/// together with the exact key used in the module's function export table.
+#[derive(Debug, Clone)]
+pub struct ExportedFunctionDeclaration {
+    pub name: String,
+    pub name_range: TextRange,
+    pub symbol: String,
 }
 
 /// Symbols exported by a module after type checking.
@@ -247,6 +276,7 @@ impl ModuleExports {
 pub struct ExportedSymbols {
     /// Function type schemes (name -> scheme).
     pub functions: FxHashMap<String, Scheme>,
+    pub public_function_declarations: Vec<ExportedFunctionDeclaration>,
     /// Struct definitions.
     pub struct_defs: FxHashMap<String, StructDefInfo>,
     /// Sum type definitions.
@@ -255,6 +285,8 @@ pub struct ExportedSymbols {
     pub service_defs: FxHashMap<String, ServiceExportInfo>,
     /// Actor definitions (name -> type scheme).
     pub actor_defs: FxHashMap<String, Scheme>,
+    /// Public supervisor definitions (name -> starter type scheme).
+    pub supervisor_defs: FxHashMap<String, Scheme>,
     /// Trait definitions declared in this module.
     pub trait_defs: Vec<TraitDef>,
     /// Trait impls declared in this module.
@@ -276,6 +308,72 @@ pub struct ExportedSymbols {
     /// What exported functions require of a call's arguments beyond their
     /// types: a where-clause, the bounds a body infers of them.
     pub function_constraints: FxHashMap<String, FnConstraints>,
+}
+
+impl ExportedSymbols {
+    /// Publish one declaration under its resolved export name, replacing any
+    /// earlier scheme and all its metadata, including absent sidecars.
+    fn insert_exported_function(
+        &mut self,
+        name: String,
+        scheme: Scheme,
+        constraints: Option<FnConstraints>,
+        ownership: Option<Vec<ParamOwnership>>,
+    ) {
+        if let Some(constraints) = &constraints {
+            assert!(
+                constraints.matches_exported_signature(&scheme.ty),
+                "constraints for exported function `{name}` do not match its signature"
+            );
+        }
+        if let Some(ownership) = &ownership {
+            assert!(
+                matches!(&scheme.ty, Ty::Fun(params, _) if params.len() == ownership.len()),
+                "ownership for exported function `{name}` does not match its signature"
+            );
+        }
+        match constraints {
+            Some(constraints) => {
+                self.function_constraints.insert(name.clone(), constraints);
+            }
+            None => {
+                self.function_constraints.remove(&name);
+            }
+        }
+        match ownership {
+            Some(ownership) => {
+                self.function_ownership.insert(name.clone(), ownership);
+            }
+            None => {
+                self.function_ownership.remove(&name);
+            }
+        }
+        self.functions.insert(name, scheme);
+    }
+}
+
+#[cfg(test)]
+mod exported_function_tests {
+    use super::*;
+
+    #[test]
+    fn replacement_by_a_value_clears_both_function_sidecars() {
+        let parse = mesh_parser::parse(
+            "pub fn shown<T>(x :: T) -> Int where T: Display = 1\n\
+             logic do\n  pub theorem two() do 2 == 2 end\n  proof two do refl end\nend",
+        );
+        let result = check(&parse);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        let mut exports = collect_exports(&parse, &result);
+        assert!(exports.function_constraints.contains_key("shown"));
+        assert!(exports.function_ownership.contains_key("shown"));
+        let proof = exports.functions["two"].clone();
+        exports.insert_exported_function("shown".into(), proof.clone(), None, None);
+        let module = ModuleExports::new("Example".into(), &exports);
+        assert_eq!(module.functions["shown"].ty, proof.ty);
+        assert!(!module.function_constraints.contains_key("shown"));
+        assert!(!module.function_ownership.contains_key("shown"));
+    }
 }
 
 /// Information about an exported service, containing the helper function
@@ -360,6 +458,8 @@ impl TestAssertion {
 pub enum FunctionReference {
     Defined(String),
     Imported(String),
+    /// A supervisor starter already starts the supervisor and returns its PID.
+    Supervisor(String),
     /// A direct reference to a registered test assertion, not a user function.
     TestAssertion(TestAssertion),
     /// An explicitly selected, already checked law-only helper's exact MIR symbol.
@@ -369,7 +469,10 @@ pub enum FunctionReference {
 impl FunctionReference {
     pub fn name(&self) -> &str {
         match self {
-            Self::Defined(name) | Self::Imported(name) | Self::LawHelper(name) => name,
+            Self::Defined(name)
+            | Self::Imported(name)
+            | Self::Supervisor(name)
+            | Self::LawHelper(name) => name,
             Self::TestAssertion(assertion) => assertion.name(),
         }
     }
@@ -452,9 +555,9 @@ pub struct TypeckResult {
     /// Ownership modes keyed by the direct callee spelling/symbol used by lowering.
     pub function_ownership: FxHashMap<String, Vec<ParamOwnership>>,
     /// What each function requires of a call's arguments beyond their types
-    /// (its where-clause, the bounds its body infers of them), by the name
-    /// `collect_exports` exports it under.
-    pub fn_constraints: FxHashMap<String, FnConstraints>,
+    /// (its where-clause, the bounds its body infers of them), by declaration
+    /// range, matching the type that `collect_exports` exports.
+    pub fn_constraints: FxHashMap<TextRange, FnConstraints>,
     /// Associated types reached through a type parameter: (the variable
     /// standing for the type, trait, associated type name, receiver type).
     /// A specialization knows the receiver, and so the associated type.
@@ -541,19 +644,16 @@ pub fn check_with_nominal_context_and_law_helpers(
 /// its actors and services, and the impls it declares or derives, with the
 /// names of the definitions it keeps private.
 pub fn collect_exports(parse: &mesh_parser::Parse, typeck: &TypeckResult) -> ExportedSymbols {
-    use mesh_parser::ast::item::Item;
+    use mesh_parser::ast::{item::Item, AstNode};
 
     let tree = parse.tree();
     let mut exports = ExportedSymbols {
         nominal_containment: typeck.type_registry.nominal_containment(),
         ..ExportedSymbols::default()
     };
-    exports.functions.extend(
-        typeck
-            .proof_values
-            .iter()
-            .map(|(name, ty)| (name.clone(), Scheme::mono(ty.clone()))),
-    );
+    for (name, ty) in &typeck.proof_values {
+        exports.insert_exported_function(name.clone(), Scheme::mono(ty.clone()), None, None);
+    }
 
     // What the module makes public, and the names of what it keeps private
     // (an import of one is "private", not "not found"). Actors and services
@@ -568,9 +668,12 @@ pub fn collect_exports(parse: &mesh_parser::Parse, typeck: &TypeckResult) -> Exp
             Item::TypeAliasDef(def) => (def.name(), def.visibility().is_some()),
             Item::InterfaceDef(def) => (def.name(), def.visibility().is_some()),
             Item::ActorDef(def) => (def.name(), true),
+            Item::SupervisorDef(def) => (def.name(), def.visibility().is_some()),
             _ => continue,
         };
-        let Some(name) = name.and_then(|n| n.text()) else {
+        let Some((name, name_range)) =
+            name.and_then(|node| node.text().map(|text| (text, node.syntax().text_range())))
+        else {
             continue;
         };
         if matches!(item, Item::SumTypeDef(_))
@@ -593,7 +696,8 @@ pub fn collect_exports(parse: &mesh_parser::Parse, typeck: &TypeckResult) -> Exp
                 exports.plaintext_types.insert(name.clone());
             }
         }
-        let ty = typeck.types.get(&item.syntax().text_range());
+        let item_range = item.syntax().text_range();
+        let ty = typeck.types.get(&item_range);
         match item {
             Item::FnDef(fn_def) => {
                 let Some(ty) = ty else {
@@ -608,22 +712,26 @@ pub fn collect_exports(parse: &mesh_parser::Parse, typeck: &TypeckResult) -> Exp
                     let arity = params.iter().flat_map(|list| list.params()).count();
                     format!("{name}__{arity}")
                 } else {
-                    name
+                    name.clone()
                 };
-                if let Some(constraints) = typeck.fn_constraints.get(&export_name) {
-                    exports
-                        .function_constraints
-                        .insert(export_name.clone(), constraints.clone());
-                }
                 exports
-                    .functions
-                    .insert(export_name.clone(), Scheme::normalize_from_ty(ty.clone()));
+                    .public_function_declarations
+                    .push(ExportedFunctionDeclaration {
+                        name,
+                        name_range,
+                        symbol: export_name.clone(),
+                    });
                 let ownership = params
                     .iter()
                     .flat_map(|list| list.params())
                     .map(|parameter| parameter.ownership())
                     .collect();
-                exports.function_ownership.insert(export_name, ownership);
+                exports.insert_exported_function(
+                    export_name,
+                    Scheme::normalize_from_ty(ty.clone()),
+                    typeck.fn_constraints.get(&item_range).cloned(),
+                    Some(ownership),
+                );
             }
             Item::StructDef(_) => {
                 let def = registry.struct_defs.get(&name).cloned();
@@ -641,10 +749,15 @@ pub fn collect_exports(parse: &mesh_parser::Parse, typeck: &TypeckResult) -> Exp
                 let def = typeck.trait_registry.get_trait(&name).cloned();
                 exports.trait_defs.extend(def);
             }
-            _ => {
+            Item::SupervisorDef(_) => {
+                let scheme = ty.map(|ty| (name, Scheme::normalize_from_ty(ty.clone())));
+                exports.supervisor_defs.extend(scheme);
+            }
+            Item::ActorDef(_) => {
                 let scheme = ty.map(|ty| (name, Scheme::normalize_from_ty(ty.clone())));
                 exports.actor_defs.extend(scheme);
             }
+            _ => unreachable!("only exportable items reach this match"),
         }
     }
     for (name, info) in &typeck.local_service_exports {

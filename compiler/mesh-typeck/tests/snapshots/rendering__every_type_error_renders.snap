@@ -967,6 +967,18 @@ expression: rendered
   = E0071: meshc explain E0071 · skill diagnostics.md#e0071 · https://meshlang.dev/docs/errors/#e0071
 {"code":"E0071","severity":"error","message":"unknown interface `name`","file":"main.mpl","spans":[{"start":19,"end":24,"label":"no interface has this name","file":"main.mpl","line":2,"col":7,"end_line":2,"end_col":12}],"fix":"check the spelling, or declare the interface or import its module","line":2,"col":7,"name":"unknown-interface","category":"semantic","notes":[],"guide":{"explain":"meshc explain E0071","skill":"references/diagnostics.md#e0071","topic":"traits"},"docs_url":"https://meshlang.dev/docs/errors/#e0071","edits":[]}
 
+[E0071] Error: interface `name` in module `Greeting` is unavailable to `Numbers`: the implicit interface dependency would create a cycle
+   ╭─[ main.mpl:2:7 ]
+   │
+ 2 │   let value = compute(1, 2)
+   │       ──┬──
+   │         ╰──── interface's module cannot be checked before this use
+   │
+   │ Help: move the interface to a separate module, or remove the dependency from `Greeting` back to `Numbers`
+───╯
+  = E0071: meshc explain E0071 · skill diagnostics.md#e0071 · https://meshlang.dev/docs/errors/#e0071
+{"code":"E0071","severity":"error","message":"interface `name` in module `Greeting` is unavailable to `Numbers`: the implicit interface dependency would create a cycle","file":"main.mpl","spans":[{"start":19,"end":24,"label":"interface's module cannot be checked before this use","file":"main.mpl","line":2,"col":7,"end_line":2,"end_col":12}],"fix":"move the interface to a separate module, or remove the dependency from `Greeting` back to `Numbers`","line":2,"col":7,"name":"unknown-interface","category":"semantic","notes":[],"guide":{"explain":"meshc explain E0071","skill":"references/diagnostics.md#e0071","topic":"traits"},"docs_url":"https://meshlang.dev/docs/errors/#e0071","edits":[]}
+
 [E0072] Error: reason
    ╭─[ main.mpl:2:7 ]
    │

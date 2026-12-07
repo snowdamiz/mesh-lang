@@ -3152,6 +3152,47 @@ fn json_mode_is_pure_ndjson() {
     }
     verify(&["check", "--json"], &["E0103"]);
     verify(&["verify", "--list", "--json"], &["E0103"]);
+    write_file(
+        &root.join("a.mpl"),
+        "pub fn score(n :: Int) -> Int = n\npub fn score(n :: Int, m :: Int) -> Int = n+m\n",
+    );
+    write_file(
+        &root.join("b.mpl"),
+        "pub fn score(n :: Int) -> Int = n+100\n",
+    );
+    write_file(
+        &main,
+        "from B import score\nfn main() do println(\"#{score(1)}\") end\n",
+    );
+    let diagnostics = verify(&["check", "--json"], &["E0103"]);
+    let diagnostic = &diagnostics[0];
+    assert_eq!(
+        diagnostic["message"],
+        "public function `score` is defined in more than one module"
+    );
+    let mut spans: Vec<_> = diagnostic["spans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|span| {
+            let path = Path::new(span["file"].as_str().unwrap());
+            (
+                path.strip_prefix(".").unwrap_or(path),
+                span["start"].as_u64().unwrap(),
+                span["end"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    spans.sort_unstable();
+    assert_eq!(
+        spans,
+        [
+            (Path::new("a.mpl"), 7, 12),
+            (Path::new("a.mpl"), 41, 46),
+            (Path::new("b.mpl"), 7, 12),
+        ]
+    );
+    write_file(&main, clean);
     write_file(&root.join("a.mpl"), "");
     write_file(&root.join("b.mpl"), "@cluster(3)\nfn hidden() do\nend\n");
     verify(&["check", "--json"], &["CFG0001"]);
@@ -3378,5 +3419,554 @@ fn check_tests_compiles_the_test_dsl_without_running_it() {
             Path::new(diagnostic["file"].as_str().unwrap()).ends_with(path),
             "{diagnostic}"
         );
+    }
+}
+// A2 Family 10: small ordinary, independently predicted CLI conformance cases.
+// Use a private project and output path for every native build.
+fn a2_cli(project: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(meshc_bin())
+        .current_dir(project)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn a2_success(project: &Path, args: &[&str]) -> std::process::Output {
+    let output = a2_cli(project, args);
+    assert!(output.status.success(), "{args:?}: {output:?}");
+    output
+}
+
+fn a2_diagnostics(
+    output: &std::process::Output,
+    status: i32,
+    codes: &[&str],
+) -> Vec<serde_json::Value> {
+    assert_eq!(output.status.code(), Some(status), "{output:?}");
+    let diagnostics: Vec<serde_json::Value> = std::str::from_utf8(&output.stderr)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let actual: Vec<_> = diagnostics
+        .iter()
+        .map(|d| d["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(actual, codes, "{output:?}");
+    diagnostics
+}
+
+fn a2_build_run(project: &Path, opt: &str, flags: &[&str], expected: &str) {
+    let out_dir = tempfile::tempdir().unwrap();
+    let executable = out_dir.path().join(if cfg!(windows) {
+        "program.exe"
+    } else {
+        "program"
+    });
+    let mut args = vec![
+        "build",
+        ".",
+        "--opt-level",
+        opt,
+        "-o",
+        executable.to_str().unwrap(),
+    ];
+    args.extend_from_slice(flags);
+    a2_success(project, &args);
+    if flags.contains(&"--emit-llvm") {
+        let ir = std::fs::read_to_string(executable.with_extension("ll")).unwrap();
+        assert!(ir.contains("define "), "missing LLVM function definitions");
+    }
+    let output = Command::new(&executable).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, expected.as_bytes());
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+#[test]
+fn a2_f10_json_diagnostics_crlf_utf8_and_lint_boundaries() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    let file = project.join("main.mpl");
+    let source = "fn main() do\r\n  let _s = \"é🙂\"; let n :: Int = \"abc\"\r\n  println(\"#{n}\")\r\nend\r\n";
+    write_file(&file, source);
+    for command in ["check", "build"] {
+        let output = a2_cli(project, &[command, "--json", "."]);
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let diagnostics = a2_diagnostics(&output, 1, &["E0001"]);
+        let spans = diagnostics[0]["spans"].as_array().unwrap();
+        assert_eq!(spans.len(), 1);
+        let span = &spans[0];
+        assert_eq!(
+            (span["start"].as_u64(), span["end"].as_u64()),
+            (Some(41), Some(47))
+        );
+        assert_eq!(
+            (span["line"].as_u64(), span["col"].as_u64()),
+            (Some(2), Some(24))
+        );
+        assert_eq!(
+            (span["end_line"].as_u64(), span["end_col"].as_u64()),
+            (Some(2), Some(30))
+        );
+        for (offset, line, column) in [("start", "line", "col"), ("end", "end_line", "end_col")] {
+            let prefix = &source[..span[offset].as_u64().unwrap() as usize];
+            assert_eq!(
+                span[line].as_u64().unwrap() as usize,
+                prefix.matches('\n').count() + 1
+            );
+            assert_eq!(
+                span[column].as_u64().unwrap() as usize,
+                prefix.rsplit('\n').next().unwrap().chars().count() + 1
+            );
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), source.as_bytes());
+
+        let plain = Command::new(meshc_bin())
+            .current_dir(project)
+            .args([command, "."])
+            .env_remove("NO_COLOR")
+            .output()
+            .unwrap();
+        let explicit = a2_cli(project, &[command, "--no-color", "."]);
+        let no_color = Command::new(meshc_bin())
+            .current_dir(project)
+            .args([command, "."])
+            .env("NO_COLOR", "")
+            .output()
+            .unwrap();
+        for output in [plain, explicit, no_color] {
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("E0001"),
+                "{output:?}"
+            );
+            assert!(
+                !output.stderr.contains(&0x1b) && !output.stdout.contains(&0x1b),
+                "{output:?}"
+            );
+        }
+    }
+    let usage = a2_diagnostics(
+        &a2_cli(project, &["check", "--json", "--unknown"]),
+        2,
+        &["X0001"],
+    );
+    assert_eq!(usage[0]["file"], "");
+    assert!(usage[0]["line"].is_null());
+    assert!(usage[0]["col"].is_null());
+
+    write_file(
+        &file,
+        "fn f(flag :: Bool) -> Bool do\n  let x = flag == # always\n    true\n  x\nend\n",
+    );
+    let diagnostics = a2_diagnostics(
+        &a2_cli(project, &["lint", "--json", "main.mpl"]),
+        1,
+        &["L0004"],
+    );
+    assert_eq!(diagnostics[0]["edits"], serde_json::json!([]));
+
+    // Four levels of nesting are allowed. This fixture is typed independently of lint.
+    write_file(
+        &file,
+        r##"fn main() do
+  let xs = [Some(4), None]
+  for x in xs do
+    case x do
+      Some(y) -> if y > 0 do
+        List.map([y], fn z -> z end)
+      else
+        []
+      end
+      None -> []
+    end
+  end
+end
+"##,
+    );
+    a2_diagnostics(&a2_cli(project, &["check", "--json", "."]), 0, &[]);
+    a2_diagnostics(&a2_cli(project, &["lint", "--json", "main.mpl"]), 0, &[]);
+    write_file(&file, "fn f(p :: (Int, Int)) -> (Int, Int) do\n  case p do\n    (0, b) -> (0, b)\n    _ -> p\n  end\nend\n");
+    a2_diagnostics(&a2_cli(project, &["lint", "--json", "main.mpl"]), 0, &[]);
+    write_file(
+        &project.join(".notes/unused.mpl"),
+        "fn f(flag :: Bool) do\n  flag == true\nend\n",
+    );
+    a2_diagnostics(&a2_cli(project, &["lint", "--json", "."]), 0, &[]);
+}
+
+#[test]
+fn a2_f10_build_opt_levels_emit_llvm_and_local_dependency() {
+    let temp = tempfile::tempdir().unwrap();
+    let entry = temp.path().join("entry");
+    write_file(
+        &entry.join("mesh.toml"),
+        "[package]\nname = \"entry\"\nversion = \"0.1.0\"\nentrypoint = \"src/app.mpl\"\n",
+    );
+    write_file(
+        &entry.join("helper.mpl"),
+        "pub fn answer() -> Int do\n  42\nend\n",
+    );
+    write_file(
+        &entry.join("src/app.mpl"),
+        "from Helper import answer\n\nfn main() do\n  println(\"entry=#{answer()}\")\nend\n",
+    );
+    for opt in ["0", "1", "2", "3"] {
+        a2_build_run(&entry, opt, &["--emit-llvm"], "entry=42\n");
+    }
+    let arch = std::env::consts::ARCH;
+    let target = match std::env::consts::OS {
+        "macos" => format!("{arch}-apple-darwin"),
+        "linux" if cfg!(target_env = "musl") => format!("{arch}-unknown-linux-musl"),
+        "linux" => format!("{arch}-unknown-linux-gnu"),
+        "windows" if cfg!(target_env = "msvc") => format!("{arch}-pc-windows-msvc"),
+        "windows" => format!("{arch}-pc-windows-gnu"),
+        other => panic!("unexpected host OS: {other}"),
+    };
+    a2_build_run(&entry, "2", &["--target", &target], "entry=42\n");
+
+    let helper = temp.path().join("helper");
+    write_file(
+        &helper.join("mesh.toml"),
+        "[package]\nname = \"helper\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        &helper.join("helper.mpl"),
+        "pub fn answer() -> Int do\n  42\nend\n",
+    );
+    let app = temp.path().join("app");
+    write_file(&app.join("mesh.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nhelper = { path = \"../helper\" }\n");
+    write_file(
+        &app.join("main.mpl"),
+        "from Helper import answer\n\nfn main() do\n  println(\"#{answer()}\")\nend\n",
+    );
+    let resolved = a2_success(&app, &["deps"]);
+    assert!(
+        String::from_utf8_lossy(&resolved.stdout).contains("Resolved 1 dependencies")
+            || String::from_utf8_lossy(&resolved.stderr).contains("Resolved 1 dependencies"),
+        "{resolved:?}"
+    );
+    let lock_path = app.join("mesh.lock");
+    let lock = std::fs::read(&lock_path).unwrap();
+    let lockfile = mesh_pkg::lockfile::Lockfile::from_file(&lock_path).unwrap();
+    assert_eq!(lockfile.packages.len(), 1);
+    let package = &lockfile.packages[0];
+    assert_eq!(package.name, "helper");
+    assert_eq!(package.revision, "local");
+    assert_eq!(
+        Path::new(&package.source),
+        std::fs::canonicalize(&helper).unwrap()
+    );
+    let fresh = a2_success(&app, &["deps"]);
+    assert!(
+        String::from_utf8_lossy(&fresh.stdout).contains("Dependencies up to date")
+            || String::from_utf8_lossy(&fresh.stderr).contains("Dependencies up to date"),
+        "{fresh:?}"
+    );
+    assert_eq!(std::fs::read(&lock_path).unwrap(), lock);
+    for opt in ["0", "2"] {
+        a2_build_run(&app, opt, &[], "42\n");
+    }
+}
+
+fn a2_format_twice(project: &Path, flags: &[&str], expected: &str) -> Vec<u8> {
+    let source = project.join("main.mpl");
+    let mut args = vec!["fmt", "."];
+    args.extend_from_slice(flags);
+    a2_success(project, &args);
+    let first = std::fs::read(&source).unwrap();
+    a2_success(project, &args);
+    assert_eq!(std::fs::read(&source).unwrap(), first);
+    args.push("--check");
+    a2_success(project, &args);
+    a2_diagnostics(&a2_cli(project, &["lint", "--json", "."]), 0, &[]);
+    for opt in ["0", "2"] {
+        a2_build_run(project, opt, &[], expected);
+    }
+    first
+}
+
+#[test]
+fn a2_f10_fmt_twice_preserves_multi_family_and_doc_pipe_execution() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    write_file(
+        &project.join("main.mpl"),
+        r##"fn compute(x :: Int) -> Int!String do
+if x < 0 do
+return Err("negative")
+end
+let factor=2; let scale=fn n -> n * factor end
+Ok(scale(x)+1)
+end
+
+fn main() do
+# Ordinary closures, pattern matching, lists and Result.
+let inputs=[4,-1,7]
+for x in inputs do
+case compute(x) do
+Ok(n) -> println("#{n}")
+Err(e) -> println(e)
+end
+end
+end
+"##,
+    );
+    // 2*4+1, negative branch, 2*7+1.
+    let expected = "9\nnegative\n15\n";
+    for opt in ["0", "2"] {
+        a2_build_run(project, opt, &[], expected);
+    }
+    let unformatted = std::fs::read(project.join("main.mpl")).unwrap();
+    let formatted = a2_format_twice(project, &[], expected);
+    assert_ne!(formatted, unformatted);
+    assert!(String::from_utf8_lossy(&formatted).contains("\n  if x < 0 do"));
+    let custom = a2_format_twice(
+        project,
+        &["--line-width", "40", "--indent-size", "4"],
+        expected,
+    );
+    assert_ne!(formatted, custom);
+    assert!(String::from_utf8_lossy(&custom).contains("\n    if x < 0 do"));
+
+    // Both documented multiline pipe forms compute -(2*5+1).
+    write_file(
+        &project.join("main.mpl"),
+        r##"fn double(x :: Int) -> Int do
+  x * 2
+end
+
+fn add_one(x :: Int) -> Int do
+  x + 1
+end
+
+fn negate(x :: Int) -> Int do
+  -x
+end
+
+fn main() do
+  let result = 5 |>
+    double |>
+    add_one |>
+    negate
+
+  let result2 = 5
+    |> double
+    |> add_one
+    |> negate
+
+  println("#{result}")
+  println("#{result2}")
+end
+"##,
+    );
+    for opt in ["0", "2"] {
+        a2_build_run(project, opt, &[], "-11\n-11\n");
+    }
+    a2_format_twice(project, &[], "-11\n-11\n");
+}
+
+#[test]
+fn a2_f10_offline_job_fixtures_and_test_support_placement() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    let manifest = project.join("mesh.toml");
+    write_file(
+        &manifest,
+        "[package]\nname = \"offline-jobs\"\nversion = \"0.1.0\"\n",
+    );
+    let main = project.join("main.mpl");
+    write_file(
+        &main,
+        r##"fn main() do
+  let spec = json { worker: "mailer", args: json { id: 1 } }
+  let _ = Test.build_job(spec, 1000)
+end
+"##,
+    );
+    a2_diagnostics(&a2_cli(project, &["build", ".", "--json"]), 1, &["E0074"]);
+    write_file(&main, "fn main() do\nend\n");
+    let test = project.join("tests/jobs.test.mpl");
+    write_file(
+        &test,
+        r##"test("build_job and perform_job run offline") do
+  let spec = json { worker: "mailer", args: json { order_id: 42 } }
+  case Test.build_job(spec, 1000) do
+    Ok(ctx) -> assert(String.length(ctx) > 0)
+    Err(e) -> panic(e)
+  end
+  let outcome = Test.perform_job(spec, 1000, fn(_) do
+    """{"action":"snooze","delay_ms":50}"""
+  end)
+  case outcome do
+    Ok(val) -> assert_eq(val, """{"action":"snooze","delay_ms":50}""")
+    Err(e) -> panic(e)
+  end
+end
+"##,
+    );
+    assert_meshc_test_target_succeeds(&test);
+    for (name, reason) in [
+        ("main", "cannot target executable entry"),
+        ("ghost", "requires sibling module"),
+    ] {
+        let support = project.join(format!("{name}.test-support.mpl"));
+        write_file(&support, "pub fn helper() -> Int do\n  1\nend\n");
+        let diagnostics = a2_diagnostics(
+            &a2_cli(project, &["test", "--json", "tests/jobs.test.mpl"]),
+            1,
+            &["M0202"],
+        );
+        let message = diagnostics[0]["message"].as_str().unwrap();
+        assert!(
+            message.contains(support.file_name().unwrap().to_str().unwrap()),
+            "{message}"
+        );
+        assert!(message.contains(reason), "{message}");
+        std::fs::remove_file(support).unwrap();
+    }
+    write_file(
+        &manifest,
+        "[package]\nname = \"offline-jobs\"\nversion = \"0.1.0\"\nentrypoint = \"lib/start.mpl\"\n",
+    );
+    std::fs::remove_file(main).unwrap();
+    write_file(&project.join("lib/start.mpl"), "fn main() do\nend\n");
+    write_file(
+        &project.join("lib/start.test-support.mpl"),
+        "pub fn helper() -> Int do\n  1\nend\n",
+    );
+    let diagnostics = a2_diagnostics(
+        &a2_cli(project, &["test", "--json", "tests/jobs.test.mpl"]),
+        1,
+        &["M0202"],
+    );
+    let message = diagnostics[0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("start.test-support.mpl")
+            && message.contains("cannot target executable entry"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a2_f10_nested_lifecycle_and_dsl_diagnostics() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    write_file(
+        &project.join("mesh.toml"),
+        "[package]\nname = \"lifecycle\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(&project.join("main.mpl"), "fn main() do\nend\n");
+    let test = project.join("tests/hooks.test.mpl");
+    write_file(
+        &test,
+        r##"describe("accounts") do
+  setup do
+    let owner = "ada"
+    println("HOOK:setup_outer_1")
+  end
+
+  setup() do
+    let tag = "v1"
+    println("HOOK:setup_outer_2")
+  end
+
+  teardown() do
+    println("HOOK:teardown_outer:#{owner}")
+  end
+
+  describe("with balance") do
+    setup do
+      let balance = 10
+      println("HOOK:setup_inner")
+    end
+
+    teardown do
+      println("HOOK:teardown_inner:#{balance}")
+    end
+
+    test("belongs to owner") do
+      println("HOOK:body")
+      assert_eq(owner, "ada")
+      assert_eq(tag, "v1")
+      assert_eq(balance, 10)
+    end
+  end
+end
+"##,
+    );
+    let output = a2_success(project, &["test", "tests/hooks.test.mpl"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        stdout
+            .lines()
+            .filter(|line| line.starts_with("HOOK:"))
+            .collect::<Vec<_>>(),
+        [
+            "HOOK:setup_outer_1",
+            "HOOK:setup_outer_2",
+            "HOOK:setup_inner",
+            "HOOK:body",
+            "HOOK:teardown_inner:10",
+            "HOOK:teardown_outer:ada"
+        ]
+    );
+    assert!(stdout.contains("1 passed"), "{stdout}");
+
+    write_file(
+        &test,
+        r##"describe("teardown runs after failed body") do
+  setup do
+    println("LIFE:S1")
+  end
+  teardown do
+    println("LIFE:T1")
+  end
+  test("fails body") do
+    println("LIFE:B1")
+    assert(false)
+  end
+end
+
+describe("failed setup skips body and teardown") do
+  setup do
+    println("LIFE:S2")
+    assert(false)
+  end
+  teardown do
+    println("LIFE:T2")
+  end
+  test("never runs") do
+    println("LIFE:B2")
+    assert(true)
+  end
+end
+"##,
+    );
+    let output = a2_cli(project, &["test", "--json", "tests/hooks.test.mpl"]);
+    let diagnostics = a2_diagnostics(&output, 1, &["T0001", "T0001"]);
+    assert!(diagnostics
+        .iter()
+        .all(|d| d["file"].as_str().unwrap().ends_with("hooks.test.mpl")));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        stdout
+            .lines()
+            .filter(|line| line.starts_with("LIFE:"))
+            .collect::<Vec<_>>(),
+        ["LIFE:S1", "LIFE:B1", "LIFE:T1", "LIFE:S2"]
+    );
+    assert!(stdout.contains("2 failed, 0 passed"), "{stdout}");
+
+    for (code, source) in [
+        ("P0401", "describe(\"bad order\") do\n  test(\"first\") do\n    assert(true)\n  end\n  setup do\n    let x = 1\n  end\nend\n"),
+        ("P0401", "describe(\"two teardowns\") do\n  teardown do\n    assert(true)\n  end\n  teardown do\n    assert(true)\n  end\n  test(\"one\") do\n    assert(true)\n  end\nend\n"),
+        ("E0077", "fn helper() do\n  assert_receive 42, 10\nend\n\ntest(\"calls helper\") do\n  helper()\nend\n"),
+    ] {
+        write_file(&test, source);
+        let diagnostics = a2_diagnostics(&a2_cli(project, &["test", "--json", "tests/hooks.test.mpl"]), 1, &[code]);
+        assert!(diagnostics[0]["file"].as_str().unwrap().ends_with("hooks.test.mpl"));
+        assert!(diagnostics[0]["line"].as_u64().unwrap() > 0);
     }
 }

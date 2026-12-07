@@ -9,17 +9,20 @@ use std::path::{Path, PathBuf};
 
 use mesh_common::module_graph::ModuleId;
 use mesh_common::span::Span;
+use mesh_common::work_control::{WorkControl, WorkStopped};
 use mesh_diagnostics::{Code, Diagnostic, Failed, Reporter, Severity, SourceFile};
 use mesh_parser::ast::item::Item;
 use mesh_parser::ast::AstNode;
 use mesh_parser::syntax_kind::SyntaxKind;
+use mesh_typeck::error::TypeError;
 
 use crate::manifest::{
     plan_cluster_declarations, resolve_entrypoint, ClusteredDeclarationError,
     ClusteredExecutionMetadata, Manifest, DEFAULT_ENTRYPOINT,
 };
 use crate::native::ResolvedNativeBinding;
-use crate::project::{self, CheckedProject, ProjectData};
+use crate::project::snapshot::{FrozenProject, FrozenTest};
+use crate::project::{self, CheckedProject, DiscoveryError, ProjectData, RegisteredModules};
 
 /// What to check.
 #[derive(Clone, Copy, Debug)]
@@ -103,7 +106,7 @@ pub struct Frontend {
 /// A loaded and type-checked project.
 pub struct Analysis {
     pub manifest: Option<Manifest>,
-    /// The entry module's path, relative to the project root.
+    /// The original entry module's path, relative to the project root.
     pub entry: Option<PathBuf>,
     pub project: ProjectData,
     pub checked: CheckedProject,
@@ -114,6 +117,20 @@ pub struct Analysis {
     /// A checked `.test.mpl` file as written, parsed. Its module is the
     /// program `meshc test` generates from it.
     pub test_file: Option<(mesh_parser::Parse, SourceFile)>,
+    /// The generated test program's actual module id, even for an entryless
+    /// library. The original entry path remains in `entry`.
+    pub test_entry: Option<ModuleId>,
+    /// Relocates diagnostics about the generated test entry to its written file.
+    pub test_map: Option<mesh_diagnostics::SourceMap>,
+}
+
+impl Analysis {
+    pub fn relocate_test_diagnostic(&self, diagnostic: Diagnostic) -> Diagnostic {
+        match (&self.test_file, &self.test_map) {
+            (Some((_, written)), Some(map)) => diagnostic.relocated(written.path(), written, map),
+            _ => diagnostic,
+        }
+    }
 }
 
 impl Frontend {
@@ -177,11 +194,391 @@ pub fn check(target: Target<'_>, options: &CheckOptions<'_>) -> Frontend {
         Target::Source { path, text } => load_source(path, text),
     };
     match loaded {
-        Ok(loaded) => analyze(loaded, options),
-        Err(diagnostic) => Frontend {
-            diagnostics: vec![diagnostic],
-            analysis: None,
-        },
+        Ok(loaded) => analyze(loaded, options.test_builtins),
+        Err(diagnostic) => load_failure(diagnostic),
+    }
+}
+
+/// Two independent frontend programs derived from one frozen read set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrozenTarget {
+    Original,
+    SelectedTest,
+}
+
+/// Unsupported work is distinct from a compiler diagnostic and an editor stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrozenStage {
+    TestNotCaptured,
+    TestPreprocessing,
+    ParseAndLink,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrozenCheckError {
+    Stopped(WorkStopped),
+    Deferred(FrozenStage),
+}
+
+impl From<WorkStopped> for FrozenCheckError {
+    fn from(reason: WorkStopped) -> Self {
+        Self::Stopped(reason)
+    }
+}
+
+/// Terminal outcome of the worker's original-entry file registration only.
+/// Registration neither checks source syntax nor completes project preparation.
+#[derive(Debug, PartialEq)]
+pub enum WorkerOriginalRegistration {
+    Registered,
+    BlockedBySource(Diagnostic),
+    DeferredUncontrolledWork,
+    Stopped(WorkStopped),
+}
+
+/// Explicit registration-only worker policy. Unlike the offline frozen check,
+/// this entry requires a controlled work allowance and cannot enter the parser,
+/// graph linker, lock parser, or selected-test preprocessing.
+pub fn register_frozen_worker_original(
+    frozen: &FrozenProject,
+    work: &WorkControl<'_>,
+) -> WorkerOriginalRegistration {
+    if work.remaining_allowance().is_none() {
+        return WorkerOriginalRegistration::DeferredUncontrolledWork;
+    }
+    if let Err(reason) = work.checkpoint() {
+        return WorkerOriginalRegistration::Stopped(reason);
+    }
+    match register_frozen_modules(frozen, &frozen.modules()[frozen.root()], None, work) {
+        Ok(_) => WorkerOriginalRegistration::Registered,
+        Err(DiscoveryError::Rule(diagnostic)) => {
+            WorkerOriginalRegistration::BlockedBySource(diagnostic)
+        }
+        Err(DiscoveryError::Stopped(reason)) => WorkerOriginalRegistration::Stopped(reason),
+    }
+}
+
+/// Terminal diagnostics of the original ordinary frontend only. Neither a
+/// successful frontend nor a source block completes project preparation.
+#[derive(Debug, PartialEq)]
+pub enum WorkerOriginalFrontend {
+    Finished(Vec<Diagnostic>),
+    BlockedBySource(Vec<Diagnostic>),
+    DeferredUncontrolledWork,
+    Stopped(WorkStopped),
+}
+
+/// Original-only diagnostic entry for an approved isolated worker. The caller
+/// must own the process lifetime and enforce its deadline and cancellation:
+/// parsing, graph linking and semantic analysis are not cooperative. The
+/// controlled ledger accounts for the saved lock and original module inputs,
+/// not compiler internals.
+/// This diagnostic projection never stages tests or discovers project files.
+pub fn check_frozen_worker_original(
+    frozen: &FrozenProject,
+    work: &WorkControl<'_>,
+) -> WorkerOriginalFrontend {
+    let outcome = match analyze_frozen_worker_original(frozen, work) {
+        Ok(frontend) if frontend.has_errors() => {
+            WorkerOriginalFrontend::BlockedBySource(frontend.diagnostics)
+        }
+        Ok(frontend) => WorkerOriginalFrontend::Finished(frontend.diagnostics),
+        Err(WorkerOriginalAnalysisError::DeferredUncontrolledWork) => {
+            WorkerOriginalFrontend::DeferredUncontrolledWork
+        }
+        Err(WorkerOriginalAnalysisError::BlockedBySource(diagnostic)) => {
+            WorkerOriginalFrontend::BlockedBySource(vec![diagnostic])
+        }
+        Err(WorkerOriginalAnalysisError::Stopped(reason)) => {
+            WorkerOriginalFrontend::Stopped(reason)
+        }
+    };
+    // A stop wins even over source diagnostics or an empty successful result.
+    match work.checkpoint() {
+        Ok(()) => outcome,
+        Err(reason) => WorkerOriginalFrontend::Stopped(reason),
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum WorkerOriginalAnalysisError {
+    DeferredUncontrolledWork,
+    BlockedBySource(Diagnostic),
+    Stopped(WorkStopped),
+}
+
+/// Retain the same original frontend analysis for private child-side source
+/// preparation. Like the diagnostic projection, this needs an owned isolated
+/// process lifetime; the controlled input ledger does not meter parser,
+/// linker or type checker internals. No deeper editor phase is admitted here.
+pub fn analyze_frozen_worker_original(
+    frozen: &FrozenProject,
+    work: &WorkControl<'_>,
+) -> Result<Frontend, WorkerOriginalAnalysisError> {
+    if work.remaining_allowance().is_none() {
+        return Err(WorkerOriginalAnalysisError::DeferredUncontrolledWork);
+    }
+    let result = match register_frozen_modules_with_lock(
+        frozen,
+        &frozen.modules()[frozen.root()],
+        None,
+        work,
+    ) {
+        Ok(registered) => {
+            finish_frozen_frontend(frozen, registered, None, work).map_err(DiscoveryError::Stopped)
+        }
+        Err(error) => Err(error),
+    };
+    work.checkpoint()
+        .map_err(WorkerOriginalAnalysisError::Stopped)?;
+    match result {
+        Ok(frontend) => Ok(frontend),
+        Err(DiscoveryError::Rule(diagnostic)) => {
+            Err(WorkerOriginalAnalysisError::BlockedBySource(diagnostic))
+        }
+        Err(DiscoveryError::Stopped(reason)) => Err(WorkerOriginalAnalysisError::Stopped(reason)),
+    }
+}
+
+/// Terminal diagnostics of the captured selected-test frontend only. Neither
+/// success nor a source block completes test preparation.
+#[derive(Debug, PartialEq)]
+pub enum WorkerSelectedTestFrontend {
+    Finished(Vec<Diagnostic>),
+    BlockedBySource(Vec<Diagnostic>),
+    DeferredUncontrolledWork,
+    DeferredTestNotCaptured,
+    Stopped(WorkStopped),
+}
+
+/// Selected-test diagnostic entry for an approved isolated worker. Only the
+/// selected membership already captured in `frozen` is used. The caller must
+/// own the process lifetime and enforce its deadline and cancellation;
+/// preprocessing, parsing, graph linking and type checking are not cooperative.
+/// The input ledger accounts for written test bytes and registered module
+/// inputs (including the generated test entry), not compiler internals.
+/// This does not stage tests, merge support fragments or prepare a build.
+pub fn check_frozen_worker_selected_test(
+    frozen: &FrozenProject,
+    work: &WorkControl<'_>,
+) -> WorkerSelectedTestFrontend {
+    use WorkerSelectedTestFrontend::*;
+    let outcome = match analyze_frozen_worker_selected_test(frozen, work) {
+        Ok(frontend) if frontend.has_errors() => BlockedBySource(frontend.diagnostics),
+        Ok(frontend) => Finished(frontend.diagnostics),
+        Err(WorkerSelectedTestAnalysisError::DeferredUncontrolledWork) => DeferredUncontrolledWork,
+        Err(WorkerSelectedTestAnalysisError::DeferredTestNotCaptured) => DeferredTestNotCaptured,
+        Err(WorkerSelectedTestAnalysisError::Stopped(reason)) => Stopped(reason),
+    };
+    match work.checkpoint() {
+        Ok(()) => outcome,
+        Err(reason) => Stopped(reason),
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum WorkerSelectedTestAnalysisError {
+    DeferredUncontrolledWork,
+    DeferredTestNotCaptured,
+    Stopped(WorkStopped),
+}
+
+/// Same selected frontend, retaining the generated entry and written source
+/// map for a diagnostic-only continuation in the isolated child.
+pub fn analyze_frozen_worker_selected_test(
+    frozen: &FrozenProject,
+    work: &WorkControl<'_>,
+) -> Result<Frontend, WorkerSelectedTestAnalysisError> {
+    use WorkerSelectedTestAnalysisError::*;
+    if work.remaining_allowance().is_none() {
+        return Err(DeferredUncontrolledWork);
+    }
+    work.checkpoint().map_err(Stopped)?;
+    let outcome = match frozen.test() {
+        Some(test) => check_frozen_selected_test(frozen, test, work).map_err(Stopped),
+        None => Err(DeferredTestNotCaptured),
+    };
+    work.checkpoint().map_err(Stopped)?;
+    outcome
+}
+
+/// Check the ordinary frontend against only the immutable captured inputs.
+/// The disk frontend and this path share file registration, parsing, linking,
+/// contextual owner selection, test transformation and semantic analysis.
+///
+/// Currently only file registration is cooperative. An editor policy may
+/// reach that boundary but must not start the parser/linker or type checker;
+/// this entry returns full checked results only under the unrestricted CLI policy.
+/// This is never CLI test staging, build preparation or proof validation.
+pub fn check_frozen(
+    frozen: &FrozenProject,
+    target: FrozenTarget,
+    work: &WorkControl<'_>,
+) -> Result<Frontend, FrozenCheckError> {
+    work.checkpoint()?;
+    let root = frozen.root();
+    if target == FrozenTarget::SelectedTest {
+        let test = frozen
+            .test()
+            .ok_or(FrozenCheckError::Deferred(FrozenStage::TestNotCaptured))?;
+        if work.remaining_allowance().is_some() {
+            return Err(FrozenCheckError::Deferred(FrozenStage::TestPreprocessing));
+        }
+        return check_frozen_selected_test(frozen, test, work).map_err(FrozenCheckError::Stopped);
+    }
+    let root_files = &frozen.modules()[root];
+    let registration = if work.remaining_allowance().is_none() {
+        register_frozen_modules_with_lock(frozen, root_files, None, work)
+    } else {
+        register_frozen_modules(frozen, root_files, None, work)
+    };
+    let registered = match registration {
+        Ok(registered) => registered,
+        Err(DiscoveryError::Stopped(reason)) => return Err(reason.into()),
+        Err(DiscoveryError::Rule(diagnostic)) => return Ok(load_failure(diagnostic)),
+    };
+    if work.remaining_allowance().is_some() {
+        return Err(FrozenCheckError::Deferred(FrozenStage::ParseAndLink));
+    }
+    finish_frozen_frontend(frozen, registered, None, work).map_err(FrozenCheckError::Stopped)
+}
+
+fn check_frozen_selected_test(
+    frozen: &FrozenProject,
+    test: &FrozenTest,
+    work: &WorkControl<'_>,
+) -> Result<Frontend, WorkStopped> {
+    work.charge(1)?;
+    let source = frozen
+        .input(&frozen.root().join(test.path()))
+        .expect("captured selected test");
+    work.charge(source.text().len())?;
+    let prepared = PreparedTest::new(test.path().to_path_buf(), source.source_file());
+    work.checkpoint()?;
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(diagnostic) => return Ok(load_failure(diagnostic)),
+    };
+    let entry_file = frozen.entry().map(|entry| frozen.root().join(entry));
+    let entry_override = entry_file
+        .as_deref()
+        .map(|entry| (entry, prepared.program.text.as_str()));
+    let registered =
+        match register_frozen_modules_with_lock(frozen, test.modules(), entry_override, work) {
+            Ok(registered) => registered,
+            Err(DiscoveryError::Stopped(reason)) => return Err(reason),
+            Err(DiscoveryError::Rule(diagnostic)) => return Ok(load_failure(diagnostic)),
+        };
+    // The substituted entry is charged by registration. An entryless
+    // library's generated module is appended by finish_test instead.
+    if entry_file.is_none() {
+        work.charge(1)?;
+        work.charge(prepared.program.text.len())?;
+    }
+    finish_frozen_frontend(frozen, registered, Some(prepared), work)
+}
+
+fn finish_frozen_frontend(
+    frozen: &FrozenProject,
+    registered: RegisteredModules,
+    prepared_test: Option<PreparedTest>,
+    work: &WorkControl<'_>,
+) -> Result<Frontend, WorkStopped> {
+    let root = frozen.root();
+    work.checkpoint()?;
+    let project = registered.finish_frozen(frozen);
+    work.checkpoint()?;
+    let project = match project {
+        Ok(project) => project,
+        Err(diagnostic) => {
+            let entry_file = frozen.entry().map(|entry| root.join(entry));
+            return Ok(load_failure(relocate_test_load_error(
+                prepared_test.as_ref(),
+                entry_file.as_deref(),
+                diagnostic,
+            )));
+        }
+    };
+    let mut loaded = Loaded {
+        root: root.to_path_buf(),
+        manifest: frozen.manifest(root).cloned(),
+        entry: frozen.entry().map(Path::to_path_buf),
+        native_bindings: Vec::new(),
+        project,
+        test_file: None,
+        test_entry: None,
+        test_map: None,
+    };
+    let test_builtins = prepared_test.is_some();
+    if let Some(test) = prepared_test {
+        loaded = finish_test(loaded, test);
+    }
+    work.checkpoint()?;
+    let frontend = analyze(loaded, test_builtins);
+    work.checkpoint()?;
+    Ok(frontend)
+}
+
+fn register_frozen_modules_with_lock(
+    frozen: &FrozenProject,
+    root_files: &[PathBuf],
+    entry_override: Option<(&Path, &str)>,
+    work: &WorkControl<'_>,
+) -> Result<RegisteredModules, DiscoveryError<Diagnostic>> {
+    // The CLI's native-binding resolver parses the saved root lock even for
+    // an ordinary path-only project. Reuse that parser without native
+    // resolution or a disk read. The cooperative editor cannot enter it.
+    work.charge(1)?;
+    if let Some(lock) = frozen.input(&frozen.root().join("mesh.lock")) {
+        work.charge(lock.text().len())?;
+        let parsed = crate::Lockfile::from_source(&lock.source_file());
+        work.checkpoint()?;
+        parsed?;
+    }
+    register_frozen_modules(frozen, root_files, entry_override, work)
+}
+
+fn register_frozen_modules(
+    frozen: &FrozenProject,
+    root_files: &[PathBuf],
+    entry_override: Option<(&Path, &str)>,
+    work: &WorkControl<'_>,
+) -> Result<RegisteredModules, DiscoveryError<Diagnostic>> {
+    let root = frozen.root();
+    let read = |path: &Path| {
+        let source = frozen
+            .input(path)
+            .expect("registered paths belong to the frozen input table");
+        let text = match entry_override {
+            Some((entry, text)) if path == entry => text,
+            _ => source.text(),
+        };
+        work.charge(text.len())?;
+        Ok(text.to_owned())
+    };
+    let mut registered = RegisteredModules::default();
+    let result = (|| {
+        registered.register_package(root, None, root_files, frozen.entry(), work, &read)?;
+        for (package, files) in frozen.modules() {
+            work.charge(1)?;
+            if package != root {
+                registered.register_package(root, Some(package), files, None, work, &read)?;
+            }
+        }
+        Ok(registered)
+    })();
+    // As in the current editor, a stop supersedes even a registration rule
+    // failure before either can become a terminal outcome.
+    if !matches!(&result, Err(DiscoveryError::Stopped(_))) {
+        work.checkpoint()?;
+    }
+    result
+}
+
+fn load_failure(diagnostic: Diagnostic) -> Frontend {
+    Frontend {
+        diagnostics: vec![diagnostic],
+        analysis: None,
     }
 }
 
@@ -194,17 +591,18 @@ struct Loaded {
     native_bindings: Vec<ResolvedNativeBinding>,
     project: ProjectData,
     test_file: Option<(mesh_parser::Parse, SourceFile)>,
+    test_entry: Option<ModuleId>,
     /// Where the test program's spans are in the test file as written.
     test_map: Option<mesh_diagnostics::SourceMap>,
 }
 
-/// The project at `root`; with `entry_text`, its entry module read as that
-/// text.
+/// The project at `root`; with a prepared test, its entry module read as
+/// the test program.
 fn load(
     root: &Path,
     package: &Path,
     options: &CheckOptions<'_>,
-    entry_text: Option<&str>,
+    test: Option<&PreparedTest>,
 ) -> Result<Loaded, Diagnostic> {
     if !root.exists() {
         return Err(project::module_unreadable(
@@ -284,11 +682,12 @@ fn load(
         entry.as_deref(),
         &native_bindings,
         options.test_builtins,
-        &|path| match (entry_text, &entry_file) {
-            (Some(text), Some(entry)) if path == entry => Ok(text.to_string()),
+        &|path| match (test, &entry_file) {
+            (Some(test), Some(entry)) if path == entry => Ok(test.program.text.clone()),
             _ => options.read(path),
         },
-    )?;
+    )
+    .map_err(|diagnostic| relocate_test_load_error(test, entry_file.as_deref(), diagnostic))?;
     Ok(Loaded {
         root: root.to_path_buf(),
         manifest,
@@ -296,6 +695,7 @@ fn load(
         native_bindings,
         project,
         test_file: None,
+        test_entry: None,
         test_map: None,
     })
 }
@@ -310,6 +710,7 @@ fn load_source(path: &Path, text: &str) -> Result<Loaded, Diagnostic> {
         native_bindings: Vec::new(),
         project: project::single_source_project_in(root, name, text)?,
         test_file: None,
+        test_entry: None,
         test_map: None,
     })
 }
@@ -327,10 +728,71 @@ fn load_test(root: &Path, test: &Path, options: &CheckOptions<'_>) -> Result<Loa
     let path = test.strip_prefix(root).unwrap_or(test).to_path_buf();
     let source = options.read(test)?;
     let written = SourceFile::new(root.join(&path), source.as_str());
-    let program = mesh_parser::test_harness::preprocess_test_source(&source)
+    let test = PreparedTest::new(path, written)?;
+    let loaded = load(root, root, &options, Some(&test))?;
+    Ok(finish_test(loaded, test))
+}
+
+struct PreparedTest {
+    path: PathBuf,
+    written: SourceFile,
+    program: mesh_parser::test_harness::TestProgram,
+}
+
+impl PreparedTest {
+    fn new(path: PathBuf, written: SourceFile) -> Result<Self, Diagnostic> {
+        let program = mesh_parser::test_harness::preprocess_test_source(
+            written.text().expect("written test source"),
+        )
         .map_err(|error| error.to_diagnostic(&written))?;
-    let mut loaded = load(root, root, &options, Some(&program.text))?;
-    loaded.test_file = Some((mesh_parser::parse(&source), written));
+        Ok(Self {
+            path,
+            written,
+            program,
+        })
+    }
+}
+
+/// The linker can diagnose an import in the generated entry before the
+/// graph's paths have been rewritten to the test file. Remap only actual
+/// generated text, never a load/discovery error merely naming the entry.
+fn relocate_test_load_error(
+    test: Option<&PreparedTest>,
+    entry: Option<&Path>,
+    diagnostic: Diagnostic,
+) -> Diagnostic {
+    if let (Some(test), Some(entry)) = (test, entry) {
+        let generated = |file: &SourceFile| {
+            file.path() == entry && file.text() == Some(test.program.text.as_str())
+        };
+        if diagnostic.file().is_some_and(generated)
+            || diagnostic
+                .labels()
+                .iter()
+                .filter_map(|label| label.file())
+                .any(generated)
+            || diagnostic
+                .edits()
+                .iter()
+                .filter_map(|edit| edit.file())
+                .any(generated)
+        {
+            return diagnostic.relocated(entry, &test.written, &test.program.map);
+        }
+    }
+    diagnostic
+}
+
+fn finish_test(mut loaded: Loaded, test: PreparedTest) -> Loaded {
+    let PreparedTest {
+        path,
+        written,
+        program,
+    } = test;
+    loaded.test_file = Some((
+        mesh_parser::parse(written.text().expect("written test source")),
+        written,
+    ));
     loaded.test_map = Some(program.map);
     let project = &mut loaded.project;
     if let Some(entry) = &loaded.entry {
@@ -338,13 +800,17 @@ fn load_test(root: &Path, test: &Path, options: &CheckOptions<'_>) -> Result<Loa
         // the program's now.
         for module in &mut project.graph.modules {
             if module.path == *entry {
+                if module.is_entry {
+                    loaded.test_entry = Some(module.id);
+                }
                 module.path = path.clone();
             }
         }
-        return Ok(loaded);
+        return loaded;
     }
     let parse = mesh_parser::parse(&program.text);
     let id = project.graph.add_module("Main".to_string(), path, false);
+    loaded.test_entry = Some(id);
     for import in project::extract_imports(&parse.tree()) {
         if let Some(dependency) = project.graph.resolve(&import) {
             project.graph.add_dependency(id, dependency);
@@ -353,10 +819,10 @@ fn load_test(root: &Path, test: &Path, options: &CheckOptions<'_>) -> Result<Loa
     project.compilation_order.push(id);
     project.module_sources.push(program.text);
     project.module_parses.push(parse);
-    Ok(loaded)
+    loaded
 }
 
-fn analyze(loaded: Loaded, options: &CheckOptions<'_>) -> Frontend {
+fn analyze(loaded: Loaded, test_builtins: bool) -> Frontend {
     let Loaded {
         root,
         manifest,
@@ -364,6 +830,7 @@ fn analyze(loaded: Loaded, options: &CheckOptions<'_>) -> Frontend {
         native_bindings,
         project,
         test_file,
+        test_entry,
         test_map,
     } = loaded;
     let files = project_files(&root, &project);
@@ -376,13 +843,41 @@ fn analyze(loaded: Loaded, options: &CheckOptions<'_>) -> Frontend {
     }
     let declared = declarations.is_empty();
     diagnostics.extend(declarations);
-    let checked = project::check_project(&project, options.test_builtins);
+    let checked = project::check_project(&project, test_builtins);
     if declared {
         let blocked = blocked_by_parse_errors(&project);
+        let unnamed_main = project
+            .graph
+            .resolve("Main")
+            .is_some_and(|id| project::is_unnamed_main(project.graph.get(id)));
         for &id in &project.compilation_order {
             let idx = id.0 as usize;
             if !blocked[idx] {
-                diagnostics.extend(checked.typeck[idx].diagnostics(&files[idx]));
+                let result = &checked.typeck[idx];
+                let file = &files[idx];
+                diagnostics.extend(result.errors.iter().chain(&result.warnings).map(|error| {
+                    // The ordinary import context excludes the unnamed entry,
+                    // so type checking reports it as a missing module. Give
+                    // that error its project-specific repair here, without
+                    // bypassing parse suppression or diagnostic ordering.
+                    match error {
+                        TypeError::ImportModuleNotFound { module_name, span, .. }
+                            if unnamed_main && module_name == "Main" =>
+                        {
+                            Diagnostic::in_file(
+                                Code::ModuleNotFound,
+                                file,
+                                "`Main` is the unnamed entry module and cannot be imported",
+                            )
+                            .at(
+                                Span::new(span.start().into(), span.end().into()),
+                                "entry module is not importable",
+                            )
+                            .with_repair("Move shared definitions into a named module and import that module instead.")
+                        }
+                        _ => error.to_diagnostic(file),
+                    }
+                }));
             }
         }
     }
@@ -417,6 +912,8 @@ fn analyze(loaded: Loaded, options: &CheckOptions<'_>) -> Frontend {
             files,
             clustered_execution_plan,
             test_file,
+            test_entry,
+            test_map,
         }),
     }
 }
@@ -503,10 +1000,11 @@ fn misplaced_native_declarations(
         })
         .filter(|(file, _)| seen.insert(file.path()))
         .filter(|(file, _)| {
-            !file
-                .path()
-                .canonicalize()
-                .is_ok_and(|path| allowed.contains(path.as_path()))
+            allowed.is_empty()
+                || !file
+                    .path()
+                    .canonicalize()
+                    .is_ok_and(|path| allowed.contains(path.as_path()))
         })
         .map(|(file, range)| {
             Diagnostic::in_file(
@@ -624,89 +1122,106 @@ fn duplicate_type_names(project: &ProjectData, files: &[SourceFile]) -> Vec<Diag
         .collect()
 }
 
-/// Two modules exporting a `pub fn` under the same symbol (`E0103`).
-///
-/// `Lowerer::qualify_name` deliberately leaves `pub` function names unqualified so
-/// importing modules can call them by their bare name, and `merge_mir_modules` then
-/// keys merged functions by that bare name, keeping the first one it sees. Two modules
-/// exporting the same name therefore collapse into one symbol: the later module's body
-/// is dropped, and every call site, including `from B import f`, binds to the earlier
-/// module's body while the type checker went on believing it had `B`'s signature. That
-/// mismatch is silent, and when the signatures differ it reinterprets values across
-/// types (an `Int` returned where a `String` was expected becomes a wild pointer).
-///
-/// Until pub symbols are module-qualified, the ambiguous program is refused.
+/// Public function base names are project-wide, independent of arity.
 fn duplicate_pub_functions(
     project: &ProjectData,
     files: &[SourceFile],
     all_exports: &[Option<mesh_typeck::ExportedSymbols>],
 ) -> Vec<Diagnostic> {
-    // Export keys are exactly the `pub_fns` handed to the lowerer, so a key collision
-    // is a symbol collision. Same-name/different-arity pub fns inside one module are
-    // already disambiguated by `collect_exports` as `name__<arity>`.
-    let mut owners: BTreeMap<&str, Vec<ModuleId>> = BTreeMap::new();
-    for &id in &project.compilation_order {
-        let exports = all_exports[id.0 as usize].iter();
-        for name in exports.flat_map(|exports| exports.functions.keys()) {
-            owners.entry(name.as_str()).or_default().push(id);
+    #[derive(Clone, Copy)]
+    struct Owner<'a> {
+        module: ModuleId,
+        declaration: Option<&'a mesh_typeck::ExportedFunctionDeclaration>,
+    }
+
+    let mut names = BTreeMap::<&str, Vec<Owner<'_>>>::new();
+    let mut symbols = BTreeMap::<&str, Vec<Owner<'_>>>::new();
+    for &module in &project.compilation_order {
+        let Some(exports) = &all_exports[module.0 as usize] else {
+            continue;
+        };
+        let mut declared_symbols = HashSet::new();
+        for declaration in &exports.public_function_declarations {
+            let owner = Owner {
+                module,
+                declaration: Some(declaration),
+            };
+            names.entry(&declaration.name).or_default().push(owner);
+            symbols.entry(&declaration.symbol).or_default().push(owner);
+            declared_symbols.insert(declaration.symbol.as_str());
+        }
+        // Keep checking exact export keys, including exports that are not
+        // ordinary function declarations (e.g. proof values).
+        for symbol in exports.functions.keys() {
+            if !declared_symbols.contains(symbol.as_str()) {
+                symbols.entry(symbol).or_default().push(Owner {
+                    module,
+                    declaration: None,
+                });
+            }
         }
     }
 
-    owners
-        .iter()
-        .filter(|(_, modules)| modules.len() > 1)
-        .map(|(symbol, modules)| {
-            // Strip the `__<arity>` suffix `collect_exports` adds to overloaded pub fns.
-            let (display, arity) = symbol
-                .rsplit_once("__")
-                .and_then(|(base, arity)| {
-                    arity.parse::<usize>().ok().map(|arity| (base, Some(arity)))
-                })
-                .unwrap_or((symbol, None));
-            let mut declarations = modules.iter().filter_map(|&module| {
-                let idx = module.0 as usize;
-                project.module_parses[idx]
-                    .tree()
-                    .fn_defs()
-                    .find_map(|function| {
-                        let name = function.name()?;
-                        let text = name.text()?;
-                        let matches_overload = text == display
-                            && arity.is_some_and(|arity| {
-                                function
-                                    .param_list()
-                                    .map_or(0, |params| params.params().count())
-                                    == arity
-                            });
-                        if function.visibility().is_none()
-                            || (text != *symbol && !matches_overload)
-                        {
-                            return None;
-                        }
-                        let range = name.syntax().text_range();
-                        Some((
-                            &files[idx],
-                            Span::new(range.start().into(), range.end().into()),
-                            &project.graph.get(module).name,
-                        ))
-                    })
-            });
-            let message = format!("public function `{display}` is defined in more than one module");
-            let mut diagnostic = if let Some((file, span, module)) = declarations.next() {
-                Diagnostic::in_file(Code::DuplicatePubFnAcrossModules, file, message)
-                    .at(span, format!("public definition in `{module}`"))
-            } else {
-                Diagnostic::new(Code::DuplicatePubFnAcrossModules, message)
-            };
-            for (file, span, module) in declarations {
-                diagnostic =
-                    diagnostic.with_label_in(file, span, format!("public definition in `{module}`"));
-            }
-            diagnostic.with_note(format!(
-                "Public function names share one global symbol space, so a call to `{display}` would silently run only one of these definitions."
+    let across_modules =
+        |owners: &[Owner<'_>]| owners.iter().any(|owner| owner.module != owners[0].module);
+    let diagnostic = |owners: &[Owner<'_>], message: String, note: String| {
+        let mut declarations = owners.iter().filter_map(|owner| {
+            let declaration = owner.declaration?;
+            let range = declaration.name_range;
+            Some((
+                &files[owner.module.0 as usize],
+                Span::new(range.start().into(), range.end().into()),
+                format!(
+                    "public definition in `{}`",
+                    project.graph.get(owner.module).name
+                ),
             ))
-        })
-        .collect()
+        });
+        let mut d = if let Some((file, span, label)) = declarations.next() {
+            Diagnostic::in_file(Code::DuplicatePubFnAcrossModules, file, message).at(span, label)
+        } else {
+            Diagnostic::new(Code::DuplicatePubFnAcrossModules, message)
+        };
+        for (file, span, label) in declarations {
+            d = d.with_label_in(file, span, label);
+        }
+        d.with_note(note)
+    };
+
+    let mut diagnostics = Vec::new();
+    for (name, owners) in names {
+        if across_modules(&owners) {
+            diagnostics.push(diagnostic(
+                &owners,
+                format!("public function `{name}` is defined in more than one module"),
+                "Public function base names are unique across modules, even at different arities."
+                    .into(),
+            ));
+        }
+    }
+    for (symbol, owners) in symbols {
+        if !across_modules(&owners) {
+            continue;
+        }
+        // A collision between overloads of a single base name was already
+        // reported above. Distinct source names can still share an exact
+        // export key, which must remain rejected.
+        if let Some(first) = owners[0].declaration {
+            if owners.iter().all(|owner| {
+                owner
+                    .declaration
+                    .is_some_and(|decl| decl.name == first.name)
+            }) {
+                continue;
+            }
+        }
+        diagnostics.push(diagnostic(
+            &owners,
+            format!("public function symbol `{symbol}` is shared by more than one module"),
+            "Public function exports share a global symbol space.".into(),
+        ));
+    }
+    diagnostics
 }
 
 fn cluster_declaration_error(
@@ -756,6 +1271,590 @@ mod tests {
             std::fs::write(path, text).unwrap();
         }
         dir
+    }
+
+    // Compare the artifacts actual callers receive, including module IDs,
+    // graph edges, contextual ownership, source identity and diagnostic
+    // relocation; do not compare just the existence of a checked result.
+    fn same_frontend(expected: &Frontend, actual: &Frontend) {
+        assert_eq!(expected.diagnostics, actual.diagnostics);
+        for (expected, actual) in expected.diagnostics.iter().zip(&actual.diagnostics) {
+            assert_eq!(
+                expected.file().and_then(SourceFile::text),
+                actual.file().and_then(SourceFile::text)
+            );
+            for (expected, actual) in expected.labels().iter().zip(actual.labels()) {
+                assert_eq!(
+                    expected.file().and_then(SourceFile::text),
+                    actual.file().and_then(SourceFile::text)
+                );
+            }
+            for (expected, actual) in expected.edits().iter().zip(actual.edits()) {
+                assert_eq!(
+                    expected.file().and_then(SourceFile::text),
+                    actual.file().and_then(SourceFile::text)
+                );
+            }
+        }
+        let expected = expected.analysis.as_ref().expect("expected analysis");
+        let actual = actual.analysis.as_ref().expect("frozen analysis");
+        assert_eq!(expected.entry, actual.entry);
+        assert_eq!(expected.test_entry, actual.test_entry);
+        assert_eq!(
+            expected.project.compilation_order,
+            actual.project.compilation_order
+        );
+        assert_eq!(
+            expected.project.module_sources,
+            actual.project.module_sources
+        );
+        let views = |analysis: &Analysis| {
+            analysis
+                .project
+                .graph
+                .modules
+                .iter()
+                .map(|module| {
+                    (
+                        module.id,
+                        module.name.clone(),
+                        module.path.clone(),
+                        module.dependency_root.clone(),
+                        module.dependencies.clone(),
+                        module.is_entry,
+                        analysis
+                            .project
+                            .direct_path_context_owner(module.id)
+                            .cloned(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(views(expected), views(actual));
+        let files = |analysis: &Analysis| {
+            analysis
+                .files
+                .iter()
+                .map(|file| (file.path().to_path_buf(), file.text().map(str::to_owned)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(files(expected), files(actual));
+        let parses = |analysis: &Analysis| {
+            analysis
+                .project
+                .module_parses
+                .iter()
+                .map(|parse| parse.syntax().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(parses(expected), parses(actual));
+        assert_eq!(expected.checked.typeck.len(), actual.checked.typeck.len());
+        assert_eq!(expected.checked.exports.len(), actual.checked.exports.len());
+        for (left, right) in expected.checked.typeck.iter().zip(&actual.checked.typeck) {
+            assert_eq!(left.types, right.types);
+            assert_eq!(left.result_type, right.result_type);
+        }
+        for (left, right) in expected.checked.exports.iter().zip(&actual.checked.exports) {
+            let left = left.as_ref().unwrap();
+            let right = right.as_ref().unwrap();
+            assert_eq!(left.functions.len(), right.functions.len());
+            for (name, scheme) in &left.functions {
+                let other = &right.functions[name];
+                assert_eq!(scheme.ty, other.ty);
+                assert_eq!(scheme.vars, other.vars);
+            }
+        }
+    }
+
+    fn write(root: &Path, path: &str, text: &str) {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn frozen_frontend_uses_exact_original_and_path_dependency_inputs() {
+        use std::sync::Arc;
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().canonicalize().unwrap();
+        let root = workspace.join("app");
+        let dep = workspace.join("dep");
+        write(&root, "mesh.toml", &format!("{MANIFEST}entrypoint = \"run.mpl\"\n[dependencies]\ndep = {{ path = \"../dep\" }}\n"));
+        write(&root, "mesh.lock", "version = 1\npackages = []\n");
+        write(
+            &root,
+            "run.mpl",
+            "import Support\nfn main() do\n  let n :: Int = Support.answer()\nend\n",
+        );
+        write(&root, "helper.mpl", "pub fn one() -> Int do 1 end\n");
+        write(
+            &root,
+            "identity.law",
+            "from Helper import one\nlaw one() -> Int do 1 end\n",
+        );
+        write(
+            &dep,
+            "mesh.toml",
+            "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+        );
+        write(&dep, "main.mpl", "fn main() do nil end\n");
+        write(&dep, "support.mpl", "pub fn answer() -> Int do 41 end\n");
+        write(
+            &dep,
+            "extra.mpl",
+            "pub module ExtraInner do\n  pub fn value() -> Int do 7 end\nend\n",
+        );
+        let overlays: BTreeMap<_, Arc<str>> = BTreeMap::from([
+            (
+                root.join("helper.mpl"),
+                Arc::from("pub fn one() -> Int do 2 end\n"),
+            ),
+            (
+                dep.join("support.mpl"),
+                Arc::from("pub fn answer() -> Int do 42 end\n"),
+            ),
+        ]);
+        let open: HashMap<_, _> = overlays
+            .iter()
+            .map(|(p, s)| (p.clone(), s.to_string()))
+            .collect();
+        let disk = check(
+            Target::Project { root: &root },
+            &CheckOptions::editor(&open),
+        );
+        assert!(!disk.has_errors(), "{:?}", disk.diagnostics);
+        let work = WorkControl::cli();
+        let frozen = FrozenProject::capture(&root, &overlays, &work).unwrap();
+        frozen.revalidate(&overlays, &work).unwrap();
+
+        // Change saved closed input, package identity and underlying open text.
+        // The checked program must still be the exact original frozen view.
+        write(
+            &root,
+            "run.mpl",
+            "fn main() do\n  let n :: Int = \"changed\"\nend\n",
+        );
+        write(
+            &dep,
+            "mesh.toml",
+            "[package]\nname = \"dep\"\nversion = \"0.2.0\"\n",
+        );
+        write(&dep, "support.mpl", "pub fn answer() -> Int do 43 end\n");
+        write(
+            &root,
+            "mesh.lock",
+            "version = 1\npackages = []\n# changed\n",
+        );
+        let checked = check_frozen(&frozen, FrozenTarget::Original, &work).unwrap();
+        same_frontend(&disk, &checked);
+        let analysis = checked.analysis.as_ref().unwrap();
+        assert_eq!(analysis.entry.as_deref(), Some(Path::new("run.mpl")));
+        let graph = &analysis.project.graph;
+        let run = graph.resolve("Run").unwrap();
+        let support = graph.resolve("Support").unwrap();
+        assert!(graph.get(run).is_entry);
+        assert!(graph.get(run).dependencies.contains(&support));
+        assert!(graph.resolve("Main").is_none());
+        let owner = analysis.project.direct_path_context_owner(support).unwrap();
+        assert_eq!(owner.version, "0.1.0");
+        assert_eq!(owner.root, dep);
+        assert_eq!(
+            analysis.files[support.0 as usize].text(),
+            Some("pub fn answer() -> Int do 42 end\n")
+        );
+        let inline = graph.resolve("ExtraInner").unwrap();
+        assert!(analysis.project.direct_path_context_owner(inline).is_none());
+        assert_eq!(
+            analysis.files[inline.0 as usize].path(),
+            dep.join("extra.mpl")
+        );
+        assert!(matches!(
+            frozen.revalidate(&overlays, &work),
+            Err(crate::project::snapshot::CaptureError::Changed)
+        ));
+        let next = check(
+            Target::Project { root: &root },
+            &CheckOptions::editor(&open),
+        );
+        assert!(next.has_errors());
+    }
+
+    #[test]
+    fn frozen_closed_dependency_diagnostic_keeps_exact_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().canonicalize().unwrap();
+        let root = workspace.join("app");
+        let dep = workspace.join("dep");
+        write(
+            &root,
+            "mesh.toml",
+            &format!("{MANIFEST}[dependencies]\ndep = {{ path = \"../dep\" }}\n"),
+        );
+        write(&root, "main.mpl", "fn main() do nil end\n");
+        write(
+            &dep,
+            "mesh.toml",
+            "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+        );
+        let text = "pub fn answer() -> Int do\n  \"one\"\nend\n";
+        write(&dep, "support.mpl", text);
+        let expected = check(Target::Project { root: &root }, &CheckOptions::cli());
+        assert!(expected.has_errors());
+        let work = WorkControl::cli();
+        let overlays = BTreeMap::new();
+        let frozen = FrozenProject::capture(&root, &overlays, &work).unwrap();
+        write(&dep, "support.mpl", "pub fn answer() -> Int do 1 end\n");
+        let actual = check_frozen(&frozen, FrozenTarget::Original, &work).unwrap();
+        same_frontend(&expected, &actual);
+        let [diagnostic] = actual.diagnostics.as_slice() else {
+            panic!("{:?}", actual.diagnostics)
+        };
+        assert_eq!(diagnostic.file().unwrap().path(), dep.join("support.mpl"));
+        assert_eq!(diagnostic.file().unwrap().text(), Some(text));
+        assert_eq!(diagnostic.line(), Some(2));
+        assert!(matches!(
+            frozen.revalidate(&overlays, &work),
+            Err(crate::project::snapshot::CaptureError::Changed)
+        ));
+    }
+
+    #[test]
+    fn worker_selected_test_uses_captured_membership_independently_of_original() {
+        use std::sync::{atomic::AtomicBool, Arc};
+        use std::time::{Duration, Instant};
+
+        let dir = project(&[
+            ("run.mpl", "fn main() do\n  let n :: Int = \"one\"\nend\n"),
+            ("tests/helpers.mpl", "pub fn count() -> Int do 1 end\n"),
+            (
+                "tests/count.test.mpl",
+                "test(\"saved\") do\n  assert_eq(1, \"one\")\nend\n",
+            ),
+            (
+                "tests/other.test.mpl",
+                "test(\"other\") do\n  assert_eq(1, \"one\")\nend\n",
+            ),
+        ]);
+        let root = dir.path().canonicalize().unwrap();
+        write(
+            &root,
+            "mesh.toml",
+            &format!("{MANIFEST}entrypoint = \"run.mpl\"\n"),
+        );
+        let relative = Path::new("tests/count.test.mpl");
+        let absolute = root.join(relative);
+        let written =
+            "from Tests.Helpers import count\n\ntest(\"count\") do\n  assert_eq(count(), 1)\nend\n";
+        let overlays = BTreeMap::from([(absolute.clone(), Arc::from(written))]);
+        let open = HashMap::from([(absolute.clone(), written.to_owned())]);
+        let original = check(Target::Project { root: &root }, &CheckOptions::cli());
+        assert!(original.has_errors(), "{:?}", original.diagnostics);
+        let selected = check(
+            Target::TestFile {
+                root: &root,
+                test: &absolute,
+            },
+            &CheckOptions::editor(&open),
+        );
+        assert!(!selected.has_errors(), "{:?}", selected.diagnostics);
+        let cancelled = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let work = WorkControl::editor(&cancelled, deadline, 512 * 1024);
+        let without_test = FrozenProject::capture(&root, &overlays, &work).unwrap();
+        assert_eq!(
+            check_frozen_worker_selected_test(&without_test, &work),
+            WorkerSelectedTestFrontend::DeferredTestNotCaptured
+        );
+        let frozen = FrozenProject::capture_test(&root, relative, &overlays, &work).unwrap();
+        assert_eq!(
+            check_frozen_worker_selected_test(&frozen, &WorkControl::cli()),
+            WorkerSelectedTestFrontend::DeferredUncontrolledWork
+        );
+        assert!(matches!(
+            check_frozen(&frozen, FrozenTarget::SelectedTest, &work),
+            Err(FrozenCheckError::Deferred(FrozenStage::TestPreprocessing))
+        ));
+
+        // The current disk would now give different original and selected
+        // results. The worker must retain both captured views independently.
+        write(&root, "run.mpl", "fn main() do nil end\n");
+        write(
+            &root,
+            "tests/helpers.mpl",
+            "pub fn count() -> String do \"one\" end\n",
+        );
+        let before = work.remaining_allowance().unwrap();
+        assert_eq!(
+            check_frozen_worker_selected_test(&frozen, &work),
+            WorkerSelectedTestFrontend::Finished(selected.diagnostics)
+        );
+        assert!(before - work.remaining_allowance().unwrap() > written.len());
+        assert_eq!(
+            check_frozen_worker_original(&frozen, &work),
+            WorkerOriginalFrontend::BlockedBySource(original.diagnostics)
+        );
+        let limited = WorkControl::editor(&cancelled, deadline, written.len());
+        assert_eq!(
+            check_frozen_worker_selected_test(&frozen, &limited),
+            WorkerSelectedTestFrontend::Stopped(WorkStopped::Allowance)
+        );
+    }
+
+    #[test]
+    fn frozen_test_and_original_are_independent_with_written_spans_and_entry_identity() {
+        use std::sync::Arc;
+        for entry in [Some("run.mpl"), None] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            write(
+                &root,
+                "mesh.toml",
+                if entry.is_some() {
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\nentrypoint = \"run.mpl\"\n"
+                } else {
+                    MANIFEST
+                },
+            );
+            if let Some(entry) = entry {
+                write(&root, entry, "fn main() do nil end\n");
+            }
+            write(&root, "util.mpl", "pub fn one() -> Int do 1 end\n");
+            write(
+                &root,
+                "tests/helpers.mpl",
+                "pub fn count() -> Int do 1 end\n",
+            );
+            let test_path = Path::new("tests/count.test.mpl");
+            let absolute = root.join(test_path);
+            let written = "from Tests.Helpers import count\n\ntest(\"count\") do\n  assert_eq(count(), \"one\")\nend\n";
+            write(
+                &root,
+                test_path.to_str().unwrap(),
+                "test(\"saved\") do\n  assert(true)\nend\n",
+            );
+            let overlays = BTreeMap::from([(absolute.clone(), Arc::from(written))]);
+            let open = HashMap::from([(absolute.clone(), written.to_owned())]);
+            let original = check(
+                Target::Project { root: &root },
+                &CheckOptions::editor(&open),
+            );
+            assert!(!original.has_errors(), "{:?}", original.diagnostics);
+            let expected = check(
+                Target::TestFile {
+                    root: &root,
+                    test: &absolute,
+                },
+                &CheckOptions::editor(&open),
+            );
+            assert!(expected.has_errors(), "{:?}", expected.diagnostics);
+            let work = WorkControl::cli();
+            let frozen = FrozenProject::capture_test(&root, test_path, &overlays, &work).unwrap();
+            assert!(!frozen.pending().contains(&absolute));
+            frozen.revalidate(&overlays, &work).unwrap();
+            // Change a closed helper and the saved test after capture.
+            write(
+                &root,
+                "tests/helpers.mpl",
+                "pub fn count() -> String do \"one\" end\n",
+            );
+            write(
+                &root,
+                test_path.to_str().unwrap(),
+                "test(\"changed\") do\n  assert(true)\nend\n",
+            );
+            let actual_original = check_frozen(&frozen, FrozenTarget::Original, &work).unwrap();
+            same_frontend(&original, &actual_original);
+            assert!(actual_original
+                .analysis
+                .as_ref()
+                .unwrap()
+                .project
+                .graph
+                .resolve("Tests.Helpers")
+                .is_none());
+            let actual = check_frozen(&frozen, FrozenTarget::SelectedTest, &work).unwrap();
+            same_frontend(&expected, &actual);
+            let [finding] = actual.diagnostics.as_slice() else {
+                panic!("{:?}", actual.diagnostics)
+            };
+            assert_eq!(finding.file().unwrap().path(), absolute);
+            assert_eq!(finding.file().unwrap().text(), Some(written));
+            assert_eq!(finding.line(), Some(4));
+            let cancelled = std::sync::atomic::AtomicBool::new(false);
+            let worker = WorkControl::editor(
+                &cancelled,
+                std::time::Instant::now() + std::time::Duration::from_secs(30),
+                512 * 1024,
+            );
+            assert_eq!(
+                check_frozen_worker_original(&frozen, &worker),
+                WorkerOriginalFrontend::Finished(original.diagnostics)
+            );
+            let WorkerSelectedTestFrontend::BlockedBySource(diagnostics) =
+                check_frozen_worker_selected_test(&frozen, &worker)
+            else {
+                panic!("expected selected-test source diagnostic");
+            };
+            assert_eq!(diagnostics, actual.diagnostics);
+            let [finding] = diagnostics.as_slice() else {
+                panic!("{diagnostics:?}");
+            };
+            assert_eq!(finding.file().unwrap().path(), absolute);
+            assert_eq!(finding.file().unwrap().text(), Some(written));
+            assert_eq!(finding.line(), Some(4));
+            let analysis = actual.analysis.as_ref().unwrap();
+            let generated = analysis.test_entry.unwrap();
+            let module = analysis.project.graph.get(generated);
+            assert_eq!(module.path, test_path);
+            assert_eq!(module.name, if entry.is_some() { "Run" } else { "Main" });
+            assert_eq!(analysis.entry.as_deref(), entry.map(Path::new));
+            assert!(analysis.test_map.is_some());
+            assert_eq!(analysis.test_file.as_ref().unwrap().1.text(), Some(written));
+            assert!(matches!(
+                frozen.revalidate(&overlays, &work),
+                Err(crate::project::snapshot::CaptureError::Changed)
+            ));
+        }
+    }
+
+    #[test]
+    fn frozen_test_link_diagnostic_points_to_written_test() {
+        let test = "import Run\ntest(\"one\") do\n  assert(true)\nend\n";
+        let dir = project(&[
+            ("run.mpl", "fn main() do nil end\n"),
+            ("tests/one.test.mpl", test),
+        ]);
+        let root = dir.path().canonicalize().unwrap();
+        write(
+            &root,
+            "mesh.toml",
+            &format!("{MANIFEST}entrypoint = \"run.mpl\"\n"),
+        );
+        let relative = Path::new("tests/one.test.mpl");
+        let path = root.join(relative);
+        let original = check(
+            Target::TestFile {
+                root: &root,
+                test: &path,
+            },
+            &CheckOptions::cli(),
+        );
+        let work = WorkControl::cli();
+        let frozen = FrozenProject::capture_test(&root, relative, &BTreeMap::new(), &work).unwrap();
+        let checked = check_frozen(&frozen, FrozenTarget::SelectedTest, &work).unwrap();
+        assert!(checked.analysis.is_none());
+        assert_eq!(checked.diagnostics, original.diagnostics);
+        let [diagnostic] = checked.diagnostics.as_slice() else {
+            panic!("{:?}", checked.diagnostics)
+        };
+        assert_eq!(diagnostic.code(), Code::ModuleCycle);
+        assert_eq!(diagnostic.file().unwrap().path(), path);
+        assert_eq!(diagnostic.file().unwrap().text(), Some(test));
+        let span = diagnostic.span().unwrap();
+        assert_eq!(&test[span.start as usize..span.end as usize], "import Run");
+    }
+
+    #[test]
+    fn frozen_frontend_editor_registration_uses_capture_allowance_and_defers_parser() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        let dir = project(&[
+            ("main.mpl", "fn main() do nil end\n"),
+            ("util.mpl", "pub fn one() -> Int do 1 end\n"),
+            (
+                "tests/one.test.mpl",
+                "test(\"one\") do\n  assert(true)\nend\n",
+            ),
+        ]);
+        let root = dir.path().canonicalize().unwrap();
+        let overlays = BTreeMap::new();
+        let cancelled = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let work = |units| WorkControl::editor(&cancelled, deadline, units);
+        let measured = work(512 * 1024);
+        let frozen = FrozenProject::capture(&root, &overlays, &measured).unwrap();
+        let after_capture = measured.remaining_allowance().unwrap();
+        assert!(matches!(
+            check_frozen(&frozen, FrozenTarget::Original, &measured),
+            Err(FrozenCheckError::Deferred(FrozenStage::ParseAndLink))
+        ));
+        let registration_units = after_capture - measured.remaining_allowance().unwrap();
+        assert!(registration_units > 1);
+        let capture_units = 512 * 1024 - after_capture;
+        let limited = work(capture_units + 1);
+        let frozen = FrozenProject::capture(&root, &overlays, &limited).unwrap();
+        assert!(matches!(
+            check_frozen(&frozen, FrozenTarget::Original, &limited),
+            Err(FrozenCheckError::Stopped(WorkStopped::Allowance))
+        ));
+        assert_eq!(limited.checkpoint(), Err(WorkStopped::Allowance));
+
+        let no_revalidation = work(capture_units + registration_units);
+        let frozen = FrozenProject::capture(&root, &overlays, &no_revalidation).unwrap();
+        assert!(matches!(
+            check_frozen(&frozen, FrozenTarget::Original, &no_revalidation),
+            Err(FrozenCheckError::Deferred(FrozenStage::ParseAndLink))
+        ));
+        assert!(matches!(
+            frozen.revalidate(&overlays, &no_revalidation),
+            Err(crate::project::snapshot::CaptureError::Stopped(
+                WorkStopped::Allowance
+            ))
+        ));
+        frozen.revalidate(&overlays, &measured).unwrap();
+        assert!(matches!(
+            check_frozen(&frozen, FrozenTarget::SelectedTest, &measured),
+            Err(FrozenCheckError::Deferred(FrozenStage::TestNotCaptured))
+        ));
+
+        let test = FrozenProject::capture_test(
+            &root,
+            Path::new("tests/one.test.mpl"),
+            &overlays,
+            &measured,
+        )
+        .unwrap();
+        assert!(matches!(
+            check_frozen(&test, FrozenTarget::SelectedTest, &measured),
+            Err(FrozenCheckError::Deferred(FrozenStage::TestPreprocessing))
+        ));
+        cancelled.store(true, Ordering::Release);
+        assert!(matches!(
+            check_frozen(&frozen, FrozenTarget::Original, &measured),
+            Err(FrozenCheckError::Stopped(WorkStopped::Cancelled))
+        ));
+    }
+
+    #[test]
+    fn frozen_frontend_holds_native_dependency_inputs() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().canonicalize().unwrap();
+        let root = workspace.join("app");
+        let dep = workspace.join("dep");
+        write(
+            &root,
+            "mesh.toml",
+            &format!("{MANIFEST}[dependencies]\ndep = {{ path = \"../dep\" }}\n"),
+        );
+        write(&root, "main.mpl", "fn main() do nil end\n");
+        write(
+            &dep,
+            "mesh.toml",
+            "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n[native]\nabi = 1\n",
+        );
+        write(&dep, "util.mpl", "pub fn one() -> Int do 1 end\n");
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let work = WorkControl::editor(
+            &cancelled,
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+            512 * 1024,
+        );
+        assert!(matches!(
+            FrozenProject::capture(&root, &BTreeMap::new(), &work),
+            Err(crate::project::snapshot::CaptureError::Deferred(
+                "native binding input capture"
+            ))
+        ));
     }
 
     /// The code and file name of each diagnostic, in order, once each.
@@ -821,6 +1920,100 @@ mod tests {
                 ("P0001", "util.mpl".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn root_main_import_diagnostics_follow_parse_errors() {
+        for source in [
+            "from Main import private retry\n",
+            "from Main import *\n",
+            "from Main import\n",
+        ] {
+            let parse = mesh_parser::parse(source);
+            assert!(!parse.ok(), "{source}");
+            let dir = project(&[
+                (
+                    "main.mpl",
+                    "fn retry() -> Bool = true\nfn main() do nil end\n",
+                ),
+                ("util.mpl", source),
+            ]);
+            let frontend = check(Target::Project { root: dir.path() }, &CheckOptions::cli());
+            assert_eq!(
+                found(&frontend),
+                [("P0001", "util.mpl".to_string())],
+                "{source}: {:?}",
+                frontend.diagnostics
+            );
+            assert!(frontend.analysis.is_some());
+        }
+    }
+
+    #[test]
+    fn root_main_import_errors_do_not_hide_independent_diagnostics() {
+        let dir = project(&[
+            ("main.mpl", "fn main() do nil end\n"),
+            ("first.mpl", "import Main\n"),
+            ("second.mpl", "from Main import value\n"),
+            ("broken.mpl", "from Main import *\n"),
+            ("other.mpl", "pub fn value() -> Int = \"wrong\"\n"),
+        ]);
+        let target = Target::Project { root: dir.path() };
+        let frontend = check(target, &CheckOptions::cli());
+        let mut diagnostics = found(&frontend);
+        diagnostics.sort_unstable();
+        assert_eq!(
+            diagnostics,
+            [
+                ("E0001", "other.mpl".to_string()),
+                ("E0031", "first.mpl".to_string()),
+                ("E0031", "second.mpl".to_string()),
+                ("P0001", "broken.mpl".to_string()),
+            ]
+        );
+        assert!(frontend.analysis.is_some());
+        let overlays = HashMap::from([(
+            dir.path().join("first.mpl").canonicalize().unwrap(),
+            "from Main import *\n".to_string(),
+        )]);
+        let frontend = check(target, &CheckOptions::editor(&overlays));
+        let mut diagnostics = found(&frontend);
+        diagnostics.sort_unstable();
+        assert_eq!(
+            diagnostics,
+            [
+                ("E0001", "other.mpl".to_string()),
+                ("E0031", "second.mpl".to_string()),
+                ("P0001", "broken.mpl".to_string()),
+                ("P0001", "first.mpl".to_string()),
+            ]
+        );
+        assert!(frontend.analysis.is_some());
+    }
+
+    #[test]
+    fn root_main_import_in_a_test_file_points_to_the_written_source() {
+        let test = "import Main\n\ntest(\"example\") do\n  assert(true)\nend\n";
+        let dir = project(&[
+            ("main.mpl", "fn main() do nil end\n"),
+            ("tests/example.test.mpl", test),
+        ]);
+        let path = dir.path().join("tests/example.test.mpl");
+        let frontend = check(
+            Target::TestFile {
+                root: dir.path(),
+                test: &path,
+            },
+            &CheckOptions::cli(),
+        );
+        let [d] = frontend.diagnostics.as_slice() else {
+            panic!("{:?}", frontend.diagnostics);
+        };
+        assert_eq!(d.code(), Code::ModuleNotFound);
+        assert_eq!(d.file().unwrap().path(), path);
+        assert_eq!(d.file().unwrap().text(), Some(test));
+        assert_eq!(d.line(), Some(1));
+        assert!(frontend.analysis.is_some());
     }
 
     #[test]
@@ -919,6 +2112,113 @@ mod tests {
         assert_eq!(codes(duplicate), ["E0103"]);
         let with_type_error = format!("{duplicate}\nfn main() do\n  let n :: Int = \"n\"\nend\n");
         assert_eq!(codes(&with_type_error), ["E0001"]);
+    }
+
+    #[test]
+    fn public_function_base_names_are_unique_across_modules() {
+        let one = "pub fn score(n :: Int) -> Int = n\n";
+        let two = "pub fn score(n :: Int, m :: Int) -> Int = n+m\n";
+        let three = "pub fn score(n :: Int, m :: Int, k :: Int) -> Int = n+m+k\n";
+        let one_two = format!("{one}{two}");
+        let two_three = format!("{two}{three}");
+        let underscore = "pub fn score__7(n :: Int) -> Int = n\n";
+        for (a, b, name) in [
+            (one, one, "score"),
+            (one, two, "score"),
+            (&one_two, one, "score"),
+            (one, &one_two, "score"),
+            (&one_two, three, "score"),
+            (&one_two, &one_two, "score"),
+            (&one_two, &two_three, "score"),
+            (underscore, underscore, "score__7"),
+        ] {
+            let dir = project(&[
+                ("a.mpl", a),
+                ("b.mpl", b),
+                ("main.mpl", "fn main() do nil end\n"),
+            ]);
+            let frontend = check(Target::Project { root: dir.path() }, &CheckOptions::cli());
+            let [d] = frontend.diagnostics.as_slice() else {
+                panic!(
+                    "expected one duplicate base-name diagnostic for {a:?}, {b:?}; got {:?}",
+                    frontend.diagnostics
+                );
+            };
+            assert_eq!(d.code(), Code::DuplicatePubFnAcrossModules);
+            assert_eq!(
+                d.message(),
+                format!("public function `{name}` is defined in more than one module")
+            );
+
+            let mut actual = vec![(
+                d.file()
+                    .unwrap()
+                    .path()
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                d.span().unwrap(),
+            )];
+            actual.extend(d.labels().iter().map(|label| {
+                (
+                    label
+                        .file()
+                        .unwrap()
+                        .path()
+                        .file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap(),
+                    label.span(),
+                )
+            }));
+            let mut expected = Vec::new();
+            for (file, source) in [("a.mpl", a), ("b.mpl", b)] {
+                for (offset, _) in source.match_indices(&format!("fn {name}(")) {
+                    let start = (offset + 3) as u32;
+                    expected.push((file, Span::new(start, start + name.len() as u32)));
+                }
+            }
+            actual.sort_by_key(|(file, span)| (*file, span.start));
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn public_function_base_names_allow_local_overloads_and_distinct_names() {
+        let dir = project(&[
+            ("a.mpl", "pub fn score(n :: Int) -> Int = n\npub fn score(n :: Int, m :: Int) -> Int = n+m\nfn helper(n :: Int) -> Int = n\n"),
+            ("b.mpl", "pub fn score__7(n :: Int) -> Int = n\nfn score(n :: Int) -> Int = n\nfn helper(n :: Int) -> Int = n\n"),
+            ("main.mpl", "fn main() do nil end\n"),
+        ]);
+        let frontend = check(Target::Project { root: dir.path() }, &CheckOptions::cli());
+        assert!(
+            frontend.diagnostics.is_empty(),
+            "{:?}",
+            frontend.diagnostics
+        );
+    }
+
+    #[test]
+    fn public_function_names_still_require_distinct_export_symbols() {
+        let dir = project(&[
+            ("a.mpl", "pub fn score(n :: Int) -> Int = n\npub fn score(n :: Int, m :: Int) -> Int = n+m\n"),
+            ("b.mpl", "pub fn score__1(n :: Int) -> Int = n\n"),
+            ("main.mpl", "fn main() do nil end\n"),
+        ]);
+        let frontend = check(Target::Project { root: dir.path() }, &CheckOptions::cli());
+        let [d] = frontend.diagnostics.as_slice() else {
+            panic!("{:?}", frontend.diagnostics);
+        };
+        assert_eq!(d.code(), Code::DuplicatePubFnAcrossModules);
+        assert_eq!(d.file().unwrap().path().file_name().unwrap(), "a.mpl");
+        assert_eq!(d.span(), Some(Span::new(7, 12)));
+        let [label] = d.labels() else {
+            panic!("{:?}", d.labels())
+        };
+        assert_eq!(label.file().unwrap().path().file_name().unwrap(), "b.mpl");
+        assert_eq!(label.span(), Span::new(7, 15));
     }
 
     #[test]

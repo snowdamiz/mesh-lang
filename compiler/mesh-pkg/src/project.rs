@@ -7,8 +7,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 
-use mesh_common::module_graph::{self, CycleError, ModuleGraph, ModuleId};
+use mesh_common::module_graph::{self, CycleError, ModuleGraph, ModuleId, ModuleInfo};
 use mesh_common::span::Span;
+use mesh_common::work_control::{WorkControl, WorkStopped};
 use mesh_diagnostics::{Code, Diagnostic, SourceFile};
 use mesh_parser::ast::item::{Item, SourceFile as SyntaxFile};
 use mesh_parser::ast::AstNode;
@@ -18,6 +19,35 @@ use crate::manifest::DEFAULT_ENTRYPOINT;
 use crate::native::ResolvedNativeBinding;
 
 pub mod laws;
+pub mod snapshot;
+
+/// A discovery rule failure is distinct from interruption by editor policy.
+#[derive(Debug)]
+pub(crate) enum DiscoveryError<E> {
+    Rule(E),
+    Stopped(WorkStopped),
+}
+
+impl From<Diagnostic> for DiscoveryError<Diagnostic> {
+    fn from(error: Diagnostic) -> Self {
+        Self::Rule(error)
+    }
+}
+
+impl<E> From<WorkStopped> for DiscoveryError<E> {
+    fn from(stopped: WorkStopped) -> Self {
+        Self::Stopped(stopped)
+    }
+}
+
+impl<E> DiscoveryError<E> {
+    pub(crate) fn cli(self) -> E {
+        match self {
+            Self::Rule(error) => error,
+            Self::Stopped(_) => unreachable!("CLI discovery has no editor limit"),
+        }
+    }
+}
 
 pub(crate) fn module_unreadable(path: &Path, message: impl Into<String>) -> Diagnostic {
     Diagnostic::in_file(Code::ModuleUnreadable, &SourceFile::unread(path), message)
@@ -56,6 +86,12 @@ fn project_module_name(root: &Path, relative_path: &Path) -> Result<String, Diag
         )
         .with_repair("Rename the file and its parent directories to UTF-8 names that form a Mesh module name.")
     })
+}
+
+/// The synthetic name for root `main.mpl` (or a standalone source), not a
+/// named module whose path happens to contain a `Main` segment.
+pub(crate) fn is_unnamed_main(module: &ModuleInfo) -> bool {
+    module.name == "Main" && (module.is_entry || module.path == Path::new(DEFAULT_ENTRYPOINT))
 }
 
 /// Convert a relative file path to a PascalCase module name.
@@ -109,9 +145,58 @@ fn discover_mesh_files_with_test_helpers(
     project_root: &Path,
     include_test_helpers: bool,
 ) -> Result<Vec<PathBuf>, Diagnostic> {
+    discover_mesh_files_with_work(project_root, include_test_helpers, &WorkControl::cli())
+        .map_err(DiscoveryError::cli)
+}
+
+pub(crate) fn discover_mesh_files_with_work(
+    project_root: &Path,
+    include_test_helpers: bool,
+    work: &WorkControl<'_>,
+) -> Result<Vec<PathBuf>, DiscoveryError<Diagnostic>> {
+    discover_frontend_files(project_root, include_test_helpers, None, work)
+}
+
+pub(crate) fn discover_test_view_with_work(
+    root: &Path,
+    selected: &Path,
+    work: &WorkControl<'_>,
+) -> Result<Option<(Vec<PathBuf>, bool)>, DiscoveryError<Diagnostic>> {
+    let mut selection = TestViewDiscovery {
+        path: selected,
+        found: false,
+        has_support_fragments: false,
+    };
+    let files = discover_frontend_files(root, true, Some(&mut selection), work)?;
+    Ok(selection
+        .found
+        .then_some((files, selection.has_support_fragments)))
+}
+
+struct TestViewDiscovery<'a> {
+    path: &'a Path,
+    found: bool,
+    has_support_fragments: bool,
+}
+
+fn discover_frontend_files(
+    root: &Path,
+    include_test_helpers: bool,
+    mut selected_test: Option<&mut TestViewDiscovery<'_>>,
+    work: &WorkControl<'_>,
+) -> Result<Vec<PathBuf>, DiscoveryError<Diagnostic>> {
     let mut files = Vec::new();
-    discover_recursive(project_root, project_root, &mut files, include_test_helpers)?;
+    discover_recursive(
+        root,
+        root,
+        &mut files,
+        include_test_helpers,
+        &mut selected_test,
+        work,
+    )?;
+    work.charge(files.len())?;
     files.sort();
+    work.checkpoint()?;
     Ok(files)
 }
 
@@ -121,14 +206,20 @@ fn discover_recursive(
     dir: &Path,
     files: &mut Vec<PathBuf>,
     include_test_helpers: bool,
-) -> Result<(), Diagnostic> {
+    selected_test: &mut Option<&mut TestViewDiscovery<'_>>,
+    work: &WorkControl<'_>,
+) -> Result<(), DiscoveryError<Diagnostic>> {
+    work.charge(1)?;
     let walk_error = |error| {
-        module_unreadable(
+        DiscoveryError::Rule(module_unreadable(
             dir,
             format!("Failed to walk directory '{}': {error}", dir.display()),
-        )
+        ))
     };
-    for entry in std::fs::read_dir(dir).map_err(walk_error)? {
+    let mut entries = std::fs::read_dir(dir).map_err(walk_error)?;
+    loop {
+        work.charge(64)?;
+        let Some(entry) = entries.next() else { break };
         let entry = entry.map_err(walk_error)?;
         let entry_path = entry.path();
         let file_name = entry.file_name();
@@ -141,7 +232,7 @@ fn discover_recursive(
 
         let file_type = entry.file_type().map_err(walk_error)?;
         if file_type.is_symlink() {
-            return Err(module_unreadable(
+            return Err(DiscoveryError::Rule(module_unreadable(
                 &entry_path,
                 format!(
                     "Mesh project path '{}' must not be a symbolic link",
@@ -150,7 +241,7 @@ fn discover_recursive(
             )
             .with_repair(
                 "Replace the symbolic link with the actual file or directory inside the project.",
-            ));
+            )));
         }
 
         if file_type.is_dir() {
@@ -160,12 +251,30 @@ fn discover_recursive(
             if is_package_boundary(&entry_path).map_err(walk_error)? {
                 continue;
             }
-            discover_recursive(root, &entry_path, files, include_test_helpers)?;
+            discover_recursive(
+                root,
+                &entry_path,
+                files,
+                include_test_helpers,
+                selected_test,
+                work,
+            )?;
         } else if file_type.is_file()
             && entry_path.extension().and_then(|e| e.to_str()) == Some("mpl")
         {
             // Test DSL files and support fragments belong only to `meshc test`.
-            if name_str.ends_with(".test.mpl") || name_str.ends_with(".test-support.mpl") {
+            if name_str.ends_with(".test.mpl") {
+                if let Some(selection) = selected_test {
+                    if entry_path.strip_prefix(root).ok() == Some(selection.path) {
+                        selection.found = true;
+                    }
+                }
+                continue;
+            }
+            if name_str.ends_with(".test-support.mpl") {
+                if let Some(selection) = selected_test {
+                    selection.has_support_fragments = true;
+                }
                 continue;
             }
             // Store path relative to root
@@ -320,6 +429,9 @@ pub struct ProjectData {
     pub module_sources: Vec<String>,
     /// Parsed AST for each module (indexed by ModuleId.0).
     pub module_parses: Vec<mesh_parser::Parse>,
+    // Interface names whose implicit dependency was skipped to avoid a cycle,
+    // indexed by the using module, then by interface name.
+    skipped_interface_dependencies: HashMap<ModuleId, HashMap<String, ModuleId>>,
     direct_path_context_owners: HashMap<ModuleId, DirectPathContextOwner>,
 }
 
@@ -437,28 +549,18 @@ pub(crate) fn load_modules_from_package(
             format!("Resolved entrypoint '{}' was not found under project '{}'", entry.display(), project_root.display()),
         ).with_repair("Set [package].entrypoint to an existing .mpl file outside hidden directories, test files, and nested packages."));
     }
-    let mut graph = ModuleGraph::new();
-    let mut module_sources = Vec::new();
-    let mut module_parses = Vec::new();
-
-    for relative_path in &files {
-        let source = read_source(&project_root.join(relative_path))?;
-        let is_entry = Some(relative_path.as_path()) == entry_relative_path;
-        let name = project_module_name(project_root, relative_path)?;
-
-        let parse = mesh_parser::parse(&source);
-        add_file_module(
+    let work = WorkControl::cli();
+    let mut registered = RegisteredModules::default();
+    registered
+        .register_package(
             project_root,
-            &mut graph,
-            name,
-            relative_path.clone(),
-            is_entry,
             None,
-        )?;
-
-        module_sources.push(source);
-        module_parses.push(parse);
-    }
+            &files,
+            entry_relative_path,
+            &work,
+            &|path| read_source(path).map_err(DiscoveryError::from),
+        )
+        .map_err(DiscoveryError::cli)?;
 
     // Phase 1b: Discover declared path and git dependencies and installed
     // package modules under .mesh/packages.
@@ -475,31 +577,26 @@ pub(crate) fn load_modules_from_package(
     package_roots.extend(installed_roots.iter().cloned());
     package_roots.sort();
     package_roots.dedup();
-    let mut dependency_files = Vec::new();
     for package_root in &package_roots {
-        let pkg_files = discover_mesh_files(package_root)?;
-        for relative_path in &pkg_files {
-            if relative_path == Path::new(DEFAULT_ENTRYPOINT) {
-                continue;
-            }
-            let name = project_module_name(package_root, relative_path)?;
-            let full_path = package_root.join(relative_path);
-            let source = read_source(&full_path)?;
-            let parse = mesh_parser::parse(&source);
-            let id = add_file_module(
+        let mut files = discover_mesh_files(package_root)?;
+        files.retain(|path| path != Path::new(DEFAULT_ENTRYPOINT));
+        registered
+            .register_package(
                 project_root,
-                &mut graph,
-                name,
-                full_path,
-                false,
-                Some(package_root.clone()),
-            )?;
-            dependency_files.push((id, package_root.clone(), relative_path.clone()));
-            module_sources.push(source);
-            module_parses.push(parse);
-        }
+                Some(package_root),
+                &files,
+                None,
+                &work,
+                &|path| read_source(path).map_err(DiscoveryError::from),
+            )
+            .map_err(DiscoveryError::cli)?;
     }
 
+    let RegisteredModules {
+        mut graph,
+        mut module_sources,
+        dependency_files,
+    } = registered;
     for extra in native_bindings {
         let name = path_to_module_name(&extra.relative_path).ok_or_else(|| {
             Diagnostic::in_file(
@@ -541,7 +638,6 @@ pub(crate) fn load_modules_from_package(
             ));
         }
         let source = read_source(&extra.path)?;
-        let parse = mesh_parser::parse(&source);
         let local = project_root.join(&extra.relative_path).canonicalize().ok();
         let path = if local.as_ref() == Some(&extra.path) {
             extra.relative_path.clone()
@@ -551,7 +647,6 @@ pub(crate) fn load_modules_from_package(
         let dependency_root = path.is_absolute().then(|| extra.package_root.clone());
         graph.add_package_module(name, path, false, dependency_root);
         module_sources.push(source);
-        module_parses.push(parse);
     }
 
     let direct_path_context_owners = direct_path_context_owners(
@@ -562,9 +657,102 @@ pub(crate) fn load_modules_from_package(
         &installed_roots,
         dependency_files,
     );
-    let mut project = link(project_root, graph, module_sources, module_parses)?;
+    let mut project = parse_and_link(project_root, graph, module_sources)?;
     project.direct_path_context_owners = direct_path_context_owners;
     Ok(project)
+}
+
+/// File registration before the parser and graph linker. Both disk and
+/// frozen callers use the same naming, ordering and dependency identities.
+#[derive(Default)]
+pub(crate) struct RegisteredModules {
+    graph: ModuleGraph,
+    module_sources: Vec<String>,
+    dependency_files: Vec<(ModuleId, PathBuf, PathBuf)>,
+}
+
+impl RegisteredModules {
+    pub(crate) fn register_package(
+        &mut self,
+        project_root: &Path,
+        dependency_root: Option<&Path>,
+        files: &[PathBuf],
+        entry: Option<&Path>,
+        work: &WorkControl<'_>,
+        read: &impl Fn(&Path) -> Result<String, DiscoveryError<Diagnostic>>,
+    ) -> Result<(), DiscoveryError<Diagnostic>> {
+        let package = dependency_root.unwrap_or(project_root);
+        for relative in files {
+            // Reserve the file visit before looking up/copying its input.
+            work.charge(1)?;
+            let absolute = package.join(relative);
+            // The frozen reader reserves the text bytes before copying.
+            let (name, source) = if dependency_root.is_some() {
+                (project_module_name(package, relative)?, read(&absolute)?)
+            } else {
+                let source = read(&absolute)?;
+                (project_module_name(package, relative)?, source)
+            };
+            let path = if dependency_root.is_some() {
+                absolute
+            } else {
+                relative.clone()
+            };
+            let id = add_file_module(
+                project_root,
+                &mut self.graph,
+                name,
+                path,
+                Some(relative.as_path()) == entry,
+                dependency_root.map(Path::to_path_buf),
+            )?;
+            if let Some(owner) = dependency_root {
+                self.dependency_files
+                    .push((id, owner.to_path_buf(), relative.clone()));
+            }
+            self.module_sources.push(source);
+        }
+        work.checkpoint()?;
+        Ok(())
+    }
+
+    /// Non-cooperative parser, graph linker and contextual-owner construction.
+    /// Only the offline frontend and the explicit isolated-worker frontend
+    /// policy may enter this stage.
+    pub(crate) fn finish_frozen(
+        self,
+        frozen: &snapshot::FrozenProject,
+    ) -> Result<ProjectData, Diagnostic> {
+        let Self {
+            graph,
+            module_sources,
+            dependency_files,
+        } = self;
+        let discovered = frozen.dependencies();
+        let owners = contextual_owners(
+            frozen.root(),
+            &graph,
+            discovered,
+            &Default::default(),
+            &discovered.packages,
+            dependency_files,
+        );
+        let mut project = parse_and_link(frozen.root(), graph, module_sources)?;
+        project.direct_path_context_owners = owners;
+        Ok(project)
+    }
+}
+
+fn parse_and_link(
+    root: &Path,
+    graph: ModuleGraph,
+    sources: Vec<String>,
+) -> Result<ProjectData, Diagnostic> {
+    let parses = sources
+        .iter()
+        .map(|source| mesh_parser::parse(source))
+        .collect();
+    link(root, graph, sources, parses)
 }
 
 /// Retain authority only for uniquely owned packages reached by the actual
@@ -613,6 +801,24 @@ fn direct_path_context_owners(
             identities.insert(root.clone(), SourcePackageIdentity::from(&manifest));
         }
     }
+    contextual_owners(
+        &local_root,
+        graph,
+        discovered,
+        &installed_roots,
+        &identities,
+        files,
+    )
+}
+
+fn contextual_owners(
+    local_root: &Path,
+    graph: &ModuleGraph,
+    discovered: &crate::manifest::SourceDependencyDiscovery,
+    installed_roots: &std::collections::BTreeSet<PathBuf>,
+    identities: &BTreeMap<PathBuf, crate::manifest::SourcePackageIdentity>,
+    files: Vec<(ModuleId, PathBuf, PathBuf)>,
+) -> HashMap<ModuleId, DirectPathContextOwner> {
     let mut name_counts = BTreeMap::<_, usize>::new();
     for identity in identities.values() {
         *name_counts.entry(identity.name.as_str()).or_default() += 1;
@@ -751,10 +957,14 @@ fn link(
     // Phase 2: Build dependency edges from import declarations.
     for (index, parse) in module_parses.iter().enumerate() {
         let id = ModuleId(index as u32);
-        let imports = extract_imports(&parse.tree());
+        let tree = parse.tree();
         let module_name = graph.get(id).name.clone();
         let mut qualifiers = std::collections::BTreeMap::new();
-        for path in whole_module_imports(parse).filter(|path| graph.resolve(path).is_some()) {
+        for path in whole_module_imports(parse).filter(|path| {
+            graph
+                .resolve(path)
+                .is_some_and(|dep_id| !is_unnamed_main(graph.get(dep_id)))
+        }) {
             let qualifier = path.rsplit('.').next().unwrap_or(&path).to_string();
             if let Some(previous) = qualifiers.insert(qualifier.clone(), path.clone()) {
                 if previous != path {
@@ -766,11 +976,14 @@ fn link(
             }
         }
 
-        for import_name in imports {
+        for import_name in extract_imports(&tree) {
             match graph.resolve(&import_name) {
                 None => {
                     // Unknown import (stdlib or typo) -- skip silently.
                 }
+                // Like an unknown import, the unnamed entry is not an
+                // ordinary dependency. The frontend reports it after parsing.
+                Some(dep_id) if is_unnamed_main(graph.get(dep_id)) => {}
                 Some(dep_id) if dep_id == id => {
                     return Err(module_cycle_diagnostic(
                         root,
@@ -804,8 +1017,8 @@ fn link(
     // Phase 2b: interfaces are visible in the modules checked after the
     // module declaring them, so one that implements another module's
     // `pub interface` (or bounds or calls through it) without importing
-    // that module depends on it too. An edge that would close a cycle is
-    // left out.
+    // that module depends on it too. Remember edges skipped to avoid cycles
+    // for diagnostics, without turning possible uses into errors.
     let mut interface_homes: std::collections::HashMap<String, Vec<ModuleId>> =
         std::collections::HashMap::new();
     for (index, parse) in module_parses.iter().enumerate() {
@@ -822,6 +1035,7 @@ fn link(
             }
         }
     }
+    let mut skipped_interface_dependencies = HashMap::new();
     for (index, parse) in module_parses.iter().enumerate() {
         let id = ModuleId(index as u32);
         let root = parse.syntax();
@@ -835,17 +1049,29 @@ fn link(
             });
             (token.kind() == SyntaxKind::IDENT && in_use).then(|| token.text().to_string())
         });
-        let mut homes: Vec<ModuleId> = Vec::new();
+        let mut homes: Vec<(ModuleId, Vec<String>)> = Vec::new();
         for name in used {
             if let Some([home]) = interface_homes.get(&name).map(|homes| homes.as_slice()) {
-                if *home != id && !homes.contains(home) {
-                    homes.push(*home);
+                if *home == id {
+                    continue;
+                }
+                if let Some((_, names)) = homes.iter_mut().find(|(id, _)| id == home) {
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                } else {
+                    homes.push((*home, vec![name]));
                 }
             }
         }
-        for home in homes {
+        for (home, names) in homes {
             if !module_reaches(&graph, home, id) {
                 graph.add_dependency(id, home);
+            } else {
+                skipped_interface_dependencies
+                    .entry(id)
+                    .or_insert_with(HashMap::new)
+                    .extend(names.into_iter().map(|name| (name, home)));
             }
         }
     }
@@ -860,6 +1086,7 @@ fn link(
         compilation_order,
         module_sources,
         module_parses,
+        skipped_interface_dependencies,
         direct_path_context_owners: HashMap::new(),
     })
 }
@@ -935,6 +1162,18 @@ pub fn check_project(project: &ProjectData, test_builtins: bool) -> CheckedProje
         import_ctx.current_module = Some(project.graph.get(id).name.clone());
         import_ctx.test_builtins = test_builtins;
         let mut result = mesh_typeck::check_with_imports(parse, &import_ctx);
+        if let Some(skipped) = project.skipped_interface_dependencies.get(&id) {
+            for error in &mut result.errors {
+                if let mesh_typeck::error::TypeError::UnknownInterface { name, cycle, .. } = error {
+                    if let Some(&home) = skipped.get(name) {
+                        *cycle = Some(mesh_typeck::error::InterfaceDependencyCycle {
+                            module: project.graph.get(id).name.clone(),
+                            interface_module: project.graph.get(home).name.clone(),
+                        });
+                    }
+                }
+            }
+        }
         result.errors.extend(top_level_lets(parse));
         result.errors.extend(top_level_statements(parse));
         exports[idx] = Some(mesh_typeck::collect_exports(parse, &result));
@@ -1010,7 +1249,7 @@ pub fn build_import_context(
     parse: &mesh_parser::Parse,
 ) -> mesh_typeck::ImportContext {
     let mut ctx = mesh_typeck::ImportContext::empty();
-    // `Main`, the entry module, is not importable.
+    // Do not suggest importing the internal entry module name.
     ctx.project_modules = graph
         .modules
         .iter()
@@ -1027,6 +1266,7 @@ pub fn build_import_context(
         // A module not in the graph is reported by the type checker.
         let Some(Some(exports)) = graph
             .resolve(&module_name)
+            .filter(|&dep_id| !is_unnamed_main(graph.get(dep_id)))
             .and_then(|dep_id| all_exports.get(dep_id.0 as usize))
         else {
             continue;
@@ -1571,6 +1811,78 @@ from Baz.Qux import { name1, name2 }
     }
 
     #[test]
+    fn root_main_is_not_an_import_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for (main, import) in [
+            (
+                "pub fn value() -> Int = 5\nfn main() do nil end\n",
+                "import Main",
+            ),
+            (
+                "pub fn value() -> Int = 5\nfn main() do nil end\n",
+                "from Main import value",
+            ),
+            ("import Utils\nfn main() do nil end\n", "import Main"),
+        ] {
+            fs::write(root.join("main.mpl"), main).unwrap();
+            fs::write(root.join("utils.mpl"), format!("{import}\n")).unwrap();
+            let (graph, _) = build_module_graph(root).unwrap();
+            let util = graph.resolve("Utils").unwrap();
+            assert!(graph.get(util).dependencies.is_empty());
+            let frontend = crate::frontend::check(
+                crate::frontend::Target::Project { root },
+                &crate::frontend::CheckOptions::cli(),
+            );
+            let [diagnostic] = frontend.diagnostics.as_slice() else {
+                panic!("{:?}", frontend.diagnostics);
+            };
+            assert_eq!(diagnostic.code().id(), "E0031", "{diagnostic:?}");
+            assert_eq!(diagnostic.file().unwrap().path(), root.join("utils.mpl"));
+            assert_eq!(diagnostic.line(), Some(1));
+        }
+    }
+
+    #[test]
+    fn main_in_an_ordinary_module_path_is_importable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir(root.join("lib")).unwrap();
+        fs::create_dir(root.join("main")).unwrap();
+        fs::write(root.join("lib/main.mpl"), "pub fn value() -> Int = 5\n").unwrap();
+        fs::write(root.join("main/helpers.mpl"), "pub fn other() -> Int = 7\n").unwrap();
+        fs::write(
+            root.join("main.mpl"),
+            "import Lib.Main\nfrom Main.Helpers import other\nfn main() do println(\"#{Main.value() + other()}\") end\n",
+        ).unwrap();
+        let project = build_project(root).unwrap();
+        let main = project.graph.resolve("Main").unwrap();
+        assert!(project.graph.get(main).is_entry);
+        assert_eq!(project.graph.get(main).dependencies.len(), 2);
+        let checked = check_project(&project, false);
+        assert!(checked.typeck.iter().all(|result| result.errors.is_empty()));
+    }
+
+    #[test]
+    fn named_custom_entry_remains_importable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("app.mpl"),
+            "pub fn answer() -> Int = 12\nfn main() do nil end\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("util.mpl"),
+            "from App import answer\npub fn wrap() -> Int = answer()\n",
+        )
+        .unwrap();
+        let project = build_project_with_entrypoint(root, Path::new("app.mpl")).unwrap();
+        let checked = check_project(&project, false);
+        assert!(checked.typeck.iter().all(|result| result.errors.is_empty()));
+    }
+
+    #[test]
     fn test_build_module_graph_cycle() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -1600,6 +1912,38 @@ from Baz.Qux import { name1, name2 }
                 import.trim()
             );
         }
+    }
+
+    #[test]
+    fn whole_imports_with_equal_module_path_suffixes_are_ambiguous() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir(root.join("billing")).unwrap();
+        fs::create_dir(root.join("support")).unwrap();
+        fs::write(
+            root.join("billing/policy.mpl"),
+            "fn helper() -> Int = 10\npub fn invoice() -> Int = helper() + 1\npub fn rebate() -> Int = 2\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("support/policy.mpl"),
+            "fn helper() -> Int = 20\npub fn escalate() -> Int = helper() + 3\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("main.mpl"),
+            "import Billing.Policy\nimport Support.Policy\nfn main() do nil end\n",
+        )
+        .unwrap();
+
+        let diagnostic = build_module_graph(root).unwrap_err();
+        assert_eq!(diagnostic.code().id(), "M0202");
+        assert!(diagnostic
+            .message()
+            .contains("Ambiguous module qualifier `Policy`"));
+        assert!(diagnostic.message().contains("`Billing.Policy`"));
+        assert!(diagnostic.message().contains("`Support.Policy`"));
+        assert_eq!(diagnostic.file().unwrap().path(), root.join("main.mpl"));
     }
 
     #[test]
@@ -1854,7 +2198,7 @@ from Baz.Qux import { name1, name2 }
 
     /// Using an interface adds a dependency on the module defining it,
     /// unless that module already depends on the user: a cycle would
-    /// follow, and the order is right already.
+    /// follow. An impl whose interface is unavailable explains the skipped edge.
     #[test]
     fn using_an_interface_adds_no_edge_that_would_close_a_cycle() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1873,6 +2217,108 @@ from Baz.Qux import { name1, name2 }
         let (graph, order) = build_module_graph(root).unwrap();
         let position = |name: &str| order.iter().position(|id| graph.get(*id).name == name);
         assert!(position("Numbers") < position("Greeting"));
+
+        let project = build_project(root).unwrap();
+        let id = project.graph.resolve("Numbers").unwrap().0 as usize;
+        let checked = check_project(&project, false);
+        let file = SourceFile::new(
+            root.join("numbers.mpl"),
+            project.module_sources[id].as_str(),
+        );
+        let diagnostics: Vec<_> = checked.typeck[id].diagnostics(&file).collect();
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        let diagnostic = &diagnostics[0];
+        assert_eq!(diagnostic.code().id(), "E0071");
+        assert_eq!(diagnostic.span(), Some(Span::new(5, 10)));
+        assert!(
+            diagnostic
+                .message()
+                .contains("implicit interface dependency"),
+            "{diagnostic:?}"
+        );
+        assert!(diagnostic.message().contains("cycle"), "{diagnostic:?}");
+        assert!(diagnostic.message().contains("Greeting"), "{diagnostic:?}");
+        assert!(diagnostic.message().contains("Numbers"), "{diagnostic:?}");
+    }
+
+    #[test]
+    fn interfaces_from_one_home_explain_the_transitive_reverse_dependency() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("greeting.mpl"),
+            "import Intermediate\npub interface Greet do\n  fn greet(self) -> String\nend\npub interface Label do\n  fn label(self) -> String\nend\n",
+        )
+        .unwrap();
+        fs::write(root.join("intermediate.mpl"), "import Numbers\n").unwrap();
+        let numbers = "impl Greet for Int do\n  fn greet(self) -> String = \"hi\"\nend\nimpl Label for Int do\n  fn label(self) -> String = \"label\"\nend\n";
+        fs::write(root.join("numbers.mpl"), numbers).unwrap();
+        fs::write(root.join("main.mpl"), "fn main() do nil end\n").unwrap();
+        let project = build_project(root).unwrap();
+        let checked = check_project(&project, false);
+        let id = project.graph.resolve("Numbers").unwrap().0 as usize;
+        let file = SourceFile::new(root.join("numbers.mpl"), numbers);
+        let diagnostics: Vec<_> = checked.typeck[id].diagnostics(&file).collect();
+        assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+        for name in ["Greet", "Label"] {
+            let diagnostic = diagnostics
+                .iter()
+                .find(|diagnostic| diagnostic.message().contains(&format!("`{name}`")))
+                .unwrap();
+            assert_eq!(diagnostic.code().id(), "E0071");
+            let span = diagnostic.span().unwrap();
+            assert_eq!(&numbers[span.start as usize..span.end as usize], name);
+            assert!(
+                diagnostic
+                    .message()
+                    .contains("implicit interface dependency would create a cycle"),
+                "{diagnostic:?}"
+            );
+            assert!(diagnostic.message().contains("Greeting"), "{diagnostic:?}");
+            assert!(diagnostic.message().contains("Numbers"), "{diagnostic:?}");
+        }
+    }
+
+    #[test]
+    fn mutually_used_interfaces_diagnose_only_the_unavailable_interface() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("alpha.mpl"),
+            "pub interface First do\n  fn first(self) -> String\nend\nimpl Second for Int do\n  fn second(self) -> String = \"two\"\nend\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("beta.mpl"),
+            "pub interface Second do\n  fn second(self) -> String\nend\nimpl First for Int do\n  fn first(self) -> String = \"one\"\nend\n",
+        )
+        .unwrap();
+        fs::write(root.join("main.mpl"), "fn main() do nil end\n").unwrap();
+        let project = build_project(root).unwrap();
+        let checked = check_project(&project, false);
+        let errors: Vec<_> = checked
+            .typeck
+            .iter()
+            .flat_map(|result| &result.errors)
+            .collect();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let mesh_typeck::error::TypeError::UnknownInterface {
+            name,
+            cycle: Some(cycle),
+            ..
+        } = errors[0]
+        else {
+            panic!("expected an unavailable interface due to a cycle: {errors:?}");
+        };
+        // Either edge may be chosen by the existing ordering; only the
+        // skipped edge should be diagnosed, not an explicit import cycle.
+        assert!(
+            (name == "First" && cycle.module == "Beta" && cycle.interface_module == "Alpha")
+                || (name == "Second"
+                    && cycle.module == "Alpha"
+                    && cycle.interface_module == "Beta"),
+            "{errors:?}"
+        );
     }
 
     #[test]

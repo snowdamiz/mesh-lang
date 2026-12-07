@@ -440,7 +440,9 @@ and fails on the same errors.
 `meshc check [path]` parses and type-checks a project or file without
 generating a binary. The default path is the current directory. Add
 `--tests` to check test files without running them, or `--json` for
-machine-readable diagnostics.
+machine-readable diagnostics. Like `meshc test`, `meshc check --tests` resolves
+the nearest enclosing directory containing `mesh.toml`. It reports `M0001`
+if no project root exists.
 
 `meshc explain` lists diagnostic codes. Pass a code or kebab-case name for a
 repair and examples. With `--json`, it writes the catalog or selected entry
@@ -522,7 +524,9 @@ meshc deps apps/api
 
 `meshc deps` resolves transitive git and path dependencies, checks out git
 packages in `.mesh/deps/<name>/`, and updates `mesh.lock` without changing registry
-entries. It prints `Resolved N dependencies` or `No dependencies`.
+entries. Local path dependencies are recorded with their resolved path in
+`source` and `revision = "local"`. The command prints
+`Resolved N dependencies` or `No dependencies`.
 If the manifest is no newer than the lockfile and all checkouts exist, it
 fetches nothing and prints `Dependencies up to date`.
 
@@ -904,11 +908,13 @@ mesh> double(21)
 ```
 
 The REPL parses, type-checks, lowers to MIR, and JIT-compiles each expression
-with LLVM. It prints `Int`, `Bool`, `Float`, `String` (quoted, as in
-`"ab" :: String`), and
-`Unit` values directly. Pointer-backed values such as `Bytes`, collections,
-and structs display as `<Type at 0x...>`. Use `println`, `inspect`,
-`Bytes.to_hex`, or a package-specific renderer for those values.
+with LLVM. It prints `Int`, `Bool`, `Float`, and `String` (quoted, as in
+`"ab" :: String`) values directly. It omits the result line for `Unit` values.
+`Bytes`, collections, and structs are shown using
+readable `inspect` formatting (for example, `Bytes(6869) :: Bytes`).
+Values that do not support inspection, such as functions, use a type and
+address placeholder. Use `println`, `inspect`,
+`Bytes.to_hex`, or a package-specific renderer for explicit formatting.
 
 The REPL keeps input starting with `fn`, `def`, `let`, `type`, `struct`,
 `module`, `actor`, `service`, `interface`, `trait`, `impl`, or `supervisor`
@@ -1082,11 +1088,38 @@ The server takes full-document updates. It checks unsaved edits in their
 installed packages. It checks standalone files individually and lints files
 that parse.
 
+For small, successfully type-checked sources, the compiler also runs
+source-only build declaration checks for clustered route counts and duplicate
+`@export` symbols. A bounded diagnostic worker checks captured project inputs
+in a separate process. The worker can check the original project frontend and
+ordinary proof-free executable preparation before emission. With the
+native build backend, the worker can also check supported closed,
+first-order embedded theorems in the original project. Imported,
+dependent, and other unsupported embedded proof forms remain deferred.
+If exactly one root-owned test file is open and captured, the worker can
+check that test's
+frontend without replacing original project diagnostics. The worker can
+also check ordinary proof-free test preparation for a default entrypoint.
+Tests with support fragments, nondefault entrypoints, or other unsupported
+inputs remain partially checked.
+
+VS Code attaches the server to `.law` files using language ID `mesh-law`,
+including unsaved buffers. The server checks written law syntax. The worker
+can also discover, bind, and check supported plain standalone laws with the
+native checker. Named, embedded, contextual, and other unsupported proof
+forms remain outside this diagnostic pass.
+
+The language-server log reports partial coverage and deferred work. Run
+`meshc build`, `meshc test`, and `meshc verify` for authoritative results.
+The editor does not emit or link artifacts, invoke external checkers, or
+execute user code.
+
 The server publishes diagnostics to the files they concern. Editing one
 file can refresh or clear diagnostics in others. Diagnostics
 include `help:` for the repair, `note:` for notes, `code_description` linking
 to the catalog, and `related_information` for secondary labels, even across
-files.
+files. Project-wide export checks, such as duplicate public functions
+(`E0103`), run after individual modules pass type checking.
 
 The `QuickFix` code action applies applicable diagnostic edits together.
 Editors can prefer it when all edits are `machine-applicable`.

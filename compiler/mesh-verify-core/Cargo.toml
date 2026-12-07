@@ -6,6 +6,7 @@ description = "Bounded, verification-only models and evidence checking for Mesh"
 license = "MIT"
 
 [dependencies]
+mesh-common = { path = "../mesh-common" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

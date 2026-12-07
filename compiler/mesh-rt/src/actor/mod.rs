@@ -158,7 +158,7 @@ pub(crate) fn cooperative_recv<T>(
     }
     let (_, me) = running_process();
     loop {
-        me.lock().set_live_state(ProcessState::Waiting);
+        me.lock().set_waiting_for_work();
         let answer = match receiver.try_recv() {
             Ok(value) => Some(Ok(value)),
             Err(TryRecvError::Disconnected) => Some(Err(RecvError)),
@@ -193,7 +193,7 @@ pub(crate) fn cooperative_recv_timeout<T>(
     loop {
         // Waiting before looking: a reply, or the deadline, that comes from
         // here on finds the actor Waiting and wakes it.
-        me.lock().set_live_state(ProcessState::Waiting);
+        me.lock().set_waiting_for_work();
         let answer = match receiver.try_recv() {
             Ok(value) => Some(Ok(value)),
             Err(TryRecvError::Disconnected) => Some(Err(RecvTimeoutError::Disconnected)),
@@ -997,8 +997,8 @@ pub extern "C-unwind" fn mesh_actor_stop() -> ! {
 
 /// Receive the first mailbox message matching `predicate`, leaving all other
 /// messages queued in their original order. Null when none comes before the
-/// deadline, and, in an actor, when the program is ending and no other
-/// actor is left running to send one.
+/// deadline, or for an untimed receive at idle shutdown. An unelapsed finite
+/// receive at idle shutdown stops the actor instead of returning a timeout.
 pub(crate) fn actor_receive_matching<F>(timeout_ms: i64, predicate: F) -> *const u8
 where
     F: Fn(&Message) -> bool,
@@ -1042,8 +1042,16 @@ fn receive_with<T>(
             return Some(value);
         }
         let expired = deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline);
-        if timeout_ms == 0 || expired || ending {
+        if timeout_ms == 0 || expired {
             proc.set_live_state(ProcessState::Ready);
+            return None;
+        }
+        if ending {
+            proc.set_live_state(ProcessState::Ready);
+            if deadline.is_some() {
+                drop(proc);
+                mesh_actor_stop();
+            }
             return None;
         }
         if in_coroutine {
@@ -1196,7 +1204,7 @@ pub extern "C-unwind" fn mesh_timer_sleep(ms: i64) {
     let (pid, me) = running_process();
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms as u64);
     while std::time::Instant::now() < deadline {
-        me.lock().set_live_state(ProcessState::Waiting);
+        me.lock().set_waiting_for_work();
         wake_at(pid, deadline);
         stack::yield_current();
         // A mailbox send may wake a sleeping actor early. Re-arm for the
@@ -1251,7 +1259,9 @@ pub extern "C" fn mesh_timer_apply_after(ms: i64, fn_ptr: *const u8, env_ptr: *c
 extern "C-unwind" fn timer_apply_entry(args: *const u8) {
     let word = |index: usize| unsafe { (args.add(8 * index) as *const u64).read_unaligned() };
     let (fn_ptr, env_ptr, ms) = (word(0), word(1), word(2));
-    mesh_timer_sleep(ms as i64);
+    if !wait_for_apply_timer(ms) {
+        return;
+    }
     // A null environment marks a plain function, which takes none.
     unsafe {
         if env_ptr == 0 {
@@ -1263,6 +1273,30 @@ extern "C-unwind" fn timer_apply_entry(args: *const u8) {
             function(env_ptr as *const u8);
         }
     }
+}
+
+/// Unlike an ordinary actor sleep, a pending apply-after wait is cancelled
+/// when the scheduler wakes idle actors to finish shutdown.
+fn wait_for_apply_timer(ms: u64) -> bool {
+    if ms == 0 {
+        return true;
+    }
+    let (pid, me) = running_process();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    let mut process = me.lock();
+    process.pending_apply_timer = true;
+    while std::time::Instant::now() < deadline {
+        process.set_live_state(ProcessState::Waiting);
+        drop(process);
+        wake_at(pid, deadline);
+        stack::yield_current();
+        process = me.lock();
+        if !process.pending_apply_timer {
+            return false;
+        }
+    }
+    process.pending_apply_timer = false;
+    true
 }
 
 /// `mesh_timer_send_after` for a message that references heap values.

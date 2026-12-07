@@ -306,6 +306,20 @@ impl ProcessTable {
     /// Check whether actors can still send during shutdown. A receive excludes
     /// itself, while an idle worker checks every process.
     pub(super) fn has_shutdown_work(&self, except: Option<ProcessId>) -> bool {
+        self.has_shutdown_work_inner(except, false)
+    }
+
+    /// At quiescence, cancel pending callbacks before any idle actors are
+    /// woken. This also covers timers on other workers.
+    fn prepare_idle_shutdown(&self) -> bool {
+        !self.has_shutdown_work_inner(None, true)
+    }
+
+    fn has_shutdown_work_inner(
+        &self,
+        except: Option<ProcessId>,
+        cancel_pending_apply: bool,
+    ) -> bool {
         let table = self.read_all();
         let processes = || table.iter().filter(|(pid, _)| Some(**pid) != except);
         if processes().any(|(_, process)| {
@@ -328,6 +342,11 @@ impl ProcessTable {
                 return true;
             }
             quiet.push(process);
+        }
+        if cancel_pending_apply {
+            for process in &mut quiet {
+                process.pending_apply_timer = false;
+            }
         }
         false
     }
@@ -1998,7 +2017,7 @@ fn worker_loop(worker_index: usize, high_rx: Receiver<SpawnRequest>, shared: Wor
             let all_waiting = runnable.is_empty() && !suspended.is_empty();
 
             if (all_waiting || (movable && accepting_new_work && !did_work))
-                && !process_table.has_shutdown_work(None)
+                && process_table.prepare_idle_shutdown()
             {
                 // No processes can send more messages. Wake all Waiting
                 // actors so they can detect shutdown and exit gracefully.
@@ -3194,6 +3213,39 @@ mod tests {
 
         drop(locked);
         assert!(!scheduler.process_table().has_shutdown_work(None));
+    }
+
+    #[test]
+    fn idle_shutdown_cancels_pending_apply_timers_only_at_quiescence() {
+        let table = ProcessTable::new();
+        let timer_pid = ProcessId::next();
+        let mut timer = Process::new(timer_pid, Priority::Normal);
+        timer.set_live_state(ProcessState::Waiting);
+        timer.pending_apply_timer = true;
+        let timer = Arc::new(Mutex::new(timer));
+        table.insert(timer_pid, Arc::clone(&timer));
+        let live_pid = ProcessId::next();
+        let live = Arc::new(Mutex::new(Process::new(live_pid, Priority::Normal)));
+        table.insert(live_pid, Arc::clone(&live));
+
+        assert!(!table.prepare_idle_shutdown());
+        assert!(timer.lock().pending_apply_timer);
+
+        live.lock().set_waiting_for_work();
+        assert!(table.has_shutdown_work(None));
+        assert!(!table.has_shutdown_work(Some(live_pid)));
+        assert!(!table.prepare_idle_shutdown());
+        assert!(timer.lock().pending_apply_timer);
+
+        live.lock().set_live_state(ProcessState::Ready);
+        assert!(!table.prepare_idle_shutdown());
+        assert!(timer.lock().pending_apply_timer);
+
+        live.lock().set_live_state(ProcessState::Waiting);
+        assert!(!table.has_shutdown_work(None));
+        assert!(timer.lock().pending_apply_timer);
+        assert!(table.prepare_idle_shutdown());
+        assert!(!timer.lock().pending_apply_timer);
     }
 
     #[test]

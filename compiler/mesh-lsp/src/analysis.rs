@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use rowan::TextRange;
 use tower_lsp::lsp_types::{self, Position, Range, Url};
@@ -18,6 +19,8 @@ use mesh_pkg::frontend::{self, CheckOptions, Frontend, Target};
 use mesh_pkg::manifest::DEFAULT_ENTRYPOINT;
 use mesh_typeck::ty::Ty;
 use mesh_typeck::TypeckResult;
+
+use crate::{SourceCoverage, SourceValidator, SourceWork, ValidationOutcome};
 
 /// The result of analyzing a Mesh document.
 pub struct AnalysisResult {
@@ -38,6 +41,8 @@ pub struct AnalysisResult {
     pub loaded: bool,
     /// The project's entry file path when a project analysis loaded it.
     pub entry: Option<PathBuf>,
+    pub(crate) preparation: Option<ValidationOutcome>,
+    pub(crate) dependency_roots: Vec<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -45,9 +50,13 @@ pub(crate) enum ProjectRole {
     Project,
     TestHelper,
     TestFile,
+    Law,
 }
 
 pub(crate) fn project_role(root: &Path, path: &Path) -> ProjectRole {
+    if is_law(path) {
+        return ProjectRole::Law;
+    }
     let Ok(relative) = path.strip_prefix(root) else {
         return ProjectRole::Project;
     };
@@ -62,6 +71,26 @@ pub(crate) fn project_role(root: &Path, path: &Path) -> ProjectRole {
     } else {
         ProjectRole::Project
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DocumentKind {
+    Mesh,
+    Law,
+}
+
+impl DocumentKind {
+    pub(crate) fn from_document(language_id: &str, path: Option<&Path>) -> Self {
+        if language_id == "mesh-law" || path.is_some_and(is_law) {
+            Self::Law
+        } else {
+            Self::Mesh
+        }
+    }
+}
+
+pub(crate) fn is_law(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "law")
 }
 
 impl AnalysisResult {
@@ -98,10 +127,49 @@ pub fn analyze_document(
     source: &str,
     open_documents: &[(String, String)],
 ) -> AnalysisResult {
+    analyze_document_with_validator(
+        uri,
+        source,
+        open_documents,
+        DocumentKind::from_document("", canonical_file_path(uri).as_deref()),
+        None,
+        &AtomicBool::new(false),
+    )
+}
+
+pub(crate) fn analyze_document_with_validator(
+    uri: &str,
+    source: &str,
+    open_documents: &[(String, String)],
+    kind: DocumentKind,
+    validator: Option<&dyn SourceValidator>,
+    cancelled: &AtomicBool,
+) -> AnalysisResult {
     let path = canonical_file_path(uri);
+    if kind == DocumentKind::Law {
+        let file = SourceFile::new(
+            path.unwrap_or_else(|| PathBuf::from("untitled.law")),
+            source,
+        );
+        let preparation =
+            validator.map(|validator| validator.law_syntax(&file, &SourceWork::new(cancelled)));
+        // Law documents have their own grammar and no Mesh query state.
+        let parse = mesh_parser::parse("");
+        let typeck = mesh_typeck::check(&parse);
+        return AnalysisResult {
+            diagnostics: vec![],
+            file,
+            parse,
+            typeck,
+            loaded: true,
+            entry: None,
+            preparation,
+            dependency_roots: vec![],
+        };
+    }
     if let Some(path) = &path {
         if let Some(root) = find_project_root(path) {
-            return analyze_in_project(&root, path, source, open_documents);
+            return analyze_in_project(&root, path, source, open_documents, validator, cancelled);
         }
     }
     // A buffer that is not a file is named as a lone file is built.
@@ -113,9 +181,11 @@ pub fn analyze_document(
     let checked = check_and_lint(target, &CheckOptions::cli());
     // A lone file's module is named by its file name.
     let module = Path::new(path.file_name().unwrap_or(DEFAULT_ENTRYPOINT.as_ref()));
-    module_analysis(checked, None, module).unwrap_or_else(|(diagnostics, loaded, entry)| {
-        analysis_alone(diagnostics, &path, source, loaded, entry)
-    })
+    let mut result = module_analysis(checked, None, module, validator, cancelled).unwrap_or_else(
+        |(diagnostics, loaded, entry)| analysis_alone(diagnostics, &path, source, loaded, entry),
+    );
+    mark_unprepared(&mut result, validator, false);
+    result
 }
 
 fn analyze_in_project(
@@ -123,6 +193,8 @@ fn analyze_in_project(
     path: &Path,
     source: &str,
     open_documents: &[(String, String)],
+    validator: Option<&dyn SourceValidator>,
+    cancelled: &AtomicBool,
 ) -> AnalysisResult {
     let mut overlays = HashMap::new();
     for (open_uri, open_source) in open_documents {
@@ -150,7 +222,13 @@ fn analyze_in_project(
     };
     let checked = check_and_lint(target, &options);
     let entry_root = (role != ProjectRole::TestFile).then_some(root);
-    module_analysis(checked, entry_root, relative).unwrap_or_else(
+    let mut result = module_analysis(
+        checked,
+        entry_root,
+        relative,
+        if role == ProjectRole::TestHelper { None } else { validator },
+        cancelled,
+    ).unwrap_or_else(
         |(mut diagnostics, loaded, entry)| {
             if loaded {
                 diagnostics.insert(
@@ -171,7 +249,27 @@ fn analyze_in_project(
             }
             analysis_alone(diagnostics, path, source, loaded, entry)
         },
-    )
+    );
+    mark_unprepared(&mut result, validator, role == ProjectRole::TestHelper);
+    result
+}
+
+fn mark_unprepared(
+    result: &mut AnalysisResult,
+    validator: Option<&dyn SourceValidator>,
+    helper: bool,
+) {
+    if validator.is_some() && result.preparation.is_none() {
+        let reason = if helper {
+            "Build declaration preparation not applicable to a test helper. MIR, artifact entry and native proof diagnostics not run."
+        } else {
+            "Build declaration preparation not checked: frontend analysis unavailable. MIR, artifact entry and native proof diagnostics not run."
+        };
+        result.preparation = Some(ValidationOutcome {
+            diagnostics: vec![],
+            coverage: SourceCoverage::NotApplicable(reason),
+        });
+    }
 }
 
 /// What `meshc check` reports for `target`, with what `meshc lint` reports
@@ -193,7 +291,10 @@ fn module_analysis(
     checked: Frontend,
     entry_root: Option<&Path>,
     relative: &Path,
+    validator: Option<&dyn SourceValidator>,
+    cancelled: &AtomicBool,
 ) -> Result<AnalysisResult, (Vec<Diagnostic>, bool, Option<PathBuf>)> {
+    let has_errors = checked.has_errors();
     let Frontend {
         diagnostics,
         analysis,
@@ -216,6 +317,21 @@ fn module_analysis(
     else {
         return Err((diagnostics, true, entry));
     };
+    let dependency_roots = analysis
+        .project
+        .graph
+        .modules
+        .iter()
+        .filter_map(|module| module.dependency_root.clone())
+        .collect();
+    let preparation = if has_errors {
+        validator.map(|_| ValidationOutcome {
+            diagnostics: vec![],
+            coverage: SourceCoverage::NotApplicable("Build declaration preparation not checked: frontend errors. MIR, artifact entry and native proof diagnostics not run."),
+        })
+    } else {
+        validator.map(|validator| validator.prepare(&analysis, &SourceWork::new(cancelled)))
+    };
     Ok(AnalysisResult {
         diagnostics,
         file: analysis.files.swap_remove(idx),
@@ -223,6 +339,8 @@ fn module_analysis(
         typeck: analysis.checked.typeck.swap_remove(idx),
         loaded: true,
         entry,
+        preparation,
+        dependency_roots,
     })
 }
 
@@ -244,6 +362,8 @@ fn analysis_alone(
         typeck,
         loaded,
         entry,
+        preparation: None,
+        dependency_roots: vec![],
     }
 }
 

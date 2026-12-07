@@ -15,6 +15,7 @@ pub use mesh_parser::ast::expr::SpawnPlacement;
 use std::fmt;
 
 use mesh_common::span::Span;
+use mesh_common::work_control::{WorkControl, WorkStopped};
 use mesh_diagnostics::{Code, Diagnostic, LineCol, SourceFile};
 use rustc_hash::FxHashMap;
 
@@ -247,17 +248,34 @@ impl MirResourceDestructor {
     /// The generated functions this plan calls to destroy the values of
     /// types that hold themselves.
     pub fn functions(&self, out: &mut Vec<std::string::String>) {
+        self.functions_with_work(out, &WorkControl::cli())
+            .expect("CLI work cannot stop");
+    }
+
+    pub(crate) fn functions_with_work(
+        &self,
+        out: &mut Vec<std::string::String>,
+        work: &WorkControl<'_>,
+    ) -> Result<(), WorkStopped> {
+        work.charge(1)?;
         match self {
             MirResourceDestructor::Recursive(function) => out.push(function.clone()),
-            MirResourceDestructor::Aggregate(fields) => fields
-                .iter()
-                .for_each(|field| field.destructor.functions(out)),
-            MirResourceDestructor::SumVariants(variants) => variants
-                .iter()
-                .flat_map(|variant| &variant.resource_fields)
-                .for_each(|field| field.destructor.functions(out)),
+            MirResourceDestructor::Aggregate(fields) => {
+                for field in fields {
+                    field.destructor.functions_with_work(out, work)?;
+                }
+            }
+            MirResourceDestructor::SumVariants(variants) => {
+                for variant in variants {
+                    work.charge(1)?;
+                    for field in &variant.resource_fields {
+                        field.destructor.functions_with_work(out, work)?;
+                    }
+                }
+            }
             MirResourceDestructor::Opaque | MirResourceDestructor::PgConnection => {}
         }
+        Ok(())
     }
 }
 
@@ -723,8 +741,13 @@ pub enum MirExpr {
 /// The expressions directly inside `$expr`, borrowed shared or (with `mut`)
 /// mutably: `children` and `children_mut` are the one list.
 macro_rules! child_exprs {
-    ($expr:expr, $child:ty, $iter:ident, $as_ref:ident, $as_deref:ident $(, $mut:tt)?) => {{
+    ($expr:expr, $work:expr, $child:ty, $iter:ident, $as_ref:ident, $as_deref:ident $(, $mut:tt)?) => {{
         let mut children: Vec<$child> = Vec::new();
+        let mut push = |child: $child| -> Result<(), WorkStopped> {
+            $work.charge(1)?;
+            children.push(child);
+            Ok(())
+        };
         match $expr {
             MirExpr::IntLit(..)
             | MirExpr::FloatLit(..)
@@ -738,17 +761,21 @@ macro_rules! child_exprs {
             | MirExpr::Continue
             | MirExpr::SupervisorStart { .. } => {}
             MirExpr::BinOp { lhs, rhs, .. } => {
-                children.push(lhs);
-                children.push(rhs);
+                push(lhs)?;
+                push(rhs)?;
             }
-            MirExpr::UnaryOp { operand, .. } => children.push(operand),
+            MirExpr::UnaryOp { operand, .. } => push(operand)?,
             MirExpr::Call { func, args, .. } => {
-                children.push(func);
-                children.extend(args.$iter());
+                push(func)?;
+                for child in args.$iter() {
+                    push(child)?;
+                }
             }
             MirExpr::ClosureCall { closure, args, .. } => {
-                children.push(closure);
-                children.extend(args.$iter());
+                push(closure)?;
+                for child in args.$iter() {
+                    push(child)?;
+                }
             }
             MirExpr::If {
                 cond,
@@ -756,60 +783,82 @@ macro_rules! child_exprs {
                 else_body,
                 ..
             } => {
-                children.push(cond);
-                children.push(then_body);
-                children.push(else_body);
+                push(cond)?;
+                push(then_body)?;
+                push(else_body)?;
             }
             MirExpr::Let { value, body, .. } => {
-                children.push(value);
-                children.push(body);
+                push(value)?;
+                push(body)?;
             }
             MirExpr::Block(exprs, _)
             | MirExpr::ListLit {
                 elements: exprs, ..
-            } => children.extend(exprs.$iter()),
+            } => {
+                for child in exprs.$iter() {
+                    push(child)?;
+                }
+            }
             MirExpr::Match {
                 scrutinee, arms, ..
             } => {
-                children.push(scrutinee);
+                push(scrutinee)?;
                 for arm in arms {
-                    children.extend(arm.guard.$as_ref());
-                    children.push(&$($mut)? arm.body);
+                    if let Some(child) = arm.guard.$as_ref() {
+                        push(child)?;
+                    }
+                    push(&$($mut)? arm.body)?;
                 }
             }
             MirExpr::StructLit { fields, .. } => {
-                children.extend(fields.$iter().map(|(_, value)| value))
+                for child in fields.$iter().map(|(_, value)| value) {
+                    push(child)?;
+                }
             }
             MirExpr::StructUpdate {
                 base, overrides, ..
             } => {
-                children.push(base);
-                children.extend(overrides.$iter().map(|(_, value)| value));
+                push(base)?;
+                for child in overrides.$iter().map(|(_, value)| value) {
+                    push(child)?;
+                }
             }
-            MirExpr::FieldAccess { object, .. } => children.push(object),
-            MirExpr::ConstructVariant { fields, .. } => children.extend(fields.$iter()),
-            MirExpr::MakeClosure { captures, .. } => children.extend(captures.$iter()),
+            MirExpr::FieldAccess { object, .. } => push(object)?,
+            MirExpr::ConstructVariant { fields, .. } => {
+                for child in fields.$iter() {
+                    push(child)?;
+                }
+            }
+            MirExpr::MakeClosure { captures, .. } => {
+                for child in captures.$iter() {
+                    push(child)?;
+                }
+            }
             MirExpr::ResourceMove { value, .. }
             | MirExpr::ResourceBorrow { value, .. }
             | MirExpr::ResourceDrop { value, .. }
             | MirExpr::ResourceDestroy { value, .. }
             | MirExpr::Shaped { value, .. }
-            | MirExpr::Return(value, _) => children.push(value),
+            | MirExpr::Return(value, _) => push(value)?,
             MirExpr::ActorSpawn {
                 func,
                 args,
                 terminate_callback,
                 ..
             } => {
-                children.push(func);
-                children.extend(args.$iter());
-                children.extend(terminate_callback.$as_deref());
+                push(func)?;
+                for child in args.$iter() {
+                    push(child)?;
+                }
+                if let Some(child) = terminate_callback.$as_deref() {
+                    push(child)?;
+                }
             }
             MirExpr::ActorSend {
                 target, message, ..
             } => {
-                children.push(target);
-                children.push(message);
+                push(target)?;
+                push(message)?;
             }
             MirExpr::ActorReceive {
                 handler,
@@ -817,16 +866,26 @@ macro_rules! child_exprs {
                 timeout_body,
                 ..
             } => {
-                children.extend(handler.$iter().map(|(_, _, body)| &$($mut)? **body));
-                children.extend(timeout_ms.$as_deref());
-                children.extend(timeout_body.$as_deref());
+                for child in handler.$iter().map(|(_, _, body)| &$($mut)? **body) {
+                    push(child)?;
+                }
+                if let Some(child) = timeout_ms.$as_deref() {
+                    push(child)?;
+                }
+                if let Some(child) = timeout_body.$as_deref() {
+                    push(child)?;
+                }
             }
-            MirExpr::ActorLink { target, .. } => children.push(target),
+            MirExpr::ActorLink { target, .. } => push(target)?,
             MirExpr::While { cond, body, .. } => {
-                children.push(cond);
-                children.push(body);
+                push(cond)?;
+                push(body)?;
             }
-            MirExpr::TailCall { args, .. } => children.extend(args.$iter()),
+            MirExpr::TailCall { args, .. } => {
+                for child in args.$iter() {
+                    push(child)?;
+                }
+            }
             MirExpr::ForInRange {
                 start,
                 end,
@@ -834,10 +893,12 @@ macro_rules! child_exprs {
                 body,
                 ..
             } => {
-                children.push(start);
-                children.push(end);
-                children.extend(filter.$as_deref());
-                children.push(body);
+                push(start)?;
+                push(end)?;
+                if let Some(child) = filter.$as_deref() {
+                    push(child)?;
+                }
+                push(body)?;
             }
             MirExpr::ForInList {
                 collection,
@@ -863,12 +924,14 @@ macro_rules! child_exprs {
                 body,
                 ..
             } => {
-                children.push(collection);
-                children.extend(filter.$as_deref());
-                children.push(body);
+                push(collection)?;
+                if let Some(child) = filter.$as_deref() {
+                    push(child)?;
+                }
+                push(body)?;
             }
         }
-        children
+        Ok(children)
     }};
 }
 
@@ -926,13 +989,37 @@ impl MirExpr {
     /// The expressions directly inside this one (match arm guards and
     /// bodies included).
     pub fn children(&self) -> Vec<&MirExpr> {
-        child_exprs!(self, &MirExpr, iter, as_ref, as_deref)
+        self.children_with_work(&WorkControl::cli())
+            .expect("CLI work cannot stop")
     }
 
     /// The expressions directly inside this one, for passes that rewrite
     /// every sub-expression (match arm guards and bodies included).
     pub fn children_mut(&mut self) -> Vec<&mut MirExpr> {
-        child_exprs!(self, &mut MirExpr, iter_mut, as_mut, as_deref_mut, mut)
+        self.children_mut_with_work(&WorkControl::cli())
+            .expect("CLI work cannot stop")
+    }
+
+    pub(crate) fn children_with_work<'a>(
+        &'a self,
+        work: &WorkControl<'_>,
+    ) -> Result<Vec<&'a MirExpr>, WorkStopped> {
+        child_exprs!(self, work, &'a MirExpr, iter, as_ref, as_deref)
+    }
+
+    pub(crate) fn children_mut_with_work<'a>(
+        &'a mut self,
+        work: &WorkControl<'_>,
+    ) -> Result<Vec<&'a mut MirExpr>, WorkStopped> {
+        child_exprs!(
+            self,
+            work,
+            &'a mut MirExpr,
+            iter_mut,
+            as_mut,
+            as_deref_mut,
+            mut
+        )
     }
 
     /// This expression and every one inside it.

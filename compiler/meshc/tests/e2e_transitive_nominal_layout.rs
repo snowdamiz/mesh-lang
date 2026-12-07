@@ -118,6 +118,59 @@ fn transitive_enum_payload_in_module_build() {
 }
 
 #[test]
+fn private_ordinary_sum_payload_is_usable_without_importing_its_names() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("consumer");
+    write(
+        &root,
+        "bridge.mpl",
+        r#"type Inner do
+  Tag(Int)
+  Empty
+end deriving(Eq, Debug)
+
+pub type Outer do
+  Hold(Inner)
+end deriving(Eq, Debug)
+
+pub fn make_outer() -> Outer = Hold(Tag(7))
+"#,
+    );
+    write(
+        &root,
+        "main.mpl",
+        r##"from Bridge import Outer, make_outer
+
+fn main() do
+  case make_outer() do
+    Hold(x) -> println("#{inspect(x)}:#{x == x}")
+  end
+end
+"##,
+    );
+    passed(&meshc("build", &root));
+    let run = Command::new(root.join("consumer")).output().unwrap();
+    passed(&run);
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "Tag(7):true\n");
+
+    write(
+        &root,
+        "main.mpl",
+        "from Bridge import Inner\nfn main() do nil end\n",
+    );
+    let output = meshc("check", &root);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success()
+            && stderr.contains("[E0035]")
+            && stderr.contains("`Inner`")
+            && stderr.contains("main.mpl"),
+        "{}",
+        artifacts::command_output_text(&output)
+    );
+}
+
+#[test]
 fn direct_import_of_enum_payload_is_a_control() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("consumer");

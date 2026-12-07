@@ -102,7 +102,7 @@ function validateSupportContract(baseRoot) {
     'VS Code is a **first-class** editor host in the public Mesh tooling contract.',
     'https://meshlang.dev/docs/tooling/',
     'Automatic `meshc lsp` startup for `.mpl` programs',
-    'Standalone `.law` files use language ID `mesh-law` and do not attach the LSP.',
+    'Standalone `.law` files use language ID `mesh-law` and attach the LSP for written syntax diagnostics only, including unsaved law buffers.',
     'same-file go-to-definition inside backend-shaped project code',
     'manifest-first override-entry fixture rooted by `mesh.toml` + `lib/start.mpl`',
     '## Verification',

@@ -11,7 +11,9 @@
 //! For Phase 5, all types are already concrete after lowering (the type checker
 //! resolves all generics), so monomorphization is mainly a reachability pass.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+use mesh_common::work_control::{WorkControl, WorkStopped};
 
 use super::{MirExpr, MirModule, MirResourceMoveSource};
 
@@ -28,81 +30,104 @@ pub fn monomorphize(module: &mut MirModule) {
 
 /// Run the monomorphization pass while preserving additional root symbols.
 pub fn monomorphize_with_roots(module: &mut MirModule, extra_roots: &[String]) {
-    let reachable = collect_reachable_functions(module, extra_roots);
+    prune_with_work(module, extra_roots, &WorkControl::cli()).expect("CLI work cannot stop");
+}
 
-    // Keep only reachable functions (plus closure functions that may be
-    // referenced transitively).
-    module.functions.retain(|f| reachable.contains(&f.name));
-    module
-        .native_functions
-        .retain(|function| reachable.contains(&function.name));
+/// The controlled merge owns this intermediate module; it must discard it
+/// on stop, including during pruning. No partial module is a result.
+pub(crate) fn prune_with_work(
+    module: &mut MirModule,
+    extra_roots: &[String],
+    work: &WorkControl<'_>,
+) -> Result<(), WorkStopped> {
+    let reachable = collect_reachable_functions(module, extra_roots, work)?;
+
+    for function in std::mem::take(&mut module.functions) {
+        work.charge(1)?;
+        if reachable.contains(&function.name) {
+            module.functions.push(function);
+        }
+    }
+    for function in std::mem::take(&mut module.native_functions) {
+        work.charge(1)?;
+        if reachable.contains(&function.name) {
+            module.native_functions.push(function);
+        }
+    }
+    work.checkpoint()
 }
 
 /// Collect the names of all reachable functions starting from the entry point.
-fn collect_reachable_functions(module: &MirModule, extra_roots: &[String]) -> HashSet<String> {
+fn collect_reachable_functions(
+    module: &MirModule,
+    extra_roots: &[String],
+    work: &WorkControl<'_>,
+) -> Result<HashSet<String>, WorkStopped> {
+    work.checkpoint()?;
     let mut reachable = HashSet::new();
     let mut worklist: Vec<String> = Vec::new();
+    // As with the former linear lookup, the first definition wins.
+    let mut functions = HashMap::new();
+    for function in &module.functions {
+        work.charge(1)?;
+        functions.entry(function.name.as_str()).or_insert(function);
+    }
 
     // Start from the entry function, or all functions if no entry.
     if let Some(ref entry) = module.entry_function {
+        work.charge(1)?;
         worklist.push(entry.clone());
     } else if extra_roots.is_empty() {
-        // No entry point: keep all functions reachable.
         for f in &module.functions {
+            work.charge(1)?;
             worklist.push(f.name.clone());
         }
         for function in &module.native_functions {
+            work.charge(1)?;
             worklist.push(function.name.clone());
         }
     }
     for root in extra_roots {
+        work.charge(1)?;
         worklist.push(root.clone());
     }
-    worklist.extend(module.actors.iter().map(|actor| actor.entry.clone()));
+    for actor in &module.actors {
+        work.charge(1)?;
+        worklist.push(actor.entry.clone());
+    }
 
     while let Some(name) = worklist.pop() {
+        work.charge(1)?;
         if reachable.contains(&name) {
             continue;
         }
         reachable.insert(name.clone());
 
-        // If this is a service loop function, add all handler functions from
-        // the dispatch table as reachable. The loop body is MirExpr::Unit
-        // (codegen generates the dispatch inline), so handler functions are
-        // not referenced from MIR expressions -- only from the dispatch table.
+        // Service loop bodies are Unit; codegen calls their dispatch handlers.
         if let Some((call_handlers, cast_handlers)) = module.service_dispatch.get(&name) {
-            for (_, handler_fn, _) in call_handlers {
-                if !reachable.contains(handler_fn) {
-                    worklist.push(handler_fn.clone());
-                }
-            }
-            for (_, handler_fn, _) in cast_handlers {
+            for (_, handler_fn, _) in call_handlers.iter().chain(cast_handlers) {
+                work.charge(1)?;
                 if !reachable.contains(handler_fn) {
                     worklist.push(handler_fn.clone());
                 }
             }
         }
 
-        // If this is an actor wrapper function, add the body function as reachable.
-        // Actor wrappers have body: MirExpr::Unit and a single __args_ptr param.
-        // The body function is named __actor_{name}_body and is called by codegen,
-        // not referenced in MIR expressions.
-        if let Some(func) = module.functions.iter().find(|f| f.name == name) {
+        if let Some(func) = functions.get(name.as_str()) {
+            // Actor wrapper bodies are called by codegen, not referenced in MIR.
             if func.params.len() == 1 && func.params[0].0 == "__args_ptr" {
                 let body_fn_name = format!("__actor_{}_body", name);
-                if module.functions.iter().any(|f| f.name == body_fn_name)
+                if functions.contains_key(body_fn_name.as_str())
                     && !reachable.contains(&body_fn_name)
                 {
                     worklist.push(body_fn_name);
                 }
             }
-        }
 
-        // Find the function and scan its body for referenced functions.
-        if let Some(func) = module.functions.iter().find(|f| f.name == name) {
             let mut refs = Vec::new();
-            collect_function_refs(&func.body, &mut refs);
+            collect_function_refs(&func.body, &mut refs, work)?;
             for r in refs {
+                work.charge(1)?;
                 if !reachable.contains(&r) {
                     worklist.push(r);
                 }
@@ -110,7 +135,8 @@ fn collect_reachable_functions(module: &MirModule, extra_roots: &[String]) -> Ha
         }
     }
 
-    reachable
+    work.checkpoint()?;
+    Ok(reachable)
 }
 
 #[cfg(test)]
@@ -179,18 +205,25 @@ mod library_tests {
 /// included), each closure's function, a supervisor's child start functions,
 /// a `for` loop's iterator functions, and the functions that destroy the
 /// resources of types holding themselves.
-fn collect_function_refs(expr: &MirExpr, refs: &mut Vec<String>) {
-    for node in expr.descendants() {
+fn collect_function_refs(
+    expr: &MirExpr,
+    refs: &mut Vec<String>,
+    work: &WorkControl<'_>,
+) -> Result<(), WorkStopped> {
+    let mut nodes = std::collections::VecDeque::from([expr]);
+    while let Some(node) = nodes.pop_front() {
+        work.charge(1)?;
         match node {
             MirExpr::Var(name, _) => refs.push(name.clone()),
             MirExpr::MakeClosure { fn_name, .. } => refs.push(fn_name.clone()),
             MirExpr::SupervisorStart { children, .. } => {
-                refs.extend(children.iter().map(|child| child.start_fn.clone()));
-                refs.extend(
-                    children
-                        .iter()
-                        .filter_map(|child| child.terminate_callback.clone()),
-                );
+                for child in children {
+                    work.charge(1)?;
+                    refs.push(child.start_fn.clone());
+                    if let Some(callback) = &child.terminate_callback {
+                        refs.push(callback.clone());
+                    }
+                }
             }
             MirExpr::ForInIterator {
                 next_fn, iter_fn, ..
@@ -204,21 +237,71 @@ fn collect_function_refs(expr: &MirExpr, refs: &mut Vec<String>) {
                         ..
                     },
                 ..
-            } => destructor.functions(refs),
+            } => destructor.functions_with_work(refs, work)?,
             MirExpr::StructUpdate {
                 resource_overrides, ..
-            } => resource_overrides
-                .iter()
-                .for_each(|field| field.destructor.functions(refs)),
+            } => {
+                for field in resource_overrides {
+                    work.charge(1)?;
+                    field.destructor.functions_with_work(refs, work)?;
+                }
+            }
             _ => {}
         }
+        for child in node.children_with_work(work)? {
+            work.charge(1)?;
+            nodes.push_back(child);
+        }
     }
+    work.checkpoint()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mir::{MirFunction, MirType};
+
+    #[test]
+    fn cooperative_reference_walk_stops_inside_ordinary_body() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let parse = mesh_parser::parse(
+            "fn helper(x :: Int) -> Int = x + 1
+fn main() do
+  helper(1)
+end
+",
+        );
+        let checked = mesh_typeck::check(&parse);
+        assert!(checked.errors.is_empty(), "{:?}", checked.errors);
+        let module = crate::lower_module_to_mir_raw(
+            &parse,
+            &checked,
+            "",
+            &Default::default(),
+            &Default::default(),
+            &[],
+        )
+        .unwrap();
+        let main = module
+            .functions
+            .iter()
+            .find(|f| f.name == "mesh_main")
+            .unwrap();
+        let cancelled = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut refs = Vec::new();
+        let work = WorkControl::editor(&cancelled, deadline, 1);
+        assert_eq!(
+            collect_function_refs(&main.body, &mut refs, &work),
+            Err(WorkStopped::Allowance)
+        );
+        let mut refs = Vec::new();
+        let work = WorkControl::editor(&cancelled, deadline, 1000);
+        collect_function_refs(&main.body, &mut refs, &work).unwrap();
+        assert!(refs.iter().any(|name| name == "helper"), "{refs:?}");
+    }
 
     #[test]
     fn monomorphize_keeps_reachable_functions() {

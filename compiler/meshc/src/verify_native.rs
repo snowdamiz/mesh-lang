@@ -158,7 +158,11 @@ pub(crate) fn deadline() -> Result<Instant, EncodingError> {
 pub(crate) fn deadline_for(default_ms: u32) -> Result<Instant, EncodingError> {
     let limit = verify_process::timeout_ms(default_ms)
         .map_err(|reason| EncodingError::new(Code::InvalidArguments, reason))?;
-    Ok(Instant::now() + Duration::from_millis(u64::from(limit)))
+    Ok(deadline_from_ms(limit))
+}
+
+pub(crate) fn deadline_from_ms(limit: u32) -> Instant {
+    Instant::now() + Duration::from_millis(u64::from(limit))
 }
 
 pub(crate) fn remaining(deadline: Instant) -> Result<(), EncodingError> {

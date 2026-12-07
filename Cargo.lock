@@ -1788,6 +1788,7 @@ dependencies = [
 name = "mesh-verify-core"
 version = "0.1.13"
 dependencies = [
+ "mesh-common",
  "serde",
  "serde_json",
  "sha2 0.10.9",
